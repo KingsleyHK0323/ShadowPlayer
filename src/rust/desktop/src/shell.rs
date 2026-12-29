@@ -19,6 +19,7 @@
 //! OpenAI-Codex_TeachGate
 //! OpenAI-Codex_SourceCode02
 //! OpenAI-Codex_BatchShell52
+//! OpenAI-Codex_NeutralPauseAQ
 //! OpenAI-Codex_PenCanvasX
 
 #[path = "canvas_input.rs"]
@@ -67,6 +68,8 @@ struct Shell {
     analog_at: Option<Instant>,
     analog: Option<f64>,
     controller_needs_neutral: bool,
+    controller_session: bool,
+    neutral_wait: Option<NeutralWait>,
     input_observed: bool,
     unsupported: Option<bool>,
     smoke: bool,
@@ -220,6 +223,42 @@ fn manual_choice(keyboard: i32, pointer: i32, last: Option<bool>, changed_keyboa
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeutralAction { StartTeach, ResumeTeach }
+
+#[derive(Clone, Copy)]
+struct NeutralWait {
+    action: NeutralAction,
+    selected: i32,
+    since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NeutralDecision { Wait, Ready, Reject }
+
+// A new request must produce a fresh, complete poll; a forced release is not evidence.
+fn neutral_decision(since: Instant, observation: Option<(f64, Instant)>,
+                    failed: bool, now: Instant) -> NeutralDecision {
+    if failed { return NeutralDecision::Reject; }
+    let Some((value, started)) = observation else { return NeutralDecision::Wait };
+    if started < since || analog_expired(Some(started), now) || started > now
+        || !value.is_finite() || !(-1.0..=1.0).contains(&value) {
+        return NeutralDecision::Reject;
+    }
+    if value == 0.0 { NeutralDecision::Ready } else { NeutralDecision::Wait }
+}
+
+fn neutral_context(action: NeutralAction, page: i32, consented: bool, confirming: bool,
+                   selected: i32, expected: i32, bindings_ready: bool,
+                   running: bool, paused: bool) -> bool {
+    page == 2 && consented && !confirming && controller_selected(selected)
+        && selected == expected && bindings_ready
+        && match action {
+            NeutralAction::StartTeach => !running && !paused,
+            NeutralAction::ResumeTeach => running && paused,
+        }
+}
+
 fn teaching_controls_ready(selected: i32, bindings_ready: bool) -> bool {
     selected > 0 && bindings_ready
 }
@@ -266,6 +305,8 @@ impl Shell {
             analog_at: None,
             analog: None,
             controller_needs_neutral: false,
+            controller_session: false,
+            neutral_wait: None,
             input_observed: false,
             unsupported: None,
             smoke,
@@ -387,9 +428,70 @@ impl Shell {
         true
     }
 
+    fn begin_neutral_wait(&mut self, ui: &DeskWindow, action: NeutralAction) {
+        let selected = ui.global::<Desk>().get_selected_devices();
+        self.clear_input();
+        // Retire any earlier poll before accepting evidence for this explicit request.
+        if !self.smoke { self.devices.stop(ui); }
+        self.neutral_wait = Some(NeutralWait { action, selected, since: Instant::now() });
+        say(ui, "Release all selected controllers to continue.", "Release all selected controllers to continue.",
+            "請放開所有已選控制器以繼續。", "請放開所有已選控制器以繼續。", "请松开所有已选控制器以继续。");
+    }
+
+    fn cancel_neutral_wait(&mut self, ui: &DeskWindow) {
+        if self.neutral_wait.take().is_some() && !self.smoke { self.devices.stop(ui); }
+    }
+
+    fn poll_neutral_wait(&mut self, ui: &DeskWindow) {
+        let Some(wait) = self.neutral_wait else { return };
+        let desk = ui.global::<Desk>();
+        let view = self.practice.snapshot();
+        let selected = desk.get_selected_devices();
+        let current = neutral_context(wait.action, desk.get_page(), desk.get_consented(),
+            desk.get_confirming(), selected, wait.selected, self.devices.bindings_ready(selected),
+            view.running, view.paused);
+        if !current || self.smoke {
+            self.cancel_neutral_wait(ui);
+            return;
+        }
+        // Devices polls only in the live Teach context. Publish no practice state while
+        // temporarily supplying that polling context, and restore it before returning.
+        let running = desk.get_running();
+        let paused = desk.get_paused();
+        desk.set_running(true);
+        desk.set_paused(false);
+        self.devices.tick(ui);
+        desk.set_paused(paused);
+        desk.set_running(running);
+        let observation = self.devices.take_observation();
+        let failed = self.devices.polling_failed(selected);
+        match neutral_decision(wait.since, observation, failed, Instant::now()) {
+            NeutralDecision::Wait => {},
+            NeutralDecision::Reject => {
+                self.cancel_neutral_wait(ui);
+                say(ui, "Controller input could not be verified. Check the binding and try again.",
+                    "Controller input could not be verified. Check the binding and try again.",
+                    "無法核實控制器輸入。請檢查綁定後再試。", "無法確認控制器輸入。請檢查綁定後再試。",
+                    "无法核实控制器输入。请检查绑定后重试。");
+            }
+            NeutralDecision::Ready => {
+                self.neutral_wait = None;
+                self.clear_input();
+                self.controller_needs_neutral = false;
+                self.controller_session = true;
+                match wait.action {
+                    NeutralAction::StartTeach => { self.practice.start(false); },
+                    NeutralAction::ResumeTeach => self.practice.pause(false),
+                }
+                self.last_tick = Instant::now();
+                say(ui, "Running.", "Running.", "進行中。", "進行中。", "进行中。");
+                self.sync_practice(ui);
+            }
+        }
+    }
     fn pause_input_state(&mut self) {
         // A held controller must return to neutral before it can supply new samples.
-        self.controller_needs_neutral |= self.analog.is_some_and(|value| value != 0.0);
+        self.controller_needs_neutral |= self.controller_session || self.analog.is_some();
         self.clear_input();
         self.practice.pause(true);
     }
@@ -471,8 +573,7 @@ impl Shell {
         if effect == PointerEffect::Release {
             if active { self.release_pointer(); } else { self.pointer = 0; }
         } else if active {
-            self.clear_input();
-            self.practice.pause(true);
+            self.pause_input_state();
             if !self.smoke { self.devices.stop(ui); }
             say(ui, "Pointer input was interrupted. Practice paused. Check the input, then resume and press again.",
                 "Pointer input was interrupted. Practice paused. Check the input, then resume and press again.",
@@ -530,6 +631,9 @@ impl Shell {
     }
 
     fn stop_interaction(&mut self, ui: &DeskWindow, pause: bool) {
+        self.controller_needs_neutral |= self.controller_session || self.analog.is_some() || self.neutral_wait.is_some();
+        self.cancel_neutral_wait(ui);
+        if !pause { self.controller_session = false; }
         self.retire_training();
         self.unsupported = None;
         self.clear_input();
@@ -656,6 +760,10 @@ impl Shell {
     fn dispatch(&mut self, ui: &DeskWindow, op: &str, value: &str) {
         if self.exiting || self.exit_after_direction {
             return;
+        }
+        if self.neutral_wait.is_some() {
+            // A new action cancels the old request; it cannot inherit a poll.
+            self.cancel_neutral_wait(ui);
         }
         if op == "confirm" {
             let desk = ui.global::<Desk>();
@@ -875,7 +983,12 @@ impl Shell {
                         "请先选择至少一种输入，并绑定所有已选控制器，再开始教学。");
                     return;
                 }
+                if !imitate && self.controller_needs_neutral && controller_selected(desk.get_selected_devices()) {
+                    self.begin_neutral_wait(ui, NeutralAction::StartTeach);
+                    return;
+                }
                 self.clear_input();
+                self.controller_session = !imitate && controller_selected(desk.get_selected_devices());
                 self.unsupported = None;
                 if self.practice.start(imitate) {
                     self.last_tick = Instant::now();
@@ -890,6 +1003,12 @@ impl Shell {
                 let view = self.practice.snapshot();
                 if let Some(paused) = pause_intent(value, view.running, view.paused) {
                     // Only a real transition retires input and device authority.
+                    if !paused && desk.get_page() == 2 && self.controller_needs_neutral
+                        && controller_selected(desk.get_selected_devices()) {
+                        self.begin_neutral_wait(ui, NeutralAction::ResumeTeach);
+                        return;
+                    }
+                    if paused { self.controller_needs_neutral |= self.controller_session || self.analog.is_some(); }
                     self.clear_input();
                     self.practice.pause(paused);
                     self.unsupported = None;
@@ -1068,7 +1187,11 @@ impl Shell {
                 }
             }
             self.profile.tick(ui);
-            self.devices.tick(ui);
+            if self.neutral_wait.is_some() {
+                self.poll_neutral_wait(ui);
+            } else {
+                self.devices.tick(ui);
+            }
             let observation = self.devices.take_observation();
             let polling_failed = self.devices.polling_failed(desk.get_selected_devices());
             let view = self.practice.snapshot();
@@ -1129,6 +1252,8 @@ impl Shell {
             let next = self.practice.snapshot();
             if !next.running || next.paused {
                 // Never carry held input across a delayed frame or completed round.
+                self.controller_needs_neutral |= self.controller_session || self.analog.is_some();
+                self.controller_session = false;
                 self.clear_input();
                 if !self.smoke { self.devices.stop(ui); }
             }
@@ -1164,7 +1289,7 @@ impl Shell {
 
     fn needs_timer(&self, ui: &DeskWindow) -> bool {
         let view = self.practice.snapshot();
-        self.training.busy() || (view.running && !view.paused)
+        self.neutral_wait.is_some() || self.training.busy() || (view.running && !view.paused)
             || (!self.smoke && (self.workspace.busy() || self.workspace.write_pending() || self.monitor.needs_tick()
                 || self.profile.busy() || self.devices.busy()
                 || (ui.global::<Desk>().get_page() == 1 && ui.global::<Desk>().get_running())))
@@ -1233,6 +1358,8 @@ fn poll_ms(shell: &Shell, ui: &DeskWindow) -> u64 {
     let desk = ui.global::<Desk>();
     if !shell.smoke && desk.get_page() == 1 && desk.get_authorized() && desk.get_running() {
         (500 / u64::from(shell.rates.key)).max(1)
+    } else if shell.neutral_wait.is_some() {
+        16
     } else if matches!(desk.get_page(), 2 | 3) && shell.practice.snapshot().running
         && !shell.practice.snapshot().paused
     {
@@ -1688,6 +1815,51 @@ mod tests {
         confirmation_waits_for_profile, direction, select_delay, settings_profile_prompt,
         settings_revocation, teaching_controls_ready, workspace_write_blocks, workspace_transfer_action};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupted_controller_requires_fresh_neutral_evidence() {
+        use super::{neutral_decision, NeutralDecision};
+        let since = Instant::now();
+        let now = since + Duration::from_millis(20);
+        assert_eq!(neutral_decision(since, None, false, now), NeutralDecision::Wait);
+        assert_eq!(neutral_decision(since, Some((0.75, since)), false, now), NeutralDecision::Wait);
+        assert_eq!(neutral_decision(since, Some((0.0, since)), false, now), NeutralDecision::Ready);
+        assert_eq!(neutral_decision(since, Some((0.0, since)), true, now), NeutralDecision::Reject);
+        for value in [f64::NAN, f64::INFINITY, -1.1, 1.1] {
+            assert_eq!(neutral_decision(since, Some((value, since)), false, now), NeutralDecision::Reject);
+        }
+        assert_eq!(neutral_decision(since, Some((0.0, since)), false,
+            since + Duration::from_millis(101)), NeutralDecision::Reject);
+        assert_eq!(neutral_decision(now, Some((0.0, since)), false, now), NeutralDecision::Reject);
+        assert_eq!(neutral_decision(since, Some((0.0, now)), false, since), NeutralDecision::Reject);
+    }
+
+    #[test]
+    fn neutral_wait_cannot_cross_context_or_count_a_forced_release() {
+        use super::{neutral_context, NeutralAction, Shell};
+        for action in [NeutralAction::StartTeach, NeutralAction::ResumeTeach] {
+            let running = action == NeutralAction::ResumeTeach;
+            let selected = 1 << 4;
+            assert!(neutral_context(action, 2, true, false, selected, selected, true, running, running));
+            assert!(!neutral_context(action, 1, true, false, selected, selected, true, running, running));
+            assert!(!neutral_context(action, 2, false, false, selected, selected, true, running, running));
+            assert!(!neutral_context(action, 2, true, true, selected, selected, true, running, running));
+            assert!(!neutral_context(action, 2, true, false, selected, selected | 32, true, running, running));
+            assert!(!neutral_context(action, 2, true, false, selected, selected, false, running, running));
+            assert!(!neutral_context(action, 2, true, false, 1, 1, true, running, running));
+        }
+        let mut shell = Shell::new(true);
+        assert!(!shell.controller_needs_neutral);
+        assert!(shell.practice.start(false));
+        shell.controller_session = true;
+        shell.pause_input_state();
+        assert!(shell.controller_needs_neutral);
+        assert!(shell.practice.snapshot().paused);
+        assert!(!shell.input_observed);
+        let rows = shell.practice.rows();
+        shell.practice.tick(16);
+        assert_eq!(shell.practice.rows(), rows);
+    }
 
     #[test]
     fn workspace_write_and_transfer_routes_are_explicit() {

@@ -1,6 +1,7 @@
 """Canvas-scoped input adapters for Signal Catch. OpenAI-Codex_beta_teach_inputs."""
 # OpenAI-Codex_Source_Code_03
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_WinInputAQ
 
 from __future__ import annotations
 
@@ -443,6 +444,17 @@ def map_joystick_reading(binding: JoystickBinding, reading: JoystickReading) -> 
     return combine_controls(_joystick_reading_components(binding, reading))
 
 
+def valid_winmm_identity(value):
+    """Validate the private, non-serial product and capability tuple."""
+    if type(value) is not list or len(value) != 16 or any(type(v) is not int for v in value):
+        return False
+    if not (1 <= value[0] <= 65535 and 1 <= value[1] <= 65535
+            and 0 <= value[2] <= 32 and value[3] in (0, 1)):
+        return False
+    return all((lo == hi == -1) or (0 <= lo < hi <= 65535)
+               for lo, hi in zip(value[4::2], value[5::2], strict=True))
+
+
 class WinMMJoystickApi:
     """Lazy WinMM access retaining only control capabilities for selected slots."""
 
@@ -464,8 +476,9 @@ class WinMMJoystickApi:
 
         class JoyCapsW(ctypes.Structure):
             _fields_ = [
-                # JOYCAPSW starts with two WORDs and 32 UTF-16 units. Do not read them.
-                ("_unused_identity", ctypes.c_uint16 * 34),
+                ("wMid", ctypes.c_uint16), ("wPid", ctypes.c_uint16),
+                # OpenAI-Codex_WinInputAQ: never inspect the product name.
+                ("_unused_name", ctypes.c_uint16 * 32),
                 ("wXmin", ctypes.c_uint), ("wXmax", ctypes.c_uint),
                 ("wYmin", ctypes.c_uint), ("wYmax", ctypes.c_uint),
                 ("wZmin", ctypes.c_uint), ("wZmax", ctypes.c_uint),
@@ -524,14 +537,27 @@ class WinMMJoystickApi:
             limits if present else None
             for limits, present in zip(ranges, (*standard, *extra), strict=True)
         )
-        return axis_ranges, caps.wNumButtons, bool(caps.wCaps & _WINMM_POV_FLAG)
+        return (caps.wMid, caps.wPid), (axis_ranges, caps.wNumButtons, bool(caps.wCaps & _WINMM_POV_FLAG))
 
     def joy_get_pos_ex(self, slot: int) -> JoystickReading | None:
+        sample = self._sample(slot)
+        return sample[0] if sample is not None else None
+
+    def _sample(self, slot, *, identified=False, expected=None):
         if type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS:
             return None
         capabilities = self._read_capabilities(slot)
         if capabilities is None:
             return None
+        product, controls = capabilities
+        # OpenAI-Codex_WinInputAQ: compare only non-serial product and control capabilities.
+        identity = None
+        if identified:
+            (ranges, buttons, pov) = controls
+            identity = [*product, buttons, int(pov),
+                        *(value for limits in ranges for value in (limits or (-1, -1)))]
+            if not valid_winmm_identity(identity) or expected is not None and identity != expected:
+                return None
 
         info = self._info_type()
         info.dwSize = self._ctypes.sizeof(info)
@@ -541,7 +567,7 @@ class WinMMJoystickApi:
         if result != 0 or self._read_capabilities(slot) != capabilities:
             return None
 
-        axis_ranges, button_count, pov_available = capabilities
+        axis_ranges, button_count, pov_available = controls
         raw_axes = (info.dwXpos, info.dwYpos, info.dwZpos, info.dwRpos, info.dwUpos, info.dwVpos)
         if any(limits is not None and not limits[0] <= value <= limits[1]
                for value, limits in zip(raw_axes, axis_ranges, strict=True)):
@@ -551,13 +577,14 @@ class WinMMJoystickApi:
             pov = POV_CENTERED
         if not (0 <= pov < 36000 or pov == POV_CENTERED):
             return None
-        return JoystickReading(
+        reading = JoystickReading(
             tuple(value if limits is not None else 0 for value, limits in zip(raw_axes, axis_ranges, strict=True)),
             info.dwButtons & ((1 << button_count) - 1), pov,
             axis_available=tuple(limits is not None for limits in axis_ranges),
             observed_buttons=frozenset(range(button_count)),
             pov_available=pov_available,
         )
+        return reading, identity
 
 
 class WinMMJoystickBackend:
@@ -572,6 +599,33 @@ class WinMMJoystickBackend:
         if self._api is None:
             self._api = WinMMJoystickApi()
         return self._api
+
+    def poll_identified(self, expected, *, enabled, focused):
+        """Read only selected slots, checking the product before and after each sample."""
+        if type(enabled) is not bool or type(focused) is not bool:
+            raise ValueError("Invalid WinMM permission")
+        if not enabled or not focused:
+            return {}, {}, {}
+        if type(expected) is not dict or any(
+            type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS
+            or (identity is not None and not valid_winmm_identity(identity))
+            for slot, identity in expected.items()
+        ):
+            raise ValueError("Invalid WinMM binding")
+        if not expected:
+            return {}, {}, {}
+        api = self._get_api()
+        count = api.joy_get_num_devs()
+        if type(count) is not int or not 0 <= count <= 0xFFFFFFFF:
+            raise ValueError("Invalid WinMM device count")
+        readings, statuses, identities = {}, {}, {}
+        for slot, identity in sorted(expected.items()):
+            sample = api._sample(slot, identified=True, expected=identity) if slot < count else None
+            readings[slot] = sample[0] if sample else None
+            statuses[slot] = "connected" if sample else "disconnected"
+            if sample:
+                identities[slot] = sample[1]
+        return readings, statuses, identities
 
     def poll(self, slots, *, enabled: bool, focused: bool):
         if not enabled or not focused:

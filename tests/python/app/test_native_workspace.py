@@ -115,6 +115,83 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.action("root_switch", "0")
         self.assertEqual(self.action("files")["steps"], snapshot["steps"])
 
+    # OpenAI-Codex_WorkspaceStepsAQ: Verified exports belong to the Files root.
+    def test_knowledge_export_records_once_and_only_after_confirmation(self):
+        self.action("root_open", str(self.first))
+
+        def knowledge(action, value="", edits=None):
+            return self.session.handle("workspace_knowledge", {
+                "action": action, "value": value, "edits": edits or {},
+                "query": "", "filter": 0, "language": "en-US",
+            })
+
+        knowledge("new-game")
+        review = knowledge("save", edits={"game-name": "Synthetic game"})
+        game = knowledge("confirm", review["review_id"])["game_id"]
+        self.assertTrue(game)
+        output = self.first / "knowledge.json"
+        review = knowledge("review-export", str(output))
+        knowledge("cancel")
+        self.assertFalse(output.exists())
+        self.assertEqual(self.action("files")["steps"], [])
+        review = knowledge("review-export", str(output))
+        saved = knowledge("confirm", review["review_id"])
+        self.assertTrue(output.is_file())
+        snapshot = self.action("files")
+        self.assertEqual(len(snapshot["steps"]), 1)
+        self.assertIn("export_items | knowledge.json | saved", snapshot["steps"][0])
+        knowledge("confirm", review["review_id"])
+        self.assertEqual(self.action("files")["steps"], snapshot["steps"])
+        self.assertNotIn(str(self.first), json.dumps(snapshot["step_changes"]))
+        self.assertNotIn(review["review_id"], json.dumps(snapshot["steps"]))
+        self.action("root_open", str(self.second))
+        self.assertEqual(self.action("files")["steps"], [])
+        self.action("root_switch", "0")
+        self.assertEqual(self.action("files")["steps"], snapshot["steps"])
+        self.assertEqual(saved["game_id"], game)
+
+    # OpenAI-Codex_WorkspaceStepsAQ: A failed publication cannot create a Step.
+    def test_knowledge_export_failure_does_not_record(self):
+        self.action("root_open", str(self.first))
+
+        def knowledge(action, value="", edits=None):
+            return self.session.handle("workspace_knowledge", {
+                "action": action, "value": value, "edits": edits or {},
+                "query": "", "filter": 0, "language": "en-US",
+            })
+
+        knowledge("new-game")
+        review = knowledge("save", edits={"game-name": "Synthetic game"})
+        knowledge("confirm", review["review_id"])
+        output = self.first / "failed.json"
+        review = knowledge("review-export", str(output))
+        repository = self.session._studio._repository
+        with patch.object(repository, "write_export", side_effect=OSError("synthetic failure")) as write:
+            result = knowledge("confirm", review["review_id"])
+        write.assert_called_once()
+        self.assertFalse(output.exists())
+        self.assertTrue(self.session._studio._knowledge._uncertain)
+        self.assertFalse(result["can_confirm"])
+        self.assertEqual(self.action("files")["steps"], [])
+
+    # OpenAI-Codex_WorkspaceStepsAQ: Eviction is attributed only after a record succeeds.
+    def test_step_eviction_marks_only_the_evicted_root(self):
+        self.action("root_open", str(self.first))
+        self.action("root_open", str(self.second))
+        self.session._history = steps.StepHistory(max_steps=2)
+        pair = steps.path_snapshots(((None, "example.json"),))
+        self.session._step("create_file", self.first, "example.json", pair)
+        self.session._step("create_file", self.second, "example.json", pair)
+        self.session._step("invalid action", self.second, "example.json", pair)
+        self.assertNotIn("step_history_incomplete", self.action("files"))
+        self.session._step("create_file", self.second, "another.json", pair)
+        self.assertNotIn("step_history_incomplete", self.action("files"))
+        self.action("root_switch", "0")
+        self.assertIs(self.action("files")["step_history_incomplete"], True)
+        self.action("root_switch", "1")
+        self.assertNotIn("step_history_incomplete", self.action("files"))
+        self.assertEqual(len(self.session._history._steps), 2)
+
     # OpenAI-Codex_RecordStepsAI: Uncertain and cancelled replies cannot publish history.
     def test_studio_file_steps_ignore_unconfirmed_unknown_and_invalid_results(self):
         self.action("root_open", str(self.first))
@@ -859,6 +936,12 @@ class NativeWorkspaceTests(unittest.TestCase):
                 self.assertNotIn("warning", exported)
                 self.assertEqual(len(exported["steps"]), len(before) + 2)
                 self.assertIn("export_items", exported["steps"][-1])
+                history = self.session._history.for_game(store.game_identity(self.first))
+                self.assertEqual(history[-1].before.paths, (name,))
+                self.assertEqual(history[-1].after.paths, (name,))
+                self.assertEqual(history[-1].after.hidden_paths, ("[path hidden]",))
+                self.assertIn("Exported copy; source retained", history[-1].summary)
+                self.assertTrue(source.is_dir())
                 self.assertNotIn(str(external), exported["steps"][-2])
                 self.assertNotIn(str(destination), exported["steps"][-1])
                 self.assertTrue((destination / name).is_dir())

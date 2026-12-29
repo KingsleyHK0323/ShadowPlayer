@@ -13,7 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PACKAGING = Path(__file__).resolve().parents[3] / "packaging" / "linux"
 SPEC = importlib.util.spec_from_file_location("shadowplayer_upgrade_guard_test", PACKAGING / "upgrade_guard.py")
@@ -301,7 +301,82 @@ class LinuxTreeGuardTests(unittest.TestCase):
             self.assertEqual((stages[0] / "unrelated").read_bytes(), b"keep")
             self.assertFalse((directory / "ShadowPlayer" / "upgrade.py").exists())
 
+# OpenAI-Codex_UpgradeLinuxAQ: exercise only the protocol and fixture helpers here.
+PROBE_SPEC = importlib.util.spec_from_file_location(
+    "shadowplayer_linux_upgrade_probe_test",
+    Path(__file__).resolve().parents[1] / "integration" / "verify_linux_upgrade.py",
+)
+probe = importlib.util.module_from_spec(PROBE_SPEC)
+PROBE_SPEC.loader.exec_module(probe)
+
+
+class ProfileProbeContractTests(unittest.TestCase):
+    def test_reply_is_single_strict_and_correlated(self):
+        self.assertEqual(probe.profile_reply(b'{"id":1,"ok":true,"result":{}}\n', 1), {})
+        self.assertIsNone(probe.profile_reply(b'{"id":1,"ok":false,"error":"delegate_error"}\n', 1))
+        for line in (
+            b'{"id":2,"ok":true,"result":{}}\n',
+            b'{"id":true,"ok":true,"result":{}}\n',
+            b'{"id":1,"ok":1,"result":{}}\n',
+            b'{"id":1,"id":1,"ok":true,"result":{}}\n',
+            b'{"id":1,"ok":true,"result":{"x":NaN}}\n',
+            b'{"id":1,"ok":true,"result":{},"extra":0}\n',
+            b'{"id":1,"ok":false,"error":"internal_error"}\n',
+            b'{"id":1,"ok":true,"result":[]}\n',
+            b'{"id":1,"ok":true,"result":{}}\n{}\n',
+            b"x" * (probe._LIMIT + 1) + b"\n",
+        ):
+            with self.subTest(case=line[:48]):
+                with self.assertRaises(ValueError):
+                    probe.profile_reply(line, 1)
+
+    # OpenAI-Codex_UpgradeLinuxAQ: A rejected unplanned reset must not mutate or retry.
+    def test_unplanned_reset_requires_rejection_and_unchanged_fixture(self):
+        fixture = object.__new__(probe.ProfileFixture)
+        fixture.root = object()
+        child = Mock()
+        child.request.return_value = None
+        with patch.object(probe, "fixture_snapshot", side_effect=[{"file": b"old"}, {"file": b"old"}]):
+            fixture.reject_unplanned_reset(child)
+        child.request.assert_called_once_with("profile_reset", {"confirmed": True})
+        child.reset_mock()
+        with patch.object(probe, "fixture_snapshot", side_effect=[{"file": b"old"}, {"file": b"new"}]):
+            with self.assertRaisesRegex(ValueError, "^unplanned_reset_changed$"):
+                fixture.reject_unplanned_reset(child)
+        child.request.assert_called_once_with("profile_reset", {"confirmed": True})
+        child.reset_mock()
+        child.request.return_value = {"reset": False}
+        with patch.object(probe, "fixture_snapshot", return_value={"file": b"old"}):
+            with self.assertRaisesRegex(ValueError, "^unplanned_reset$"):
+                fixture.reject_unplanned_reset(child)
+        child.request.assert_called_once_with("profile_reset", {"confirmed": True})
+
+    def test_view_rejects_boolean_numbers_and_unexpected_fields(self):
+        view = {"reset": True, "accepted": False, "updates": False, "lang": 0,
+                "remember": False, "stamp": "a" * 64}
+        self.assertEqual(probe.profile_view(view), view)
+        for patch in ({"lang": True}, {"lang": 5}, {"reset": 1}, {"stamp": "A" * 64},
+                      {"stamp": "a" * 63}, {"extra": None}):
+            with self.subTest(patch=patch):
+                with self.assertRaises(ValueError):
+                    probe.profile_view(dict(view, **patch))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux fixture identity")
+    def test_fixture_keeps_external_and_unknown_bytes_and_detects_changes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fixture = probe.ProfileFixture(Path(raw))
+            fixture.unchanged()
+            self.assertIn("canaries/workspace.zip", fixture.expected)
+            self.assertIn("canaries/export.spvideo", fixture.expected)
+            self.assertIn("bad-receipt-home/.config/ShadowPlayer/upgrade-reset-1.1.1.json",
+                          fixture.expected)
+            self.assertIn("home/.config/ShadowPlayer/unrelated.bin", fixture.expected)
+            (fixture.canaries / "workspace.zip").write_bytes(b"changed synthetic canary")
+            with self.assertRaises(ValueError):
+                fixture.unchanged()
+
+
 if __name__ == "__main__":
     unittest.main()
 
-# OpenAI-Codex_SourceCode04
+# OpenAI-Codex_UpgradeLinuxAQ

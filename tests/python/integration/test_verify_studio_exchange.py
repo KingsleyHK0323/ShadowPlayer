@@ -1,6 +1,7 @@
 """Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC. OpenAI-Codex_DomainExchangeAE. OpenAI-Codex_ExchangeOfflineAF."""
 
 # OpenAI-Codex_ReviewExchangeAJ
+# OpenAI-Codex_TripletPipeAQ
 from pathlib import Path
 import os
 import sqlite3
@@ -247,6 +248,23 @@ class StudioExchangeTests(unittest.TestCase):
         self.assertEqual(len(exchange.DATA_NAMES), 7)
         self.assertIn("review.spvideo", exchange.DATA_NAMES)
         self.assertEqual(len(set(exchange.DATA_NAMES) | {exchange.RECEIPT}), 8)
+
+    # OpenAI-Codex_TripletPipeAQ: A valid re-encoded model must still preserve the reviewed link.
+    def test_triplet_review_rejects_a_different_resolvable_card(self):
+        book, features = exchange._triplet_fixture()
+        original = exchange.VideoModel(book, features).to_bytes()
+        exchange._check_triplet_model(original)
+        changed = exchange.parse_json(book.to_json().encode("ascii"))
+        review = next(row for row in changed["reviews"]
+                      if row["proposal_id"] == "triplet-proposal-a" and row["decision"] == "correct")
+        self.assertEqual(review["replacement"]["card_id"], "catalogue-z")
+        review["replacement"]["card_id"] = "catalogue-a"
+        altered_book = exchange.evidence.EvidenceBook.from_json(exchange.canonical(changed).decode("ascii"))
+        altered = exchange.VideoModel(altered_book, features).to_bytes()
+        exchange.VideoModel.from_bytes(altered, trusted_reviews=True)
+        self.assertNotEqual(original, altered)
+        with self.assertRaisesRegex(exchange.ExchangeError, "^triplet review differs$"):
+            exchange._check_triplet_model(altered)
 
     def test_portable_review_requires_exact_confirmation_and_rejects_forgery(self):
         original = exchange._make_review()

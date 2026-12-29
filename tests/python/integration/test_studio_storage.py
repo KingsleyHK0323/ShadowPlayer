@@ -1167,6 +1167,7 @@ class SharedReferenceJourneyTests(unittest.TestCase):
 
 
 # OpenAI-Codex_EvidenceTripletAP: Exercise explicit input times through the public video service.
+# OpenAI-Codex_TripletClockAQ: Keep frame, proposed input and reviewed input distinct.
 @unittest.skipUnless(_HOSTED, "Video evidence integration requires a GitHub-hosted runner")
 class EvidenceTripletJourneyTests(unittest.TestCase):
     def test_reviewed_triplets_survive_independent_portable_reload(self):
@@ -1276,11 +1277,15 @@ class EvidenceTripletJourneyTests(unittest.TestCase):
                 rejected = video(workspace, "reject-observation", index, payload=receipt)
                 self.assertEqual(rejected["status_code"], "saved", rejected)
 
-                _, state = repository.read(game, "video")
-                book, features, _ = native_video._model(state)
+                revision, state = repository.read(game, "video")
+                book, features, original_model = native_video._model(state)
                 expected = {by_time[100]: 112, by_time[200]: 216, by_time[500]: 512}
+                # Review time follows the chosen input, including the rejection's original link.
+                review_times = {100: 112, 200: 216, 500: 512, 600: 600, 700: None}
+                expected_features = {f.evidence_id: f for f in features}
 
-                def check_truth(candidate):
+                def check_truth(candidate, candidate_features):
+                    self.assertEqual({f.evidence_id: f for f in candidate_features}, expected_features)
                     truths = candidate.confirmed_truths()
                     actual = {t.evidence_id: (t.link.binding_id, t.link.object_id,
                                               t.link.card_id, t.link.input_ms) for t in truths}
@@ -1299,21 +1304,25 @@ class EvidenceTripletJourneyTests(unittest.TestCase):
                         history = candidate.review_history(proposals[by_time[frame]])
                         if history:
                             self.assertEqual(history[0].reviewer_id, "local_user")
-                            self.assertEqual(history[0].reviewed_at_ms,
-                                             {100: 112, 200: 216}.get(frame, frame))
+                            self.assertEqual(history[0].reviewed_at_ms, review_times[frame])
                         self.assertEqual([r.decision for r in history],
                                          {100: ["confirm"], 200: ["confirm"], 500: ["correct"],
                                           600: ["reject"], 700: []}[frame])
                         if frame == 500:
+                            self.assertEqual(expected_features[by_time[frame]].frame.at_ms, 500)
+                            self.assertEqual(proposal.link.input_ms, 500)
+                            self.assertEqual(history[0].reviewed_at_ms, 512)
                             self.assertEqual(history[0].replacement.input_ms, 512)
                             self.assertEqual(history[0].replacement.binding_id, binding_id)
                             self.assertEqual(history[0].replacement.object_id, object_id)
                             self.assertEqual(history[0].replacement.card_id, card_id)
 
-                check_truth(book)
+                check_truth(book, features)
                 predictions = {}
                 for frame, eid in by_time.items():
                     predictions[frame] = video(workspace, "predict", payload={"evidence_id": eid})["prediction"]
+                    self.assertEqual(predictions[frame]["status"], "predicted")
+                    self.assertGreaterEqual(predictions[frame]["support"], 2)
                     self.assertEqual(predictions[frame]["label"], [binding_id, object_id, card_id])
                 exported = video(workspace, "export", edits={"transfer_path": str(archive)})
                 self.assertEqual(exported["status_code"], "saved", exported)
@@ -1325,9 +1334,11 @@ class EvidenceTripletJourneyTests(unittest.TestCase):
                 self.assertEqual(envelope["sha256"], sha256(canonical).hexdigest())
                 self.assertEqual(body["game_id"], game)
                 self.assertTrue(all(c["path"] == "" and c["area"] is None for c in body["state"]["clips"]))
-                portable_book, _, portable_model = native_video._model(body["state"])
-                check_truth(portable_book)
+                portable_book, portable_features, portable_model = native_video._model(body["state"])
+                check_truth(portable_book, portable_features)
+                self.assertEqual(portable_model.to_bytes(), original_model.to_bytes())
                 self.assertEqual(body["model_sha256"], sha256(portable_model.to_bytes()).hexdigest())
+                self.assertEqual(repository.read(game, "video"), (revision, state))
 
                 # Seed only manual knowledge in a separate root. Import must supply all video evidence.
                 _, knowledge_state = repository.read(game, "knowledge")
@@ -1343,14 +1354,16 @@ class EvidenceTripletJourneyTests(unittest.TestCase):
                 cold.handle("workspace_studio", {"action": "select", "value": game, "confirmed": False})
                 review = video(cold, "reload", edits={"transfer_path": str(cold_archive)})["confirmation"]
                 self.assertEqual(review["trusted_sha256"], sha256(portable).hexdigest())
+                self.assertEqual(cold_repository.read(game, "video"), (0, None))
                 loaded = video(cold, "confirm-review", review["token"], edits={"transfer_path": str(cold_archive)},
                                payload={"trusted_sha256": review["trusted_sha256"]})
                 self.assertEqual(loaded["status_code"], "saved", loaded)
                 self.assertFalse(loaded["region_authorized"])
                 self.assertFalse(loaded["can_delete_original"])
                 _, loaded_state = cold._studio._repository.read(game, "video")
-                loaded_book, loaded_features, _ = native_video._model(loaded_state)
-                check_truth(loaded_book)
+                loaded_book, loaded_features, loaded_model = native_video._model(loaded_state)
+                check_truth(loaded_book, loaded_features)
+                self.assertEqual(loaded_model.to_bytes(), portable_model.to_bytes())
                 self.assertEqual({f.frame.at_ms: f.evidence_id for f in loaded_features}, by_time)
                 self.assertEqual(loaded_state["book"], body["state"]["book"])
                 video(cold, "select-clip", "0")

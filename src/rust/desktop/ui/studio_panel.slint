@@ -248,6 +248,8 @@ export component StudioPanel inherits Rectangle {
     property <bool> tools-visible: Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active;
     property <bool> compact-tool: root.short-files && root.tools-visible && (root.migration-open || root.records-open);
     property <bool> migration-open: false;
+    // OpenAI-Codex_MigrationFitAQ: Keep one editor per path at every width.
+    property <bool> migration-inline: root.width >= 536px;
     property <string> submitted-migration-token: "";
     property <bool> can-migrate: root.has-root && !Desk.busy && !Desk.confirming &&
         !Desk.dirty && !Desk.record-dirty && !Studio.m-busy && !Studio.m-reviewing && !Studio.r-busy && !root.records-review-active &&
@@ -294,6 +296,15 @@ export component StudioPanel inherits Rectangle {
             root.submitted-records-token = Studio.r-token;
             root.records-detail-visible = false;
             Desk.action("studio-records-cancel", Studio.r-token);
+        }
+    }
+
+    // OpenAI-Codex_MigrationFitAQ: Reveal focused controls inside the migration viewport.
+    function reveal-migration(top: length, extent: length) {
+        if (top + migration-scroll.viewport-y < 0px) {
+            migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 4px - top));
+        } else if (top + extent + migration-scroll.viewport-y > migration-scroll.height) {
+            migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - top - extent - 4px));
         }
     }
 
@@ -392,44 +403,92 @@ export component StudioPanel inherits Rectangle {
                     migration-fields := VerticalLayout {
                         width: root.width - 40px;
                         height: self.preferred-height;
-                        spacing: 8px;
+                        spacing: root.short-files ? 4px : 8px;
                         Text {
                             text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
                             color: #a8bbc5;
                             wrap: word-wrap;
                         }
-                        Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
-                        migration-source := LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源");
-                            changed has-focus => {
-                                if (self.has-focus && root.compact-tool) {
-                                    if (self.y + migration-scroll.viewport-y < 0px) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                        migration-source-row := Rectangle {
+                            preferred-height: root.migration-inline
+                                ? max(migration-source-label.preferred-height, max(32px, migration-source.preferred-height))
+                                : migration-source-label.preferred-height + 4px + max(32px, migration-source.preferred-height);
+                            min-height: self.preferred-height;
+                            vertical-stretch: 0;
+                            migration-source-label := Text {
+                                text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源");
+                                color: #eef5fa;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                x: 0px;
+                                y: 0px;
+                                width: root.migration-inline ? min(184px, parent.width) : parent.width;
+                                height: root.migration-inline ? parent.height : self.preferred-height;
+                            }
+                            migration-source := LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源");
+                                x: root.migration-inline ? min(parent.width, 192px) : 0px;
+                                y: root.migration-inline ? 0px : migration-source-label.height + 4px;
+                                width: max(0px, parent.width - self.x);
+                                height: max(32px, self.preferred-height);
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.reveal-migration(migration-fields.y + migration-source-row.y + self.y, self.height);
                                     }
                                 }
                             }
                         }
-                        Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
-                        migration-backup := LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径");
-                            changed has-focus => {
-                                if (self.has-focus && root.compact-tool) {
-                                    if (self.y + migration-scroll.viewport-y < 0px) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                        migration-backup-row := Rectangle {
+                            preferred-height: root.migration-inline
+                                ? max(migration-backup-label.preferred-height, max(32px, migration-backup.preferred-height))
+                                : migration-backup-label.preferred-height + 4px + max(32px, migration-backup.preferred-height);
+                            min-height: self.preferred-height;
+                            vertical-stretch: 0;
+                            migration-backup-label := Text {
+                                text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径");
+                                color: #eef5fa;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                x: 0px;
+                                y: 0px;
+                                width: root.migration-inline ? min(184px, parent.width) : parent.width;
+                                height: root.migration-inline ? parent.height : self.preferred-height;
+                            }
+                            migration-backup := LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径");
+                                x: root.migration-inline ? min(parent.width, 192px) : 0px;
+                                y: root.migration-inline ? 0px : migration-backup-label.height + 4px;
+                                width: max(0px, parent.width - self.x);
+                                height: max(32px, self.preferred-height);
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.reveal-migration(migration-fields.y + migration-backup-row.y + self.y, self.height);
                                     }
                                 }
                             }
                         }
-                        Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
-                        migration-destination := LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径");
-                            changed has-focus => {
-                                if (self.has-focus && root.compact-tool) {
-                                    if (self.y + migration-scroll.viewport-y < 0px) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                        migration-destination-row := Rectangle {
+                            preferred-height: root.migration-inline
+                                ? max(migration-destination-label.preferred-height, max(32px, migration-destination.preferred-height))
+                                : migration-destination-label.preferred-height + 4px + max(32px, migration-destination.preferred-height);
+                            min-height: self.preferred-height;
+                            vertical-stretch: 0;
+                            migration-destination-label := Text {
+                                text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径");
+                                color: #eef5fa;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                x: 0px;
+                                y: 0px;
+                                width: root.migration-inline ? min(184px, parent.width) : parent.width;
+                                height: root.migration-inline ? parent.height : self.preferred-height;
+                            }
+                            migration-destination := LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径");
+                                x: root.migration-inline ? min(parent.width, 192px) : 0px;
+                                y: root.migration-inline ? 0px : migration-destination-label.height + 4px;
+                                width: max(0px, parent.width - self.x);
+                                height: max(32px, self.preferred-height);
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.reveal-migration(migration-fields.y + migration-destination-row.y + self.y, self.height);
                                     }
                                 }
                             }
@@ -448,12 +507,8 @@ export component StudioPanel inherits Rectangle {
                             }
                             changed keyboard-focused => {
                                 Studio.m-preview-focused = self.keyboard-focused && self.preview-available;
-                                if (self.keyboard-focused && root.compact-tool) {
-                                    if (self.y + migration-scroll.viewport-y < 0px) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
-                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
-                                    }
+                                if (self.keyboard-focused) {
+                                    root.reveal-migration(migration-fields.y + self.y, self.height);
                                 }
                             }
                             activated => { Desk.action("studio-migration-preview", ""); }

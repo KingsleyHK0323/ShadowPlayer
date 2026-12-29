@@ -6,6 +6,7 @@ OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_DeviceOverlapV
 OpenAI-Codex_SharedButtonW
+OpenAI-Codex_WinInputAQ
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from shadowplayer_worker.devices.input_devices import (
     combine_controls,
     _has_opposing_components,
     _joystick_reading_components,
+    valid_winmm_identity,
 )
 
 
@@ -111,11 +113,23 @@ class NativeDevices:
             if callable(close):
                 close()
 
-    def _read(self, bindings):
+    def _read(self, bindings, identities=None):
         backend = self._get_backend()
-        readings, statuses = backend.poll(
-            tuple(binding.slot for _, binding in bindings), enabled=True, focused=True,
-        )
+        observed = {}
+        if identities is None:
+            readings, statuses = backend.poll(
+                tuple(binding.slot for _, binding in bindings), enabled=True, focused=True,
+            )
+        else:
+            # OpenAI-Codex_WinInputAQ: merge expectations for controls on the same slot.
+            slots = {}
+            for index, binding in bindings:
+                expected = identities[index]
+                previous = slots.get(binding.slot)
+                if previous is not None and expected is not None and previous != expected:
+                    raise ValueError("invalid_device_request")
+                slots[binding.slot] = previous if expected is None else expected
+            readings, statuses, observed = backend.poll_identified(slots, enabled=True, focused=True)
         states = []
         values = []
         for index, binding in bindings:
@@ -155,10 +169,15 @@ class NativeDevices:
                 self.close()
             else:
                 value = combine_controls(combine_controls(parts) for _, parts in values)
-        return {"value": value, "states": states}
+        result = {"value": value, "states": states}
+        if identities is not None:
+            result["identities"] = ([[index, observed[binding.slot]] for index, binding in bindings]
+                                    if all(binding.slot in observed for _, binding in bindings) else [])
+        return result
 
     def _poll(self, params):
-        _keys(params, "selected", "bindings", "focused")
+        identified = type(params) is dict and "identities" in params
+        _keys(params, "selected", "bindings", "focused", *(("identities",) if identified else ()))
         selected = _integer(params["selected"], 0, (1 << len(SUPPORTED_SOURCES)) - 1)
         if type(params["focused"]) is not bool or type(params["bindings"]) is not list:
             raise ValueError("invalid_device_request")
@@ -180,15 +199,34 @@ class NativeDevices:
             seen.add(index)
             controls.update(keys)
             bindings.append((index, binding))
+        identities = None
+        if identified:
+            entries = params["identities"]
+            if type(entries) is not list or len(entries) != len(bindings):
+                raise ValueError("invalid_device_request")
+            identities = {}
+            for entry in entries:
+                if type(entry) is not list or len(entry) != 2:
+                    raise ValueError("invalid_device_request")
+                index = _integer(entry[0], 4, len(SUPPORTED_SOURCES) - 1)
+                if index not in seen or index in identities or (entry[1] is not None and not valid_winmm_identity(entry[1])):
+                    raise ValueError("invalid_device_request")
+                identities[index] = entry[1]
+            if list(identities) != sorted(seen):
+                raise ValueError("invalid_device_request")
         expected = {i for i in range(4, len(SUPPORTED_SOURCES)) if selected & (1 << i)}
         if not params["focused"] or not expected:
             self.close()
-            return {"value": None, "states": []}
-        if seen != expected:
+            result = {"value": None, "states": []}
+        elif seen != expected:
             self.close()
-            return {"value": None, "states": [[i, "unbound"] for i in sorted(expected - seen)]}
-        self._polling = True
-        return self._read(sorted(bindings, key=lambda item: item[0]))
+            result = {"value": None, "states": [[i, "unbound"] for i in sorted(expected - seen)]}
+        else:
+            self._polling = True
+            return self._read(sorted(bindings, key=lambda item: item[0]), identities)
+        if identified:
+            result["identities"] = []
+        return result
 
     def _test(self, params):
         if type(params) is not dict:

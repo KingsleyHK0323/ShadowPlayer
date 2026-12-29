@@ -954,12 +954,19 @@ class NativeVideoStorage:
                     if revision != expected or _digest(clip) != fingerprint:
                         raise StorageError("registry_changed")
                     if kind == "unlink":
-                        with registry.transaction() as tx:
-                            tx.unlink(game_id, clip_id, expected)
-                        self._invalidate()
-                        registry.sources.pop(ref, None)
-                        registry.attested.pop(ref, None)
-                        registry.results.pop(ref, None)
+                        try:
+                            with registry.transaction() as tx:
+                                tx.unlink(game_id, clip_id, expected)
+                        finally:
+                            # OpenAI-Codex_UnlinkGroupAQ: A changed document invalidates
+                            # the whole result group, even if publication is uncertain.
+                            groups = tuple(key for key, result in registry.results.items()
+                                           if key == ref or ref in result.members)
+                            for key in groups:
+                                registry.retire_result(key)
+                            self._invalidate()
+                            registry.sources.pop(ref, None)
+                            registry.attested.pop(ref, None)
                     return _reply("ok", info={"operation": "unlink_reference" if kind == "unlink"
                                                else "clear_cache", "persistent_cache": False})
                 if action == "review-recovery":

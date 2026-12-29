@@ -12,6 +12,7 @@
 //! OpenAI-Codex_EmptyLabelsProbeAK
 //! OpenAI-Codex_StudioShortProofAM
 //! OpenAI-Codex_FocusReviewAP
+//! OpenAI-Codex_AnnotationProbeAQ
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -31,6 +32,8 @@ const VIEWS: [&str; 12] = [
 ];
 const GAME: &str = "0123456789abcdef0123456789abcdef";
 const TOKEN: &str = "synthetic-ticket";
+const CONTROL_ID: &str = "synthetic-control";
+const CONTROL_TITLE: &str = "Synthetic control · 合成控制";
 
 #[derive(Clone, Copy)]
 struct Case { wide: bool, lang: usize, view: usize }
@@ -51,6 +54,23 @@ fn cases() -> VecDeque<Case> {
         }
     }
     result
+}
+
+// OpenAI-Codex_AnnotationProbeAQ: Match the selected catalog row before accepting annotation input.
+fn annotation_link_current(ui: &DeskWindow) -> bool {
+    let studio = ui.global::<Studio>();
+    let desk = ui.global::<Desk>();
+    let catalog = studio.get_v_catalog();
+    studio.get_tab() == 2 && desk.get_page() == 5 && !desk.get_confirming() && !desk.get_busy()
+        && studio.get_k_game_id().as_str() == GAME && studio.get_v_draft_owner().as_str() == GAME
+        && studio.get_v_game_selected() && studio.get_v_verified() && studio.get_v_can_edit()
+        && studio.get_v_region_authorized() && !studio.get_v_busy() && !studio.get_v_can_discard_draft()
+        && studio.get_v_review_stage() == 0 && studio.get_v_clip_index() == 0
+        && studio.get_v_binding_index() == 0 && studio.get_v_binding_label().as_str() == CONTROL_TITLE
+        && studio.get_v_object_index() == -1 && studio.get_v_card_index() == -1
+        && studio.get_v_can_compose() && catalog.row_count() == 1
+        && catalog.row_data(0).is_some_and(|row| row.status.as_str() == "binding_id"
+            && row.detail.as_str() == CONTROL_ID && row.title.as_str() == CONTROL_TITLE)
 }
 
 // Only invented display data enters Slint. No source files or real paths are opened.
@@ -107,6 +127,17 @@ fn configure(ui: &DeskWindow, case: Case) {
     let video_view = matches!(case.view, 9 | 10 | 11);
     let area_view = matches!(case.view, 10 | 11);
     studio.set_v_can_edit(video_view);
+    // OpenAI-Codex_AnnotationProbeAQ: Seed one valid selected link as render_links does.
+    studio.set_v_catalog(slint::ModelRc::new(slint::VecModel::from(if case.view == 11 {
+        vec![VideoEntry { title: CONTROL_TITLE.into(), detail: CONTROL_ID.into(), status: "binding_id".into() }]
+    } else { Vec::new() })));
+    studio.set_v_catalog_query("".into());
+    studio.set_v_binding_index(if case.view == 11 { 0 } else { -1 });
+    studio.set_v_binding_label(if case.view == 11 { CONTROL_TITLE } else { "" }.into());
+    studio.set_v_object_index(-1);
+    studio.set_v_object_label("".into());
+    studio.set_v_card_index(-1);
+    studio.set_v_card_label("".into());
     studio.set_v_can_compose(case.view == 11);
     studio.set_v_clips(slint::ModelRc::new(slint::VecModel::from(if video_view {
         vec![VideoClip {
@@ -1019,8 +1050,10 @@ fn main() {
             (Phase::TabToEntry(_, 13), 0) | (Phase::Inspect(_), 1 | 2 | 4 | 6)
             | (Phase::CheckConfirm(_), 3 | 7) | (Phase::CheckMigrationOpen(_, _), 5)
             | (Phase::TabToTarget(_, 26), 8) | (Phase::TabToTarget(_, 21), 9)
-            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToSave(_, 5), 11));
-        let capture_failure = if s.started.elapsed() <= Duration::from_secs(600)
+            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToSave(_, 7), 11));
+        let capture_failure = if evidence_point && case.view == 11 && (!annotation_link_current(&ui) || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200") {
+            Some("annotation-focus")
+        } else if s.started.elapsed() <= Duration::from_secs(600)
             && evidence_point && retained_case(case)
         {
             if let Some(directory) = evidence.as_deref() {
@@ -1383,6 +1416,7 @@ fn main() {
                     let studio = ui.global::<Studio>();
                     let moments = studio.get_v_moments();
                     if events.len() != 1 || events[0] != "video-select-moment:0"
+                        || !annotation_link_current(&ui)
                         || !studio.get_v_annotation_time().is_empty() || moments.row_count() != 1
                         || moments.row_data(0).map(|row| row.title.to_string()).as_deref() != Some("1200")
                     {
@@ -1397,9 +1431,11 @@ fn main() {
                     }
                 }
                 Phase::TabToSave(_, n) => {
-                    if !actions.borrow().is_empty() || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
+                    // The selected catalog row and Clear linked names add two focus stops.
+                    if !actions.borrow().is_empty() || !annotation_link_current(&ui)
+                        || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
                         Some("unexpected-key-action")
-                    } else if n == 5 {
+                    } else if n == 7 {
                         key(&ui, "\n");
                         s.phase = Phase::CheckAnnotation(case);
                         None
@@ -1455,7 +1491,8 @@ fn main() {
                 }
                 Phase::CheckAnnotation(_) => {
                     let events = std::mem::take(&mut *actions.borrow_mut());
-                    if events.len() != 1 || events[0] != "video-save-annotation" {
+                    if events.len() != 1 || events[0] != "video-save-annotation"
+                        || !annotation_link_current(&ui) || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
                         Some("annotation-focus")
                     } else {
                         s.count += 1;
@@ -1484,7 +1521,7 @@ fn main() {
             Phase::TabToEntry(c, 13) if c.view == 0)
             || matches!(s.phase, Phase::TabToTarget(c, 26) if c.view == 8)
             || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
-            || matches!(s.phase, Phase::TabToSave(c, 5) if c.view == 11);
+            || matches!(s.phase, Phase::TabToSave(c, 7) if c.view == 11);
         if failure.is_none() && (focus_settling || matches!((phase, s.phase),
             (Phase::Inspect(_), Phase::PathFirst(_)) | (Phase::PathFirst(_), Phase::PathSecond(_))
             | (Phase::PathSecond(_), Phase::PathRestored(_)) | (Phase::PathRestored(_), Phase::ReviewInspect(_))

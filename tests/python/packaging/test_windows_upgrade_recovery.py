@@ -267,6 +267,67 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertIn("shadowplayer-native-notices.txt", self.pins)
         self.assertIn("33554432", self.pins)
 
+    def test_upgraded_profiles_remain_read_only_in_isolation(self):
+        # OpenAI-Codex_UpgradeWindowsAQ: keep the hosted upgrade and refusal gates together.
+        start = self.installed.index("    if ($Scenario -ceq 'fresh' -or $Scenario -cin")
+        block = self.installed[start:self.installed.index("catch {", start)]
+        for evidence in (
+            "'v110-upgrade','v110-setup-upgrade'", "Assert-HostedCandidateTestEnvironment",
+            "$env:GITHUB_JOB -cne 'installed-candidate'", "-not $installedByThisTest",
+            "(Get-ProductState -ProductCode $baseline.ProductCode) -ne -1",
+            "'ShadowPlayerEngine.exe'", "ExpectedSha256 = $installedEnginePayload[0].Sha256",
+            "-WithoutReceipt", "-UnknownSchema", "-KnownReceipt",
+            "Assert-SyntheticLearningSnapshotPreserved",
+        ):
+            self.assertIn(evidence, block)
+        fixture = self.installed[self.installed.index("function Test-InstalledUnknownProfileRefusal"):
+                                 self.installed.index("function Test-InstalledReturningHome")]
+        for evidence in (
+            "if (-not $WithoutReceipt)", "2026-12-13-r1", "shadowplayer-upgrade-reset/99",
+            '"version":"99.0.0"', "$KnownReceipt -or $WithoutReceipt",
+            "Synthetic profile access was not refused.", "Unknown synthetic profile data changed.",
+            "[IO.FileMode]::CreateNew", "Read-PracticeProtocolLine", "WaitForExit(15000)",
+            "(Get-Sha256Hex -Path $EnginePath) -cne $ExpectedSha256",
+        ):
+            self.assertIn(evidence, fixture)
+
+    def test_profile_check_is_outside_fresh_only_branch(self):
+        # OpenAI-Codex_UpgradeWindowsAQ: the common check must follow the closed fresh branch.
+        fresh_end = (
+            "        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles\n"
+            "    }\n"
+            "    # OpenAI-Codex_UpgradeWindowsAQ: run for both fresh and successful upgrades.\n"
+            "    if ($Scenario -ceq 'fresh' -or $Scenario -cin @('v110-upgrade','v110-setup-upgrade')) {"
+        )
+        self.assertIn(fresh_end, self.installed)
+        # Strip PowerShell strings and comments before checking the enclosing block.
+        metrics = self.installed.index("    if ($Scenario -ceq 'fresh') {" + chr(10) + "        try {")
+        common = self.installed.index("    if ($Scenario -ceq 'fresh' -or $Scenario -cin", metrics)
+        prefix = self.installed[metrics:common]
+        syntax = re.sub(r"""'(?:''|[^'])*'|"(?:`.|[^"])*"|#[^\n]*""", "", prefix)
+        depth = 0
+        for char in syntax:
+            depth += (char == "{") - (char == "}")
+            self.assertGreaterEqual(depth, 0)
+        self.assertEqual(depth, 0)
+        start = self.installed.index(fresh_end)
+        complete = self.installed.index("$profileCheckCompleted = $true", start)
+        guard = self.installed.index("SHADOWPLAYER_ISOLATED_PROFILE_CHECK_FAILED", complete)
+        success = self.installed.index("SHADOWPLAYER_ISOLATED_PROFILE_CHECK_OK", guard)
+        self.assertLess(start, complete)
+        self.assertLess(complete, guard)
+        self.assertLess(guard, success)
+        self.assert_order(self.installed[start:complete],
+                          "Assert-HostedCandidateTestEnvironment",
+                          "(Get-ProductState -ProductCode $baseline.ProductCode) -ne -1",
+                          "$installedEnginePayload.Count -ne 1",
+                          "Test-InstalledUnknownProfileRefusal @profileArgs -KnownReceipt",
+                          "Test-InstalledUnknownProfileRefusal @profileArgs -WithoutReceipt",
+                          "Test-InstalledUnknownProfileRefusal @profileArgs -UnknownSchema",
+                          "Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles")
+        self.assertIn("-and -not $profileCheckCompleted", self.installed[complete:guard])
+        self.assertIn("$profileCheckCompleted = $false", self.installed[:start])
+
     def test_isolated_profile_uses_verified_read_only_contract(self):
         # OpenAI-Codex_WindowsTokenFix: both token types must use an isolated profile.
         for evidence in (

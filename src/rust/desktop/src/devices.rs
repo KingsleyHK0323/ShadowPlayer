@@ -6,6 +6,7 @@
 //! OpenAI-Codex_SourceCode02
 //! OpenAI-Codex_DeviceOverlapV
 //! OpenAI-Codex_SharedButtonW
+//! OpenAI-Codex_WinInputAQ
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,6 +59,7 @@ enum Notice {
     Draft,
     Tested(f64),
     Restart,
+    Rebind,
 }
 
 // OpenAI-Codex_CalibBridge: canonical, bounded axis calibration.
@@ -276,6 +278,9 @@ pub struct Devices {
     retiring: Option<JoinHandle<bool>>,
     cleanup_uncertain: bool,
     bindings: [Option<Binding>; 14],
+    identities: [Option<WinIdentity>; 14],
+    rebind: [bool; 14],
+    active_selected: i32,
     drafts: [bool; 14],
     rendered: Option<(i32, [Option<Binding>; 14], [bool; 14])>,
     pending: Option<Pending>,
@@ -294,6 +299,7 @@ impl Default for Devices {
     fn default() -> Self {
         Self {
             worker: Worker::default(), retiring: None, cleanup_uncertain: false, bindings: [None; 14],
+            identities: [None; 14], rebind: [false; 14], active_selected: 0,
             drafts: [false; 14], rendered: None,
             pending: None, deferred: None, opened: false, input: None, observed_at: None, last_poll: None, active: false,
             blocked: false, lang: -1, notice: Notice::Ready,
@@ -346,6 +352,56 @@ fn read_conflict(result: &serde_json::Value, selected: i32) -> bool {
         && result.get("value").is_some_and(serde_json::Value::is_null)
 }
 
+// OpenAI-Codex_WinInputAQ: private non-serial product and capability data.
+type WinIdentity = [i32; 16];
+
+fn win_identity(value: &serde_json::Value) -> Option<WinIdentity> {
+    let items = value.as_array()?;
+    if items.len() != 16 { return None; }
+    let mut out = [0; 16];
+    for (dst, item) in out.iter_mut().zip(items) {
+        *dst = i32::try_from(item.as_i64()?).ok()?;
+    }
+    if !(1..=65535).contains(&out[0]) || !(1..=65535).contains(&out[1])
+        || !(0..=32).contains(&out[2]) || !(0..=1).contains(&out[3]) { return None; }
+    if !out[4..].chunks_exact(2).all(|p| (p[0] == -1 && p[1] == -1) || (0 <= p[0] && p[0] < p[1] && p[1] <= 65535)) {
+        return None;
+    }
+    Some(out)
+}
+
+// Require the complete ordered reply before retaining any identity or input.
+fn verified_win_poll(
+    result: &serde_json::Value, selected: i32, expected: &[Option<WinIdentity>; 14],
+    bindings: &[Option<Binding>; 14],
+) -> Option<(serde_json::Value, Vec<(usize, WinIdentity)>)> {
+    let object = result.as_object()?;
+    if object.len() != 3 { return None; }
+    let entries = result.get("identities")?.as_array()?;
+    let indices: Vec<_> = (4..14).filter(|i| selected & (1 << i) != 0).collect();
+    if indices.is_empty() || entries.len() != indices.len() || selected & !DEVICE_MASK != 0 { return None; }
+    let mut identities: Vec<(usize, WinIdentity)> = Vec::new();
+    for (entry, index) in entries.iter().zip(indices) {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 || pair[0].as_u64()? != index as u64 { return None; }
+        let identity = win_identity(&pair[1])?;
+        if expected[index].is_some_and(|old| old != identity) { return None; }
+        let slot = bindings[index]?.slot;
+        if identities.iter().any(|(i, old)| bindings[*i].is_some_and(|b| b.slot == slot) && *old != identity) {
+            return None;
+        }
+        identities.push((index, identity));
+    }
+    let mut sample = result.clone();
+    sample.as_object_mut()?.remove("identities");
+    match read_states(&sample, selected & CONTROLLER_MASK, true)? {
+        true if read_conflict(&sample, selected & CONTROLLER_MASK) => (),
+        false if read_value(&sample, selected & CONTROLLER_MASK).is_some() => (),
+        _ => return None,
+    }
+    Some((sample, identities))
+}
+
 impl Devices {
     fn render(&mut self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
@@ -381,6 +437,7 @@ impl Devices {
             Notice::Canvas => ["Test keyboard and pointer input on the Teach canvas.", "Test keyboard and pointer input on the Teach canvas.", "請在教學畫布測試鍵盤及指標輸入。", "請在教學畫布測試鍵盤及指標輸入。", "请在教学画布测试键盘和指针输入。"],
             Notice::Draft => ["Apply or discard the device changes before testing or starting Teach.", "Apply or discard the device changes before testing or starting Teach.", "測試或開始教學前，請先套用或捨棄裝置變更。", "測試或開始教學前，請先套用或捨棄裝置變更。", "测试或开始教学前，请先应用或放弃设备更改。"],
             Notice::Bound => ["Controller binding saved for this session.", "Controller binding saved for this session.", "已在本次工作階段儲存控制器綁定。", "已在本次工作階段儲存控制器綁定。", "已在本次会话保存控制器绑定。"],
+            Notice::Rebind => ["Controller identity changed or could not be verified. Bind the selected controls again.", "Controller identity changed or could not be verified. Bind the selected controls again.", "控制器身分已變更或無法核實。請重新綁定所選控制項。", "控制器身分已變更或無法確認。請重新綁定所選控制項。", "控制器身份已更改或无法确认。请重新绑定所选控制项。"],
             Notice::Restart => ["Controller cleanup could not be confirmed. Restart ShadowPlayer.", "Controller cleanup could not be confirmed. Restart ShadowPlayer.", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "無法確認控制器已關閉。請重新啟動 ShadowPlayer。", "无法确认控制器已关闭。请重新启动 ShadowPlayer。"],
             Notice::Tested(_) => ["Controller test", "Controller test", "控制器測試", "控制器測試", "控制器测试"],
         };
@@ -415,9 +472,29 @@ impl Devices {
     }
 
     fn fail_poll(&mut self, expired: bool) {
+        if cfg!(target_os = "windows") {
+            for i in 4..14 {
+                if self.active_selected & (1 << i) != 0 { self.rebind[i] = true; }
+            }
+        }
         self.retire();
         self.blocked = true;
-        self.notice = if expired { Notice::Expired } else { Notice::Unavailable };
+        self.notice = if self.rebind_selected(self.active_selected) { Notice::Rebind }
+            else if expired { Notice::Expired } else { Notice::Unavailable };
+    }
+
+    fn rebind_selected(&self, selected: i32) -> bool {
+        cfg!(target_os = "windows") && (4..14).any(|i| selected & (1 << i) != 0 && self.rebind[i])
+    }
+
+    fn poll_params(&self, selected: i32, bindings: Vec<serde_json::Value>) -> serde_json::Value {
+        let mut params = json!({"selected": selected, "bindings": bindings, "focused": true});
+        if cfg!(target_os = "windows") {
+            let identities: Vec<_> = (4..14).filter(|i| selected & (1 << i) != 0)
+                .map(|i| json!([i, self.identities[i]])).collect();
+            params["identities"] = json!(identities);
+        }
+        params
     }
 
     fn collect_retired(&mut self) -> bool {
@@ -465,6 +542,9 @@ impl Devices {
             return false;
         }
         self.bindings[source] = Some(binding);
+        // Only an explicit binding may establish a new product expectation.
+        self.identities[source] = None;
+        self.rebind[source] = false;
         self.drafts[source] = false;
         true
     }
@@ -553,6 +633,7 @@ impl Devices {
             "device-test" => {
                 match index(value, 13) {
                     Some(i) if self.drafts[i] => self.notice = Notice::Draft,
+                    Some(i) if self.rebind_selected(1 << i) => self.notice = Notice::Rebind,
                     Some(i) if desk.get_selected_devices() & (1_i32 << i) == 0 => self.notice = Notice::Invalid,
                     Some(i) if i < 4 => self.notice = Notice::Canvas,
                     Some(i) => {
@@ -585,9 +666,11 @@ impl Devices {
             self.blocked = false;
         }
         self.active = active;
+        self.active_selected = if active { desk.get_selected_devices() & DEVICE_MASK } else { 0 };
         // Reject overlap before consuming a queued reply or submitting another poll.
         if active && selected_bindings_overlap(&self.bindings, desk.get_selected_devices() & DEVICE_MASK) {
-            self.fail_poll(false);
+            self.retire();
+            self.blocked = true;
             self.notice = Notice::Overlap;
             self.render(ui);
             return;
@@ -611,7 +694,29 @@ impl Devices {
             {
                 let now = Instant::now();
                 let timely = fresh_at(pending.started, now);
-                let value = reply.result.as_ref().ok().and_then(|result| match pending.kind {
+                // An unverified or late worker cannot establish a replacement binding.
+                let result = if cfg!(target_os = "windows") {
+                    if let Request::Poll(selected) = pending.kind {
+                        if !active || !timely || selected != (desk.get_selected_devices() & DEVICE_MASK) {
+                            self.fail_poll(!timely);
+                            self.render(ui);
+                            return;
+                        }
+                        match reply.result.as_ref().ok().and_then(|v|
+                            verified_win_poll(v, selected, &self.identities, &self.bindings)) {
+                            Some((sample, identities)) => {
+                                for (index, identity) in identities { self.identities[index] = Some(identity); }
+                                Some(sample)
+                            }
+                            None => {
+                                self.fail_poll(false);
+                                self.render(ui);
+                                return;
+                            }
+                        }
+                    } else { reply.result.as_ref().ok().cloned() }
+                } else { reply.result.as_ref().ok().cloned() };
+                let value = result.as_ref().and_then(|result| match pending.kind {
                     Request::Poll(selected) => read_value(result, selected & CONTROLLER_MASK),
                     Request::Test(index) => read_value(result, 1_i32 << index),
                     Request::Warm => None,
@@ -630,15 +735,14 @@ impl Devices {
                         if ready && allowed {
                             if let Some(job) = deferred {
                                 if !self.send(job.op, job.params, job.kind) {
-                                    self.blocked = active;
-                                    self.notice = Notice::Unavailable;
+                                    if active { self.fail_poll(false); }
+                                    else { self.notice = Notice::Unavailable; }
                                     self.render(ui);
                                 }
                             }
                         } else {
-                            self.blocked = active;
-                            self.notice = Notice::Unavailable;
-                            self.retire();
+                            if active { self.fail_poll(false); }
+                            else { self.notice = Notice::Unavailable; self.retire(); }
                             self.render(ui);
                         }
                     }
@@ -657,8 +761,10 @@ impl Devices {
                     }
                     Request::Poll(selected) if active && timely
                         && selected == (desk.get_selected_devices() & DEVICE_MASK)
-                        && reply.result.as_ref().ok().is_some_and(|v| read_conflict(v, selected & CONTROLLER_MASK)) => {
-                        self.fail_poll(false);
+                        && result.as_ref().is_some_and(|v| read_conflict(v, selected & CONTROLLER_MASK)) => {
+                        // A verified direction conflict preserves the product binding.
+                        self.retire();
+                        self.blocked = true;
                         self.notice = Notice::Conflict;
                     }
                     Request::Poll(_) => self.fail_poll(!timely),
@@ -682,7 +788,8 @@ impl Devices {
         }
         if active && !self.blocked && !self.bindings_ready(desk.get_selected_devices()) {
             self.blocked = true;
-            self.notice = if (0..14).any(|i| self.drafts[i] && desk.get_selected_devices() & (1_i32 << i) != 0) {
+            self.notice = if self.rebind_selected(desk.get_selected_devices()) { Notice::Rebind }
+            else if (0..14).any(|i| self.drafts[i] && desk.get_selected_devices() & (1_i32 << i) != 0) {
                 Notice::Draft
             } else { Notice::Bind };
             self.retire();
@@ -700,9 +807,8 @@ impl Devices {
                     let bindings: Vec<_> = indices.iter().map(|i| {
                         self.bindings[*i].unwrap().poll_value(*i)
                     }).collect();
-                    if self.submit("devices_poll", json!({
-                        "selected": selected, "bindings": bindings, "focused": true
-                    }), Request::Poll(selected)) {
+                    let params = self.poll_params(selected, bindings);
+                    if self.submit("devices_poll", params, Request::Poll(selected)) {
                         self.last_poll = Some(Instant::now());
                     } else {
                         self.fail_poll(false);
@@ -718,6 +824,7 @@ impl Devices {
     pub fn bindings_ready(&self, selected: i32) -> bool {
         selected >= 0 && selected & !DEVICE_MASK == 0
             && !selected_bindings_overlap(&self.bindings, selected)
+            && !self.rebind_selected(selected)
             && (0..14).all(|i| selected & (1_i32 << i) == 0 || !self.drafts[i])
             && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
@@ -1196,6 +1303,54 @@ mod control_map_tests {
         }
         assert_eq!(read_value(&json!({"value": 0.0, "states": states, "focused": false}), controllers), None);
         assert_eq!(read_value(&json!({"value": null, "states": states}), controllers), None);
+    }
+
+    #[test]
+    fn private_winmm_poll_requires_complete_matching_product_evidence() {
+        let identity = [1, 2, 2, 0, 0, 65535, 0, 65535, -1, -1, -1, -1, -1, -1, -1, -1];
+        let binding = Binding { slot: 2, control: Control::Axis(0, None) };
+        let mut bindings = [None; 14];
+        bindings[4] = Some(binding);
+        bindings[5] = Some(Binding { slot: 2, control: Control::Axis(1, None) });
+        let mut expected = [None; 14];
+        expected[4] = Some(identity);
+        let selected = (1 << 4) | (1 << 5);
+        let sample = json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+            "identities": [[4, identity], [5, identity]]});
+        assert!(super::verified_win_poll(&sample, selected, &expected, &bindings).is_some());
+        let mut changed = identity;
+        changed[1] = 3;
+        for bad in [
+            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                "identities": [[4, changed], [5, changed]]}),
+            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                "identities": [[5, identity], [4, identity]]}),
+            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                "identities": [[4, identity], [5, changed]]}),
+            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                "identities": [[4, identity], [5, [true]]]}),
+            json!({"value": 0.25, "states": [[4, "connected"], [5, "unavailable"]],
+                "identities": [[4, identity], [5, identity]]}),
+        ] {
+            assert!(super::verified_win_poll(&bad, selected, &expected, &bindings).is_none());
+        }
+        let conflict = json!({"value": null, "states": [[4, "direction_conflict"], [5, "connected"]],
+            "identities": [[4, identity], [5, identity]]});
+        assert!(super::verified_win_poll(&conflict, selected, &expected, &bindings).is_some());
+    }
+
+    #[test]
+    fn only_an_explicit_binding_clears_the_rebind_latch() {
+        let mut devices = Devices::default();
+        let binding = Binding { slot: 2, control: Control::Axis(0, None) };
+        assert!(devices.apply_binding(4, binding, 1 << 4));
+        devices.identities[4] = Some([1; 16]);
+        devices.rebind[4] = true;
+        assert!(!devices.bindings_ready(1 << 4) || !cfg!(target_os = "windows"));
+        assert!(devices.apply_binding(4, binding, 1 << 4));
+        assert!(!devices.rebind[4]);
+        assert_eq!(devices.identities[4], None);
+        assert!(devices.bindings_ready(1 << 4));
     }
 
     #[test]

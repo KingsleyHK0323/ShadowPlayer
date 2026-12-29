@@ -7,6 +7,7 @@ OpenAI-Codex_SourceCode02
 OpenAI-Codex_direction_matrix_qa
 OpenAI-Codex_DeviceOverlapV
 OpenAI-Codex_SharedButtonW
+OpenAI-Codex_WinInputAQ
 """
 
 from dataclasses import replace
@@ -48,6 +49,46 @@ def poll_params(selected=1 << 4, bindings=None, focused=True):
 
 
 class NativeDevicesTests(unittest.TestCase):
+    def test_private_product_expectations_are_strict_and_never_partially_accepted(self):
+        identity = [1, 2, 2, 0, 0, 65535, 0, 65535, *([-1, -1] * 4)]
+
+        class IdentifiedBackend(FakeBackend):
+            def poll_identified(self, expected, *, enabled, focused):
+                self.calls.append((expected, enabled, focused))
+                if any(v is not None and v != identity for v in expected.values()):
+                    return {slot: None for slot in expected}, {}, {}
+                return ({slot: reading() for slot in expected},
+                        {slot: "connected" for slot in expected},
+                        {slot: identity for slot in expected})
+
+        backend = IdentifiedBackend()
+        devices = NativeDevices(backend=backend)
+        params = {**poll_params((1 << 4) | (1 << 5), [[4, 2, 0], [5, 2, 1]]),
+                  "identities": [[4, None], [5, identity]]}
+        result = devices.handle("devices_poll", params)
+        self.assertEqual(result["identities"], [[4, identity], [5, identity]])
+        self.assertEqual(backend.calls, [({2: identity}, True, True)])
+        changed = identity.copy()
+        changed[1] = 3
+        result = devices.handle("devices_poll", {**params, "identities": [[4, changed], [5, changed]]})
+        self.assertIsNone(result["value"])
+        self.assertEqual(result["identities"], [])
+        before = len(backend.calls)
+        for entries in ([[4, identity], [4, identity]], [[4, None]],
+                        [[5, identity], [4, identity]], [[4, identity], [5, [True] * 16]],
+                        [[4, identity], [5, changed]]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                devices.handle("devices_poll", {**params, "identities": entries})
+        self.assertEqual(len(backend.calls), before)
+
+    def test_private_product_check_does_not_read_when_unfocused(self):
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        params = {**poll_params(focused=False), "identities": [[4, None]]}
+        self.assertEqual(devices.handle("devices_poll", params),
+                         {"value": None, "states": [], "identities": []})
+        self.assertEqual(backend.calls, [])
+
     def test_idle_and_unfocused_do_not_read_hardware(self):
         backend = FakeBackend()
         devices = NativeDevices(backend=backend)

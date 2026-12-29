@@ -331,6 +331,7 @@ component ReviewIntro inherits VerticalLayout {
 }
 
 export component VideoLearning inherits Rectangle {
+    // OpenAI-Codex_BatchFitAQ: Pass the allocated panel height to the batch.
     // OpenAI-Codex_DeleteLayoutAP: Derive the review panel from the externally allocated height.
     property <length> review-inset: root.review-kind == "delete_source" && root.review-stage != 0 && root.height < 264px ? 4px : 12px;
     property <length> review-panel-height: max(0px, root.height - 2 * root.review-inset);
@@ -1009,6 +1010,7 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.send("add-clip", ""); }
                     }
                     VideoBatch {
+                        compact: root.height < 360px;
                         paths <=> root.batch-paths;
                         summary: root.batch-summary;
                         count: root.batch-count;

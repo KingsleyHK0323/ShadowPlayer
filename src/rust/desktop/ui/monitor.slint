@@ -1,3 +1,4 @@
+// OpenAI-Codex_MonitorFitAQ
 // OpenAI-Codex_MonitorSpaceAD
 // OpenAI-Codex_DirectionUI
 // OpenAI-Codex_MonitorGuidance
@@ -12,8 +13,46 @@ import { ScrollView } from "std-widgets.slint";
 import { DeskButton } from "home.slint";
 import { VisualControls } from "visual_controls.slint";
 
+// Keep the compact status readable without duplicating the shell status line.
+component MonitorHeading inherits VerticalLayout {
+    in property <bool> compact: false;
+    spacing: root.compact ? 2px : 10px;
+    Text {
+        text: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控");
+        color: #eef5fa;
+        font-size: root.compact ? 20px : 24px;
+        font-weight: 700;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Desk.error ? #ffce8d : Desk.authorized ? #8eeaf1 : #81949e;
+        }
+        Text {
+            text: Desk.error
+                ? Desk.tx("Attention", "Attention", "需要留意", "需要留意", "需要注意")
+                : Desk.busy
+                    ? Desk.tx("Working", "Working", "處理中", "處理中", "处理中")
+                    : Desk.authorized
+                        ? Desk.tx("Authorized", "Authorised", "已授權", "已授權", "已授权")
+                        : Desk.tx("Not authorized", "Not authorised", "尚未授權", "尚未授權", "尚未授权");
+            color: #eef5fa;
+            font-size: 15px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component MonitorPage inherits Rectangle {
     background: #0c1014;
+    // Use the actual page height, after the shell has reserved its own rows.
+    property <bool> compact-header: root.height < 420px;
+    property <bool> flow-controls: root.width < 900px || (root.compact-header && !Desk.authorized);
     property <bool> sources-open: false;
     // Readback uses only the current eligible single-frame preview.
     // Visual selection remains local until the explicit visual-select action.
@@ -207,50 +246,34 @@ export component MonitorPage inherits Rectangle {
         }
     }
     VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        Text {
-            text: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控");
-            color: #eef5fa;
-            font-size: 24px;
-            font-weight: 700;
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            Rectangle {
-                width: 10px;
-                height: 10px;
-                border-radius: 5px;
-                background: Desk.error ? #ffce8d : Desk.authorized ? #8eeaf1 : #81949e;
-            }
-            Text {
-                text: Desk.error
-                    ? Desk.tx("Attention", "Attention", "需要留意", "需要留意", "需要注意")
-                    : Desk.busy
-                        ? Desk.tx("Working", "Working", "處理中", "處理中", "处理中")
-                        : Desk.authorized
-                            ? Desk.tx("Authorized", "Authorised", "已授權", "已授權", "已授权")
-                            : Desk.tx("Not authorized", "Not authorised", "尚未授權", "尚未授權", "尚未授权");
-                color: #eef5fa;
-                font-size: 15px;
-                font-weight: 600;
+        padding: root.compact-header ? 8px : 16px;
+        spacing: root.compact-header ? 6px : 10px;
+        if root.compact-header : Rectangle {
+            height: max(48px, compact-heading.preferred-height);
+            compact-heading := MonitorHeading {
+                width: max(1px, parent.width - 144px);
+                height: self.preferred-height;
+                compact: true;
             }
         }
-        if Desk.status != "" : Text {
+        if !root.compact-header : MonitorHeading {}
+        if !root.compact-header && Desk.status != "" : Text {
             text: Desk.status;
             color: #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
         }
         body-scroll := ScrollView {
+            content-height: max(self.height, monitor-content.preferred-height);
             vertical-stretch: 1;
             min-height: 0px;
-            VerticalLayout {
+            monitor-content := VerticalLayout {
                 width: max(1px, body-scroll.width - 14px);
+                height: self.preferred-height;
                 spacing: 12px;
                 Rectangle {
                     width: max(1px, body-scroll.width - 14px);
-                    height: root.width < 900px
+                    height: root.flow-controls
                         ? (Desk.authorized ? preview-box.height + 12px : 0px) + controls.height
                         : body-scroll.height;
                     // Guidance uses selection state only and never requests capture.
@@ -438,11 +461,11 @@ export component MonitorPage inherits Rectangle {
                         }
                     }
                     controls := Rectangle {
-                        x: root.width < 900px || !Desk.authorized ? 0px : preview-box.width + 12px;
-                        y: root.width < 900px && Desk.authorized ? preview-box.height + 12px : 0px;
-                        width: root.width < 900px ? parent.width : !Desk.authorized ? min(480px, parent.width) : 286px;
+                        x: root.flow-controls || !Desk.authorized ? 0px : preview-box.width + 12px;
+                        y: root.flow-controls && Desk.authorized ? preview-box.height + 12px : 0px;
+                        width: root.width < 900px ? parent.width : !Desk.authorized ? min(root.compact-header ? 640px : 480px, parent.width) : 286px;
                         // Narrow layouts scroll once; desktop controls scroll in place.
-                        height: root.width < 900px ? controls-content.preferred-height + 12px : body-scroll.height;
+                        height: root.flow-controls ? controls-content.preferred-height + 12px : body-scroll.height;
                         background: #111a20;
                         border-color: #26323b;
                         border-width: 1px;
@@ -455,7 +478,7 @@ export component MonitorPage inherits Rectangle {
                                 height: self.preferred-height;
                             padding: 12px;
                             spacing: 8px;
-                            Text {
+                            if !root.compact-header || Desk.error || Desk.busy : Text {
                                 text: Desk.authorized
                                     ? Desk.tx("Capture authorized", "Capture authorised", "已授權擷取", "已授權擷取", "已授权捕获")
                                     : Desk.tx("Capture not authorized", "Capture not authorised", "尚未授權擷取", "尚未授權擷取", "尚未授权捕获");
@@ -1032,12 +1055,21 @@ export component MonitorPage inherits Rectangle {
                 }
             }
         }
-        DeskButton {
+        if !root.compact-header : DeskButton {
             vertical-stretch: 0;
             max-height: 44px;
             caption: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
             activated => { Desk.action("stop", ""); }
         }
+    }
+    // Keep Stop in the header visually, after the controls in keyboard order.
+    if root.compact-header : DeskButton {
+        x: max(8px, root.width - 144px);
+        y: 8px;
+        width: 136px;
+        height: 48px;
+        caption: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
+        activated => { Desk.action("stop", ""); }
     }
 }
 // OpenAI-Codex_RateUXW

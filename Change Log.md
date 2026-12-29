@@ -7,6 +7,11 @@
 
 ## Unreleased — Compact Files, input sources and video corrections
 
+- Fix shared video result handling after unlinking a clip. Export and verify the remaining related clips again before confirming further actions. The original file and unrelated groups remain unchanged.
+- Fix workspace export Steps and the notice when activity in another game evicts part of the shared 500-step session history. An export Step records a copy, with no new source added. Require fresh neutral input before resuming Teach and rebinding when controller identity or capabilities change. Identical controllers may remain indistinguishable.
+- Extend GitHub synthetic acceptance checks to compare the original frame and entered input time separately for manual corrections, and to read the same key, object and catalogue-card data on Linux and Windows.
+- Cover installed-app rejection, cancellation and reopening with old preference data. Linux checks include resetting identified data after confirmation. Windows checks cover isolated rejection only and do not establish a standard-user reset. Improve short-window Home, Game Monitor, migration and video batch review layouts. Hosted and physical acceptance remain unverified. <!-- OpenAI-Codex_docs_app_aq -->
+
 - Require confirmation before clearing the selected clip's session cache. Revoke its current preview when applicable and preserve original videos, saved results and exports. Clearing the cache does not free disk space.
 - Show the selected text file location in Save, Discard draft and Reload file confirmations when known.
 - Align video path validation in batch import and storage review on Windows and Linux. Correct Rust optional preview typing and confirmation-flow checks. These changes remain unpublished and await acceptance. <!-- OpenAI-Codex_docs_app_an -->

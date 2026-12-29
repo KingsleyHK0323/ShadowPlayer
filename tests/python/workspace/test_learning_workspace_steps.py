@@ -463,6 +463,23 @@ class LearningWorkspaceStepTests(unittest.TestCase):
         self.assertEqual(second.number, 2)
 
 
+    # OpenAI-Codex_WorkspaceStepsAQ: An export retains its source and hides the copy path.
+    def test_export_copy_preserves_source_metadata(self):
+        from shadowplayer_worker.workspace.learning_workspace_steps import exported_copy_snapshots
+
+        before, after = exported_copy_snapshots("folder/example.json")
+        self.assertEqual(before.paths, ("folder/example.json",))
+        self.assertEqual(after.paths, before.paths)
+        self.assertTrue(before.present and after.present)
+        self.assertTrue(after.changed)
+        self.assertEqual(after.hidden_paths, ("[path hidden]",))
+        history = StepHistory(max_steps=2)
+        step = history.record(GAME_A, "export_items", "folder/example.json",
+                              before=before, after=after, count=1)
+        self.assertIsNotNone(step)
+        self.assertIn("Exported copy; source retained", step.summary)
+
+
 if __name__ == "__main__":
     unittest.main()
 

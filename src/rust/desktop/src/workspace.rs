@@ -13,6 +13,7 @@
 //! OpenAI-Codex_WorkspaceNamesAP
 //! OpenAI-Codex_RecordConfirmAP
 //! OpenAI-Codex_EditorConfirmAO
+//! OpenAI-Codex_StepWireAQ
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -52,6 +53,8 @@ struct Snapshot {
     steps: Vec<String>,
     #[serde(default)]
     step_changes: Option<Value>,
+    #[serde(default)]
+    step_history_incomplete: bool,
     records: Vec<String>,
     record_index: i32,
     record_page: i32,
@@ -272,6 +275,11 @@ fn valid_snapshot(s: &Snapshot) -> bool {
             else { !s.workspace_path.is_empty() && valid_digest(&s.root_token)
                 && s.roots[s.root_index as usize] == s.workspace_path })
         && (s.file_index < 0 || s.files[s.file_index as usize] == s.file_name)
+}
+
+// OpenAI-Codex_StepWireAQ: A withdrawn snapshot cannot advertise history for a live root.
+fn history_incomplete(snapshot: Option<&Snapshot>, valid: bool) -> bool {
+    valid && snapshot.is_some_and(|s| s.root_index >= 0 && s.step_history_incomplete)
 }
 
 fn same_root(previous: &Snapshot, next: &Snapshot) -> bool {
@@ -815,13 +823,37 @@ fn set_status(ui: &DeskWindow, error: bool, render: impl Fn(i32) -> slint::Share
     crate::messages::publish_status(ui, render);
 }
 
-fn failed(ui: &DeskWindow) {
-    set_status(ui, true, |lang| tr(lang,
-        "Workspace operation failed. Reopen the folder to verify its current state before retrying.",
-        "Workspace operation failed. Your draft is retained. Reopen the same folder to verify its state before saving.",
-        "工作區操作失敗。草稿已保留。儲存前請重新開啟同一資料夾以核對狀態。",
-        "工作區操作失敗。草稿已保留。儲存前請重新開啟同一資料夾以核對狀態。",
-        "工作区操作失败。草稿已保留。保存前请重新打开同一文件夹以核对状态。"));
+// OpenAI-Codex_StepWireAQ: Describe a retained draft only when one exists.
+fn workspace_failed(lang: i32, retained: bool) -> slint::SharedString {
+    if retained {
+        tr(lang, "Workspace operation failed. Your draft is retained. Reopen the same folder to verify its state before saving.",
+            "Workspace operation failed. Your draft is retained. Reopen the same folder to verify its state before saving.",
+            "工作區操作失敗。草稿已保留。儲存前請重新開啟同一資料夾以核對狀態。",
+            "工作區操作失敗。草稿已保留。儲存前請重新開啟同一資料夾以核對狀態。",
+            "工作区操作失败。草稿已保留。保存前请重新打开同一文件夹以核对状态。")
+    } else {
+        tr(lang, "Workspace operation failed. Reopen the folder to verify its current state before retrying.",
+            "Workspace operation failed. Reopen the folder to verify its current state before retrying.",
+            "工作區操作失敗。重試前請重新開啟資料夾以核對目前狀態。",
+            "工作區操作失敗。重試前請重新開啟資料夾以核對目前狀態。",
+            "工作区操作失败。重试前请重新打开文件夹以核对当前状态。")
+    }
+}
+
+fn workspace_stopped(lang: i32, retained: bool) -> slint::SharedString {
+    if retained {
+        tr(lang, "Workspace operation stopped. Your draft is retained. Copy it if needed, then reopen the folder to verify the operation.",
+            "Workspace operation stopped. Your draft is retained. Copy it if needed, then reopen the folder to verify the operation.",
+            "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
+            "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
+            "工作区操作已停止。草稿已保留。如有需要请先复制草稿，再重新打开文件夹核对操作。")
+    } else {
+        tr(lang, "Workspace operation stopped. Reopen the folder to verify the operation.",
+            "Workspace operation stopped. Reopen the folder to verify the operation.",
+            "工作區操作已停止。請重新開啟資料夾以核對操作。",
+            "工作區操作已停止。請重新開啟資料夾以核對操作。",
+            "工作区操作已停止。请重新打开文件夹以核对操作。")
+    }
 }
 
 fn refused(ui: &DeskWindow) {
@@ -1183,6 +1215,7 @@ impl Workspace {
     }
 
     fn publish_language(&self, ui: &DeskWindow) {
+        ui.global::<Desk>().set_step_history_incomplete(history_incomplete(self.snapshot.as_ref(), self.session_valid));
         self.publish_draft_steps(ui);
         if let Some(plan) = self.transfer.plan.as_ref() {
             let desk = ui.global::<Desk>();
@@ -1231,7 +1264,8 @@ impl Workspace {
                 "資料庫草稿已保留。請先複製到其他位置，再捨棄草稿並手動重新開啟資料庫。",
                 "数据库草稿已保留。请先复制到其他位置，再放弃草稿并手动重新打开数据库。"));
         } else {
-            failed(ui);
+            let retained = self.dirty();
+            set_status(ui, true, |lang| workspace_failed(lang, retained));
         }
     }
 
@@ -1247,6 +1281,7 @@ impl Workspace {
     fn invalidate(&mut self, ui: &DeskWindow) {
         self.record_prompt_proof = None;
         self.session_valid = false;
+        ui.global::<Desk>().set_step_history_incomplete(false);
         self.draft_ledger.clear();
         self.publish_draft_steps(ui);
         self.organization_proof = None;
@@ -1469,6 +1504,7 @@ impl Workspace {
         if committed {
             // A missing or malformed reply cannot prove whether the copy completed.
             self.session_valid = false;
+            ui.global::<Desk>().set_step_history_incomplete(false);
             self.review_proof = None;
             self.recovery_active = false;
             let desk = ui.global::<Desk>();
@@ -2314,11 +2350,7 @@ impl Workspace {
                     "ZIP operation stopped. Check the destination before retrying an export.",
                     "ZIP 操作已停止。重試匯出前請核對目的地。", "ZIP 操作已停止。重試匯出前請核對目的地。", "ZIP 操作已停止。重试导出前请核对目标位置。")
             } else {
-                tr(lang, "Workspace operation stopped. Your draft is retained. Copy it if needed, then reopen the folder to verify the operation.",
-                    "Workspace operation stopped. Your draft is retained. Copy it if needed, then reopen the folder to verify the operation.",
-                    "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
-                    "工作區操作已停止。草稿已保留。如有需要請先複製草稿，再重新開啟資料夾核對操作。",
-                    "工作区操作已停止。草稿已保留。如有需要请先复制草稿，再重新打开文件夹核对操作。")
+                workspace_stopped(lang, retained_draft)
             });
         }
         if retained_draft && self.record_editing() {
@@ -2866,6 +2898,57 @@ mod tests {
         assert!(workspace.trained.is_some());
         assert!(workspace.trained_origin.is_none());
         assert!(workspace.handoff_origin.is_none());
+    }
+
+    #[test]
+    fn step_history_flag_is_optional_strict_and_scoped_to_live_snapshots() {
+        let mut value = json!({
+            "roots": [], "root_index": -1, "files": [], "file_index": -1,
+            "file_name": "", "document": "", "steps": [], "records": [],
+            "record_index": -1, "record_page": 0, "more_records": false,
+            "can_save": false, "dirty": false, "workspace_path": "",
+            "root_token": "", "changed": false
+        });
+        let legacy: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert!(!legacy.step_history_incomplete);
+        assert!(!history_incomplete(Some(&legacy), true));
+        value["step_history_incomplete"] = json!(true);
+        let unselected: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert!(!history_incomplete(Some(&unselected), true));
+        value["roots"] = json!(["/game"]);
+        value["root_index"] = json!(0);
+        value["workspace_path"] = json!("/game");
+        value["root_token"] = json!("a".repeat(64));
+        let truncated: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert!(valid_snapshot(&truncated));
+        assert!(history_incomplete(Some(&truncated), true));
+        assert!(!history_incomplete(Some(&truncated), false));
+        assert!(!history_incomplete(None, true));
+        value["step_history_incomplete"] = json!(false);
+        let next: Snapshot = serde_json::from_value(value.clone()).unwrap();
+        assert!(!history_incomplete(Some(&next), true));
+        for invalid in [json!(null), json!(0), json!("true")] {
+            value["step_history_incomplete"] = invalid;
+            assert!(serde_json::from_value::<Snapshot>(value.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn failure_and_stop_only_claim_a_retained_draft_when_present() {
+        for lang in 0..5 {
+            let failed = workspace_failed(lang, false).to_string();
+            let failed_draft = workspace_failed(lang, true).to_string();
+            let stopped = workspace_stopped(lang, false).to_string();
+            let stopped_draft = workspace_stopped(lang, true).to_string();
+            assert_ne!(failed, failed_draft);
+            assert_ne!(stopped, stopped_draft);
+            for text in [&failed, &stopped] {
+                assert!(!text.contains("draft") && !text.contains("草稿"));
+            }
+            for text in [&failed_draft, &stopped_draft] {
+                assert!(text.contains(if lang < 2 { "draft" } else { "草稿" }));
+            }
+        }
     }
 
     #[test]

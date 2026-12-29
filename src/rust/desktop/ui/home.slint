@@ -96,10 +96,10 @@ component HomeStep inherits Rectangle {
     border-width: 1px;
     border-color: #26323b;
     border-radius: 6px;
-    preferred-height: max(step-description.y + step-description.preferred-height, second-button.y + second-button.height) + 8px;
+    preferred-height: max(step-description.y + step-description.preferred-height, second-button.y + second-button.height) + (root.width < 900px ? 6px : 8px);
     step-heading := Text {
         x: 12px;
-        y: 8px;
+        y: root.width < 900px ? 6px : 8px;
         width: root.stacked ? parent.width - 24px : parent.width - 220px;
         text: root.heading;
         color: #8eeaf1;
@@ -109,7 +109,7 @@ component HomeStep inherits Rectangle {
     }
     open-button := DeskButton {
         x: root.stacked ? 12px : parent.width - 188px;
-        y: root.stacked ? step-heading.y + step-heading.preferred-height + 6px : 8px;
+        y: root.stacked ? step-heading.y + step-heading.preferred-height + 6px : (root.width < 900px ? 6px : 8px);
         width: root.stacked ? min(220px, parent.width - 24px) : 176px;
         height: 44px;
         caption: root.button-caption;
@@ -150,7 +150,7 @@ export component HomePage inherits Rectangle {
         y: root.width < 900px ? 8px : 12px;
         width: parent.width - 24px;
         height: self.preferred-height;
-        spacing: root.width < 900px ? 4px : 8px;
+        spacing: root.width < 900px ? 3px : 8px;
         Text {
             text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
             color: #eef5fa;
@@ -164,9 +164,9 @@ export component HomePage inherits Rectangle {
             font-size: 16px;
             wrap: word-wrap;
         }
-        // OpenAI-Codex_FirstScreenAN: Show the replacement notice before the steps.
+        // OpenAI-Codex_HomeFitAQ: Keep the sample and model notice above the steps.
         if Desk.samples > 0 : Text {
-            text: Desk.tx("New teaching replaces samples only on its first valid input.", "New teaching replaces samples only on its first valid input.", "新示範的首次有效輸入才會取代目前樣本。", "新示範的首次有效輸入才會取代目前樣本。", "新示范的首次有效输入才会替换当前样本。");
+            text: Desk.trained ? Desk.tx("The first valid input replaces samples. Imitate uses the current model until you train.", "The first valid input replaces samples. Imitate uses the current model until you train.", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一轮的首次有效输入才会替换样本。再次训练前，模仿仍使用现有模型。") : Desk.tx("Only the first valid input replaces samples. Train updates the model.", "Only the first valid input replaces samples. Train updates the model.", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效输入才替换样本。训练后才更新模型。");
             color: #ffce8d;
             font-size: 14px;
             wrap: word-wrap;
@@ -223,16 +223,10 @@ export component HomePage inherits Rectangle {
             primary: Desk.training-ready || Desk.trained;
         }
         HomeStep {
-            heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
-            description: Desk.tx("After training: Learning data → Files → Export ZIP. Enter a new path and confirm.", "After training: Learning data → Files → Export ZIP. Enter a new path and confirm.", "訓練後：學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "訓練後：學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "训练后：学习数据 → 文件 → 导出 ZIP。输入新路径并确认。");
+            heading: Desk.tx("3 · Export ZIP after training", "3 · Export ZIP after training", "3 · 訓練後匯出 ZIP", "3 · 訓練後匯出 ZIP", "3 · 训练后导出 ZIP");
+            description: Desk.tx("Learning data → Files → Export ZIP. Confirm a new path.", "Learning data → Files → Export ZIP. Confirm a new path.", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "学习数据 → 文件 → 导出 ZIP。输入新路径并确认。");
             button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
             destination: "5";
-        }
-        if Desk.trained && Desk.samples > 0 && !Desk.training-ready : Text {
-            text: Desk.tx("Imitate can still use the existing model. New samples update it only after Train.", "Imitate can still use the existing model. New samples update it only after Train.", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用现有模型。新样本须经训练才会更新模型。");
-            color: #ffce8d;
-            font-size: 14px;
-            wrap: word-wrap;
         }
         if !Desk.trained : Text {
             // OpenAI-Codex_ZipSurfaceAI: Adoption follows the file summary.

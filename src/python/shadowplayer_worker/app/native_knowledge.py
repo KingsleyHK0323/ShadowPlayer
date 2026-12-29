@@ -834,6 +834,7 @@ class NativeKnowledge:
         self._language = "en-US"
         self._notice = "ready"
         self._field_block_count = 0
+        self._export_receipt = None
         self._uncertain = False
         self._clear_changes()
 
@@ -1422,12 +1423,15 @@ class NativeKnowledge:
             self._reset_view()
         elif review.kind == "export":
             data = _json(self._domain.data()).encode("utf-8")
+            receipt = (self._game, _hash(review.target_path))
             try:
                 repository.write_export(_knowledge_path(review.target_path), data)
             except Exception:
                 self._uncertain = True
                 self._notice = "uncertain"
                 return
+            # OpenAI-Codex_WorkspaceStepsAQ: Publish only after verified export.
+            self._export_receipt = receipt
             self._notice = "saved"
             return
         else:
@@ -1960,8 +1964,14 @@ class NativeKnowledge:
         # User labels and values never select a translation key.
         return {"fields": fields, "rows": rows, "texts": {key: list(_TEXT[key]) for key in sorted(keys)}}
 
+    def take_export_receipt(self):
+        """Consume the internal receipt for one verified export."""
+        receipt, self._export_receipt = self._export_receipt, None
+        return receipt
+
     def handle(self, op, params, *, repository):
         """Optionally attach bounded display metadata to the existing response."""
+        self._export_receipt = None
         copy_schema = type(params) is dict and "copy_schema" in params
         if copy_schema:
             _require("display_schema" in params and type(params["copy_schema"]) is int

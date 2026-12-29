@@ -519,10 +519,93 @@ def _review_call(controller, repository, action, *, value="", edits=None, payloa
     }, repository=repository)
 
 
+# OpenAI-Codex_TripletPipeAQ: Keep three resolved namespaces in an independent witness.
+TRIPLET_TARGET = "triplet-target"
+TRIPLET_LABEL = (SEQUENCE_BINDING, "card-alpha", "catalogue-z")
+
+
+def _triplet_fixture():
+    book, original = _cross_source_fixture()
+    features = list(original)
+    for name, at_ms in (("a", 700), ("b", 800), ("target", 900)):
+        scope = evidence.AuthorizedScope(f"triplet-scope-{name}", f"triplet-clip-{name}",
+                                         f"triplet-auth-{name}", 0, 1000, (0, 0, 96, 72))
+        book.add_scope(scope)
+        original_link = evidence.InputLink(BINDING, "card-alpha", at_ms + 5, "catalogue-a")
+        corrected = evidence.InputLink(SEQUENCE_BINDING, "card-alpha", at_ms + 12, "catalogue-z")
+        ident = f"triplet-{name}"
+        book.add_evidence(evidence.Evidence(ident, scope.id, at_ms, at_ms + 30,
+                                            (original_link,) if name != "target" else ()))
+        proposal = evidence.Proposal(f"triplet-proposal-{name}", ident, "synthetic-model", original_link)
+        book.add_proposal(proposal)
+        if name != "target":
+            book.review(proposal.id, "synthetic-reviewer", "confirm", 2000 + at_ms)
+            book.review(proposal.id, "synthetic-reviewer", "correct", 2100 + at_ms, corrected)
+        frame = Frame(at_ms, (180 + (at_ms - 700) // 100,) * 64, 230, 1, -1)
+        clip_hash = digest(f"synthetic triplet clip {name}".encode("ascii"))
+        features.append(FeatureEvidence(ident, scope.clip_id, clip_hash, scope.id, (), frame))
+    return book, tuple(features)
+
+
+def _check_triplet_model(data: bytes):
+    model = VideoModel.from_bytes(data, trusted_reviews=True)
+    body = parse_json(data)["body"]
+    book = evidence.EvidenceBook.from_json(canonical(body["book"]).decode("ascii"))
+    knowledge_ids = native_video.NativeVideo._knowledge(_ReviewRepository(), GAME)
+    require(knowledge_ids["binding_id"][BINDING] == "Synthetic action"
+            and knowledge_ids["binding_id"][SEQUENCE_BINDING] == "Synthetic sequence"
+            and knowledge_ids["object_id"]["card-alpha"] == "Synthetic card"
+            and knowledge_ids["card_id"]["catalogue-z"] == "Synthetic catalogue"
+            and knowledge_ids["card_id"]["catalogue-a"] == "Synthetic catalogue",
+            "triplet knowledge differs")
+    features = {row["evidence_id"]: native_video._feature({k: v for k, v in row.items() if k != "sha256"})
+                for row in body["features"]}
+    for name, at_ms in (("a", 700), ("b", 800), ("target", 900)):
+        ident = f"triplet-{name}"
+        feature = features[ident]
+        scope = book.get_scope(feature.scope_id)
+        item = book.get_evidence(ident)
+        proposal = book.get_proposal(f"triplet-proposal-{name}")
+        original = evidence.InputLink(BINDING, "card-alpha", at_ms + 5, "catalogue-a")
+        corrected = evidence.InputLink(SEQUENCE_BINDING, "card-alpha", at_ms + 12, "catalogue-z")
+        require(scope is not None and scope.clip_id == feature.clip_id == f"triplet-clip-{name}"
+                and scope.rect == (0, 0, 96, 72) and item.scope_id == scope.id
+                and (item.start_ms, item.end_ms, feature.frame.at_ms) == (at_ms, at_ms + 30, at_ms)
+                and feature.clip_sha256 == digest(f"synthetic triplet clip {name}".encode("ascii"))
+                and proposal.link == original and proposal.evidence_id == ident,
+                "triplet source differs")
+        for link in (original, corrected):
+            require(native_video.NativeVideo._link(
+                {"binding_id": link.binding_id, "object_id": link.object_id, "card_id": link.card_id},
+                link.input_ms, knowledge_ids) == link, "triplet link does not resolve")
+        history = book.review_history(proposal.id)
+        if name == "target":
+            require(not history and not item.observations, "triplet target was reviewed")
+        else:
+            require(item.observations == (original,) and len(history) == 2
+                    and [(r.reviewer_id, r.reviewed_at_ms, r.decision, r.replacement) for r in history] ==
+                    [("synthetic-reviewer", 2000 + at_ms, "confirm", None),
+                     ("synthetic-reviewer", 2100 + at_ms, "correct", corrected)],
+                    "triplet review differs")
+            truths = {t.proposal_id: t for t in book.confirmed_truths()}
+            truth = truths[proposal.id]
+            require(truth.link == corrected and truth.review_sequence == history[-1].sequence,
+                    "triplet truth differs")
+    target = features[TRIPLET_TARGET]
+    scope = book.get_scope(target.scope_id)
+    prediction = model.predict(target.frame, scope, target.masks)
+    independent = model.predict_other_sources(TRIPLET_TARGET)
+    require((prediction.status, prediction.label, prediction.support) == ("predicted", TRIPLET_LABEL, 2)
+            and (independent.status, independent.label, independent.sources, independent.offset_ms)
+            == ("predicted", TRIPLET_LABEL, 2, 12),
+            "triplet prediction differs")
+
+
 def _review_seed():
-    book, features = _cross_source_fixture()
+    book, features = _triplet_fixture()
     # Normalize review ordering with the same merge operation used by the app.
     model = native_video._model(native_video._empty())[2].merge(VideoModel(book, features))
+    _check_triplet_model(model.to_bytes())
     packed = parse_json(model.to_bytes())["body"]
     clips = {}
     for feature in features:
@@ -535,7 +618,9 @@ def _review_seed():
                  features=[{k: v for k, v in f.items() if k != "sha256"}
                            for f in packed["features"]],
                  sync=[{"id": "sync-alpha", "source": "clip-alpha", "target": "cross-clip-a",
-                        "source_ms": 100, "target_ms": 512}])
+                        "source_ms": 100, "target_ms": 512},
+                       {"id": "sync-triplet", "source": "clip-alpha", "target": "triplet-clip-a",
+                        "source_ms": 100, "target_ms": 700}])
     return native_video._state(state)
 
 
@@ -580,13 +665,17 @@ def _roundtrip_review(data: bytes) -> bytes:
         require(revision == 1 and state is not None
                 and all(c["path"] == "" and c["area"] is None for c in state["clips"])
                 and state["sync"] == [{"id": "sync-alpha", "source": "clip-alpha",
-                                       "target": "cross-clip-a", "source_ms": 100, "target_ms": 512}],
+                                       "target": "cross-clip-a", "source_ms": 100, "target_ms": 512},
+                                      {"id": "sync-triplet", "source": "clip-alpha",
+                                       "target": "triplet-clip-a", "source_ms": 100, "target_ms": 700}],
                 "review import changed sync or retained source authority")
         book, _, model = native_video._model(state)
         require({t.proposal_id for t in book.confirmed_truths()} ==
-                {"proposal-1", "proposal-2", "cross-proposal-a", "cross-proposal-a-alias", "cross-proposal-b"}
-                and all(t.evidence_id != CROSS_TARGET for t in book.confirmed_truths()),
+                {"proposal-1", "proposal-2", "cross-proposal-a", "cross-proposal-a-alias", "cross-proposal-b",
+                 "triplet-proposal-a", "triplet-proposal-b"}
+                and all(t.evidence_id not in (CROSS_TARGET, TRIPLET_TARGET) for t in book.confirmed_truths()),
                 "review import changed human truth")
+        _check_triplet_model(model.to_bytes())
         prediction = model.predict_other_sources(CROSS_TARGET)
         require((prediction.status, prediction.label, prediction.sources, prediction.offset_ms)
                 == ("predicted", (SEQUENCE_BINDING, None, None), 2, 12),

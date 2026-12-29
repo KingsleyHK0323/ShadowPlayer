@@ -6,6 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 export component VideoBatch inherits Rectangle {
     in-out property <string> paths: "";
     in property <bool> available: false;
+    in property <bool> compact: false;
     in property <bool> interval-ready: false;
     in property <bool> checking: false;
     in property <bool> can-cancel: false;
@@ -62,14 +63,8 @@ export component VideoBatch inherits Rectangle {
             font-size: 15px;
             wrap: word-wrap;
         }
-        if root.show-list : Text {
-            text: Desk.tx("File paths listed", "File paths listed", "清單路徑數", "清單路徑數", "清单路径数") + " · \{root.count}";
-            color: #eef5fa;
-            font-weight: 600;
-            wrap: word-wrap;
-        }
         if root.show-list : Rectangle {
-            height: 120px;
+            height: root.compact ? 72px : 120px;
             background: #101a21;
             border-width: path-input.has-focus ? 2px : 1px;
             border-color: path-input.has-focus ? #8eeaf1 : #354650;
@@ -116,6 +111,24 @@ export component VideoBatch inherits Rectangle {
             text: root.summary;
             color: #eef5fa;
             wrap: char-wrap;
+        }
+        // OpenAI-Codex_BatchFitAQ: Keep the count and a read-only preview beside the action.
+        if root.show-list : Text {
+            text: Desk.tx("File paths listed", "File paths listed", "清單路徑數", "清單路徑數", "清单路径数") + " · \{root.count}";
+            color: #eef5fa;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        if root.show-list && root.compact && root.paths != "" : Text {
+            text: root.paths;
+            height: 36px;
+            font-size: 14px;
+            color: #a8bbc5;
+            vertical-alignment: top;
+            wrap: no-wrap;
+            overflow: clip;
+            accessible-label: Desk.tx("Path preview. Full paths remain in the editor.", "Path preview. Full paths remain in the editor.",
+                "路徑預覽。完整路徑仍可在編輯框查看。", "路徑預覽。完整路徑仍可在編輯框查看。", "路径预览。完整路径仍可在编辑框查看。");
         }
         if root.show-list : DeskButton {
             caption: Desk.tx("Validate and add batch", "Validate and add batch", "驗證並整批新增", "驗證並整批新增", "验证并整批添加");

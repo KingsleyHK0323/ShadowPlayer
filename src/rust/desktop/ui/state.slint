@@ -77,6 +77,8 @@ export global Desk {
     // OpenAI-Codex_WorkspaceControlsO
     in-out property <[string]> folders: [];
     in-out property <[string]> steps: [];
+    // OpenAI-Codex_StepPanelAQ: The host reports evicted history for the current workspace.
+    in-out property <bool> step-history-incomplete: false;
     // OpenAI-Codex_DraftSurfaceAK: Memory-only summaries supplied by the host.
     in-out property <[string]> pending-text-steps: [];
     in-out property <[string]> records: [];

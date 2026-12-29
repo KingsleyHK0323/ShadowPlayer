@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import select
+import stat
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packaging" / "linux"))
 import upgrade_guard as guard
@@ -19,6 +23,219 @@ import upgrade_guard as guard
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 NAMES = {"deb": "ShadowPlayer_1.1.1_amd64.deb",
          "tar": "ShadowPlayer_1.1.1_linux-x86_64.tar.gz"}
+
+
+# OpenAI-Codex_UpgradeLinuxAQ: keep all profile checks inside a new hosted fixture.
+_RECEIPT = b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}'
+_PROFILE = "home/.config/ShadowPlayer/"
+_LIMIT = 64 * 1024
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        guard.require(key not in result, "profile_protocol")
+        result[key] = value
+    return result
+
+
+def profile_reply(line, identifier):
+    guard.require(type(line) is bytes and 0 < len(line) <= _LIMIT
+                  and line.endswith(b"\n") and b"\n" not in line[:-1], "profile_protocol")
+    value = json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError("profile_protocol")))
+    guard.require(type(value) is dict and type(value.get("id")) is int
+                  and value["id"] == identifier and type(value.get("ok")) is bool, "profile_protocol")
+    if value["ok"]:
+        guard.require(set(value) == {"id", "ok", "result"} and type(value["result"]) is dict,
+                      "profile_protocol")
+        return value["result"]
+    guard.require(set(value) == {"id", "ok", "error"} and value["error"] == "delegate_error",
+                  "profile_protocol")
+    return None
+
+
+def profile_view(value):
+    guard.require(type(value) is dict and set(value) == {"reset", "accepted", "updates", "lang",
+                                                       "remember", "stamp"}, "profile_view")
+    guard.require(all(type(value[key]) is bool for key in ("reset", "accepted", "updates", "remember"))
+                  and type(value["lang"]) is int and 0 <= value["lang"] <= 4
+                  and type(value["stamp"]) is str and re.fullmatch(r"[0-9a-f]{64}", value["stamp"]),
+                  "profile_view")
+    return value
+
+
+def profile_environment(home):
+    # No inherited credentials, proxies, display or user configuration.
+    return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+            "XDG_CACHE_HOME": str(home / ".cache")}
+
+
+class ProfileProbe:
+    """One bounded JSONL session with the verified, installed engine."""
+
+    def __init__(self, engine, entry, owner, home):
+        require_hosted()
+        guard.check_entry(engine, entry, owner)
+        self.child = subprocess.Popen([str(engine), "--native-engine"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      env=profile_environment(home), bufsize=0)
+        os.set_blocking(self.child.stdin.fileno(), False)
+        os.set_blocking(self.child.stdout.fileno(), False)
+        self.identifier = 0
+
+    def __enter__(self):
+        return self
+
+    def request(self, op, params):
+        guard.require(op in ("profile_check", "profile_reset", "stop"), "profile_protocol")
+        self.identifier += 1
+        data = (json.dumps({"id": self.identifier, "op": op, "params": params},
+                           separators=(",", ":")) + "\n").encode("ascii")
+        deadline = time.monotonic() + 20
+        writer, reader = self.child.stdin.fileno(), self.child.stdout.fileno()
+        while data:
+            remaining = deadline - time.monotonic()
+            guard.require(remaining > 0 and select.select([], [writer], [], remaining)[1], "profile_timeout")
+            count = os.write(writer, data)
+            guard.require(count > 0, "profile_protocol")
+            data = data[count:]
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            guard.require(remaining > 0 and select.select([reader], [], [], remaining)[0], "profile_timeout")
+            part = os.read(reader, min(4096, _LIMIT + 1 - len(line)))
+            guard.require(part and len(line) + len(part) <= _LIMIT, "profile_protocol")
+            line.extend(part)
+        return profile_reply(bytes(line), self.identifier)
+
+    def stop(self):
+        guard.require(self.request("stop", {}) == {}, "profile_stop")
+        self.child.stdin.close()
+        guard.require(self.child.wait(timeout=20) == 0, "profile_stop")
+        guard.require(self.child.stdout.read(1) == b"", "profile_protocol")
+
+    def __exit__(self, *_):
+        # Never replay a request after a timeout or a malformed response.
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=20)
+        self.child.stdin.close()
+        self.child.stdout.close()
+
+
+def fixture_snapshot(root):
+    """Read only the newly created fixture, retaining bytes privately for comparison."""
+    guard.real_path(root)
+    entries = {}
+
+    def visit(directory):
+        for path in directory.iterdir():
+            info = path.lstat()
+            key = path.relative_to(root).as_posix()
+            guard.require(len(entries) < 64 and info.st_uid == os.getuid(), "fixture_identity")
+            if stat.S_ISDIR(info.st_mode):
+                entries[key] = None
+                visit(path)
+            else:
+                guard.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                              and info.st_size <= 1024 * 1024, "fixture_identity")
+                entries[key] = path.read_bytes()
+    visit(root)
+    return entries
+
+
+class ProfileFixture:
+    """Synthetic current-account state and independent workspace/export canaries."""
+
+    def __init__(self, work):
+        self.root = work / "profile-fixtures"
+        self.root.mkdir(mode=0o700)
+        self.home = self.root / "home"
+        self.empty = self.root / "empty-home"
+        self.bad_receipt = self.root / "bad-receipt-home"
+        self.bad_state = self.root / "bad-state-home"
+        self.canaries = self.root / "canaries"
+        for path in (self.home, self.empty, self.bad_receipt, self.bad_state, self.canaries):
+            path.mkdir(mode=0o700)
+        workspace = self.canaries / "workspace.zip"
+        workspace.write_bytes(b"synthetic workspace canary")
+        (self.canaries / "export.spvideo").write_bytes(b"synthetic export canary")
+        preferences = {"schema": "shadowplayer-app-preferences/1", "storage_consent": True,
+                       "update_check_permission": False, "sidebar_mode": "recent_projects",
+                       "display_language": "zh-TW",
+                       "recent_projects": [{"path": str(workspace), "name": workspace.name,
+                                            "sample_count": 1, "updated_at": "2026-12-01"}]}
+        for home in (self.home, self.bad_receipt, self.bad_state):
+            directory = home / ".config" / "ShadowPlayer"
+            directory.mkdir(parents=True, mode=0o700)
+            (directory / "app-preferences.json").write_text(json.dumps(preferences), encoding="utf-8")
+            (directory / "notice-acceptance.json").write_bytes(b'{"version":"2026-12-13-r1"}')
+            (directory / "unrelated.bin").write_bytes(b"synthetic unrelated state")
+        (self.bad_receipt / ".config/ShadowPlayer/upgrade-reset-1.1.1.json").write_bytes(b"unknown receipt")
+        (self.bad_state / ".config/ShadowPlayer/app-preferences.json").write_bytes(b"unknown state")
+        self.expected = fixture_snapshot(self.root)
+
+    def unchanged(self):
+        guard.require(fixture_snapshot(self.root) == self.expected, "profile_changed")
+        guard.require(not any(self.empty.iterdir()), "empty_home_changed")
+
+    def reject_unplanned_reset(self, probe):
+        # The protocol deliberately hides the error reason. Establish the no-plan
+        # state by session order and independently compare every fixture byte.
+        before = fixture_snapshot(self.root)
+        guard.require(probe.request("profile_reset", {"confirmed": True}) is None, "unplanned_reset")
+        guard.require(fixture_snapshot(self.root) == before, "unplanned_reset_changed")
+
+    def exercise(self, engine, entry, owner):
+        self.unchanged()
+        with ProfileProbe(engine, entry, owner, self.home) as probe:
+            # No check has issued a reset plan in this new session.
+            self.reject_unplanned_reset(probe)
+            first = profile_view(probe.request("profile_check", {}))
+            guard.require(first["reset"] and not first["accepted"] and not first["updates"]
+                          and not first["remember"] and first["lang"] == 0, "reset_notice")
+            guard.require(probe.request("profile_reset", {"confirmed": False}) is None, "reset_cancel")
+            probe.stop()
+        self.unchanged()
+        # A new engine must still require the notice after cancellation and exit.
+        with ProfileProbe(engine, entry, owner, self.home) as probe:
+            reopened = profile_view(probe.request("profile_check", {}))
+            guard.require(reopened == first, "reset_reopen")
+            probe.stop()
+        self.unchanged()
+        with ProfileProbe(engine, entry, owner, self.home) as probe:
+            guard.require(profile_view(probe.request("profile_check", {})) == first, "reset_reopen")
+            cleared = profile_view(probe.request("profile_reset", {"confirmed": True}))
+            guard.require(not any(cleared[key] for key in ("reset", "accepted", "updates", "remember"))
+                          and cleared["lang"] == 0, "reset_result")
+            # A consumed plan cannot authorize a second reset.
+            self.reject_unplanned_reset(probe)
+            guard.require(profile_view(probe.request("profile_check", {})) == cleared, "reset_reopen")
+            probe.stop()
+        expected = self.expected.copy()
+        del expected[_PROFILE + "app-preferences.json"]
+        del expected[_PROFILE + "notice-acceptance.json"]
+        expected[_PROFILE + "upgrade-reset-1.1.1.json"] = _RECEIPT
+        guard.require(fixture_snapshot(self.root) == expected, "reset_files")
+        self.expected = expected
+        with ProfileProbe(engine, entry, owner, self.home) as probe:
+            after = profile_view(probe.request("profile_check", {}))
+            guard.require(not any(after[key] for key in ("reset", "accepted", "updates", "remember"))
+                          and after["lang"] == 0, "reset_reopen")
+            probe.stop()
+        for home, invalid in ((self.empty, False), (self.bad_receipt, True), (self.bad_state, True)):
+            with ProfileProbe(engine, entry, owner, home) as probe:
+                result = probe.request("profile_check", {})
+                if invalid:
+                    guard.require(result is None, "unknown_profile")
+                else:
+                    view = profile_view(result)
+                    guard.require(not any(view[key] for key in ("reset", "accepted", "updates", "remember"))
+                                  and view["lang"] == 0, "empty_profile")
+                probe.stop()
+        self.unchanged()
 
 
 def require_hosted():
@@ -55,7 +272,8 @@ def candidate_sha(path, kind):
 
 def dpkg(arguments, environment, *, expect_warning=False):
     # Only dpkg is elevated. All verification and synthetic files remain unprivileged.
-    names = "GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_REPOSITORY,SHADOWPLAYER_UPGRADE_CONSENT"
+    names = ("GITHUB_ACTIONS,RUNNER_ENVIRONMENT,GITHUB_REPOSITORY,SHADOWPLAYER_UPGRADE_CONSENT,"
+             "HOME,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME")
     result = subprocess.run(
         ["/usr/bin/sudo", "-n", "--preserve-env=" + names, "/usr/bin/dpkg", *arguments],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -78,7 +296,7 @@ def installed_version():
     return result.stdout.decode("ascii")
 
 
-def check_deb(previous, candidate, scenario, work, environment):
+def check_deb(previous, candidate, scenario, work, environment, fixture):
     old = guard.read_deb_manifest(previous)
     new = guard.read_deb_manifest(candidate)
     guard.require(installed_version() is None and not any(
@@ -90,6 +308,7 @@ def check_deb(previous, candidate, scenario, work, environment):
         owned = True
         guard.require(installed_version() == "1.1.0\ninstall ok installed", "package_identity")
         guard.verify_deb(old)
+        fixture.unchanged()
         install = candidate
         if scenario == "failure":
             install = work / "invalid.deb"
@@ -104,10 +323,15 @@ def check_deb(previous, candidate, scenario, work, environment):
             guard.require(result == 0 and installed_version() == "1.1.1\ninstall ok installed",
                           "upgrade_failed")
             guard.verify_deb(new)
+            fixture.unchanged()
+            fixture.exercise(Path("/") / guard.DEB_ROOT / "ShadowPlayerEngine",
+                             guard.subtree(new, guard.DEB_ROOT)["ShadowPlayerEngine"], 0)
+            guard.verify_deb(new)
         else:
             guard.require(result != 0 and installed_version() == "1.1.0\ninstall ok installed",
                           "refusal_failed")
             guard.verify_deb(old)
+            fixture.unchanged()
     finally:
         if owned:
             version = installed_version()
@@ -115,11 +339,12 @@ def check_deb(previous, candidate, scenario, work, environment):
                           "cleanup_identity")
             guard.verify_deb(old if version.startswith("1.1.0") else new)
             guard.require(dpkg(["--remove", "shadowplayer"], environment) == 0, "remove_failed")
+            fixture.unchanged()
             guard.require(not any(os.path.lexists(Path("/") / name)
                                   for name in (guard.DEB_ROOT, *guard.DEB_EXTRA)), "remove_failed")
 
 
-def check_tar(previous, candidate, sha, scenario, work, environment):
+def check_tar(previous, candidate, sha, scenario, work, environment, fixture):
     with tarfile.open(previous, "r:gz") as archive:
         old = guard.subtree(guard.archive_manifest(archive, "tar"), "ShadowPlayer")
     with tarfile.open(candidate, "r:gz") as archive:
@@ -144,7 +369,11 @@ def check_tar(previous, candidate, sha, scenario, work, environment):
         guard.require(b"Back up your learning data first." in result.stderr, "backup_warning")
     guard.require((result.returncode == 0) == (scenario == "upgrade"), "tar_result")
     guard.verify_tree(target, new if scenario == "upgrade" else old, os.getuid())
-    guard.require({p.name for p in work.iterdir()} <= {"ShadowPlayer", "upgrade.py", "home"},
+    fixture.unchanged()
+    if scenario == "upgrade":
+        fixture.exercise(target / "ShadowPlayerEngine", new["ShadowPlayerEngine"], os.getuid())
+        guard.verify_tree(target, new, os.getuid())
+    guard.require({p.name for p in work.iterdir()} <= {"ShadowPlayer", "upgrade.py", "profile-fixtures"},
                   "staging_remains")
 
 
@@ -162,20 +391,17 @@ def main(argv=None):
         sha = candidate_sha(candidate, args.kind)
         with tempfile.TemporaryDirectory(prefix="shadowplayer-upgrade-qa-", dir=runner) as raw:
             work = Path(raw)
-            home = work / "home"
-            home.mkdir(mode=0o700)
-            environment = dict(os.environ)
-            environment.update({"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
-                                "XDG_DATA_HOME": str(home / ".local" / "share"),
-                                "XDG_CACHE_HOME": str(home / ".cache"),
-                                "SHADOWPLAYER_UPGRADE_CONSENT":
-                                    "no" if args.scenario == "cancel" else "yes"})
+            fixture = ProfileFixture(work)
+            environment = profile_environment(fixture.home)
+            environment.update({key: os.environ[key] for key in
+                                ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_REPOSITORY")})
+            environment["SHADOWPLAYER_UPGRADE_CONSENT"] = "no" if args.scenario == "cancel" else "yes"
             if args.kind == "deb":
-                check_deb(previous, candidate, args.scenario, work, environment)
+                check_deb(previous, candidate, args.scenario, work, environment, fixture)
             else:
-                check_tar(previous, candidate, sha, args.scenario, work, environment)
-            guard.require(not any(home.iterdir()), "profile_changed")
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError):
+                check_tar(previous, candidate, sha, args.scenario, work, environment, fixture)
+            fixture.unchanged()
+    except Exception:
         print("LINUX_UPGRADE_QA_FAIL", file=sys.stderr)
         return 1
     print(f"LINUX_UPGRADE_QA_OK kind={args.kind} scenario={args.scenario}")
@@ -185,4 +411,4 @@ def main(argv=None):
 if __name__ == "__main__":
     raise SystemExit(main())
 
-# OpenAI-Codex_SourceCode04
+# OpenAI-Codex_UpgradeLinuxAQ

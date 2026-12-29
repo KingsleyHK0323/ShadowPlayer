@@ -260,6 +260,7 @@ class NativeWorkspace:
         self._record_id = None
         self._page = 0
         self._history = steps.StepHistory()
+        self._incomplete_history = set()
         self._restore_target = None
         self._transfer = None
         self._warning = ""
@@ -321,6 +322,11 @@ class NativeWorkspace:
                 if confirmed and action in ("records-save", "migration-apply"):
                     self._studio_file_step(action, result, root, key, check_root)
                 return result
+            if op == "workspace_knowledge":
+                return studio.delegate(
+                    op, params, export_root=root,
+                    export_completed=lambda relative: self._studio_knowledge_step(
+                        relative, root, key, check_root))
             return studio.delegate(op, params)
         except Exception as error:
             try:
@@ -383,7 +389,7 @@ class NativeWorkspace:
             _require(target is not None)
             pair = steps.path_snapshots((None, item) for item in relative)
             # Use the workspace root identity, never the Studio's selected game.
-            recorded = self._history.record(store.game_identity(root), step_action, target,
+            recorded = self._record_history(store.game_identity(root), step_action, target,
                                             before=pair[0], after=pair[1], scope="saved", count=1)
             _require(recorded is not None)
         except Exception:
@@ -408,6 +414,7 @@ class NativeWorkspace:
         self._record_id = None
         self._restore_target = None
         self._history = steps.StepHistory()
+        self._incomplete_history.clear()
         self._root_index = -1
         self._page = 0
         self._warning = ""
@@ -527,9 +534,38 @@ class NativeWorkspace:
         except (OSError, ValueError, KeyError):
             self._warning = self._warning or "recovery_unavailable"
 
+    # OpenAI-Codex_WorkspaceStepsAQ: Mark only the root actually evicted on success.
+    def _record_history(self, game_id, action, target, **kwargs):
+        evicted = self._history.next_eviction
+        recorded = self._history.record(game_id, action, target, **kwargs)
+        if recorded is not None and evicted is not None:
+            self._incomplete_history.add(evicted[0])
+        return recorded
+
+    def _studio_knowledge_step(self, relative, root, key, check_root):
+        try:
+            _require(not self._closed and check_root() == root
+                     and key == (self._root(), tuple((item, self._root_tokens[item])
+                                                     for item in self._roots)))
+            _require(type(relative) is str and relative not in ("", ".")
+                     and Path(relative).suffix.casefold() in {".json", ".spknowledge"}
+                     and not Path(relative).is_absolute() and ".." not in Path(relative).parts)
+            workspace._reject_sensitive_relative(Path(relative))
+            target = steps._safe_target(relative)
+            _require(target is not None)
+            pair = steps.path_snapshots(((None, relative),))
+            _require(self._record_history(store.game_identity(root), "export_items", target,
+                                          before=pair[0], after=pair[1],
+                                          scope="saved", count=1) is not None)
+        except Exception:
+            # A completed export must never be retried because reporting failed.
+            token = dict(key[1]).get(root)
+            if token is not None:
+                self._studio_step_warnings.add((root, token))
+
     def _step(self, action, root, target, pair, *, scope="saved"):
         try:
-            recorded = self._history.record(store.game_identity(root), action, target,
+            recorded = self._record_history(store.game_identity(root), action, target,
                                             before=pair[0], after=pair[1], scope=scope, count=1)
             if recorded is None:
                 self._warning = self._warning or "step_unavailable"
@@ -596,9 +632,12 @@ class NativeWorkspace:
                     document = _row_document(row)
                     break
         history = ()
+        incomplete = False
         if self._root_index >= 0:
             try:
-                history = self._history.for_game(store.game_identity(self._roots[self._root_index]))[-500:]
+                identity = store.game_identity(self._roots[self._root_index])
+                history = self._history.for_game(identity)[-500:]
+                incomplete = identity in self._incomplete_history
             except (OSError, ValueError):
                 pass
         result = {
@@ -621,6 +660,8 @@ class NativeWorkspace:
             "root_token": self._root_tokens[self._roots[self._root_index]] if self._root_index >= 0 else "",
             "changed": changed,
         }
+        if incomplete:
+            result["step_history_incomplete"] = True
         if self._warning:
             result["warning"] = self._warning
         elif studio_warning and self._root_index >= 0:
@@ -907,7 +948,7 @@ class NativeWorkspace:
         else:
             targets = workspace.execute_export_plan(plan)
             relative = plan.items[0].source.relative_to(plan.root).as_posix()
-            pair = steps.path_snapshots(((None, relative),))
+            pair = steps.exported_copy_snapshots(relative)
             action = "export_items"
         _require(len(targets) == 1)
         self._step(action, plan.root, relative, pair)

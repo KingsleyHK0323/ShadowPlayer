@@ -1269,18 +1269,33 @@ function Test-InstalledNativeDesktop {
 }
 
 # OpenAI-Codex_SourceCode03: keep unknown synthetic state separate from the returning-profile check.
+# OpenAI-Codex_UpgradeWindowsAQ: verify isolated profile refusal after installation.
 function Test-InstalledUnknownProfileRefusal {
     param([Parameter(Mandatory = $true)][string]$EnginePath,
           [Parameter(Mandatory = $true)][string]$WorkingDirectory,
-          [switch]$KnownReceipt)
+          [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedSha256,
+          [switch]$KnownReceipt, [switch]$WithoutReceipt, [switch]$UnknownSchema)
+    if (($KnownReceipt -and $WithoutReceipt) -or ($KnownReceipt -and $UnknownSchema) -or
+        ($WithoutReceipt -and $UnknownSchema)) { throw 'Conflicting synthetic profile cases.' }
+    Assert-NoReparseAncestors -Path $EnginePath
+    if ((Get-Sha256Hex -Path $EnginePath) -cne $ExpectedSha256) {
+        throw 'The installed profile verifier no longer matches the verified payload.'
+    }
     $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
     [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
     Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
+    # A recognized legacy notice without a receipt must still be refused.
+    $noticeText = if ($WithoutReceipt) { '{"version":"2026-12-13-r1"}' } else { '{"version":"2026-12-16-r1"}' }
     $fixtures = @(
-        @{ Path = $isolatedProfile.Notice; Text = '{"version":"2026-12-16-r1"}' },
-        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' },
-        @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = $(if ($KnownReceipt) { '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' } else { '{"schema":"shadowplayer-upgrade-reset/1","version":"99.0.0"}' }) }
+        @{ Path = $isolatedProfile.Notice; Text = $noticeText },
+        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
     )
+    if (-not $WithoutReceipt) {
+        $receiptText = if ($KnownReceipt) { '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' } elseif ($UnknownSchema) {
+            '{"schema":"shadowplayer-upgrade-reset/99","version":"1.1.1"}'
+        } else { '{"schema":"shadowplayer-upgrade-reset/1","version":"99.0.0"}' }
+        $fixtures += @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = $receiptText }
+    }
     $encoding = [Text.UTF8Encoding]::new($false, $true)
     foreach ($fixture in $fixtures) {
         Assert-NoReparseAncestors -Path $fixture.Path
@@ -1305,7 +1320,7 @@ function Test-InstalledUnknownProfileRefusal {
         $started = $process.Start()
         if (-not $started) { throw 'The installed profile verifier did not start.' }
         [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        $requests = if ($KnownReceipt) {
+        $requests = if ($KnownReceipt -or $WithoutReceipt) {
             @(
                 @{ id = 1; op = 'ping'; params = @{} },
                 @{ id = 2; op = 'profile_check'; params = @{} },
@@ -3577,6 +3592,7 @@ $installReturnCode = $null
 $selfCheckExitCode = $null
 $uiExitCode = $null
 $uninstallCode = $null
+$profileCheckCompleted = $false
 $installedByThisTest = $false
 $previousInstalledByThisTest = $false
 $legacyCachePresent = $false
@@ -4191,7 +4207,6 @@ try {
                 $payloadBytes = ([long]$totalBytes).ToString([Globalization.CultureInfo]::InvariantCulture)
             }
         } catch { }
-    }
     $currentStep = 'Start Menu shortcut check'
     Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
 
@@ -4245,16 +4260,38 @@ try {
     $currentStep = 'synthetic learning snapshot after first-run UI check'
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 
-    if ($Scenario -ceq 'fresh') {
-        $currentStep = 'installed returning-visitor main window check'
+    $currentStep = 'installed returning-visitor main window check'
         $installedGuiPayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
         if ($installedGuiPayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one main executable.' }
         Test-InstalledReturningHome -ExecutablePath $guiPath -WorkingDirectory $runnerTemp -ExpectedSha256 $installedGuiPayload[0].Sha256
-        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp
-        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp -KnownReceipt
         $currentStep = 'synthetic learning snapshot after returning-visitor UI check'
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }
+    # OpenAI-Codex_UpgradeWindowsAQ: run for both fresh and successful upgrades.
+    if ($Scenario -ceq 'fresh' -or $Scenario -cin @('v110-upgrade','v110-setup-upgrade')) {
+        # Upgrade cases run only after the verified baseline and candidate installation.
+        if ($Scenario -cne 'fresh') {
+            Assert-HostedCandidateTestEnvironment
+            if ($env:GITHUB_JOB -cne 'installed-candidate' -or $env:CANDIDATE_SCENARIO -cne $Scenario -or
+                $env:CANDIDATE_KIND -cne $Kind -or -not $installedByThisTest -or
+                (Get-ProductState -ProductCode $productCode) -ne 5 -or
+                (Get-ProductState -ProductCode $baseline.ProductCode) -ne -1) {
+                throw 'The profile check requires the verified successful hosted upgrade.'
+            }
+        }
+        $currentStep = 'installed isolated profile refusal check'
+        $installedEnginePayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayerEngine.exe' })
+        if ($installedEnginePayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one engine.' }
+        $profileArgs = @{ EnginePath = $enginePath; WorkingDirectory = $runnerTemp
+                          ExpectedSha256 = $installedEnginePayload[0].Sha256 }
+        Test-InstalledUnknownProfileRefusal @profileArgs
+        Test-InstalledUnknownProfileRefusal @profileArgs -KnownReceipt
+        if ($Scenario -cne 'fresh') {
+            Test-InstalledUnknownProfileRefusal @profileArgs -WithoutReceipt
+            Test-InstalledUnknownProfileRefusal @profileArgs -UnknownSchema
+        }
+        Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        $profileCheckCompleted = $true
     }
 }
 catch {
@@ -4342,6 +4379,11 @@ if ($null -ne $cleanupFailure) {
     Write-Output ($cleanupSummary + ' No manual file deletion was attempted.')
     exit 1
 }
+# A successful scenario must have reached the isolated profile checks before cleanup.
+if ($Scenario -cin @('fresh','v110-upgrade','v110-setup-upgrade') -and -not $profileCheckCompleted) {
+    Write-Output 'SHADOWPLAYER_ISOLATED_PROFILE_CHECK_FAILED'
+    exit 1
+}
 if ($Scenario -ceq 'v110-upgrade') {
     Test-UnknownRelatedUpgradeRefusal -Kind $Kind -MsiPath $msiPath -SetupPath $setupPath -MsiExec $msiexecPath -RunnerDirectory $runnerTemp -InstallRoot $installRoot -Snapshot $snapshotFiles
     Write-Output ("SHADOWPLAYER_UNKNOWN_RELATED_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
@@ -4381,6 +4423,7 @@ if ($env:GITHUB_JOB -ceq 'installed-fresh') {
     }
     Write-Output ("SHADOWPLAYER_FRESH_ONLY_REFUSAL_OK kind={0}" -f $Kind.ToLowerInvariant())
 }
+if ($profileCheckCompleted) { Write-Output 'SHADOWPLAYER_ISOLATED_PROFILE_CHECK_OK' }
 if ($useDownloadedSetup) { Write-Output ("CANDIDATE_SETUP_DOWNLOAD_USED scenario={0}" -f $Scenario) }
 Write-Output 'SHADOWPLAYER_SNAPSHOT_FILES_PRESERVED'
 Write-Output 'SHADOWPLAYER_HOSTED_FIRST_RUN_UI_CANCEL_PASS'

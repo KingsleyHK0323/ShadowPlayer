@@ -406,7 +406,7 @@ class NativeStudio:
             self._retiring = False
         return {"released": released}
 
-    def delegate(self, op, params):
+    def delegate(self, op, params, *, export_root=None, export_completed=None):
         if self._retiring:
             return self.finish_retiring(op, params)
         self.revoke_records()
@@ -414,7 +414,26 @@ class NativeStudio:
         if op == "workspace_knowledge":
             self._video_idle()
             service = self._knowledge_service()
+            review = service._review
             result = service.handle(op, params, repository=self._repository)
+            receipt = service.take_export_receipt()
+            if receipt is not None and export_completed is not None:
+                # OpenAI-Codex_WorkspaceStepsAQ: Bind the one-shot receipt locally.
+                relative = None
+                try:
+                    _check(self._key is not None and self._key[0] == export_root
+                           and review is not None and review.kind == "export"
+                           and type(params) is dict and params.get("action") == "confirm"
+                           and params.get("value") == review.token
+                           and result.get("game_id") == review.game_id
+                           and not service._uncertain and service._notice == "saved"
+                           and receipt == (review.game_id, hashlib.sha256(
+                               review.target_path.encode("utf-8")).hexdigest()))
+                    relative = Path(review.target_path).relative_to(export_root).as_posix()
+                    _check(relative not in ("", ".") and ".." not in Path(relative).parts)
+                except (ValueError, TypeError, AttributeError, IndexError):
+                    relative = None
+                export_completed(relative)
             game = result.get("game_id")
             games = self._games()
             if (type(game) is str and game and game in games

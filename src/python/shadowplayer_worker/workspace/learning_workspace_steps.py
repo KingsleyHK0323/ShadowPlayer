@@ -373,6 +373,19 @@ def path_snapshots(
     return before_snapshot, after_snapshot
 
 
+# OpenAI-Codex_WorkspaceStepsAQ: The source remains in place; the copy is external.
+def exported_copy_snapshots(source: str) -> tuple[StepSnapshot, StepSnapshot]:
+    """Describe a verified export without inventing its destination."""
+    safe, hidden = _sanitize_path(source)
+    paths = (safe,)
+    concealed = ("[path hidden]",) if hidden else ()
+    before = StepSnapshot("paths", True, 1, paths=paths, hidden_paths=concealed)
+    after = StepSnapshot("paths", True, 1, paths=paths,
+                         hidden_paths=tuple(dict.fromkeys((*concealed, "[path hidden]"))),
+                         changed=True)
+    return before, after
+
+
 def file_snapshot(
     path: str,
     *,
@@ -1154,6 +1167,9 @@ def _build_summary(
         row_id = _row_identifier(after) or _row_identifier(before)
         if row_id is not None:
             prefix = f"{prefix} (row id {row_id})"
+
+    if action == "export_items" and before.kind == after.kind == "paths" and after.hidden_paths:
+        return _bounded_summary(f"{prefix}: Exported copy; source retained.")
 
     if before.kind == "paths" or after.kind == "paths":
         for old, new in zip(before.paths, after.paths):

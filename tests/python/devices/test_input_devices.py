@@ -2,6 +2,7 @@
 # OpenAI-Codex_Source_Code_03
 # Signature: OpenAI-Codex_SourceCode05
 # OpenAI-Codex_SourceCode02
+# OpenAI-Codex_WinInputAQ
 
 import ast
 import ctypes
@@ -1947,6 +1948,53 @@ class WinMMCapabilityTests(unittest.TestCase):
         self.winmm.capabilities[2]["wXmax"] = 0
         readings, _ = self._poll_slots(2)
         self.assertEqual(readings[2].axis_available, (False, True, False, False, False, False))
+
+    def test_identified_poll_checks_product_and_capabilities_without_reading_names(self):
+        self.winmm.capabilities[2].update(wMid=1, wPid=2)
+        readings, states, identities = self.backend.poll_identified({2: None}, enabled=True, focused=True)
+        identity = identities[2]
+        self.assertTrue(devices.valid_winmm_identity(identity))
+        self.assertEqual(identity[:4], [1, 2, 0, 0])
+        self.assertIsNotNone(readings[2])
+        self.assertEqual(states[2], "connected")
+
+        # A different product with identical controls must not supply a sample.
+        self.winmm.capabilities[2]["wPid"] = 3
+        self.winmm.calls.clear()
+        readings, states, identities = self.backend.poll_identified({2: identity}, enabled=True, focused=True)
+        self.assertIsNone(readings[2])
+        self.assertEqual(identities, {})
+        self.assertFalse(any(call[0] == "read" for call in self.winmm.calls))
+        # An explicit new binding can establish the new product.
+        _, _, identities = self.backend.poll_identified({2: None}, enabled=True, focused=True)
+        self.assertEqual(identities[2][:2], [1, 3])
+
+    def test_identified_poll_rejects_mid_read_change_unknown_and_invalid_identity(self):
+        self.winmm.capabilities[2].update(wMid=1, wPid=2)
+        _, _, initial = self.backend.poll_identified({2: None}, enabled=True, focused=True)
+        self.winmm.after_read = lambda slot: self.winmm.capabilities[slot].update(wPid=3)
+        readings, _, identities = self.backend.poll_identified({2: initial[2]}, enabled=True, focused=True)
+        self.assertIsNone(readings[2])
+        self.assertEqual(identities, {})
+        self.winmm.after_read = None
+        self.winmm.capabilities[2]["wMid"] = 0
+        self.winmm.calls.clear()
+        self.assertIsNone(self.backend.poll_identified({2: None}, enabled=True, focused=True)[0][2])
+        self.assertFalse(any(call[0] == "read" for call in self.winmm.calls))
+        for invalid in ([], [True] * 16, [1, 2, 33, 0] + [-1] * 12):
+            self.assertFalse(devices.valid_winmm_identity(invalid))
+            with self.assertRaises(ValueError):
+                self.backend.poll_identified({2: invalid}, enabled=True, focused=True)
+        self.winmm.calls.clear()
+        self.assertEqual(self.backend.poll_identified({2: None}, enabled=True, focused=False), ({}, {}, {}))
+        self.assertEqual(self.winmm.calls, [])
+
+    def test_identical_product_and_capabilities_are_not_a_physical_identity(self):
+        self.winmm.capabilities[2].update(wMid=1, wPid=2)
+        _, _, first = self.backend.poll_identified({2: None}, enabled=True, focused=True)
+        self.winmm.add_slot(2, wMid=1, wPid=2)
+        _, _, second = self.backend.poll_identified({2: first[2]}, enabled=True, focused=True)
+        self.assertEqual(first, second)
 
     def test_hotplug_capability_change_rejects_the_sample_then_recovers_without_the_pedal(self):
         wheel, pedal = "Steering wheel", "Accelerator pedal"

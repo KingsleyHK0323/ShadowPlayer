@@ -263,6 +263,56 @@ class NativeVideoStorageTests(unittest.TestCase):
     def test_final_failure_also_retires_the_result_group(self):
         self.check_group_retirement(True)
 
+    def test_unlink_cancellation_and_stale_confirmation_preserve_group(self):
+        member, unrelated, original, older, separate = self.group_bindings()
+        first = self.call("review-unlink")
+        self.assertEqual(self.call("cancel-review", first["token"])["status"], "cancelled")
+        self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
+        first = self.call("review-unlink")
+        with patch.object(self.storage, "_clip", return_value=(
+                2, {"path": self.source("clip.mp4", 1).path, "sha256": "a" * 64})):
+            denied = self.call("confirm-review", first["token"])
+        self.assertEqual(denied["error"], "registry_changed")
+        self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
+        self.assertIs(self.registry.results[self.ref], original)
+        self.assertIn(member, self.registry.results)
+        self.assertIn(unrelated, self.registry.results)
+        self.assertEqual(self.registry.retired_archives, set())
+
+    def test_uncertain_unlink_retires_only_its_group(self):
+        member, unrelated, original, older, separate = self.group_bindings()
+        unrelated_result = self.registry.results[unrelated]
+        tx = SimpleNamespace(pending_intents=lambda: (),
+                             unlink=Mock(side_effect=StorageError("registry_changed")))
+        self.registry.transaction = lambda: nullcontext(tx)
+        first = self.call("review-unlink")
+        denied = self.call("confirm-review", first["token"])
+        self.assertEqual(denied["error"], "registry_changed")
+        tx.unlink.assert_called_once_with(self.game, self.clip, 1)
+        self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
+        self.assertNotIn(self.ref, self.registry.sources)
+        self.assertNotIn(self.ref, self.registry.results)
+        self.assertNotIn(member, self.registry.results)
+        self.assertIn(member, self.registry.sources)
+        self.assertIs(self.registry.results[unrelated], unrelated_result)
+        self.assertEqual(self.registry.retired_archives, {older, original.archive})
+        self.assertEqual(self.registry.archive_history, {"f" * 32: {separate}})
+    def test_unlink_retires_orphaned_group_members(self):
+        member, unrelated, original, older, separate = self.group_bindings()
+        self.registry.results.pop(self.ref)
+        self.registry.results[member] = replace(self.registry.results[member],
+                                                members=tuple(sorted((self.ref, member))))
+        unrelated_result = self.registry.results[unrelated]
+        tx = SimpleNamespace(pending_intents=lambda: (), unlink=Mock())
+        self.registry.transaction = lambda: nullcontext(tx)
+        first = self.call("review-unlink")
+        self.assertEqual(self.call("confirm-review", first["token"])["status"], "ok")
+        tx.unlink.assert_called_once_with(self.game, self.clip, 1)
+        self.assertNotIn(member, self.registry.results)
+        self.assertIn(member, self.registry.sources)
+        self.assertIs(self.registry.results[unrelated], unrelated_result)
+        self.assertEqual(self.registry.retired_archives, {older, original.archive})
+        self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
     def test_cancel_expiry_and_wrong_owner_do_not_authorize(self):
         first = self.call("review-delete")
         self.assertEqual(self.call("cancel-review", first["token"])["status"], "cancelled")
@@ -1836,6 +1886,119 @@ class SessionCacheTests(unittest.TestCase):
         self.assertNotIn("can_recheck", exported)
         self.assertIs(self.video._recheck, proof)
         self.assertIs(self.call("refresh").get("can_recheck"), True)
+
+# OpenAI-Codex_UnlinkGroupAQ
+class UnlinkGroupTests(unittest.TestCase):
+    def test_unlink_retires_group_and_requires_a_fresh_export(self):
+        from shadowplayer_worker.app import native_video as video
+        from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+        from shadowplayer_worker.workspace.video_evidence import (
+            AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+        )
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve(strict=True)
+        repo = StudioRepository(root, registered_roots=(root,))
+        storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+        self.addCleanup(storage.close)
+        games = [repo.create_game("Synthetic group " + str(i)) for i in range(2)]
+        clips, media, digests, reviews = [], [], [], []
+        for index in range(3):
+            clip = uuid4().hex
+            path = root / ("clip-" + str(index) + ".mp4")
+            data = b"\x00\x00\x00\x18ftypisom" + bytes((index,))
+            path.write_bytes(data)
+            clips.append(clip)
+            media.append(path)
+            digests.append(sha256(data).hexdigest())
+
+        for game, indices in zip(games, ((0, 1), (2,))):
+            state, book = video._empty(), EvidenceBook()
+            group_reviews = []
+            for index in indices:
+                clip = clips[index]
+                scope = AuthorizedScope("scope" + str(index), clip, "auth" + str(index),
+                                        0, 1000, (0, 0, 20, 20))
+                book.add_scope(scope)
+                state["clips"].append({"id": clip, "sha256": digests[index],
+                                       "path": str(media[index]), "start": 0, "end": 1000,
+                                       "masks": [], "area": None})
+                for at in (100, 200):
+                    evidence_id = "e" + str(index) + "-" + str(at)
+                    proposal_id = "p" + str(index) + "-" + str(at)
+                    book.add_evidence(Evidence(evidence_id, scope.id, at, at + 1))
+                    book.add_proposal(Proposal(proposal_id, evidence_id, "manual",
+                                               InputLink("jump", None, at)))
+                    review = book.review(proposal_id, "local_user", "confirm", at)
+                    group_reviews.append((clip, proposal_id, review.sequence))
+                    feature = FeatureEvidence(evidence_id, clip, digests[index], scope.id, (),
+                                              Frame(at, (10,) * 64, 0, None, None))
+                    state["features"].append(video._feature_data(feature))
+            state["book"] = video._json(book.to_json().encode("ascii"))
+            repo.write(game, "video", 0, video._state(state), "Synthetic reviewed clips")
+            for index in indices:
+                reply = storage.bind_source(repo, game, clips[index], str(media[index]), digests[index])
+                self.assertEqual(reply["status"], "ok")
+            for clip, proposal, sequence in group_reviews:
+                self.assertEqual(storage.attest_review(repo, game, clip, proposal, sequence)["status"], "ok")
+
+        def export(game, name):
+            _, state = repo.read(game, "video")
+            portable = video._portable(state)
+            _, _, model = video._model(portable)
+            body = {"format": "shadowplayer-video-v1", "game_id": game, "state": portable,
+                    "model_sha256": sha256(model.to_bytes()).hexdigest()}
+            path = root / name
+            repo.write_export(str(path), video._canonical({"body": body, "sha256": video._digest(body)}))
+            return path
+
+        archive = export(games[0], "group.spvideo")
+        alias = export(games[0], "group-copy.spvideo")
+        other = export(games[1], "other.spvideo")
+        for game, path in ((games[0], archive), (games[0], alias), (games[1], other)):
+            self.assertEqual(storage.bind_result(repo, game, str(path))["status"], "ok")
+        registry, _ = storage._registry(repo)
+        refs = [games[0] + "/" + clips[0], games[0] + "/" + clips[1], games[1] + "/" + clips[2]]
+        other_result = registry.results[refs[2]]
+        original_bytes = {path: path.read_bytes() for path in (archive, alias, other, *media)}
+        before_other = repo.read(games[1], "video")
+
+        def request(action, index, token=""):
+            game = games[0] if index < 2 else games[1]
+            return storage.handle(action, repository=repo, game_id=game, clip_id=clips[index], token=token)
+
+        first = request("review-delete", 1)
+        self.assertEqual(first["status"], "confirm")
+        second = request("confirm-review", 1, first["token"])
+        self.assertEqual(second["stage"], "delete_source")
+        unlink = request("review-unlink", 0)
+        self.assertEqual(unlink["stage"], "confirm")
+        self.assertEqual(request("confirm-review", 0, unlink["token"])["status"], "ok")
+        self.assertEqual(request("confirm-review", 1, second["token"])["error"], "invalid_token")
+        self.assertNotIn(refs[0], registry.sources)
+        self.assertNotIn(refs[0], registry.results)
+        self.assertNotIn(refs[1], registry.results)
+        self.assertIn(refs[1], registry.sources)
+        self.assertIs(registry.results[refs[2]], other_result)
+        self.assertEqual(repo.read(games[1], "video"), before_other)
+        self.assertEqual(repo.read(games[0], "video")[1]["clips"][0]["path"], "")
+        for old in (archive, alias):
+            self.assertEqual(storage.bind_result(repo, games[0], str(old))["error"],
+                             "independent_result_stale")
+        self.assertEqual(request("review-delete", 1)["status"], "error")
+        fresh = export(games[0], "fresh.spvideo")
+        self.assertEqual(fresh.read_bytes(), archive.read_bytes())
+        self.assertEqual(storage.bind_result(repo, games[0], str(fresh))["status"], "ok")
+        self.assertIs(registry.results[refs[2]], other_result)
+        first = request("review-delete", 1)
+        self.assertEqual(first["status"], "confirm")
+        second = request("confirm-review", 1, first["token"])
+        self.assertEqual(second["stage"], "delete_source")
+        self.assertEqual(request("cancel-review", 1, second["token"])["status"], "cancelled")
+        self.assertEqual(request("confirm-review", 1, second["token"])["error"], "invalid_token")
+        self.assertEqual({path: path.read_bytes() for path in original_bytes}, original_bytes)
 
 if __name__ == "__main__":
     unittest.main()

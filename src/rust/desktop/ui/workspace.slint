@@ -1459,6 +1459,23 @@ export component WorkspacePage inherits Rectangle {
                         font-size: 14px;
                         wrap: word-wrap;
                     }
+                    // OpenAI-Codex_StepPanelAQ: Keep eviction separate from unsaved drafts.
+                    if Desk.step-history-incomplete : Text {
+                        text: Desk.tx("This session keeps only the latest 500 completed workspace actions across workspaces. Older entries for this workspace are no longer listed. Your data is unchanged.",
+                            "This session keeps only the latest 500 completed workspace actions across workspaces. Older entries for this workspace are no longer listed. Your data is unchanged.",
+                            "本次工作階段跨工作區僅保留最近 500 筆已完成操作。此工作區較早的紀錄已不在清單，原有資料不受影響。",
+                            "本次工作階段跨工作區僅保留最近 500 筆已完成操作。此工作區較早的記錄已不在清單，原有資料不受影響。",
+                            "本次会话跨工作区仅保留最近 500 条已完成操作。此工作区较早的记录已不在列表中，原有数据不受影响。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if Desk.step-history-incomplete && Desk.steps.length == 0 : Text {
+                        text: Desk.tx("Save a changed document or record to add a new step.", "Save a changed document or record to add a new step.", "儲存有變更的文件或記錄後，會新增步驟。", "儲存有變更的文件或記錄後，會新增步驟。", "保存有更改的文档或记录后，会新增步骤。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
                     // OpenAI-Codex_DraftSurfaceAK: Draft summaries are supplied without document text.
                     if Desk.pending-text-steps.length > 0 : VerticalLayout {
                         spacing: 6px;
@@ -1493,7 +1510,7 @@ export component WorkspacePage inherits Rectangle {
                             }
                         }
                     }
-                    if Desk.steps.length == 0 && Desk.pending-text-steps.length > 0 : Text {
+                    if !Desk.step-history-incomplete && Desk.steps.length == 0 && Desk.pending-text-steps.length > 0 : Text {
                         text: Desk.tx("No workspace history yet. Save the changed document to record it.", "No workspace history yet. Save the changed document to record it.", "尚無工作區操作紀錄。儲存有變更的文件後才會記錄。", "尚無工作區操作紀錄。儲存有變更的文件後才會記錄。", "暂无工作区操作记录。保存有更改的文档后才会记录。");
                         color: #a8bbc5;
                         font-size: 14px;
@@ -1506,7 +1523,7 @@ export component WorkspacePage inherits Rectangle {
                         font-weight: 600;
                         wrap: word-wrap;
                     }
-                    if Desk.steps.length == 0 && Desk.pending-text-steps.length == 0 : Text {
+                    if !Desk.step-history-incomplete && Desk.steps.length == 0 && Desk.pending-text-steps.length == 0 : Text {
                         text: Desk.tx("No steps yet. Create a JSON file or save a database record, then return to Steps.", "No steps yet. Create a JSON file or save a database record, then return to Steps.", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "暂无步骤。创建 JSON 文件或保存数据库记录后，可返回“步骤”查看。");
                         color: #a8bbc5;
                         font-size: 14px;
