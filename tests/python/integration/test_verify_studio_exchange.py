@@ -1,4 +1,4 @@
-"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa."""
+"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC."""
 
 from pathlib import Path
 import os
@@ -34,7 +34,7 @@ class StudioExchangeTests(unittest.TestCase):
         self.linux = host("Linux", exchange.LINUX_EXPORT)
         self.windows = host("Windows", exchange.WINDOWS_EXCHANGE)
         self.final = host("Linux", exchange.LINUX_VERIFY)
-        env = patch.dict(os.environ, {"STUDIO_EXCHANGE_SOURCE_SHA256": "c" * 64})
+        env = patch.dict(os.environ, {"STUDIO_EXCHANGE_SOURCE_SHA256": "c" * 64, "RUNNER_TEMP": str(self.root)})
         tracked = patch.object(exchange, "_tracked_source_digest", return_value="c" * 64)
         env.start()
         tracked.start()
@@ -119,17 +119,75 @@ class StudioExchangeTests(unittest.TestCase):
         with patch.object(exchange, "source_hashes", return_value=[]):
             with patch.object(exchange, "host_identity", return_value=self.linux):
                 exchange.export(first)
-                before = (first / exchange.RECEIPT).read_bytes()
+                before = {p.name: p.read_bytes() for p in first.iterdir()}
                 with self.assertRaises(exchange.ExchangeError):
                     exchange.export(first)
-                self.assertEqual((first / exchange.RECEIPT).read_bytes(), before)
-            with patch.object(exchange, "host_identity", return_value=self.windows):
-                exchange.verify(first)
-                exchange.export(second)
-            with patch.object(exchange, "host_identity", return_value=self.final):
-                exchange.verify(second)
-                with self.assertRaises(exchange.ExchangeError):
+            with patch.object(exchange, "build_store", side_effect=AssertionError("fixture rebuild")), \
+                 patch.object(exchange, "legacy_v2_bytes", side_effect=AssertionError("fixture migration")):
+                with patch.object(exchange, "host_identity", return_value=self.windows):
                     exchange.verify(first)
+                    with self.assertRaises(exchange.ExchangeError):
+                        exchange.export(self.root / "old-windows-export")
+                    exchange.reexport(first, second)
+                    with self.assertRaises(exchange.ExchangeError):
+                        exchange.reexport(first, second)
+                    with self.assertRaises(exchange.ExchangeError):
+                        exchange.verify(second)
+                with patch.object(exchange, "host_identity", return_value=self.final):
+                    exchange.roundtrip(first, second)
+                    with self.assertRaises(exchange.ExchangeError):
+                        exchange.verify(first)
+                    with self.assertRaises(exchange.ExchangeError):
+                        exchange.roundtrip(second, first)
+            self.assertEqual({p.name: p.read_bytes() for p in first.iterdir()}, before)
+            returned = {p.name: p.read_bytes() for p in second.iterdir()}
+            self.assertEqual(set(returned), set(before))
+            self.assertEqual({name: returned[name] for name in exchange.DATA_NAMES},
+                             {name: before[name] for name in exchange.DATA_NAMES})
+            receipt = exchange.parse_json(returned[exchange.RECEIPT])
+            self.assertEqual(receipt["input_receipt_sha256"], exchange.digest(before[exchange.RECEIPT]))
+            self.assertIsNone(exchange.parse_json(before[exchange.RECEIPT])["input_receipt_sha256"])
+            self.assertFalse((self.root / "old-windows-export").exists())
+
+    def test_roundtrip_rejects_wrong_parent_and_rehashed_binding(self):
+        first, second = self.root / "linux", self.root / "windows"
+        with patch.object(exchange, "source_hashes", return_value=[]):
+            with patch.object(exchange, "host_identity", return_value=self.linux):
+                exchange.export(first)
+            before = {p.name: p.read_bytes() for p in first.iterdir()}
+            with patch.object(exchange, "host_identity", return_value=self.windows):
+                exchange.reexport(first, second)
+            for key, value in (("input_receipt_sha256", "0" * 64),
+                               ("input_receipt_sha256", None)):
+                with self.subTest(key=key, value=value):
+                    altered = self.root / ("wrong-parent" if value else "missing-parent")
+                    altered.mkdir()
+                    for name in exchange.DATA_NAMES:
+                        exchange.write_new(altered / name, (second / name).read_bytes())
+                    receipt = exchange.parse_json((second / exchange.RECEIPT).read_bytes())
+                    receipt[key] = value
+                    exchange.write_new(altered / exchange.RECEIPT, exchange.canonical(receipt))
+                    with patch.object(exchange, "host_identity", return_value=self.final):
+                        with self.assertRaises(exchange.ExchangeError):
+                            exchange.roundtrip(first, altered)
+            forged = self.root / "forged-binding"
+            forged.mkdir()
+            receipt = exchange.parse_json(before[exchange.RECEIPT])
+            for name in exchange.DATA_NAMES:
+                data = before[name]
+                if name == "bindings.json":
+                    data = data.replace(b"Synthetic sequence", b"Different sequence")
+                    self.assertNotEqual(data, before[name])
+                    entry = next(row for row in receipt["artifacts"] if row["name"] == name)
+                    entry.update(size_bytes=len(data), sha256=exchange.digest(data))
+                exchange.write_new(forged / name, data)
+            exchange.write_new(forged / exchange.RECEIPT, exchange.canonical(receipt))
+            with patch.object(exchange, "host_identity", return_value=self.windows), \
+                 patch.object(exchange, "build_store", side_effect=AssertionError("fixture rebuild")):
+                with self.assertRaises(exchange.ExchangeError):
+                    exchange.reexport(forged, self.root / "rejected-output")
+            self.assertFalse((self.root / "rejected-output").exists())
+            self.assertEqual({p.name: p.read_bytes() for p in first.iterdir()}, before)
 
     def test_tampered_payload_and_rehashed_semantic_forgery_are_rejected(self):
         original = self.root / "original"
@@ -158,6 +216,27 @@ class StudioExchangeTests(unittest.TestCase):
                         with self.assertRaises(exchange.ExchangeError):
                             exchange.verify(altered)
 
+    def test_cross_source_replay_and_ordered_bindings(self):
+        documents = exchange.document_fixtures()
+        library = exchange.bindings.BindingLibrary.from_json(documents["bindings.json"].decode("utf-8"))
+        self.assertEqual(library, exchange._binding_fixture())
+        self.assertEqual(library.games[0].profiles[1].bindings[0].id, exchange.SEQUENCE_BINDING)
+        self.assertEqual(library.games[1].profiles, ())
+        model = exchange.VideoModel.from_bytes(documents["model.spvideo"], trusted_reviews=True)
+        prediction = model.predict_other_sources(exchange.CROSS_TARGET)
+        self.assertEqual((prediction.status, prediction.label, prediction.sources, prediction.offset_ms),
+                         ("predicted", (exchange.SEQUENCE_BINDING, None, None), 2, 12))
+        with self.assertRaisesRegex(ValueError, "^unknown_evidence$"):
+            model.predict_other_sources("not-present")
+        book, features = exchange._cross_source_fixture()
+        self.assertNotIn(exchange.CROSS_TARGET, {truth.evidence_id for truth in book.confirmed_truths()})
+        one_source = exchange.VideoModel(book, tuple(f for f in features if f.clip_id != "cross-clip-b"))
+        replay = exchange.VideoModel.from_bytes(one_source.to_bytes(), trusted_reviews=True)
+        prediction = replay.predict_other_sources(exchange.CROSS_TARGET)
+        self.assertEqual((prediction.status, prediction.label, prediction.sources, prediction.offset_ms),
+                         ("insufficient", None, 1, None))
+        exchange._check_cross_source_model(documents["model.spvideo"])
+
     def test_v2_and_v3_profiles_and_historical_reload(self):
         database = exchange.build_store()
         try:
@@ -174,6 +253,11 @@ class StudioExchangeTests(unittest.TestCase):
                 try:
                     self.assertEqual(restored.to_bytes(), data)
                     self.assertEqual(restored.read_document("knowledge")[0], 34)
+                    video_history = restored.document_history("video")
+                    self.assertEqual(tuple(row["revision"] for row in video_history), (1, 2))
+                    for row in video_history:
+                        exchange._check_cross_source_model(exchange.canonical(row["value"]),
+                                                           revised=row["revision"] == 2)
                     if version == 3:
                         expected = exchange.compact_documents()["knowledge"]
                         for revision in (1, 2, 32, 33, 34):

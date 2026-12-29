@@ -1,5 +1,7 @@
 //! Hosted first-journey probe. This example is not included in product bundles.
 //! OpenAI-Codex_JourneyProbe
+//! OpenAI-Codex_ManualJourneyAC
+//! OpenAI-Codex_ManualBlurJourneyAC
 //! OpenAI-Codex_JourneyKeys
 //! OpenAI-Codex_JourneyLanguage
 //! OpenAI-Codex_JourneyReadiness
@@ -61,6 +63,15 @@ enum Phase {
     TeachPage,
     TeachReady,
     ProbeReady,
+    ConflictPaused,
+    ConflictReleased,
+    ConflictResume,
+    ConflictIdle,
+    BlurPaused,
+    BlurFocus,
+    BlurReleased,
+    BlurResume,
+    BlurIdle,
     ProbeLeft,
     ProbeStopped,
     ProbeRejected,
@@ -94,7 +105,10 @@ impl Phase {
         match self {
             Self::Profile => "profile",
             Self::TeachPage | Self::TeachReady => "teach_start",
-            Self::ProbeReady | Self::ProbeLeft | Self::ProbeStopped | Self::ProbeRejected => "readiness",
+            Self::ProbeReady | Self::ConflictPaused | Self::ConflictReleased
+            | Self::ConflictResume | Self::ConflictIdle | Self::BlurPaused | Self::BlurFocus
+            | Self::BlurReleased | Self::BlurResume | Self::BlurIdle | Self::ProbeLeft
+            | Self::ProbeStopped | Self::ProbeRejected => "readiness",
             Self::Left | Self::Release => "teach_input",
             Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
             | Self::ResumeInput => "pause",
@@ -376,6 +390,8 @@ struct Journey {
     completed: bool,
     load_confirmed: bool,
     held: Option<&'static str>,
+    conflict_right: bool,
+    blur_tabs: u8,
     language_check: Option<LanguageCheck>,
 }
 
@@ -384,7 +400,7 @@ impl Journey {
         let now = Instant::now();
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
             count: 0, probe_samples: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
-            held: None, language_check: None }
+            held: None, conflict_right: false, blur_tabs: 0, language_check: None }
     }
 
     fn go(&mut self, phase: Phase) {
@@ -402,6 +418,10 @@ impl Journey {
     }
 
     fn release_key(&mut self, ui: &DeskWindow) {
+        if self.conflict_right {
+            self.conflict_right = false;
+            key_event(ui, RIGHT, false);
+        }
         if let Some(key) = self.held.take() {
             key_event(ui, key, false);
         }
@@ -422,7 +442,7 @@ impl Journey {
 
     fn finish(&mut self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
-        if self.held.is_some() || desk.get_confirming() || desk.get_dirty() || desk.get_running() {
+        if self.held.is_some() || self.conflict_right || desk.get_confirming() || desk.get_dirty() || desk.get_running() {
             self.fail(ui, "exit_state");
             return;
         }
@@ -481,9 +501,117 @@ impl Journey {
                 if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
                     || desk.get_samples() != 0 || desk.get_trained() || desk.get_error()
                 { self.fail(ui, "readiness_start"); return; }
-                self.x = desk.get_player_x();
-                self.go(Phase::ProbeLeft);
+                // Dispatch both presses in this callback, before any practice tick.
+                self.go(Phase::ConflictPaused);
                 self.hold_key(ui, LEFT);
+                if self.failure.is_some() { return; }
+                self.conflict_right = true;
+                key_event(ui, RIGHT, true);
+                if desk.get_samples() != 0 || desk.get_trained() || desk.get_busy() {
+                    self.fail(ui, "readiness_start");
+                }
+            }
+            Phase::ConflictPaused => {
+                if desk.get_page() != 2 || !desk.get_running() || !desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held != Some(LEFT) || !self.conflict_right
+                { self.fail(ui, "readiness_input"); return; }
+                self.release_key(ui);
+                self.go(Phase::ConflictReleased);
+            }
+            Phase::ConflictReleased => {
+                if desk.get_page() != 2 || !desk.get_running() || !desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held.is_some() || self.conflict_right
+                { self.fail(ui, "pause_samples"); return; }
+                if self.entered.elapsed() >= Duration::from_millis(100) {
+                    self.go(Phase::ConflictResume);
+                    action(ui, "pause", "resume");
+                }
+            }
+            Phase::ConflictResume => {
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_samples() != 0
+                    || desk.get_trained() || desk.get_busy()
+                { self.fail(ui, "resume_samples"); return; }
+                if !desk.get_paused() { self.go(Phase::ConflictIdle); }
+            }
+            Phase::ConflictIdle => {
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held.is_some() || self.conflict_right
+                { self.fail(ui, "resume_samples"); return; }
+                // Resume alone must not record. Focus was restored by the Teach resume.
+                if self.entered.elapsed() >= Duration::from_millis(150) {
+                    if ui.get_language_trigger_focused() { self.fail(ui, "readiness_input"); return; }
+                    self.go(Phase::BlurPaused);
+                    self.hold_key(ui, LEFT);
+                    if self.failure.is_some() { return; }
+                    if desk.get_paused() { self.fail(ui, "readiness_input"); return; }
+                    // Tab is dispatched in the same callback while Left remains held.
+                    tap_key(ui, "\t");
+                    self.blur_tabs = 1;
+                    if desk.get_samples() != 0 || desk.get_trained() || desk.get_busy() {
+                        self.fail(ui, "readiness_input");
+                    }
+                }
+            }
+            Phase::BlurPaused => {
+                // Observe the pause before releasing Left or issuing another event.
+                if desk.get_page() != 2 || !desk.get_running() || !desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held != Some(LEFT)
+                { self.fail(ui, "readiness_input"); return; }
+                // A click may request pause after blur already paused the session.
+                action(ui, "pause", "pause");
+                if !desk.get_running() || !desk.get_paused() || desk.get_samples() != 0
+                    || desk.get_trained() || desk.get_busy()
+                { self.fail(ui, "readiness_input"); return; }
+                self.go(Phase::BlurFocus);
+            }
+            Phase::BlurFocus => {
+                if desk.get_page() != 2 || !desk.get_running() || !desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held != Some(LEFT)
+                { self.fail(ui, "readiness_input"); return; }
+                // The exposed language trigger proves focus reached a different control.
+                // Traverse by observed focus, independent of layout and scale.
+                if ui.get_language_trigger_focused() {
+                    self.release_key(ui);
+                    self.go(Phase::BlurReleased);
+                } else if self.blur_tabs >= 40 {
+                    self.fail(ui, "readiness_input");
+                } else {
+                    tap_key(ui, "\t");
+                    self.blur_tabs += 1;
+                }
+            }
+            Phase::BlurReleased => {
+                if desk.get_page() != 2 || !desk.get_running() || !desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held.is_some() || self.conflict_right
+                { self.fail(ui, "pause_samples"); return; }
+                if self.entered.elapsed() >= Duration::from_millis(100) {
+                    self.go(Phase::BlurResume);
+                    action(ui, "pause", "resume");
+                }
+            }
+            Phase::BlurResume => {
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_samples() != 0
+                    || desk.get_trained() || desk.get_busy()
+                { self.fail(ui, "resume_samples"); return; }
+                if !desk.get_paused() { self.go(Phase::BlurIdle); }
+            }
+            Phase::BlurIdle => {
+                if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_busy()
+                    || self.held.is_some() || self.conflict_right
+                { self.fail(ui, "resume_samples"); return; }
+                // Neither the release nor the explicit resume may create a sample.
+                if self.entered.elapsed() >= Duration::from_millis(150) {
+                    self.x = desk.get_player_x();
+                    self.go(Phase::ProbeLeft);
+                    self.hold_key(ui, LEFT);
+                }
             }
             Phase::ProbeLeft => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "readiness_input"); return; }

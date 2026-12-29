@@ -6,6 +6,7 @@ OpenAI-Codex_TimingInsightZ
 OpenAI-Codex_SavedPredictionAB
 OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
+OpenAI-Codex_ArchiveEvidenceAC
 """
 
 from copy import deepcopy
@@ -459,7 +460,7 @@ class SavedPredictionTests(unittest.TestCase):
         with patch.object(review, "_saved_prediction_lines", return_value=(("x" * 4096, "y"), compact)):
             first, second = select(data), select(data)
         self.assertEqual(first, second)
-        self.assertTrue(first["description"].endswith("\n".join(compact)))
+        self.assertIn("\n".join(compact), first["description"].split("Saved image change")[0])
         self.assertTrue(first["can_confirm"] and first["can_correct"])
         self.assertIn("scope0", first["description"])
         self.assertNotIn("private-source-path", first["description"])
@@ -475,6 +476,59 @@ class SavedPredictionTests(unittest.TestCase):
         view = select(data)
         self.assertIn("Other sources · insufficient", view["description"])
         self.assertNotIn("private-source-path", view["description"])
+
+
+class SavedFrameSummaryTests(unittest.TestCase):
+    def test_saved_frame_locales_and_zero_are_distinct_from_missing(self):
+        from shadowplayer_worker.app.native_video_review import _saved_frame_line
+
+        missing = Frame(500, (17,) * 64, 0, None, None)
+        zero = Frame(500, (17,) * 64, 0, 0, 0)
+        shifted = Frame(500, (17,) * 64, 375, -4, 2)
+        for language, absent in zip(("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"),
+                                    ("no displacement estimate", "no displacement estimate",
+                                     "無位移估算", "無位移估算", "无位移估算")):
+            with self.subTest(language=language):
+                self.assertIn(absent, _saved_frame_line(missing, language))
+                self.assertIn("0.000", _saved_frame_line(zero, language))
+                self.assertIn("+0, +0 px", _saved_frame_line(zero, language))
+                line = _saved_frame_line(shifted, language)
+                self.assertIn("0.375", line)
+                self.assertIn("-4, +2 px", line)
+                self.assertNotIn("\n", line)
+
+    def test_saved_summary_needs_no_media_and_is_bound_to_receipt(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        book, state, features, a, b, knowledge = fixture()
+        state["clips"][0]["area"] = None
+        data = (book, state, features, a, b, knowledge)
+        with patch("builtins.open", side_effect=AssertionError("unexpected media access")):
+            first = select(data)
+            self.assertEqual(first, select(data))
+        self.assertFalse(first["can_correct"])
+        self.assertIn("Saved image change 0.000", first["description"])
+        self.assertIn("no displacement estimate", first["description"])
+        self.assertNotIn("private-source-path", first["description"])
+        updated = replace(features[0], frame=replace(features[0].frame, change_milli=375, dx=-4, dy=2))
+        changed_features = (updated,) + features[1:]
+        state["features"] = [f._data() for f in changed_features]
+        second = select((book, state, changed_features, a, b, knowledge))
+        self.assertIn("0.375", second["description"])
+        self.assertIn("-4, +2 px", second["description"])
+        self.assertNotEqual(first["receipt"], second["receipt"])
+        self.assertFalse(second["can_correct"])
+
+    def test_optional_frame_line_never_displaces_prior_review(self):
+        from shadowplayer_worker.app.native_video_review import _append_timing, _saved_frame_line
+
+        line = _saved_frame_line(Frame(0, (0,) * 64, 1000, 0, -1), "en-US")
+        original = "界" * (4095 - len(line))
+        self.assertEqual(len(_append_timing(original, line)), 4096)
+        self.assertEqual(_append_timing(original + "界", line), original + "界")
+        self.assertEqual(_append_timing("x" * 4096, line), "x" * 4096)
+
 
 
 if __name__ == "__main__":

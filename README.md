@@ -95,6 +95,16 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 Snapshot 1.1.1 is an unpublished Rust/Slint candidate. Snapshot 1.1.0 remains the published release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.
 
+In Signal Catch Teach, overlapping nonzero manual and controller input or conflicting manual directions pause teaching and clear held input. Release the controls and resume with fresh input. You can select multiple devices and demonstrate them separately over time.
+
+If Teach loses focus, it pauses and clears held input. Release the controls and resume with fresh input. In the workspace editor, mixed line endings are preserved for unchanged text. A change only to newline style is not saved. More extensive edits may change line endings.
+
+After switching language, wait for the new labels before confirming a Knowledge review. Steps keeps the current page when its contents are unchanged and refreshes stale contents.
+
+In local video review, saved frame details show image change and a whole-image displacement estimate when available. An unavailable estimate is unknown, and a first-frame zero does not establish that the scene was still. These values do not identify objects, keys or speed.
+
+Before removing video data, review what remains. Unlinking removes the reference and clearing cache removes cached data. Original deletion is permanent and leaves saved features, annotations and exports. Saved evidence can be viewed without the original, but review actions require the current authorized evidence and a verified receipt. Reconnecting an original alone does not restore review permission. Authorize the area as needed and analyze again for new evidence. <!-- OpenAI-Codex_studio_docs_ac -->
+
 In **Teach**, select your input sources and bind each controller before starting. Choose **Start teaching**, then demonstrate with Left and Right in the focused Signal Catch window using the selected sources. Collect at least 12 valid samples with at least two distinct action values, choose **Stop**, then **Train**. If only one action was recorded, demonstrate both Left and Right in the next round. Choose **Open Imitate**, then **Start imitation**. Existing samples remain until the first valid input of a new teaching session replaces them. After a pause, provide fresh input to resume; a verified release can record neutral.
 
 In **Teach**, review each selected device binding before starting. For an axis, open **Advanced calibration** to adjust its range, dead zone or one-way settings. **Reverse direction** changes the sign of movement. Apply the binding to use the changes, or discard the draft to keep the previous binding. Selected devices with unapplied changes cannot start a round or read a sample. <!-- OpenAI-Codex_native111_docs_j -->

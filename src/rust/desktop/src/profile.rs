@@ -3,6 +3,7 @@
 //! OpenAI-Codex_UpdateSuccess.
 //! OpenAI-Codex_ProfileLocale
 //! OpenAI-Codex_LiveStatus
+//! OpenAI-Codex_SizeLanguageAC
 
 use crate::messages::{self, tr};
 use crate::worker::Worker;
@@ -56,6 +57,16 @@ struct Offer {
     sha256: String,
     bytes: u64,
     manual_only: bool,
+}
+
+// OpenAI-Codex_SizeLanguageAC: keep the offer values identical in both displays.
+fn update_detail(offer: &Offer, lang: i32) -> String {
+    let unit = match lang {
+        2 | 3 => "位元組",
+        4 => "字节",
+        _ => "bytes",
+    };
+    format!("{}\n{} · {} {}\nSHA-256 {}", offer.url, offer.version, offer.bytes, unit, offer.sha256)
 }
 
 #[derive(Default, PartialEq)]
@@ -502,7 +513,7 @@ impl Profile {
     fn publish(&mut self, ui: &DeskWindow) {
         let info: SharedString = self.offer.as_ref().map(|offer| {
             let manual = if offer.manual_only { format!("\n{RELEASES_PAGE}") } else { String::new() };
-            format!("{}\n{} · {} bytes\nSHA-256 {}{}", offer.url, offer.version, offer.bytes, offer.sha256, manual)
+            format!("{}{}", update_detail(offer, self.lang), manual)
         }).unwrap_or_default().as_str().into();
         let old = self.published.as_ref();
         // Reuse the rendered profile message until its revision or language changes.
@@ -970,8 +981,7 @@ impl Profile {
         if op == "install" && (!self.downloaded || self.verified_offer.as_ref() != Some(&offer)) {
             self.fail(); return true;
         }
-        let detail: SharedString = format!("{}\n{} · {} bytes\nSHA-256 {}",
-            offer.url, offer.version, offer.bytes, offer.sha256).as_str().into();
+        let detail: SharedString = update_detail(&offer, self.lang).as_str().into();
         if !confirmed {
             let (title, label) = if op == "download" {
                 (tr(self.lang, "Download this update?", "Download this update?",
@@ -1293,6 +1303,21 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_detail_translates_only_the_byte_unit() {
+        let offer = Offer {
+            version: "1.2.0".into(),
+            url: "https://example.com/synthetic".into(),
+            sha256: "a".repeat(64),
+            bytes: 123456789,
+            manual_only: false,
+        };
+        for (lang, unit) in [(0, "bytes"), (1, "bytes"), (2, "位元組"), (3, "位元組"), (4, "字节")] {
+            assert_eq!(update_detail(&offer, lang),
+                format!("https://example.com/synthetic\n1.2.0 · 123456789 {unit}\nSHA-256 {}", "a".repeat(64)));
+        }
+    }
 
     // OpenAI-Codex_UpdateSuccess: exercise the same receipt consumer used by tick.
     fn install_fixture() -> Profile {

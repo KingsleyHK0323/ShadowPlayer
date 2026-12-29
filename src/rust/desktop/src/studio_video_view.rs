@@ -386,7 +386,7 @@ impl View {
     pub(super) fn clear_evidence(ui: &DeskWindow) {
         let s = ui.global::<Studio>();
         s.set_v_observation_index(-1); s.set_v_evidence_description("".into());
-        s.set_v_can_confirm(false); s.set_v_can_correct(false);
+        s.set_v_can_review(false); s.set_v_can_confirm(false); s.set_v_can_correct(false);
     }
 
     /// A recovery is actionable only for the selected, identified clip.
@@ -486,8 +486,9 @@ impl View {
         s.set_v_observation_index(self.observation_index); s.set_v_configuration_index(self.configuration_index);
         let evidence = self.selected_evidence.as_ref().filter(|_| self.evidence_consistent());
         s.set_v_evidence_description(evidence.map_or("", |e| e.description.as_str()).into());
-        s.set_v_can_confirm(evidence.is_some_and(|e| e.can_confirm));
-        s.set_v_can_correct(evidence.is_some_and(|e| e.can_correct));
+        // OpenAI-Codex_ReviewAuthorityAC: The host verifies the receipt before enabling review.
+        s.set_v_can_review(false); s.set_v_can_confirm(false);
+        s.set_v_can_correct(false);
         s.set_v_catalog_index(self.catalog_index); s.set_v_sync_index(self.sync_index); s.set_v_storage_index(self.storage_index);
         s.set_v_position(self.position); s.set_v_time_label(self.time_label.as_str().into());
         s.set_v_region_summary(self.region_summary.as_str().into()); s.set_v_region_authorized(self.region_authorized);
@@ -497,7 +498,7 @@ impl View {
         if let Some(revision) = self.extra.get("area_revision").and_then(Value::as_i64) {
             s.set_v_area_revision(i32::try_from(revision).unwrap_or(0));
         }
-        s.set_v_can_edit(self.can_edit); s.set_v_can_analyze(self.can_analyze); s.set_v_can_review(self.can_review);
+        s.set_v_can_edit(self.can_edit); s.set_v_can_analyze(self.can_analyze);
         s.set_v_can_compose(false); s.set_v_can_predict(false); s.set_v_prediction_current(false);
         s.set_v_can_configure(self.can_configure); s.set_v_can_transfer(self.can_transfer); s.set_v_can_relink(self.can_relink);
         let known = usize::try_from(self.storage_index).ok().and_then(|i| self.storage_items.get(i)).is_some_and(storage_known);

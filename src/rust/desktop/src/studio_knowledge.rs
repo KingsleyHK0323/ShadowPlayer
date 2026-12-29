@@ -1,3 +1,4 @@
+//! OpenAI-Codex_KnowledgeLanguageAC
 //! Local game knowledge presentation and request coordination.
 //! OpenAI-Codex_StudioRust56
 //! OpenAI-Codex_SourceCode03
@@ -181,7 +182,18 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
         "section" if value != "5" => next.section.to_string() == value && next.game_id == old.game_id,
         "game" => next.section == 0 && next.game_id == value,
         "new-game" | "restore-game" => game_start_reply(old, action, next),
-        "section" | "refresh" => next.section == 5 && next.game_id == old.game_id && next.page == 0,
+        "section" => next.section == 5 && next.game_id == old.game_id && next.page == 0,
+        "refresh" => {
+            if next.section != 5 || next.game_id != old.game_id || !valid(old) || !valid(next) {
+                return false;
+            }
+            // A changed audit may reset to the latest page. A retained page must
+            // keep the exact sequence identities and pagination state.
+            next.page == 0 || (old.page > 0 && next.page == old.page
+                && !old.steps.is_empty() && next.more == old.more
+                && old.steps.iter().map(|r| r.id.as_str())
+                    .eq(next.steps.iter().map(|r| r.id.as_str())))
+        }
         "page" if next.section == 5 && next.game_id == old.game_id => {
             let Ok(target) = value.parse::<i32>() else { return false };
             let first = |s: &Snapshot| s.steps.first().and_then(|r| change_number(&r.id));
@@ -346,6 +358,15 @@ fn stale_labels(rendered: Option<&str>, current: &str) -> bool {
     rendered.is_some_and(|previous| previous != current)
 }
 
+// A review token is exposed only with the matching translated snapshot.
+fn review_button_id<'a>(s: &'a Snapshot, rendered: Option<&str>, current: &str, locked: bool) -> &'a str {
+    if s.reviewing && s.can_confirm && !locked && rendered == Some(current) {
+        s.review_id.as_str()
+    } else {
+        ""
+    }
+}
+
 fn draft_language_notice(lang: i32) -> slint::SharedString {
     super::tr(lang,
         "Some labels may use the previous language. Copy draft entries before discarding and reopening Knowledge.",
@@ -397,12 +418,13 @@ pub(super) struct KnowledgeHost {
     suspended: bool,
     language_pending: bool,
     rendered_language: Option<&'static str>,
+    review_rearm: bool,
     failure: Option<bool>,
     retire_requested: bool,
 }
 
 impl KnowledgeHost {
-    pub(super) fn busy(&self) -> bool { self.pending.is_some() || self.language_pending }
+    pub(super) fn busy(&self) -> bool { self.pending.is_some() || self.language_pending || self.review_rearm }
 
     pub(super) fn write_pending(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.action == "confirm")
@@ -441,6 +463,19 @@ impl KnowledgeHost {
         self.language_pending = false;
     }
 
+    fn review_id_for<'a>(&self, snapshot: &'a Snapshot, ui: &DeskWindow) -> &'a str {
+        let locked = self.pending.is_some() || self.suspended || self.review_rearm || !self.edits.is_empty();
+        review_button_id(snapshot, self.rendered_language, language(ui), locked)
+    }
+
+    fn publish_review_controls(&self, ui: &DeskWindow) {
+        let st = ui.global::<Studio>();
+        let id = self.snapshot.as_ref().map_or("", |s| self.review_id_for(s, ui));
+        // Clearing the exposed ID also rearms the Slint submitted-review latch.
+        st.set_k_review_id(id.into());
+        st.set_k_can_confirm(!id.is_empty());
+    }
+
     fn notice_text(&self, ui: &DeskWindow, snapshot: &Snapshot) -> slint::SharedString {
         let lang = ui.global::<Desk>().get_lang();
         let base: slint::SharedString = if self.suspended {
@@ -454,6 +489,9 @@ impl KnowledgeHost {
     pub(super) fn language_changed(&mut self) {
         if !self.suspended && (self.snapshot.is_some() || self.pending.is_some()) {
             self.language_pending = true;
+            // Keep the exposed review ID empty across a UI tick so the same
+            // token can be submitted again after a language switch.
+            self.review_rearm |= self.snapshot.as_ref().is_some_and(|s| s.reviewing);
         }
     }
 
@@ -465,6 +503,10 @@ impl KnowledgeHost {
             if let Some(snapshot) = self.snapshot.as_ref() {
                 st.set_k_notice(self.notice_text(ui, snapshot));
             }
+            self.publish_review_controls(ui);
+        } else {
+            st.set_k_review_id("".into());
+            st.set_k_can_confirm(false);
         }
     }
 
@@ -526,10 +568,10 @@ impl KnowledgeHost {
         st.set_k_steps(model(s.steps.iter().map(row).collect()));
         st.set_k_selected_step(s.selected_step.as_str().into());
         st.set_k_reviewing(s.reviewing && !self.suspended);
-        st.set_k_review_id(if self.suspended { "".into() } else { s.review_id.as_str().into() });
+        self.publish_review_controls(ui);
         st.set_k_review_title(s.review_title.as_str().into());
         st.set_k_review_lines(strings(&s.review_lines));
-        st.set_k_can_confirm(s.can_confirm && !locked);
+
         st.set_k_notice(self.notice_text(ui, s));
     }
 
@@ -604,6 +646,22 @@ impl KnowledgeHost {
             self.retire_requested = true;
             return true;
         }
+        if action == "confirm" {
+            let allowed = self.snapshot.as_ref().is_some_and(|s| {
+                let id = self.review_id_for(s, ui);
+                !id.is_empty() && id == value && restore_request(s, action, value, !self.edits.is_empty())
+            });
+            if !allowed || worker.busy() {
+                // A rejected click may already have set Slint's submitted-review.
+                // Hide the ID until a later tick before exposing the same token again.
+                if !self.suspended && self.snapshot.as_ref().is_some_and(|s| s.reviewing && s.review_id == value) {
+                    self.review_rearm = true;
+                    self.publish(ui);
+                }
+                super::notice(ui, if self.suspended { "draft" } else { "busy" });
+                return true;
+            }
+        }
         if self.suspended || self.pending.is_some() || worker.busy() {
             super::notice(ui, if self.suspended { "draft" } else { "busy" });
             return true;
@@ -627,6 +685,10 @@ impl KnowledgeHost {
     }
 
     pub(super) fn tick(&mut self, ui: &DeskWindow, worker: &mut Worker, draining: bool) {
+        if self.review_rearm && self.pending.is_none() && !worker.busy() {
+            self.review_rearm = false;
+            self.publish_review_controls(ui);
+        }
         if let Some(request) = self.pending.as_ref() {
             let id = request.id;
             let Some(reply) = worker.poll() else { return };
@@ -693,6 +755,7 @@ impl KnowledgeHost {
     pub(super) fn discard_local(&mut self, ui: &DeskWindow) {
         self.snapshot = None;
         self.rendered_language = None;
+        self.review_rearm = false;
         self.pending = None;
         self.edits.clear();
         self.suspended = false;
@@ -703,6 +766,7 @@ impl KnowledgeHost {
     // A revoked session cannot safely submit its old draft. Keep the local
     // text available for copying until the user explicitly discards it.
     pub(super) fn suspend(&mut self, ui: &DeskWindow) {
+        self.review_rearm = false;
         self.language_pending = false;
         self.pending = None;
         if self.dirty() {
@@ -740,8 +804,33 @@ mod tests {
     }
 
     #[test]
+    fn review_controls_require_the_displayed_language_and_rearm_the_same_token() {
+        let mut snapshot = audit_snapshot(0, &[], false);
+        snapshot.reviewing = true;
+        snapshot.can_confirm = true;
+        snapshot.review_id = "ticket".into();
+        assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", false), "ticket");
+        assert_eq!(review_button_id(&snapshot, Some("en-US"), "zh-TW", false), "");
+        assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", true), "");
+        // Switching back or receiving a refreshed snapshot can expose the same token.
+        assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", false), "ticket");
+        assert_eq!(review_button_id(&snapshot, Some("zh-TW"), "zh-TW", false), "ticket");
+        assert_eq!(review_button_id(&snapshot, None, "zh-TW", false), "");
+        snapshot.can_confirm = false;
+        assert_eq!(review_button_id(&snapshot, Some("zh-TW"), "zh-TW", false), "");
+    }
+
+    #[test]
     fn language_changes_during_initial_load_refresh_only_the_latest_read_only_view() {
         let mut host = KnowledgeHost::default();
+        let mut review = audit_snapshot(0, &[], false);
+        review.reviewing = true;
+        review.can_confirm = true;
+        review.review_id = "ticket".into();
+        host.snapshot = Some(review);
+        host.language_changed();
+        assert!(host.review_rearm && host.busy());
+        host = KnowledgeHost::default();
         host.pending = Some(Request { id: 1, language: "en-US", action: "refresh".into(),
             value: String::new(), edits: BTreeMap::new() });
         host.language_changed();
@@ -863,6 +952,35 @@ mod tests {
         bad = good;
         bad.view = 1;
         assert!(!valid(&bad));
+    }
+
+    #[test]
+    fn audit_refresh_preserves_only_the_same_page_or_resets_to_latest() {
+        let old = audit_snapshot(1, &[20, 19], false);
+        let mut translated = old.clone();
+        translated.steps[0].detail = "Translated detail".into();
+        assert!(change_reply_allowed(Some(&old), "refresh", "", &translated));
+        assert!(change_reply_allowed(Some(&old), "refresh", "", &audit_snapshot(0, &[], false)));
+        assert!(change_reply_allowed(Some(&old), "refresh", "", &audit_snapshot(0, &[42], false)));
+        assert!(!change_reply_allowed(Some(&old), "refresh", "", &audit_snapshot(1, &[19, 18], false)));
+        assert!(!change_reply_allowed(Some(&old), "refresh", "", &audit_snapshot(2, &[20, 19], false)));
+        let mut other = translated.clone();
+        other.game_id = "b".repeat(32);
+        other.games[0].id = other.game_id.clone();
+        assert!(!change_reply_allowed(Some(&old), "refresh", "", &other));
+        let ids: Vec<u64> = (1..=20).rev().collect();
+        let full = audit_snapshot(1, &ids, true);
+        let mut different_more = full.clone();
+        different_more.more = false;
+        assert!(valid(&full) && valid(&different_more));
+        assert!(!change_reply_allowed(Some(&full), "refresh", "", &different_more));
+        let mut reordered = translated.clone();
+        reordered.steps.swap(0, 1);
+        assert!(!change_reply_allowed(Some(&old), "refresh", "", &reordered));
+        let mut outside = old.clone();
+        outside.section = 4;
+        assert!(!change_reply_allowed(Some(&outside), "section", "5", &old));
+        assert!(change_reply_allowed(Some(&outside), "section", "5", &audit_snapshot(0, &[21], false)));
     }
 
     #[test]

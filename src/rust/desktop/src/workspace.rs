@@ -231,8 +231,8 @@ fn same_document(previous: &Snapshot, reopened: &Snapshot, file: &str) -> bool {
         && reopened.file_name == file && reopened.file_index >= 0
 }
 
-// The service preserves the original preferred newline when an effective save
-// rewrites a mixed-newline document. A normalized no-op retains the original.
+// OpenAI-Codex_MixedSaveAC: A normalized no-op retains the exact original.
+// Effective mixed saves preserve the submitted text, including line endings.
 fn mixed_newlines(text: &str) -> bool {
     let crlf = text.contains("\r\n");
     let rest = text.replace("\r\n", "");
@@ -240,25 +240,18 @@ fn mixed_newlines(text: &str) -> bool {
         || (rest.contains('\r') && rest.contains('\n'))
 }
 
-fn saved_mixed_text(original: &str, draft: &str) -> String {
-    let newline = if original.contains("\r\n") { "\r\n" }
-        else if original.contains('\r') { "\r" } else { "\n" };
-    draft.replace("\r\n", "\n").replace('\r', "\n").replace('\n', newline)
-}
-
-// A successful save reply must still describe the submitted document and text.
 fn save_reply_matches(previous: Option<&Snapshot>, next: &Snapshot, draft: &str) -> bool {
     let Some(old) = previous else { return false };
     if !same_document(old, next, &old.file_name) { return false; }
-    if mixed_newlines(&old.document) {
-        if same_editor_text(&old.file_name, &old.document, draft) {
-            return !next.changed && next.document == old.document;
-        }
-        return next.changed && next.document == saved_mixed_text(&old.document, draft);
+    if same_editor_text(&old.file_name, &old.document, draft) {
+        return !next.changed && next.document == old.document;
+    }
+    if !next.changed { return false; }
+    if mixed_newlines(&old.document) || mixed_newlines(draft) {
+        return next.document == draft;
     }
     same_editor_text(&next.file_name, &next.document, draft)
 }
-
 // Pre-write warnings must not replace the active session or its retained draft.
 fn prewrite_save_rejected(previous: Option<&Snapshot>, next: &Snapshot, submitted: &str, current: &str) -> bool {
     previous.is_some_and(|old| same_document(old, next, &old.file_name))
@@ -2399,28 +2392,26 @@ mod tests {
 
     #[test]
     fn save_reply_requires_same_document_and_submitted_text() {
-        let original: Snapshot = serde_json::from_value(json!({
-            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
-            "file_index": 0, "file_name": "data.json", "document": "{\n}",
-            "steps": [], "records": [], "record_index": -1, "record_page": 0,
-            "more_records": false, "can_save": false, "dirty": false,
-            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
-        })).unwrap();
-        for changed in [false, true] {
-            let mut reply = original.clone();
-            reply.changed = changed;
-            assert!(save_reply_matches(Some(&original), &reply, "{\r\n}"));
-            assert!(!save_reply_matches(None, &reply, "{\n}"));
-            assert!(!save_reply_matches(Some(&original), &reply, "{\"other\":1}"));
-            reply.root_token = "b".repeat(64);
-            assert!(!save_reply_matches(Some(&original), &reply, "{\n}"));
-            reply = original.clone();
-            reply.changed = changed;
-            reply.file_name = "other.json".into();
-            assert!(!save_reply_matches(Some(&original), &reply, "{\n}"));
-        }
+        let original = paged_workspace("data.json", "{\n}").snapshot.unwrap();
+        let mut reply = original.clone();
+        assert!(save_reply_matches(Some(&original), &reply, "{\r\n}"));
+        assert!(!save_reply_matches(None, &reply, "{\n}"));
+        reply.changed = true;
+        assert!(!save_reply_matches(Some(&original), &reply, "{\r\n}"));
+        reply.document = "{\n\"other\": 1\n}".into();
+        assert!(save_reply_matches(Some(&original), &reply, "{\r\n\"other\": 1\r\n}"));
+        assert!(!save_reply_matches(Some(&original), &reply, "{\"other\":2}"));
+        reply.changed = false;
+        assert!(!save_reply_matches(Some(&original), &reply, "{\n\"other\": 1\n}"));
+        reply.changed = true;
+        reply.root_token = "b".repeat(64);
+        assert!(!save_reply_matches(Some(&original), &reply, "{\n\"other\": 1\n}"));
+        reply = original.clone();
+        reply.changed = true;
+        reply.document = "{\"other\":1}".into();
+        reply.file_name = "other.json".into();
+        assert!(!save_reply_matches(Some(&original), &reply, "{\"other\":1}"));
     }
-
     #[test]
     fn prewrite_rejection_retains_the_same_session_and_draft() {
         let old: Snapshot = serde_json::from_value(json!({
@@ -2450,27 +2441,57 @@ mod tests {
 
     #[test]
     fn mixed_newline_save_checks_the_complete_document() {
-        let old: Snapshot = serde_json::from_value(json!({
-            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
-            "file_index": 0, "file_name": "data.json", "document": "{\r\n\"a\": 1,\n\"b\": 2\r}\n",
-            "steps": [], "records": [], "record_index": -1, "record_page": 0,
-            "more_records": false, "can_save": false, "dirty": false,
-            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
-        })).unwrap();
+        let original = "{\r\n\"items\": [\n\"字😀\"\r]\n}\r\n";
+        let old = paged_workspace("data.json", original).snapshot.unwrap();
         let mut reply = old.clone();
-        assert!(save_reply_matches(Some(&old), &reply, "{\n\"a\": 1,\n\"b\": 2\n}\n"));
-        reply.document = "{\r\n\"a\": 1,\r\n\"b\": 2\r\n}\r\n".into();
-        assert!(!save_reply_matches(Some(&old), &reply, &old.document));
-        let draft = old.document.replace(": 1", ": 3");
+        // A newline-only change is a no-op and must return the original bytes.
+        assert!(save_reply_matches(Some(&old), &reply, "{\n\"items\": [\n\"字😀\"\n]\n}\n"));
+        reply.document = "{\n\"items\": [\n\"字😀\"\n]\n}\n".into();
+        assert!(!save_reply_matches(Some(&old), &reply, original));
+        let draft = "{\r\n\"items\": [\n\"新😀\"\r]\n}\r\n";
         reply.changed = true;
-        reply.document = saved_mixed_text(&old.document, &draft);
-        assert!(save_reply_matches(Some(&old), &reply, &draft));
-        reply.document = reply.document.replace(": 2", ": 9");
-        assert!(!save_reply_matches(Some(&old), &reply, &draft));
-        reply.document = draft.clone();
-        assert!(!save_reply_matches(Some(&old), &reply, &draft));
+        reply.document = draft.into();
+        assert!(save_reply_matches(Some(&old), &reply, draft));
+        reply.document = "{\r\n\"items\": [\r\n\"新😀\"\r\n]\r\n}\r\n".into();
+        assert!(!save_reply_matches(Some(&old), &reply, draft));
+        reply.document = "{\r\n\"items\": [\n\"新😀\"".into();
+        assert!(!save_reply_matches(Some(&old), &reply, draft));
+        reply.document = draft.into();
+        reply.workspace_path = "/other".into();
+        assert!(!save_reply_matches(Some(&old), &reply, draft));
+        reply.workspace_path = old.workspace_path.clone();
+        reply.file_name = "other.json".into();
+        assert!(!save_reply_matches(Some(&old), &reply, draft));
     }
 
+    #[test]
+    fn mixed_save_checks_all_pages_and_the_exact_edited_text() {
+        let original = format!("{{\r\n\"items\": [\n{}\"末\"\r]\n}}\r\n", "\"字😀\",\r\n".repeat(100));
+        let workspace = paged_workspace("data.json", &original);
+        let old = workspace.snapshot.as_ref().unwrap();
+        let mut pages = crate::workspace_pages::WorkspacePages::new(original.clone());
+        let token = pages.page().token;
+        let first = pages.page().text.replacen("\"items\"", "\"項目\"", 1);
+        let token = pages.replace_page(&token, &first).unwrap();
+        let token = pages.next_page(&token).unwrap();
+        assert!(pages.page().has_previous);
+        let second_start = token.range().start;
+        let second = pages.page().text.replacen("\"字😀\"", "\"改😀\"", 1);
+        pages.replace_page(&token, &second).unwrap();
+        let mut expected = original.replacen("\"items\"", "\"項目\"", 1);
+        let relative = expected[second_start..].find("\"字😀\"").unwrap();
+        let at = second_start + relative;
+        expected.replace_range(at..at + "\"字😀\"".len(), "\"改😀\"");
+        assert_eq!(pages.draft(), expected);
+        let mut reply = old.clone();
+        reply.changed = true;
+        reply.document = expected.clone();
+        assert!(save_reply_matches(Some(old), &reply, pages.draft()));
+        reply.document = first;
+        assert!(!save_reply_matches(Some(old), &reply, pages.draft()));
+        reply.document = expected.replace("\r\n", "\n");
+        assert!(!save_reply_matches(Some(old), &reply, pages.draft()));
+    }
     #[test]
     fn recovery_requires_the_same_workspace_and_document() {
         let example = json!({

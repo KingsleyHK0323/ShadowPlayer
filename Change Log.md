@@ -1,5 +1,16 @@
 # Change Log
 
+## Unreleased — Manual input conflicts and saved video evidence
+
+- Pause Teach and clear held input when manual directions conflict or nonzero manual and controller inputs overlap. Require release and fresh input to resume. Multiple selected devices can still be demonstrated separately.
+- Show saved image change and whole-image displacement when available. Missing displacement is unknown, and first-frame zero does not establish a still scene.
+- Explain retained data before video removal. Viewing saved evidence does not grant review authority, and reconnecting the original does not restore it.
+- Pause Teach on focus loss and clear held input. Repeated pause or clear events do not resume it. Require fresh input after resuming.
+- Preserve unchanged text line endings in mixed-ending workspace documents. Newline-only differences do not write the file. More extensive edits may change line endings.
+- Wait for matching language labels before confirming Knowledge reviews. Keep the Steps page when unchanged and refresh stale contents.
+- Limit the height of the Learning Studio tab row, focus the game-name field on entry, and keep video confirmation actions visible in small windows.
+- Extend the synthetic Studio exchange fixture to transfer the same data and compare it with the original records. Hosted cross-platform verification remains pending. These changes are unpublished candidates. <!-- OpenAI-Codex_studio_docs_ac -->
+
 ## Unreleased — Saved video evidence and ZIP guidance
 
 - Distinguish saved replay from other-source suggestions. Other sources excludes the selected file's SHA-256, compares matching areas and masks, and requires agreement from at least two other file hashes. Re-encodes do not prove separate sessions.

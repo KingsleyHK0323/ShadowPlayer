@@ -1,4 +1,5 @@
 //! Desktop coordination. All UI and permission transitions run on the UI thread.
+//! OpenAI-Codex_ManualGateAC
 //! OpenAI-Codex_native111_shell
 //! OpenAI-Codex_native111_focus
 //! OpenAI-Codex_native111_shell_wiring
@@ -59,9 +60,11 @@ struct Shell {
     #[cfg(target_os = "linux")]
     window_focused: Rc<Cell<bool>>,
     canvas_effect: Rc<Cell<PointerEffect>>,
+    pointer_conflict_pending: Rc<Cell<bool>>,
     last_input: Option<bool>,
     analog_at: Option<Instant>,
     analog: Option<f64>,
+    controller_needs_neutral: bool,
     input_observed: bool,
     unsupported: bool,
     smoke: bool,
@@ -164,13 +167,34 @@ fn defer_canvas_effect(pending: &Cell<PointerEffect>, effect: PointerEffect) {
     }
 }
 
+// Explicit intents are idempotent; the empty value retains the legacy toggle.
+fn pause_intent(value: &str, running: bool, paused: bool) -> Option<bool> {
+    if !running { return None; }
+    let target = match value {
+        "pause" => true,
+        "resume" => false,
+        "" => !paused,
+        _ => return None,
+    };
+    (target != paused).then_some(target)
+}
+
 // Controller bindings occupy bits 4 through 13; the first four are manual sources.
 fn controller_selected(selected: i32) -> bool {
     selected & 0x3ff0 != 0
 }
 
 fn input_overlap(keyboard: i32, pointer: i32, analog: Option<f64>) -> bool {
-    (keyboard != 0 || pointer != 0) && analog.is_some_and(|value| value != 0.0)
+    (keyboard != 0 && pointer != 0)
+        || ((keyboard != 0 || pointer != 0) && analog.is_some_and(|value| value != 0.0))
+}
+
+fn manual_allowed(keyboard: bool, selected: i32, active: bool) -> bool {
+    active && selected & (if keyboard { 1 } else { 0b1110 }) != 0
+}
+
+fn conflict_input(value: &str, keyboard: bool, selected: i32, active: bool) -> bool {
+    value == "conflict" && manual_allowed(keyboard, selected, active)
 }
 
 // A release is evidence only when this source was previously held.
@@ -235,9 +259,11 @@ impl Shell {
             #[cfg(target_os = "linux")]
             window_focused: Rc::new(Cell::new(false)),
             canvas_effect: Rc::new(Cell::new(PointerEffect::None)),
+            pointer_conflict_pending: Rc::new(Cell::new(false)),
             last_input: None,
             analog_at: None,
             analog: None,
+            controller_needs_neutral: false,
             input_observed: false,
             unsupported: false,
             smoke,
@@ -308,6 +334,7 @@ impl Shell {
         self.pen_probe.borrow_mut().revoke();
         self.canvas.borrow_mut().revoke();
         self.canvas_effect.set(PointerEffect::None);
+        self.pointer_conflict_pending.set(false);
         self.keyboard = 0;
         self.pointer = 0;
         self.last_input = None;
@@ -327,21 +354,23 @@ impl Shell {
 
     fn apply_input(&mut self, changed_keyboard: bool) {
         if input_overlap(self.keyboard, self.pointer, self.analog) {
-            self.practice.set_input(0);
             return;
         }
         // Keep the source of the effective input, including a verified release.
         match manual_choice(self.keyboard, self.pointer, self.last_input, changed_keyboard) {
             Some((value, keyboard)) => self.practice.set_manual_input(value, keyboard),
-            None => self.practice.set_input(0),
+            None => {},
         }
     }
 
     fn observe_controller(&mut self, value: f64, started: Instant) -> bool {
         self.analog = Some(value);
         self.analog_at = Some(started);
+        if self.controller_needs_neutral {
+            if value != 0.0 { return false; }
+            self.controller_needs_neutral = false;
+        }
         if input_overlap(self.keyboard, self.pointer, self.analog) {
-            self.practice.set_input(0);
             return false;
         }
         self.observe_input();
@@ -352,17 +381,24 @@ impl Shell {
         true
     }
 
-    fn pause_input(&mut self, ui: &DeskWindow, overlap: bool) {
-        let controller_conflict = !self.smoke && self.devices.input_conflict();
+    fn pause_input_state(&mut self) {
+        // A held controller must return to neutral before it can supply new samples.
+        self.controller_needs_neutral |= self.analog.is_some_and(|value| value != 0.0);
         self.clear_input();
         self.practice.pause(true);
+    }
+
+    fn pause_input(&mut self, ui: &DeskWindow, overlap: bool) {
+        let controller_conflict = !self.smoke && self.devices.input_conflict();
+        self.controller_needs_neutral |= controller_conflict;
+        self.pause_input_state();
         if !self.smoke { self.devices.stop(ui); }
         if overlap {
-            say(ui, "Manual and controller directions overlap. Practice paused. Release the controls, then resume.",
-                "Manual and controller directions overlap. Practice paused. Release the controls, then resume.",
-                "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
-                "手動與控制器方向輸入重疊。練習已暫停。請放開控制後繼續。",
-                "手动与控制器方向输入重叠。练习已暂停。请松开控制后继续。");
+            say(ui, "Input directions or sources conflict. Practice paused. Release the controls, then resume.",
+                "Input directions or sources conflict. Practice paused. Release the controls, then resume.",
+                "方向或輸入來源有衝突。練習已暫停。請放開控制後繼續。",
+                "方向或輸入來源有衝突。練習已暫停。請放開控制後繼續。",
+                "方向或输入来源有冲突。练习已暂停。请松开控制后继续。");
         } else if controller_conflict {
             say(ui, "Controller directions conflict. Practice paused. Release the controls, then resume.",
                 "Controller directions conflict. Practice paused. Release the controls, then resume.",
@@ -407,13 +443,25 @@ impl Shell {
         false
     }
 
+    fn take_pointer_conflict(&self, active: bool) -> bool {
+        self.pointer_conflict_pending.replace(false) && active
+    }
+
     fn apply_canvas_effect(&mut self, ui: &DeskWindow) {
-        let effect = self.canvas_effect.replace(PointerEffect::None);
-        if effect == PointerEffect::None || self.pointer == 0 { return; }
         let desk = ui.global::<Desk>();
         let view = self.practice.snapshot();
         let active = canvas_active(desk.get_page(), view.running, view.paused,
             desk.get_confirming(), desk.get_consented());
+        // A conflict only stops Teach. It never consumes a press or supplies a direction.
+        // A stop already admitted while active still pauses a running Teach round
+        // if confirmation or consent changed before the shell could be borrowed.
+        let teach_running = desk.get_page() == 2 && view.running && !view.paused;
+        if self.take_pointer_conflict(teach_running) {
+            self.pause_input(ui, true);
+            return;
+        }
+        let effect = self.canvas_effect.replace(PointerEffect::None);
+        if effect == PointerEffect::None || self.pointer == 0 { return; }
         if effect == PointerEffect::Release {
             if active { self.release_pointer(); } else { self.pointer = 0; }
         } else if active {
@@ -432,12 +480,16 @@ impl Shell {
     }
 
     fn manual_direction(&mut self, dir: i32, keyboard: bool, selected: i32, active: bool) -> bool {
-        let allowed = selected & (if keyboard { 1 } else { 0b1110 }) != 0;
+        let allowed = manual_allowed(keyboard, selected, active);
         let previous = if keyboard { self.keyboard } else { self.pointer };
         if !accepts_direction_input(dir, previous, allowed, active) {
             return false;
         }
         if keyboard { self.keyboard = dir; } else { self.pointer = dir; }
+        if input_overlap(self.keyboard, self.pointer, self.analog) {
+            // The caller pauses before any tick can record this combination.
+            return true;
+        }
         if dir != 0 { self.last_input = Some(keyboard); }
         self.observe_input();
         self.apply_input(keyboard);
@@ -814,11 +866,11 @@ impl Shell {
             }
             "pause" if matches!(desk.get_page(), 2 | 3) => {
                 let view = self.practice.snapshot();
-                if view.running {
-                    // Both pause and resume require fresh input evidence for Teach.
+                if let Some(paused) = pause_intent(value, view.running, view.paused) {
+                    // Only a real transition retires input and device authority.
                     self.clear_input();
-                    self.practice.pause(!view.paused);
-                    if !view.paused && !self.smoke {
+                    self.practice.pause(paused);
+                    if paused && !self.smoke {
                         self.devices.stop(ui);
                     }
                     self.last_tick = Instant::now();
@@ -826,10 +878,16 @@ impl Shell {
                 }
             }
             "move" | "pointer" => {
-                let Some(dir) = direction(value) else { return };
                 let keyboard = op == "move";
                 let view = self.practice.snapshot();
-                let active = desk.get_page() == 2 && view.running && !view.paused;
+                let active = canvas_active(desk.get_page(), view.running, view.paused,
+                    desk.get_confirming(), desk.get_consented());
+                if conflict_input(value, keyboard, desk.get_selected_devices(), active) {
+                    // Conflict is a stop-only signal, even if the pointer hold has expired.
+                    self.pause_input(ui, true);
+                    return;
+                }
+                let Some(dir) = direction(value) else { return };
                 if !keyboard {
                     #[cfg(target_os = "linux")]
                     if dir != 0 && !self.check_pen_hold(ui) { return; }
@@ -1022,7 +1080,13 @@ impl Shell {
             // Do not attribute manual input while a selected controller has no observation.
             let controller_ready = desk.get_page() != 2
                 || !controller_selected(desk.get_selected_devices()) || self.analog_at.is_some();
-            if controller_ready && advance_practice(desk.get_page() == 3, self.input_observed) {
+            if self.pointer_conflict_pending.get() {
+                // The callback may have arrived while the shell was borrowed.
+                // Drain the stop signal before advancing any further samples.
+            } else if desk.get_page() == 2 && input_overlap(self.keyboard, self.pointer, self.analog) {
+                // Never advance the ledger with input that cannot be attributed.
+                self.pause_input(ui, true);
+            } else if controller_ready && advance_practice(desk.get_page() == 3, self.input_observed) {
                 self.practice.tick(elapsed);
             }
             let next = self.practice.snapshot();
@@ -1061,22 +1125,59 @@ impl Shell {
 
 type Actions = Rc<RefCell<VecDeque<(String, String)>>>;
 
+fn discard_queued_directions(actions: &Actions) {
+    actions.borrow_mut().retain(|(op, _)| op != "move" && op != "pointer");
+}
+
+fn teach_control(op: &str) -> bool {
+    matches!(op, "move" | "pointer" | "pause" | "teach" | "imitate")
+}
+
+fn discard_queued_teach_controls(actions: &Actions) {
+    actions.borrow_mut().retain(|(op, _)| !teach_control(op));
+}
+
 // Queue actions emitted by property changes until the current transition ends.
 fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
     loop {
         let next = actions.borrow_mut().pop_front();
         let Some((op, value)) = next else {
+            let before = shell.practice.snapshot();
             shell.apply_canvas_effect(ui);
-            break;
+            let after = shell.practice.snapshot();
+            if before.running && !before.paused && after.paused {
+                discard_queued_teach_controls(actions);
+            }
+            if actions.borrow().is_empty() { break; }
+            continue;
         };
         if op == "stop" || op == "blur" {
             // Preserve a valid revocation while dropping stale confirmations.
             actions.borrow_mut().retain(|(op, value)| is_settings_revocation(ui, op, value));
         } else {
+            let before = shell.practice.snapshot();
             shell.apply_canvas_effect(ui);
+            let after = shell.practice.snapshot();
+            if before.running && !before.paused && after.paused {
+                discard_queued_teach_controls(actions);
+                // A stale pause toggle must not immediately resume the interrupted round.
+                if teach_control(&op) { continue; }
+            }
         }
         // Pointer events are admitted synchronously and are never replayed from this queue.
-        if op != "pointer" { shell.dispatch(ui, &op, &value); }
+        if op != "pointer" {
+            let before = shell.practice.snapshot();
+            shell.dispatch(ui, &op, &value);
+            let after = shell.practice.snapshot();
+            if (before.running, before.paused) != (after.running, after.paused) {
+                // Input queued before a pause or resume cannot authorize a new hold.
+                if after.paused {
+                    discard_queued_teach_controls(actions);
+                } else {
+                    discard_queued_directions(actions);
+                }
+            }
+        }
     }
 }
 
@@ -1201,16 +1302,34 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         let actions = Rc::clone(&actions);
         let canvas = Rc::clone(&state.borrow().canvas);
         let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
+        let pointer_conflict = Rc::clone(&state.borrow().pointer_conflict_pending);
         #[cfg(target_os = "linux")]
         let pen_probe = Rc::clone(&state.borrow().pen_probe);
         ui.global::<Desk>().on_action(move |op, value| {
             if let Some(ui) = weak_ui.upgrade() {
                 let event = (op.to_string(), value.to_string());
                 if event.0 == "pointer" {
+                    // Stop signals can revoke immediately, including during a reentrant callback.
+                    let desk = ui.global::<Desk>();
+                    let stop_only = conflict_input(&event.1, false, desk.get_selected_devices(),
+                        canvas_active(desk.get_page(), desk.get_running(), desk.get_paused(),
+                            desk.get_confirming(), desk.get_consented()));
+                    if stop_only {
+                        pointer_conflict.set(true);
+                        #[cfg(target_os = "linux")]
+                        pen_probe.borrow_mut().revoke();
+                        canvas.borrow_mut().revoke();
+                    }
                     // Never queue a pointer value: a later press must not authorize it.
                     if let Ok(mut shell) = state.try_borrow_mut() {
-                        if actions.borrow().is_empty() && canvas_effect.get() == PointerEffect::None {
+                        if stop_only {
+                            shell.apply_canvas_effect(&ui);
+                            discard_queued_teach_controls(&actions);
+                        } else if actions.borrow().is_empty() && canvas_effect.get() == PointerEffect::None {
                             shell.dispatch(&ui, "pointer", &event.1);
+                            if shell.practice.snapshot().paused {
+                                discard_queued_teach_controls(&actions);
+                            }
                         } else {
                             #[cfg(target_os = "linux")]
                             pen_probe.borrow_mut().revoke();
@@ -1671,15 +1790,35 @@ mod tests {
         shell.release_pointer();
         assert_eq!(shell.keyboard, 1);
         assert_eq!(shell.pointer, 0);
-        assert!(shell.manual_direction(-1, false, 3, true));
         shell.release_pointer();
         assert_eq!(shell.keyboard, 1);
         assert_eq!(shell.pointer, 0);
+        shell.clear_input();
+        assert!(shell.manual_direction(-1, false, 3, true));
         shell.release_pointer();
-        assert_eq!(shell.keyboard, 1);
+        assert_eq!(shell.keyboard, 0);
+        assert_eq!(shell.pointer, 0);
         shell.clear_input();
         assert_eq!(shell.canvas_effect.get(), PointerEffect::None);
         assert!(!shell.canvas.borrow_mut().permit(1, 3, true));
+    }
+
+    #[test]
+    fn explicit_pause_and_resume_are_idempotent() {
+        assert_eq!(super::pause_intent("pause", true, false), Some(true));
+        assert_eq!(super::pause_intent("pause", true, true), None);
+        assert_eq!(super::pause_intent("resume", true, true), Some(false));
+        assert_eq!(super::pause_intent("resume", true, false), None);
+        // A blur may pause first; the subsequent button intent cannot resume.
+        let paused = super::pause_intent("pause", true, false).unwrap();
+        assert_eq!(super::pause_intent("pause", true, paused), None);
+        for paused in [false, true] {
+            assert_eq!(super::pause_intent("invalid", true, paused), None);
+            assert_eq!(super::pause_intent("pause", false, paused), None);
+            assert_eq!(super::pause_intent("resume", false, paused), None);
+            assert_eq!(super::pause_intent("", false, paused), None);
+            assert_eq!(super::pause_intent("", true, paused), Some(!paused));
+        }
     }
 
     #[test]
@@ -1693,28 +1832,169 @@ mod tests {
         assert!(!shell.manual_direction(0, true, 1, true));
         assert!(!shell.input_observed);
         assert!(shell.practice.rows().as_array().unwrap().is_empty());
-        let events = [
-            (-1, false), (-1, true), (0, true), (0, false),
-            (1, true), (-1, false), (0, true), (0, false),
-            (-1, true), (0, true), (1, false), (0, false),
-        ];
-        let expected = [
-            "manual_pointer", "unknown", "manual_pointer", "manual_pointer",
-            "manual_keyboard", "unknown", "manual_pointer", "manual_pointer",
-            "manual_keyboard", "manual_keyboard", "manual_pointer", "manual_pointer",
-        ];
+        let events = [(-1, false), (0, false), (1, true), (0, true),
+            (1, false), (0, false), (-1, true), (0, true),
+            (-1, false), (0, false), (1, true), (0, true)];
         for (direction, keyboard) in events {
             assert!(shell.manual_direction(direction, keyboard, 3, true));
+            assert!(!super::input_overlap(shell.keyboard, shell.pointer, shell.analog));
             shell.practice.tick(16);
         }
         let rows = shell.practice.rows();
+        assert!(shell.practice.training_ready());
+        assert_eq!(rows[0][0].as_f64(), Some(0.0));
         let sources = shell.practice.training_sources(&rows).unwrap();
-        assert_eq!(sources, serde_json::json!(expected));
+        assert_eq!(sources, serde_json::json!([
+            "manual_pointer", "manual_pointer", "manual_keyboard", "manual_keyboard",
+            "manual_pointer", "manual_pointer", "manual_keyboard", "manual_keyboard",
+            "manual_pointer", "manual_pointer", "manual_keyboard", "manual_keyboard",
+        ]));
         let actions: Vec<_> = rows.as_array().unwrap().iter().map(|row| row[3].as_i64().unwrap()).collect();
-        assert_eq!(actions, [-1, 0, -1, 0, 1, 0, -1, 0, -1, 0, 1, 0]);
+        assert_eq!(actions, [-1, 0, 1, 0, 1, 0, -1, 0, -1, 0, 1, 0]);
         shell.clear_input();
         assert!(!shell.input_observed);
         assert!(!shell.manual_direction(1, true, 3, false));
+    }
+
+    #[test]
+    fn conflicting_directions_and_sources_pause_without_recording() {
+        for keyboard in [true, false] {
+            let selected = if keyboard { 1 } else { 2 };
+            assert!(super::conflict_input("conflict", keyboard, selected, true));
+            assert!(!super::conflict_input("conflict", keyboard, selected, false));
+            assert!(!super::conflict_input("conflict", keyboard, 0, true));
+            assert!(!super::conflict_input("0", keyboard, selected, true));
+            assert!(super::direction("conflict").is_none());
+        }
+        assert!(!super::conflict_input("conflict", false, 1, true));
+        assert!(!super::conflict_input("conflict", true, 2, true));
+        // Both equal and opposite directions are ambiguous across manual sources.
+        for pointer in [-1, 1] {
+            let mut shell = super::Shell::new(true);
+            assert!(shell.practice.start(false));
+            assert!(shell.manual_direction(1, true, 3, true));
+            shell.practice.tick(16);
+            let rows = shell.practice.rows();
+            assert!(shell.manual_direction(pointer, false, 3, true));
+            assert!(super::input_overlap(shell.keyboard, shell.pointer, shell.analog));
+            shell.pause_input_state();
+            assert!(shell.practice.snapshot().paused);
+            shell.practice.tick(16);
+            assert_eq!(shell.practice.rows(), rows);
+            shell.practice.pause(false);
+            assert!(!super::advance_practice(false, shell.input_observed));
+            assert!(!shell.manual_direction(0, true, 3, true));
+            assert!(!shell.manual_direction(0, false, 3, true));
+            assert!(shell.manual_direction(-1, false, 3, true));
+            shell.practice.tick(16);
+            assert_eq!(shell.practice.rows().as_array().unwrap().len(), rows.as_array().unwrap().len() + 1);
+        }
+    }
+
+    #[test]
+    fn pointer_conflict_is_stop_only_even_without_a_hold() {
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        assert!(shell.manual_direction(1, true, 3, true));
+        shell.practice.tick(16);
+        let rows = shell.practice.rows();
+        assert_eq!(shell.pointer, 0);
+        assert!(super::conflict_input("conflict", false, 2, true));
+        shell.pointer_conflict_pending.set(true);
+        assert!(shell.take_pointer_conflict(true));
+        assert!(!shell.take_pointer_conflict(true));
+        shell.pause_input_state();
+        assert!(shell.practice.snapshot().paused);
+        assert!(!shell.input_observed);
+        shell.practice.tick(16);
+        assert_eq!(shell.practice.rows(), rows);
+        shell.pointer_conflict_pending.set(true);
+        assert!(!shell.take_pointer_conflict(false));
+        assert!(!shell.take_pointer_conflict(true));
+        shell.practice.pause(false);
+        assert!(!super::advance_practice(false, shell.input_observed));
+        assert!(!shell.manual_direction(0, true, 3, true));
+    }
+
+    #[test]
+    fn deferred_pointer_conflict_stops_and_discards_stale_controls() {
+        let mut shell = super::Shell::new(true);
+        assert!(shell.practice.start(false));
+        assert!(shell.manual_direction(1, true, 3, true));
+        shell.practice.tick(16);
+        let rows = shell.practice.rows();
+        assert_eq!(shell.pointer, 0);
+        assert!(super::conflict_input("conflict", false, 2, true));
+        shell.pointer_conflict_pending.set(true);
+        assert!(shell.take_pointer_conflict(true));
+        assert!(!shell.take_pointer_conflict(true));
+        shell.pause_input_state();
+        shell.practice.tick(16);
+        assert_eq!(shell.practice.rows(), rows);
+        assert!(shell.practice.snapshot().paused);
+        let actions: super::Actions = Default::default();
+        actions.borrow_mut().extend(["move", "pause", "teach", "pointer", "stop", "blur", "language"]
+            .map(|op| (op.to_owned(), String::new())));
+        super::discard_queued_teach_controls(&actions);
+        let remaining: Vec<_> = actions.borrow().iter().map(|(op, _)| op.clone()).collect();
+        assert_eq!(remaining, ["stop", "blur", "language"]);
+        shell.practice.pause(false);
+        assert!(!super::advance_practice(false, shell.input_observed));
+        assert!(!shell.manual_direction(0, true, 3, true));
+    }
+
+    #[test]
+    fn controller_overlap_pauses_without_mixed_or_forced_release_samples() {
+        for keyboard in [true, false] {
+            for value in [-0.5, 0.5] {
+                let mut shell = super::Shell::new(true);
+                assert!(shell.practice.start(false));
+                let started = Instant::now();
+                assert!(shell.observe_controller(-0.0, started));
+                assert!(shell.manual_direction(1, keyboard, 3 | (1 << 4), true));
+                assert!(shell.observe_controller(0.0, started));
+                shell.practice.tick(16);
+                let rows = shell.practice.rows();
+                assert!(!shell.observe_controller(value, started));
+                shell.pause_input_state();
+                shell.practice.tick(16);
+                assert_eq!(shell.practice.rows(), rows);
+                assert!(shell.practice.snapshot().paused);
+                shell.practice.pause(false);
+                assert!(!super::advance_practice(false, shell.input_observed));
+                assert!(!shell.manual_direction(0, keyboard, 3, true));
+                assert!(!shell.observe_controller(value, Instant::now()));
+                assert!(!shell.input_observed);
+                assert!(shell.observe_controller(0.0, Instant::now()));
+                assert!(shell.observe_controller(0.25, Instant::now()));
+                shell.practice.tick(16);
+                // Collect a complete, varied demonstration after the conflict.
+                // Only fresh controller observations contribute these samples.
+                for value in [0.0, 0.25, 0.0, 0.25, 0.0, 0.25, 0.0, 0.25, 0.0, 0.25] {
+                    assert!(shell.observe_controller(value, Instant::now()));
+                    shell.practice.tick(16);
+                }
+                let after = shell.practice.rows();
+                assert!(shell.practice.training_ready());
+                let after_rows = after.as_array().unwrap();
+                let before_rows = rows.as_array().unwrap();
+                assert_eq!(before_rows.len(), 1);
+                assert_eq!(&after_rows[..before_rows.len()], before_rows.as_slice());
+                assert_eq!(after_rows.len(), 12);
+                assert_eq!(after_rows[0][0].as_f64(), Some(0.0));
+                assert_eq!(after_rows[0][3].as_i64(), Some(1));
+                let sources = shell.practice.training_sources(&after).unwrap();
+                let source_rows = sources.as_array().unwrap();
+                assert_eq!(source_rows.len(), 12);
+                assert_eq!(source_rows[0], if keyboard { "manual_keyboard" } else { "manual_pointer" });
+                for (index, row) in after_rows.iter().enumerate().skip(1) {
+                    assert_eq!(source_rows[index], "manual_game_controller");
+                    assert!(row[3].is_f64());
+                    assert_eq!(row[3].as_f64(), Some(if index % 2 == 1 { 0.25 } else { 0.0 }));
+                }
+                assert_eq!(source_rows.last().unwrap(), "manual_game_controller");
+            }
+        }
     }
 
     #[test]

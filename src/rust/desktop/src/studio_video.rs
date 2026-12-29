@@ -639,6 +639,15 @@ fn observation_target(v: &View, index: usize, selected: bool) -> Option<Observat
         digest:clip.clip_sha256.clone(), receipt })
 }
 
+// OpenAI-Codex_ReviewAuthorityAC: A visible row alone does not authorize review.
+fn review_selection(v: &View, ui_index: i32, proposal: &str) -> bool {
+    v.can_review && !v.busy && !v.paused && v.stop_jobs.is_empty()
+        && ui_index == v.observation_index
+        && usize::try_from(v.observation_index).ok()
+            .and_then(|i| observation_target(v, i, true))
+            .is_some_and(|target| target.proposal == proposal && target.receipt.is_some())
+}
+
 fn observation_reply(p: &Pending, v: &View) -> bool {
     let cleared = v.observation_index == -1 && v.selected_evidence.is_none();
     if p.action == "clear-observation" { return v.status_code == view::StatusCode::Ready && cleared; }
@@ -842,6 +851,15 @@ impl VideoHost {
             && milliseconds(&clip.end) == milliseconds(&edits.clip_end)
             && supported_interval(&edits.clip_start, &edits.clip_end).is_some()
             && self.review_evidence.iter().any(|e| e.matches(proposal, grant, &edits, v))
+    }
+
+    fn review_current(&self, ui: &DeskWindow, v: &View, proposal: &str) -> bool {
+        !self.faulted && !self.busy()
+            && review_selection(v, ui.global::<Studio>().get_v_observation_index(), proposal)
+            && !self.observation_clear_needed
+            && self.observation_lang == Some(ui.global::<Desk>().get_lang())
+            && self.observation_scope.as_ref().is_some_and(|old| same_observation_scope(old, &Edits::read(ui)))
+            && self.observation_proven(ui, v, proposal)
     }
 
     fn clear_moment(&mut self, ui: &DeskWindow) {
@@ -2151,16 +2169,12 @@ impl VideoHost {
                 let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
                 let Some(index) = usize::try_from(v.observation_index).ok() else { Self::error(ui); return true; };
                 let Some(target) = observation_target(v, index, true) else { Self::error(ui); return true; };
-                let current = ui.global::<Studio>().get_v_observation_index() == v.observation_index
-                    && value == index.to_string() && !self.observation_clear_needed
-                    && self.observation_scope.as_ref().is_some_and(|e| same_observation_scope(e, &Edits::read(ui)))
-                    && self.observation_lang == Some(ui.global::<Desk>().get_lang());
+                let current = value == index.to_string() && self.review_current(ui, v, &target.proposal);
                 let evidence = v.selected_evidence.as_ref();
                 let allowed = match action {
-                    "reject-observation" => true,
-                    "confirm-observation" => evidence.is_some_and(|e| e.can_confirm)
-                        && self.observation_proven(ui, v, &target.proposal),
-                    _ => evidence.is_some_and(|e| e.can_correct) && self.observation_proven(ui, v, &target.proposal)
+                    "reject-observation" => evidence.is_some_and(|e| e.proposal_id == target.proposal),
+                    "confirm-observation" => evidence.is_some_and(|e| e.can_confirm),
+                    _ => evidence.is_some_and(|e| e.can_correct)
                         && self.links.iter().any(Option::is_some) && self.annotation_allowed(ui, true),
                 };
                 if !current || !allowed { evidence_notice(ui); return true; }
@@ -2361,9 +2375,9 @@ impl VideoHost {
                 && self.observation_lang == Some(ui.global::<Desk>().get_lang());
             let proven = current && self.observation_proven(ui, v, &e.proposal_id);
             if !current {
-                s.set_v_evidence_description("".into()); s.set_v_can_confirm(false); s.set_v_can_correct(false);
+                s.set_v_evidence_description("".into()); s.set_v_can_review(false); s.set_v_can_confirm(false); s.set_v_can_correct(false);
             } else {
-                s.set_v_can_confirm(e.can_confirm && proven); s.set_v_can_correct(e.can_correct && proven);
+                s.set_v_can_review(false); s.set_v_can_confirm(false); s.set_v_can_correct(false);
                 if p.action == "select-observation" {
                     let edits = Edits::read(ui);
                     let at = self.review_evidence.iter().find(|r| self.grant.as_ref()
@@ -2854,17 +2868,15 @@ impl VideoHost {
             s.set_v_can_cancel(self.decode.is_some() && self.pending.is_none());
             let busy = self.busy();
             if let Some(v) = &self.view {
-                let current_evidence = !self.observation_clear_needed
-                    && self.observation_lang == Some(ui.global::<Desk>().get_lang())
-                    && self.observation_scope.as_ref().is_some_and(|e| same_observation_scope(e, &Edits::read(ui)));
-                let evidence = v.selected_evidence.as_ref().filter(|_| current_evidence && v.evidence_consistent());
-                let proven = evidence.is_some_and(|e| self.observation_proven(ui, v, &e.proposal_id));
-                s.set_v_can_confirm(!busy && proven && evidence.is_some_and(|e| e.can_confirm));
-                s.set_v_can_correct(!busy && proven && evidence.is_some_and(|e| e.can_correct));
+                let evidence = v.selected_evidence.as_ref();
+                let proven = evidence.is_some_and(|e| self.review_current(ui, v, &e.proposal_id));
+                s.set_v_can_review(proven);
+                s.set_v_can_confirm(proven && evidence.is_some_and(|e| e.can_confirm));
+                s.set_v_can_correct(proven && evidence.is_some_and(|e| e.can_correct));
                 s.set_v_can_edit(v.can_edit && !busy);
                 s.set_v_can_analyze(v.can_analyze && self.grant.is_some() && tools().is_some()
                     && !busy && !mask_pending(&Edits::read(ui)));
-                s.set_v_can_review(v.can_review && !busy); s.set_v_can_configure(v.can_configure && !busy);
+                s.set_v_can_configure(v.can_configure && !busy);
                 s.set_v_can_transfer(v.can_transfer && !busy); s.set_v_can_relink(v.can_relink && !busy);
                 let known = usize::try_from(v.storage_index).ok().and_then(|i| v.storage_items.get(i))
                     .is_some_and(view::storage_known);
@@ -3211,6 +3223,30 @@ mod tests {
         saved.observations[0].detail = "100 ms · binding".into();
         saved.observations.push(view::Entry { title:"d".repeat(32), detail:"100 ms · binding".into(), status:"confirmed".into() });
         assert!(annotation_evidence(&save, &old, &saved, &grant, 0, &decoded).is_none());
+    }
+
+    #[test]
+    fn review_selection_requires_a_current_receipt_even_for_rejection() {
+        let mut v = View::parse(observation_fixture(0)).unwrap();
+        v.can_review = true;
+        let proposal = "c".repeat(32);
+        let evidence = v.selected_evidence.as_mut().unwrap();
+        evidence.can_confirm = false;
+        evidence.can_correct = false;
+        // Rejecting a verified suggestion does not require a recognized label.
+        assert!(review_selection(&v, 0, &proposal));
+        assert!(!review_selection(&v, 1, &proposal));
+        assert!(!review_selection(&v, 0, &"d".repeat(32)));
+        v.can_review = false;
+        assert!(!review_selection(&v, 0, &proposal));
+        v.can_review = true; v.busy = true;
+        assert!(!review_selection(&v, 0, &proposal));
+        v.busy = false; v.paused = true;
+        assert!(!review_selection(&v, 0, &proposal));
+        v.paused = false;
+        v.selected_evidence.as_mut().unwrap().receipt = "invalid".into();
+        assert!(!review_selection(&v, 0, &proposal));
+        assert!(!review_selection(&View::parse(observation_fixture(-1)).unwrap(), -1, &proposal));
     }
 
     #[test]

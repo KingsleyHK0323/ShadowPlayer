@@ -1,5 +1,7 @@
 """Controller for the manual game knowledge workspace. Storage is supplied by the host.
 
+OpenAI-Codex_ChangeLanguageAC
+
 OpenAI-Codex_KnowledgeService53
 """
 
@@ -658,7 +660,48 @@ class NativeKnowledge:
         self._change_games = dict(games)
         self._change_cursors = [None]
         self._change_items, self._change_more = items, more
-        self._change_head = items[0]["seq"] if items else None
+        self._change_head = dict(items[0]) if items else None
+
+    def _change_refresh(self, repository, games):
+        # Revalidate the current projection and its cursor before retaining a page.
+        # Localized row text is rebuilt from fixed action codes in _snapshot.
+        try:
+            self._guard_navigation()
+            _require(not self._uncertain and self._game in games, "stale")
+            _require(self._game in self._change_games, "stale")
+            cursors = self._change_cursors
+            valid = (type(self._page) is int and 0 <= self._page < _MAX_CHANGE_PAGES
+                     and type(cursors) is list and len(cursors) == self._page + 1
+                     and cursors[0] is None
+                     and all(type(c) is int and 0 < c <= 2**63 - 1 for c in cursors[1:])
+                     and all(a > b for a, b in zip(cursors[1:], cursors[2:])))
+            revision, domain = _read_domain(repository, self._game)
+            changed = (games[self._game] != self._change_games[self._game]
+                       or revision != self._revision or _hash(_json(domain.data())) != self._base_hash())
+            if valid and not changed:
+                items, more = self._change_fetch(repository, before=cursors[-1])
+                first = items[:1] if self._page == 0 else self._change_fetch(repository, limit=1)[0]
+                head = first[0] if first else None
+                if self._page:
+                    previous, previous_more = self._change_fetch(repository, before=cursors[-2])
+                    valid = (previous_more and bool(previous)
+                             and previous[-1]["seq"] == cursors[-1])
+                # An empty first page is valid when the verified projection is empty.
+                empty_first = (self._page == 0 and not items and more is False
+                               and self._change_head is None and self._change_items == []
+                               and self._change_more is False)
+                if (valid and (bool(items) or empty_first) and head == self._change_head
+                        and items == self._change_items and more == self._change_more):
+                    self._change_games = dict(games)
+                    return
+            # A changed head, page, cursor or game never reuses the old selection.
+            self._domain, self._revision = domain, revision
+            self._change_start(repository, games)
+            self._notice = "stale"
+        except Exception:
+            self._clear_changes()
+            self._page = 0
+            raise
 
     def _change_page(self, repository, value):
         try:
@@ -668,7 +711,7 @@ class NativeKnowledge:
             _require(target < _MAX_CHANGE_PAGES and
                      (target < self._page or (self._change_more and self._change_items)))
             first, _ = self._change_fetch(repository, limit=1)
-            head = first[0]["seq"] if first else None
+            head = first[0] if first else None
             if head != self._change_head:
                 self._change_start(repository, self._change_games)
                 self._notice = "stale"
@@ -1105,7 +1148,8 @@ class NativeKnowledge:
             # Audit identifiers are never restoration targets or editable selections.
             _require(action in ("refresh", "page", "section", "game", "new-game", "restore-game"))
             if action == "refresh":
-                self._change_start(repository, games)
+                _require(value == "")
+                self._change_refresh(repository, games)
                 return
             if action == "page":
                 self._change_page(repository, value)
@@ -1450,6 +1494,9 @@ class NativeKnowledge:
             result["notice"] = _t(self._language, self._notice)
             return result
         if self._game and self._game not in games and action not in ("game", "discard"):
+            if self._section == 5:
+                self._clear_changes()
+                self._page = 0
             self._review = None
             self._notice = "stale"
             return self._snapshot(games, hide=True)

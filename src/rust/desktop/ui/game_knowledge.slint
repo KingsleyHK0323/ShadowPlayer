@@ -1,5 +1,6 @@
 // OpenAI-Codex_RestorePanelY
 // OpenAI-Codex_KnowledgeUI53
+// OpenAI-Codex_EditorFocusAC
 // Game knowledge is a view of caller-owned data. The caller validates all requests,
 // preserves drafts on navigation, and supplies localized field labels and values.
 import { Desk } from "state.slint";
@@ -252,6 +253,8 @@ export component GameKnowledge inherits Rectangle {
     callback request(string, string);
     callback field-edited(string, string);
     property <bool> locked: root.busy || root.reviewing;
+    // New and restored games have no selected game or list to search.
+    property <bool> game-form: root.editing && root.game-id == "" && root.section == 0 && root.view == 0;
     property <bool> games-open: false;
     property <bool> return-pending: false;
     property <string> submitted-review: "";
@@ -261,6 +264,12 @@ export component GameKnowledge inherits Rectangle {
     if !root.reviewing : ScrollView {
         width: parent.width;
         height: parent.height;
+        property <bool> game-form-visible: root.game-form;
+        // Reset only on entry. Later focus and scrolling remain available to the user.
+        changed game-form-visible => {
+            if (self.game-form-visible) { self.viewport-y = 0px; }
+        }
+        init => { if (self.game-form-visible) { self.viewport-y = 0px; } }
         VerticalLayout {
             width: root.width - 32px;
             padding: 10px;
@@ -274,54 +283,64 @@ export component GameKnowledge inherits Rectangle {
             }
             if !root.reviewing : VerticalLayout {
                 spacing: 10px;
-                KnowledgeAction {
-                    caption: Desk.tx("Choose a game", "Choose a game", "選擇遊戲", "選擇遊戲", "选择游戏") + (root.game-id == "" ? "" : " · " + root.game-id);
-                    available: !root.locked;
-                    initial-focus: root.return-pending;
-                    focus-requested => { root.return-pending = false; }
-                    invoke => { root.games-open = !root.games-open; }
+                if root.game-form : Text {
+                    text: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
+                    color: #eef5fa;
+                    font-size: 18px;
+                    font-weight: 700;
+                    wrap: word-wrap;
                 }
-                if root.games-open : VerticalLayout {
-                    spacing: 4px;
-                    DeskButton {
-                        caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
-                        enabled: !root.locked;
-                        activated => { root.games-open = false; root.request("new-game", ""); }
-                    }
-                    DeskButton {
-                         caption: Desk.tx("Create game from backup", "Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏");
-                         enabled: !root.locked && !root.dirty && !root.editing;
-                         activated => { root.games-open = false; root.request("restore-game", ""); }
-                     }
-                     for game in root.games : KnowledgeAction {
-                        caption: game.title + " · " + game.id;
-                        selected: game.id == root.game-id;
+                if !root.game-form : VerticalLayout {
+                    spacing: 10px;
+                    KnowledgeAction {
+                        caption: Desk.tx("Choose a game", "Choose a game", "選擇遊戲", "選擇遊戲", "选择游戏") + (root.game-id == "" ? "" : " · " + root.game-id);
                         available: !root.locked;
-                        invoke => { root.games-open = false; root.return-pending = true; root.request("game", game.id); }
+                        initial-focus: root.return-pending;
+                        focus-requested => { root.return-pending = false; }
+                        invoke => { root.games-open = !root.games-open; }
                     }
-                }
-                KnowledgeSections {
-                    section: root.section;
-                    available: !root.locked;
-                    choose(index) => { root.request("section", "\{index}"); }
-                }
-                // The audit history is separate from restorable game-data steps.
-                DeskButton {
-                    caption: Desk.tx("Game and video change history", "Game and video change history", "遊戲與影片變更紀錄", "遊戲與影片變更紀錄", "游戏与视频更改记录");
-                    enabled: !root.locked && !root.dirty && !root.editing && root.game-id != "";
-                    selected: root.section == 5;
-                    activated => {
-                        if (!root.locked && !root.dirty && !root.editing && root.game-id != "") {
-                            root.request("section", "5");
+                    if root.games-open : VerticalLayout {
+                        spacing: 4px;
+                        DeskButton {
+                            caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
+                            enabled: !root.locked;
+                            activated => { root.games-open = false; root.request("new-game", ""); }
+                        }
+                        DeskButton {
+                             caption: Desk.tx("Create game from backup", "Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏");
+                             enabled: !root.locked && !root.dirty && !root.editing;
+                             activated => { root.games-open = false; root.request("restore-game", ""); }
+                         }
+                         for game in root.games : KnowledgeAction {
+                            caption: game.title + " · " + game.id;
+                            selected: game.id == root.game-id;
+                            available: !root.locked;
+                            invoke => { root.games-open = false; root.return-pending = true; root.request("game", game.id); }
                         }
                     }
-                }
-                if root.game-id == "" || root.dirty || root.editing : BodyText {
-                    value: Desk.tx("Choose a game and finish or cancel edits to open change history.", "Choose a game and finish or cancel edits to open change history.", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "请先选择游戏并保存或取消编辑，才能打开更改记录。");
+                    KnowledgeSections {
+                        section: root.section;
+                        available: !root.locked;
+                        choose(index) => { root.request("section", "\{index}"); }
+                    }
+                    // The audit history is separate from restorable game-data steps.
+                    DeskButton {
+                        caption: Desk.tx("Game and video change history", "Game and video change history", "遊戲與影片變更紀錄", "遊戲與影片變更紀錄", "游戏与视频更改记录");
+                        enabled: !root.locked && !root.dirty && !root.editing && root.game-id != "";
+                        selected: root.section == 5;
+                        activated => {
+                            if (!root.locked && !root.dirty && !root.editing && root.game-id != "") {
+                                root.request("section", "5");
+                            }
+                        }
+                    }
+                    if root.game-id == "" || root.dirty || root.editing : BodyText {
+                        value: Desk.tx("Choose a game and finish or cancel edits to open change history.", "Choose a game and finish or cancel edits to open change history.", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "请先选择游戏并保存或取消编辑，才能打开更改记录。");
+                    }
                 }
                 if root.section >= 0 && root.section <= 2 : VerticalLayout {
                     spacing: 8px;
-                    if root.section == 0 || root.section == 2 : DeskButton {
+                    if !root.game-form && (root.section == 0 || root.section == 2) : DeskButton {
                         caption: Desk.tx("Manage fields", "Manage fields", "管理欄位", "管理欄位", "管理字段");
                         selected: root.view == 1;
                         enabled: !root.locked && root.game-id != "";
@@ -333,74 +352,77 @@ export component GameKnowledge inherits Rectangle {
                         enabled: !root.locked && root.game-id != "";
                         activated => { root.request("profiles", ""); }
                     }
-                    BodyText { value: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏"); }
-                    FieldInput {
-                        label: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏");
-                        value: root.query;
-                        enabled: !root.locked;
-                        edited(value) => { root.query = value; root.request("search", value); }
-                    }
-                    HorizontalLayout {
-                        spacing: 4px;
-                        DeskButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
-                        DeskButton { caption: Desk.tx("Manual", "Manual", "手動", "手動", "手动"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
+                    if !root.game-form : VerticalLayout {
+                        spacing: 8px;
+                        BodyText { value: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏"); }
+                        FieldInput {
+                            label: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏");
+                            value: root.query;
+                            enabled: !root.locked;
+                            edited(value) => { root.query = value; root.request("search", value); }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            DeskButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
+                            DeskButton { caption: Desk.tx("Manual", "Manual", "手動", "手動", "手动"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
 
-                    }
-                    if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
-                    if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
-                    if root.rows.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
-                    for row in root.rows : VerticalLayout {
-                        spacing: 3px;
-                        KnowledgeAction {
-                            caption: row.title + " · " + row.id;
-                            selected: row.id == root.selected-id;
-                            available: !root.locked;
-                            invoke => { root.request("select", row.id); }
                         }
-                        if row.id == root.selected-id : BodyText { value: row.origin + " · " + row.detail; }
-                        if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
-                            value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
+                        if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
+                        if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
+                        if root.rows.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
+                        for row in root.rows : VerticalLayout {
+                            spacing: 3px;
+                            KnowledgeAction {
+                                caption: row.title + " · " + row.id;
+                                selected: row.id == root.selected-id;
+                                available: !root.locked;
+                                invoke => { root.request("select", row.id); }
+                            }
+                            if row.id == root.selected-id : BodyText { value: row.origin + " · " + row.detail; }
+                            if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
+                                value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
+                            }
+                            if row.id == root.selected-id && root.section == 1 && root.view == 0 && row.conflict-id != "" : VerticalLayout {
+                                BodyText { value: row.conflict-text; warning: true; }
+                                DeskButton { caption: Desk.tx("Locate conflict", "Locate conflict", "定位衝突", "定位衝突", "定位冲突"); enabled: !root.locked;  activated => { root.request("locate", row.conflict-id); } }
+                            }
+                            if row.id == root.selected-id && root.section == 2 && root.view == 0 : BodyText {
+                                value: row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
+                            }
                         }
-                        if row.id == root.selected-id && root.section == 1 && root.view == 0 && row.conflict-id != "" : VerticalLayout {
-                            BodyText { value: row.conflict-text; warning: true; }
-                            DeskButton { caption: Desk.tx("Locate conflict", "Locate conflict", "定位衝突", "定位衝突", "定位冲突"); enabled: !root.locked;  activated => { root.request("locate", row.conflict-id); } }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DeskButton { caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页"); enabled: !root.locked && root.page > 0;  activated => { root.request("page", "\{root.page - 1}"); } }
+                            DeskButton { caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页"); enabled: !root.locked && root.more;  activated => { root.request("page", "\{root.page + 1}"); } }
                         }
-                        if row.id == root.selected-id && root.section == 2 && root.view == 0 : BodyText {
-                            value: row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
+                        if root.view == 0 : DeskButton { caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目"); enabled: !root.locked && root.game-id != "";  activated => { root.request("new", ""); } }
+                        if root.view == 1 : DeskButton {
+                            caption: Desk.tx("New field", "New field", "新增欄位", "新增欄位", "新增字段");
+                            enabled: !root.locked && root.game-id != "";
+                            activated => { root.request("new-field", ""); }
                         }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        DeskButton { caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页"); enabled: !root.locked && root.page > 0;  activated => { root.request("page", "\{root.page - 1}"); } }
-                        DeskButton { caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页"); enabled: !root.locked && root.more;  activated => { root.request("page", "\{root.page + 1}"); } }
-                    }
-                    if root.view == 0 : DeskButton { caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目"); enabled: !root.locked && root.game-id != "";  activated => { root.request("new", ""); } }
-                    if root.view == 1 : DeskButton {
-                        caption: Desk.tx("New field", "New field", "新增欄位", "新增欄位", "新增字段");
-                        enabled: !root.locked && root.game-id != "";
-                        activated => { root.request("new-field", ""); }
-                    }
-                    if root.view == 2 : DeskButton {
-                        caption: Desk.tx("New profile", "New profile", "新增配置", "新增配置", "新增配置");
-                        enabled: !root.locked && root.game-id != "";
-                        activated => { root.request("new-profile", ""); }
-                    }
-                    if root.view == 2 && root.selected-id != "" : VerticalLayout {
-                        spacing: 6px;
-                        DeskButton {
-                            caption: Desk.tx("Edit profile", "Edit profile", "編輯配置", "編輯配置", "编辑配置");
-                            enabled: !root.locked;
-                            activated => { root.request("edit-profile", root.selected-id); }
+                        if root.view == 2 : DeskButton {
+                            caption: Desk.tx("New profile", "New profile", "新增配置", "新增配置", "新增配置");
+                            enabled: !root.locked && root.game-id != "";
+                            activated => { root.request("new-profile", ""); }
                         }
-                        DeskButton {
-                            caption: Desk.tx("Copy profile", "Copy profile", "複製配置", "複製配置", "复制配置");
-                            enabled: !root.locked;
-                            activated => { root.request("copy-profile", root.selected-id); }
-                        }
-                        DeskButton {
-                            caption: Desk.tx("Review activation", "Review activation", "預覽啟用所選配置", "預覽啟用所選配置", "预览启用所选配置");
-                            enabled: !root.locked;
-                            activated => { root.request("use-profile", root.selected-id); }
+                        if root.view == 2 && root.selected-id != "" : VerticalLayout {
+                            spacing: 6px;
+                            DeskButton {
+                                caption: Desk.tx("Edit profile", "Edit profile", "編輯配置", "編輯配置", "编辑配置");
+                                enabled: !root.locked;
+                                activated => { root.request("edit-profile", root.selected-id); }
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Copy profile", "Copy profile", "複製配置", "複製配置", "复制配置");
+                                enabled: !root.locked;
+                                activated => { root.request("copy-profile", root.selected-id); }
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Review activation", "Review activation", "預覽啟用所選配置", "預覽啟用所選配置", "预览启用所选配置");
+                                enabled: !root.locked;
+                                activated => { root.request("use-profile", root.selected-id); }
+                            }
                         }
                     }
                     if root.editing : VerticalLayout {
@@ -438,7 +460,7 @@ export component GameKnowledge inherits Rectangle {
                             DeskButton { caption: Desk.tx("Cancel edits", "Cancel edits", "取消編輯", "取消編輯", "取消编辑"); enabled: !root.locked;  activated => { root.request("discard", ""); } }
                         }
                     }
-                    if root.view == 0 : DeskButton { caption: Desk.tx("Review deletion", "Review deletion", "預覽刪除", "預覽刪除", "预览删除"); enabled: !root.locked && root.can-delete && root.selected-id != "";  activated => { root.request("review-delete", root.selected-id); } }
+                    if root.view == 0 && !root.game-form : DeskButton { caption: Desk.tx("Review deletion", "Review deletion", "預覽刪除", "預覽刪除", "预览删除"); enabled: !root.locked && root.can-delete && root.selected-id != "";  activated => { root.request("review-delete", root.selected-id); } }
                     if root.view == 1 : DeskButton {
                         caption: Desk.tx("Review field deletion", "Review field deletion", "預覽刪除欄位", "預覽刪除欄位", "预览删除字段");
                         enabled: !root.locked && root.can-delete && root.selected-id != "";

@@ -1,5 +1,6 @@
 # Authored by: OpenAI-Codex_GitHubREPOManager01
 # Modified by: OpenAI-Codex_GitHubREPOManager02
+# Modified by: OpenAI-Codex_StudioRoundtripCIAC
 name: Studio data exchange
 
 on:
@@ -311,14 +312,15 @@ jobs:
           if ($files.Count -ne 7 -or @($files | Where-Object { $_.PSIsContainer -or $_.LinkType -eq 'HardLink' -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
           & python -B tests/python/integration/verify_studio_exchange.py verify $env:EXCHANGE_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Export and check synthetic Windows studio data
+      - name: Re-export and check the loaded Linux studio data
         shell: pwsh
         env:
           EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-output-${{ github.run_id }}-${{ github.run_attempt }}
+          LINUX_INPUT_DIR: ${{ runner.temp }}/shadowplayer-studio-linux-input-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path -LiteralPath $env:EXCHANGE_DIR) { throw 'Output directory must be new.' }
-          & python -B tests/python/integration/verify_studio_exchange.py export $env:EXCHANGE_DIR
+          & python -B tests/python/integration/verify_studio_exchange.py reexport $env:LINUX_INPUT_DIR $env:EXCHANGE_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $root = Get-Item -LiteralPath $env:EXCHANGE_DIR -Force
           if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unsafe exchange directory.' }
@@ -446,33 +448,44 @@ jobs:
           & python -B -c $code
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Require a new windows input directory
+      - name: Require new original and returned input directories
         shell: bash
         env:
           EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+          ORIGINAL_DIR: ${{ runner.temp }}/shadowplayer-studio-original-linux-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           [[ ! -e "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
+          [[ ! -e "$ORIGINAL_DIR" && ! -L "$ORIGINAL_DIR" ]]
       - name: Download the windows files from this run
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: shadowplayer-studio-windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Verify the Windows studio data
+      - name: Download the original linux files from this run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: shadowplayer-studio-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-studio-original-linux-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify the Linux-to-Windows-to-Linux studio round trip
         shell: bash
         env:
           EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+          ORIGINAL_DIR: ${{ runner.temp }}/shadowplayer-studio-original-linux-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          [[ -d "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
-          mapfile -d '' files < <(find "$EXCHANGE_DIR" -mindepth 1 -maxdepth 1 -print0)
-          [[ "${#files[@]}" -eq 7 ]]
-          for file in "${files[@]}"; do
-            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
-            [[ "$(stat -c %h -- "$file")" == 1 ]]
-            case "${file##*/}" in
-              studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
-              *) exit 1 ;;
-            esac
+          # OpenAI-Codex_StudioRoundtripCIAC: validate both isolated inventories before the round trip.
+          for directory in "$ORIGINAL_DIR" "$EXCHANGE_DIR"; do
+            [[ -d "$directory" && ! -L "$directory" ]]
+            mapfile -d '' files < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
+            [[ "${#files[@]}" -eq 7 ]]
+            for file in "${files[@]}"; do
+              [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+              [[ "$(stat -c %h -- "$file")" == 1 ]]
+              case "${file##*/}" in
+                studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
+                *) exit 1 ;;
+              esac
+            done
           done
-          python -B tests/python/integration/verify_studio_exchange.py verify "$EXCHANGE_DIR"
+          python -B tests/python/integration/verify_studio_exchange.py roundtrip "$ORIGINAL_DIR" "$EXCHANGE_DIR"

@@ -254,7 +254,8 @@ class CrossSourcePredictionTests(unittest.TestCase):
         self.add_source("near1", "e", 100)
         self.add_source("near2", "f", 200)
         # This different label is within the absolute limit but outside the margin.
-        self.add_source("outside_margin", "g", 300, brightness=50, binding="other")
+        # OpenAI-Codex_SourceFixtureAC: Use a distinct hexadecimal media identity.
+        self.add_source("outside_margin", "7", 300, brightness=50, binding="other")
         self.assertEqual(self.model().predict_other_sources("etarget"),
                          SourcePrediction("predicted", ("move", "object", None), 2, 10))
 

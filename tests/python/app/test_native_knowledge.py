@@ -1,5 +1,7 @@
 """Synthetic repository tests for the manual knowledge controller.
 
+OpenAI-Codex_ChangeLanguageAC
+
 OpenAI-Codex_KnowledgeService53
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_KnowledgeFixR
@@ -912,6 +914,110 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.call("confirm", review["review_id"])
         self.assertEqual(len(self.repo.writes), 1)
         self.assertEqual(self.repo.files[path], raw)
+
+    def test_changes_language_refresh_preserves_verified_page_and_localizes(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "knowledge", "revision": n, "action": "save"}
+            for n in range(43, 0, -1)]
+        self.call("section", "5")
+        self.call("page", "1")
+        old = self.call("page", "2")
+        writes = list(self.repo.writes)
+        for language in LANGUAGES:
+            self.language = language
+            current = self.call("refresh")
+            self.assertEqual((current["game_id"], current["page"], current["more"]),
+                             (game, 2, False))
+            self.assertEqual([s["id"] for s in current["steps"]], [s["id"] for s in old["steps"]])
+            self.assertIn(knowledge._CHANGE_LABELS["save"][LANGUAGES.index(language)],
+                          current["steps"][0]["detail"])
+            self.assertFalse(current["dirty"] or current["reviewing"] or current["can_save"])
+            self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.call("page", "1")["page"], 1)
+        self.assertEqual(self.call("section", "5")["page"], 0)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_changes_refresh_restarts_on_changed_head_page_or_cursor(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "knowledge", "revision": n, "action": "save"}
+            for n in range(42, 0, -1)]
+        self.call("section", "5")
+        self.call("page", "1")
+        writes = list(self.repo.writes)
+        self.repo.changes[game][0]["revision"] += 1
+        self.language = "zh-HK"
+        changed = self.call("refresh")
+        self.assertEqual(changed["page"], 0)
+        self.assertEqual(changed["notice"], knowledge._t(self.language, "stale"))
+        self.call("page", "1")
+        self.repo.changes[game][20]["action"] = "delete"
+        self.language = "zh-TW"
+        changed = self.call("refresh")
+        self.assertEqual(changed["page"], 0)
+        self.assertEqual(changed["notice"], knowledge._t(self.language, "stale"))
+        self.call("page", "1")
+        self.service._change_cursors[-1] = True
+        self.language = "zh-CN"
+        changed = self.call("refresh")
+        self.assertEqual(changed["page"], 0)
+        self.assertEqual(changed["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_changes_refresh_revocation_and_read_failure_hide_old_rows(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "video", "revision": n, "action": "review"}
+            for n in range(22, 0, -1)]
+        self.call("section", "5")
+        self.call("page", "1")
+        writes = list(self.repo.writes)
+        self.repo.change_error = True
+        self.language = "zh-HK"
+        failed = self.call("refresh")
+        self.assertEqual((failed["game_id"], failed["steps"], failed["games"]), ("", [], []))
+        self.assertFalse(self.service._change_cursors)
+        self.repo.change_error = False
+        self.call("section", "5")
+        del self.repo.names[game]
+        self.language = "zh-TW"
+        revoked = self.call("refresh")
+        self.assertEqual((revoked["game_id"], revoked["steps"]), ("", []))
+        self.assertFalse(self.service._change_cursors)
+        self.assertEqual(self.repo.writes, writes)
+
+
+
+    def test_empty_changes_refresh_is_current_but_nonzero_empty_is_stale(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        first = self.call("section", "5")
+        writes = list(self.repo.writes)
+        self.assertEqual((first["page"], first["steps"], first["more"]), (0, [], False))
+        for language in LANGUAGES:
+            self.language = language
+            current = self.call("refresh")
+            self.assertEqual((current["game_id"], current["page"], current["steps"], current["more"]),
+                             (game, 0, [], False))
+            self.assertEqual(current["notice"], knowledge._t(language, "ready"))
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "knowledge", "revision": n, "action": "save"}
+            for n in range(22, 0, -1)]
+        current = self.call("refresh")
+        self.assertEqual(current["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(self.call("page", "1")["page"], 1)
+        del self.repo.changes[game][20:]
+        current = self.call("refresh")
+        self.assertEqual(current["page"], 0)
+        self.assertEqual(current["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(len(current["steps"]), 20)
+        self.assertEqual(self.repo.writes, writes)
+
+
 
 if __name__ == "__main__":
     unittest.main()

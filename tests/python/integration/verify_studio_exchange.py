@@ -1,6 +1,7 @@
 """Verify synthetic Studio interchange between hosted Windows and Linux jobs.
 
 OpenAI-Codex_exchange_compact_qa
+OpenAI-Codex_StudioExchangeAC
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from shadowplayer_worker.workspace import video_evidence as evidence
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
 WORKFLOW = "studio-exchange.yml"
 PYTHON_VERSION = "3.14.11"
-SCHEMA = "shadowplayer-studio-exchange/2"
+SCHEMA = "shadowplayer-studio-exchange/3"
 MAX_FILE = 32 * 1024 * 1024
 MAX_JSON = 8 * 1024 * 1024
 MAX_RECEIPT = 64 * 1024
@@ -65,6 +66,8 @@ HASH_ALGORITHM = "sha256-utf8-lf-normalized-v1"
 GAME = "11111111111111111111111111111111"
 OTHER_GAME = "22222222222222222222222222222222"
 BINDING = "00000000000000000000000000000001"
+SEQUENCE_BINDING = "00000000000000000000000000000003"
+CROSS_TARGET = "cross-target"
 
 
 class ExchangeError(ValueError):
@@ -263,26 +266,97 @@ def _video_fixture():
     return book, scope, tuple(features)
 
 
+# OpenAI-Codex_StudioExchangeAC: Keep the original witness separate from cross-source geometry.
+def _cross_source_fixture():
+    book, _scope, original = _video_fixture()
+    features = list(original)
+    for name, at_ms, offset in (("target", 400, None), ("a", 500, 12), ("b", 600, 16)):
+        scope = evidence.AuthorizedScope(f"cross-scope-{name}", f"cross-clip-{name}",
+                                         f"cross-auth-{name}", 0, 1000, (0, 0, 128, 96))
+        book.add_scope(scope)
+        link = evidence.InputLink(SEQUENCE_BINDING if offset is not None else BINDING,
+                                  None, at_ms + (offset or 0))
+        ident = f"cross-{name}"
+        book.add_evidence(evidence.Evidence(ident, scope.id, at_ms, at_ms + 30,
+                                            (link,) if offset is not None else ()))
+        proposal = evidence.Proposal(f"cross-proposal-{name}", ident, "synthetic-model", link)
+        book.add_proposal(proposal)
+        if offset is not None:
+            book.review(proposal.id, "synthetic-reviewer", "confirm", 700 + at_ms)
+        frame = Frame(at_ms, (120,) * 64, 100, 2, 0)
+        clip_hash = digest(f"synthetic independent clip {name}".encode("ascii"))
+        features.append(FeatureEvidence(ident, scope.clip_id, clip_hash, scope.id, (), frame))
+        if name == "a":
+            # A second review of the same source frame must not count as another source.
+            alias = "cross-a-alias"
+            book.add_evidence(evidence.Evidence(alias, scope.id, at_ms, at_ms + 30, (link,)))
+            alias_proposal = evidence.Proposal("cross-proposal-a-alias", alias, "synthetic-model", link)
+            book.add_proposal(alias_proposal)
+            book.review(alias_proposal.id, "synthetic-reviewer", "confirm", 1200)
+            features.append(FeatureEvidence(alias, scope.clip_id, clip_hash, scope.id, (), frame))
+    return book, tuple(features)
+
+
+# OpenAI-Codex_StudioExchangeAC: Preserve the original profile and a distinct ordered sequence.
+def _binding_fixture() -> bindings.BindingLibrary:
+    control = bindings.Control("keyboard", "A")
+    stroke = bindings.Stroke((control,), 100)
+    binding = bindings.Binding(BINDING, "Synthetic action", (stroke,))
+    profile_id = "00000000000000000000000000000002"
+    profile = bindings.Profile(profile_id, "Synthetic profile", (binding,))
+    sequence = bindings.Binding(SEQUENCE_BINDING, "Synthetic sequence", (
+        bindings.Stroke((bindings.Control("keyboard", "Shift"), bindings.Control("keyboard", "K")), 45),
+        bindings.Stroke((bindings.Control("mouse", "left"),), 240),
+        bindings.Stroke((bindings.Control("controller", "a", 2),), 75),
+    ))
+    second = bindings.Profile("00000000000000000000000000000004", "Synthetic sequence profile", (sequence,))
+    game = bindings.GameBindings(GAME, (profile, second), profile_id)
+    return bindings.BindingLibrary((game, bindings.GameBindings(OTHER_GAME)))
+
+
+def _check_cross_source_model(data: bytes, *, revised: bool = False) -> None:
+    model = VideoModel.from_bytes(data, trusted_reviews=True)
+    body = parse_json(data)["body"]
+    book = evidence.EvidenceBook.from_json(canonical(body["book"]).decode("ascii"))
+    fixture_book, features = _cross_source_fixture()
+    if revised:
+        features = tuple(replace(f, frame=replace(f.frame, change_milli=110)) for f in features)
+    require(book.to_json() == fixture_book.to_json()
+            and canonical(parse_json(VideoModel(fixture_book, features).to_bytes())) == canonical(parse_json(data))
+            and canonical(parse_json(model.to_bytes())) == canonical(parse_json(data)),
+            "cross-source model did not round trip")
+    require({t.proposal_id for t in book.confirmed_truths()} ==
+            {"proposal-1", "proposal-2", "cross-proposal-a", "cross-proposal-a-alias", "cross-proposal-b"}
+            and all(t.evidence_id != CROSS_TARGET for t in book.confirmed_truths()),
+            "unreviewed target entered training")
+    by_id = {f.evidence_id: f for f in features}
+    require(len({by_id[key].clip_sha256 for key in (CROSS_TARGET, "cross-a", "cross-b")}) == 3,
+            "cross-source identities overlap")
+    result = model.predict_other_sources(CROSS_TARGET)
+    require((result.status, result.label, result.sources, result.offset_ms) ==
+            ("predicted", (SEQUENCE_BINDING, None, None), 2, 12),
+            "independent-source prediction differs")
+    # Both reviews of source A remain, but source B is absent from this model.
+    reduced = VideoModel(book, tuple(f for f in features if f.clip_id != "cross-clip-b"))
+    insufficient = VideoModel.from_bytes(reduced.to_bytes(), trusted_reviews=True).predict_other_sources(CROSS_TARGET)
+    require((insufficient.status, insufficient.label, insufficient.sources, insufficient.offset_ms) ==
+            ("insufficient", None, 1, None), "same-source reviews counted as independent")
+
+
 def document_fixtures() -> dict[str, bytes]:
     manual = knowledge.GameKnowledge(GAME)
     require(manual.set_fields((knowledge.FieldSpec("tier", "integer"),), confirmed=True),
             "manual field fixture failed")
     require(manual.create_record("card-alpha", {"name": "Synthetic card", "tier": 2},
                                  confirmed=True), "manual record fixture failed")
-    control = bindings.Control("keyboard", "A")
-    stroke = bindings.Stroke((control,), 100)
-    binding = bindings.Binding(BINDING, "Synthetic action", (stroke,))
-    profile_id = "00000000000000000000000000000002"
-    profile = bindings.Profile(profile_id, "Synthetic profile", (binding,))
-    game = bindings.GameBindings(GAME, (profile,), profile_id)
-    other = bindings.GameBindings(OTHER_GAME)
-    library = bindings.BindingLibrary((game, other))
-    book, _scope, features = _video_fixture()
+    library = _binding_fixture()
+    book, _scope, _features = _video_fixture()
+    model_book, model_features = _cross_source_fixture()
     return {
         "manual.json": manual.to_json().encode("utf-8"),
         "bindings.json": library.to_json().encode("utf-8"),
         "evidence.json": book.to_json().encode("utf-8"),
-        "model.spvideo": VideoModel(book, features).to_bytes(),
+        "model.spvideo": VideoModel(model_book, model_features).to_bytes(),
     }
 
 
@@ -293,7 +367,7 @@ def studio_documents() -> dict[str, tuple[dict, dict]]:
     manual = knowledge.GameKnowledge.from_dict(first)
     require(manual.edit_record("card-alpha", {"name": "Synthetic card", "tier": 3},
                                expected_version=1, confirmed=True), "manual revision failed")
-    book, _scope, features = _video_fixture()
+    book, features = _cross_source_fixture()
     revised = tuple(replace(feature, frame=replace(feature.frame, change_milli=110))
                     for feature in features)
     return {
@@ -320,7 +394,7 @@ def compact_documents() -> dict[str, tuple[dict, ...]]:
 
 def _scratch() -> Path:
     # Keep synthetic scratch data for inspection on the hosted runner.
-    return _local_path(Path(tempfile.mkdtemp(prefix="shadowplayer-studio-qa-")))
+    return _local_path(Path(tempfile.mkdtemp(prefix="shadowplayer-studio-qa-", dir=_runner_temp())))
 
 
 def build_store() -> store.LearningStore:
@@ -396,6 +470,10 @@ def _check_store(database: store.LearningStore) -> None:
     _book, scope, _features = _video_fixture()
     require(stored_video.predict(Frame(300, (80,) * 64, 110, 2, 0), scope, ()).status == "predicted",
             "stored video model could not be reloaded")
+    video_history = database.document_history("video")
+    require(tuple(row["revision"] for row in video_history) == (1, 2), "video history changed")
+    for row in video_history:
+        _check_cross_source_model(canonical(row["value"]), revised=row["revision"] == 2)
 
 
 def _check_documents(files: dict[str, bytes]) -> None:
@@ -412,6 +490,19 @@ def _check_documents(files: dict[str, bytes]) -> None:
             and library.games[0].profiles[0].bindings[0].id == BINDING
             and library.games[1].game_id == OTHER_GAME and not library.games[1].profiles,
             "binding profile reload differs or games overlap")
+    game = library.games[0]
+    require(game.active_profile_id == game.profiles[0].id
+            and game.profiles[0].name == "Synthetic profile"
+            and game.profiles[0].bindings[0].action == "Synthetic action"
+            and len(game.profiles) == 2 and game.profiles[1].name == "Synthetic sequence profile",
+            "binding profile names or selection changed")
+    sequence = game.profiles[1].bindings[0]
+    require(sequence.id == SEQUENCE_BINDING and sequence.action == "Synthetic sequence"
+            and tuple(s.duration_ms for s in sequence.strokes) == (45, 240, 75)
+            and tuple(tuple((c.source, c.code, c.slot) for c in s.controls) for s in sequence.strokes) ==
+            ((("keyboard", "Shift", None), ("keyboard", "K", None)),
+             (("mouse", "left", None),), (("controller", "a", 2),))
+            and library == _binding_fixture(), "ordered binding controls changed")
     book = evidence.EvidenceBook.from_json(files["evidence.json"].decode("utf-8"))
     require(len(book.confirmed_truths()) == 2, "reviewed evidence was not restored")
     model = VideoModel.from_bytes(files["model.spvideo"], trusted_reviews=True)
@@ -420,6 +511,7 @@ def _check_documents(files: dict[str, bytes]) -> None:
     prediction = model.predict(frame, scope, ())
     require(prediction.status == "predicted" and prediction.label == (BINDING, None, None)
             and prediction.support == 2, "reviewed local model prediction changed")
+    _check_cross_source_model(files["model.spvideo"])
     require(model.predict(Frame(300, (255,) * 64, 100, 2, 0), scope, ()).status == "unfamiliar",
             "unfamiliar synthetic frame did not abstain")
     try:
@@ -576,11 +668,17 @@ def _check_database(data: bytes, version: int) -> None:
         other.close()
 
 
-def _receipt(host: dict, files: dict[str, bytes]) -> dict:
+def _receipt(host: dict, files: dict[str, bytes], *, input_receipt_sha256=None) -> dict:
+    require(host["job"] in (LINUX_EXPORT, WINDOWS_EXCHANGE), "this job cannot produce a receipt")
+    require((host["job"] == LINUX_EXPORT and input_receipt_sha256 is None)
+            or (host["job"] == WINDOWS_EXCHANGE and type(input_receipt_sha256) is str
+                and re.fullmatch(r"[0-9a-f]{64}", input_receipt_sha256) is not None),
+            "invalid input receipt identity")
     return {
         "schema": SCHEMA,
         "database_versions": dict(DATABASE_VERSIONS),
         "producer": host,
+        "input_receipt_sha256": input_receipt_sha256,
         "source": {"hash_algorithm": HASH_ALGORITHM, "files": source_hashes(),
                    "tree_sha256": verified_source_digest()},
         "artifacts": [{"name": name, "size_bytes": len(files[name]), "sha256": digest(files[name])}
@@ -588,20 +686,28 @@ def _receipt(host: dict, files: dict[str, bytes]) -> dict:
     }
 
 
-def _validate_receipt(receipt, host: dict) -> None:
-    require(type(receipt) is dict and set(receipt) == {"schema", "database_versions", "producer", "source", "artifacts"}
-            and receipt["schema"] == SCHEMA, "invalid receipt schema")
+def _validate_receipt(receipt, host: dict, *, original: bool = False) -> None:
+    require(type(receipt) is dict and set(receipt) == {
+        "schema", "database_versions", "producer", "source", "artifacts", "input_receipt_sha256"}
+        and receipt["schema"] == SCHEMA, "invalid receipt schema")
     versions = receipt["database_versions"]
     require(type(versions) is dict and set(versions) == set(DATABASE_VERSIONS)
             and all(type(versions[name]) is int and versions[name] == version
                     for name, version in DATABASE_VERSIONS.items()), "invalid database versions")
     producer = receipt["producer"]
     require(type(producer) is dict and set(producer) == set(host), "invalid producer fields")
-    expected_job = LINUX_EXPORT if host["job"] == WINDOWS_EXCHANGE else WINDOWS_EXCHANGE
+    require(host["job"] in (WINDOWS_EXCHANGE, LINUX_VERIFY)
+            and (not original or host["job"] == LINUX_VERIFY), "invalid receipt consumer")
+    expected_job = LINUX_EXPORT if original or host["job"] == WINDOWS_EXCHANGE else WINDOWS_EXCHANGE
     expected_system = "Linux" if expected_job == LINUX_EXPORT else "Windows"
     images = {"ubuntu24"} if expected_system == "Linux" else {"win25", "win25-vs2026"}
     require(producer["job"] == expected_job and producer["system"] == expected_system
-            and producer["image"] in images, "unexpected peer job or image")
+            and type(producer["image"]) is str and producer["image"] in images, "unexpected peer job or image")
+    parent = receipt["input_receipt_sha256"]
+    require((expected_job == LINUX_EXPORT and parent is None)
+            or (expected_job == WINDOWS_EXCHANGE and type(parent) is str
+                and re.fullmatch(r"[0-9a-f]{64}", parent) is not None),
+            "invalid input receipt identity")
     for key in ("architecture", "runner_environment", "implementation", "python",
                 "repository", "run_id", "run_attempt", "commit"):
         require(type(producer[key]) is type(host[key]) and producer[key] == host[key],
@@ -620,41 +726,37 @@ def _validate_receipt(receipt, host: dict) -> None:
                 "invalid artifact metadata")
 
 
-def export(directory: Path) -> None:
-    host = host_identity()
-    require(host["job"] in (LINUX_EXPORT, WINDOWS_EXCHANGE), "this job cannot export")
+def _runner_temp() -> Path:
+    value = os.environ.get("RUNNER_TEMP", "")
+    require(bool(value) and Path(value).is_absolute(), "an absolute runner temp is required")
+    root = _local_path(Path(value))
+    _plain_directory(root)
+    return root
+
+
+def _exchange_directory(directory: Path) -> Path:
+    require(Path(directory).is_absolute(), "an absolute exchange directory is required")
     directory = _local_path(directory)
-    _plain_directory(directory.parent)
-    require(not os.path.lexists(directory), "export requires a new directory")
-    database = build_store()
-    try:
-        directory.mkdir(exist_ok=False)
-        legacy_data = legacy_v2_bytes(database)
-        _check_database(legacy_data, 2)
-        write_new(directory / "studio-v2.sqlite3", legacy_data)
-        database.save_new(directory / "studio-v3.sqlite3")
-    finally:
-        database.close()
-    for name, data in document_fixtures().items():
-        write_new(directory / name, data)
-    files = {name: read_file(directory / name, MAX_FILE if name.endswith(".sqlite3") else MAX_JSON)
-             for name in DATA_NAMES}
+    require(directory.parent == _runner_temp(), "exchange must be a direct runner temp child")
+    return directory
+
+
+def _check_bundle(files: dict[str, bytes]) -> None:
+    require(set(files) == set(DATA_NAMES), "invalid artifact names")
     for name, version in DATABASE_VERSIONS.items():
         _check_database(files[name], version)
     _check_documents(files)
-    write_new(directory / RECEIPT, canonical(_receipt(host, files)))
 
 
-def verify(directory: Path) -> None:
-    host = host_identity()
-    require(host["job"] in (WINDOWS_EXCHANGE, LINUX_VERIFY), "this job cannot verify")
-    directory = _local_path(directory)
+def _load(directory: Path, host: dict, *, original: bool = False) -> tuple[dict[str, bytes], bytes]:
+    directory = _exchange_directory(directory)
     _plain_directory(directory)
-    require({p.name for p in directory.iterdir()} == set(DATA_NAMES) | {RECEIPT},
+    names = set(DATA_NAMES) | {RECEIPT}
+    require({p.name for p in directory.iterdir()} == names,
             "artifact directory has missing or extra files")
     receipt_data = read_file(directory / RECEIPT, MAX_RECEIPT)
     receipt = parse_json(receipt_data, MAX_RECEIPT)
-    _validate_receipt(receipt, host)
+    _validate_receipt(receipt, host, original=original)
     files = {}
     for entry in receipt["artifacts"]:
         name = entry["name"]
@@ -662,26 +764,120 @@ def verify(directory: Path) -> None:
         require(len(data) == entry["size_bytes"] and digest(data) == entry["sha256"],
                 f"artifact size or SHA-256 mismatch: {name}")
         files[name] = data
-    for name, version in DATABASE_VERSIONS.items():
-        _check_database(files[name], version)
-    _check_documents(files)
+    _check_bundle(files)
+    require({p.name for p in directory.iterdir()} == names, "artifact directory changed")
     for name, data in files.items():
         require(read_file(directory / name, MAX_FILE if name.endswith(".sqlite3") else MAX_JSON) == data,
                 "verification changed an artifact")
     require(read_file(directory / RECEIPT, MAX_RECEIPT) == receipt_data,
             "verification changed the receipt")
+    return files, receipt_data
+
+
+def _write_bundle(directory: Path, host: dict, files: dict[str, bytes], *, input_receipt_sha256=None) -> None:
+    directory = _exchange_directory(directory)
+    require(not os.path.lexists(directory), "export requires a new directory")
+    _check_bundle(files)
+    receipt = canonical(_receipt(host, files, input_receipt_sha256=input_receipt_sha256))
+    directory.mkdir(exist_ok=False)
+    for name in DATA_NAMES:
+        write_new(directory / name, files[name])
+    write_new(directory / RECEIPT, receipt)
+
+
+def _serialize_loaded(files: dict[str, bytes]) -> dict[str, bytes]:
+    """Serialize the loaded domain objects, keeping both SQLite versions and histories."""
+    result = {
+        "manual.json": knowledge.GameKnowledge.from_json(files["manual.json"].decode("utf-8")).to_json().encode("utf-8"),
+        "bindings.json": bindings.BindingLibrary.from_json(files["bindings.json"].decode("utf-8")).to_json().encode("utf-8"),
+        "evidence.json": evidence.EvidenceBook.from_json(files["evidence.json"].decode("utf-8")).to_json().encode("utf-8"),
+        "model.spvideo": VideoModel.from_bytes(files["model.spvideo"], trusted_reviews=True).to_bytes(),
+    }
+    for name, version in DATABASE_VERSIONS.items():
+        data = files[name]
+        _check_sqlite_profile(data, version)
+        database = store.LearningStore.from_bytes(data, GAME)
+        try:
+            history = {domain: database.document_history(domain) for domain in ("knowledge", "video")}
+            current = {domain: database.read_document(domain) for domain in history}
+            serialized = database.to_bytes()
+            require(serialized == data, "SQLite serialization changed the original version or bytes")
+        finally:
+            database.close()
+        restored = store.LearningStore.from_bytes(serialized, GAME)
+        try:
+            require(restored.to_bytes() == data
+                    and all(restored.document_history(domain) == history[domain]
+                            and restored.read_document(domain) == current[domain] for domain in history),
+                    "SQLite serialization changed document history")
+        finally:
+            restored.close()
+        result[name] = serialized
+    require(result == files, "domain serialization changed the input artifacts")
+    return result
+
+
+def export(directory: Path) -> None:
+    host = host_identity()
+    require(host["job"] == LINUX_EXPORT, "only Linux export may create the original")
+    directory = _exchange_directory(directory)
+    require(not os.path.lexists(directory), "export requires a new directory")
+    database = build_store()
+    try:
+        files = document_fixtures()
+        files["studio-v2.sqlite3"] = legacy_v2_bytes(database)
+        files["studio-v3.sqlite3"] = database.to_bytes()
+    finally:
+        database.close()
+    _write_bundle(directory, host, files)
+
+
+def verify(directory: Path) -> None:
+    host = host_identity()
+    require(host["job"] == WINDOWS_EXCHANGE, "verify is the Windows input preflight")
+    _load(directory, host)
+
+
+def reexport(source: Path, directory: Path) -> None:
+    host = host_identity()
+    require(host["job"] == WINDOWS_EXCHANGE, "only Windows may reexport")
+    source, directory = _exchange_directory(source), _exchange_directory(directory)
+    require(source != directory and not os.path.lexists(directory), "reexport requires a new directory")
+    files, receipt_data = _load(source, host)
+    serialized = _serialize_loaded(files)
+    require(_load(source, host) == (files, receipt_data), "input changed during reexport")
+    _write_bundle(directory, host, serialized, input_receipt_sha256=digest(receipt_data))
+    require(_load(source, host) == (files, receipt_data), "input changed during reexport")
+
+
+def roundtrip(original: Path, returned: Path) -> None:
+    host = host_identity()
+    require(host["job"] == LINUX_VERIFY, "only Linux verification may check the roundtrip")
+    original, returned = _exchange_directory(original), _exchange_directory(returned)
+    require(original != returned, "roundtrip requires distinct directories")
+    original_files, original_receipt = _load(original, host, original=True)
+    returned_files, returned_receipt = _load(returned, host)
+    require(parse_json(returned_receipt, MAX_RECEIPT)["input_receipt_sha256"] == digest(original_receipt),
+            "Windows receipt does not bind the original Linux receipt")
+    require(returned_files == original_files, "roundtrip artifacts differ from the Linux original")
+    require(_load(original, host, original=True) == (original_files, original_receipt)
+            and _load(returned, host) == (returned_files, returned_receipt),
+            "roundtrip inputs changed during verification")
 
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if len(arguments) != 2 or arguments[0] not in ("export", "verify"):
-        print("usage: verify_studio_exchange.py export <new-dir> | verify <dir>", file=sys.stderr)
+    operations = {"export": (export, 2), "verify": (verify, 2),
+                  "reexport": (reexport, 3), "roundtrip": (roundtrip, 3)}
+    if not arguments or arguments[0] not in operations or len(arguments) != operations[arguments[0]][1]:
+        print("usage: verify_studio_exchange.py export <new-dir> | verify <linux-input> | "
+              "reexport <linux-input> <new-windows-output> | roundtrip <original-linux-input> <windows-input>",
+              file=sys.stderr)
         return 2
     try:
-        operation = export if arguments[0] == "export" else verify
-        operation(Path(arguments[1]))
+        operations[arguments[0]][0](*(Path(value) for value in arguments[1:]))
     except Exception as error:
-        print(f"Studio exchange {arguments[0]} failed: {type(error).__name__}: {error}", file=sys.stderr)
+        print(f"Studio exchange {arguments[0]} failed: {type(error).__name__}", file=sys.stderr)
         return 1
     print(f"Studio exchange {arguments[0]} complete")
     return 0

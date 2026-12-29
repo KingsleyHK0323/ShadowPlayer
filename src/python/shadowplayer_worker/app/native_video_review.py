@@ -6,6 +6,7 @@ OpenAI-Codex_TimingInsightZ
 OpenAI-Codex_SavedPredictionAB
 OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
+OpenAI-Codex_ArchiveEvidenceAC
 """
 
 from __future__ import annotations
@@ -324,6 +325,30 @@ def _append_timing(description, line):
         return description
     return description + "\n" + line
 
+# Saved frame measurements describe the whole image only. No media is opened.
+_FRAME_LINES = (
+    "Saved image change {change}; whole-image shift estimate (x, y): {motion}. "
+    "Not object or key detection or speed; first-frame zero does not imply a still game.",
+    "Saved image change {change}; whole-image shift estimate (x, y): {motion}. "
+    "Not object or key detection or speed; first-frame zero does not imply a still game.",
+    "已儲存畫面變化 {change}；整幅畫面位移估算（x、y）：{motion}。非物件或按鍵偵測，亦非速度；首幀為零不代表遊戲靜止。",
+    "已儲存畫面變化 {change}；整幅畫面位移估算（x、y）：{motion}。非物件或按鍵偵測，亦非速度；首幀為零不代表遊戲靜止。",
+    "已保存画面变化 {change}；整幅画面位移估算（x、y）：{motion}。并非物体或按键检测，也不是速度；首帧为零不代表游戏静止。",
+)
+_NO_MOTION = ("no displacement estimate", "no displacement estimate",
+              "無位移估算", "無位移估算", "无位移估算")
+
+
+def _saved_frame_line(frame, language):
+    # The caller has already validated the saved Frame through _feature_for.
+    index = _LANGUAGES.index(language)
+    change = f"{frame.change_milli // 1000}.{frame.change_milli % 1000:03d}"
+    motion = (_NO_MOTION[index] if frame.dx is None else
+              f"{frame.dx:+d}, {frame.dy:+d} px")
+    return _FRAME_LINES[index].format(change=change, motion=motion)
+
+
+
 # These labels describe suggestions only. The model never receives the selected
 # proposal's link as an inference input.
 _PREDICTION_WORDS = {
@@ -485,6 +510,7 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
         description = _append_timing(description, line)
         full, compact = _saved_prediction_lines(model, f, scope, knowledge, language)
         description = _append_predictions(description, full, compact)
+        description = _append_timing(description, _saved_frame_line(f.frame, language))
         state_bytes = _canonical(state)
         _need(len(state_bytes) <= _LIMIT)
         receipt = hashlib.sha256(_canonical({

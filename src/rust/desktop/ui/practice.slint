@@ -60,6 +60,7 @@ component HoldPointer inherits FocusScope {
     callback stop(string);
     callback key-start(string);
     callback key-stop(string);
+    callback abandon();
     min-height: 48px;
     min-width: 90px;
     accessible-role: button;
@@ -78,6 +79,8 @@ component HoldPointer inherits FocusScope {
     }
     changed has-focus => {
         if (!root.has-focus) {
+            if (root.available && ((root.touch-held && root.pointer-available) || (root.key-held && root.keyboard-available))) { root.abandon(); }
+            root.touch-held = false;
             root.space-held = false;
             root.enter-held = false;
         }
@@ -543,17 +546,27 @@ export component PracticePage inherits Rectangle {
         input-scroll.content-y = 0px;
     }
     changed inputs-open => { if (!root.inputs-open) { root.setup-focus-pending = false; } }
-    property <bool> input-enabled: root.teaching && Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming && !root.inputs-open;
+    property <bool> conflict-pending: false;
+    property <bool> conflict-reset-ready: Desk.paused || !Desk.running;
+    changed conflict-reset-ready => { if (root.conflict-reset-ready) { root.conflict-pending = false; } }
+    property <bool> input-enabled: root.teaching && Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming && !root.inputs-open && !root.conflict-pending;
     pure function selected(index: int) -> bool {
         if (index < 0 || index >= 14) { return false; }
         let weight = root.device-bits[index];
         return floor(Desk.selected-devices / weight) - 2 * floor(Desk.selected-devices / (weight * 2)) == 1;
     }
-    // Keep sources separate until the shell resolves simultaneous input.
+    // OpenAI-Codex_ManualDirectionsAC: conflicting holds pause without publishing a neutral sample.
+    function conflicting-input(source: string) {
+        root.conflict-pending = true;
+        root.release-input();
+        if (source == "move") { Desk.action("move", "conflict"); }
+        else if (source == "pointer") { Desk.action("pointer", "conflict"); }
+    }
     function publish-keys() {
         let left = root.key-left || root.button-key-left;
         let right = root.key-right || root.button-key-right;
-        let direction = left == right ? "0" : left ? "-1" : "1";
+        if (left && right) { root.conflicting-input("move"); return; }
+        let direction = left ? "-1" : right ? "1" : "0";
         if (root.key-direction != direction) {
             root.key-direction = direction;
             Desk.action("move", direction);
@@ -562,13 +575,15 @@ export component PracticePage inherits Rectangle {
     function publish-pointer() {
         let left = root.button-left || root.canvas-direction == "-1";
         let right = root.button-right || root.canvas-direction == "1";
-        let direction = left == right ? "0" : left ? "-1" : "1";
+        if (left && right) { root.conflicting-input("pointer"); return; }
+        let direction = left ? "-1" : right ? "1" : "0";
         if (root.pointer-direction != direction) {
             root.pointer-direction = direction;
             Desk.action("pointer", direction);
         }
     }
     function publish-input() {
+        if (!root.input-enabled) { root.release-input(); return; }
         root.publish-keys();
         root.publish-pointer();
     }
@@ -598,13 +613,21 @@ export component PracticePage inherits Rectangle {
             root.publish-input();
         }
     }
+    // OpenAI-Codex_ManualDirectionsAC: focus loss must not create a release sample.
+    function interrupt-held-input() {
+        if (!root.input-enabled) { return; }
+        root.conflict-pending = true;
+        root.release-input();
+        Desk.action("blur", "");
+    }
     function clear-arena-input() {
-        root.key-left = false;
-        root.key-right = false;
-        root.canvas-direction = "0";
-        root.publish-input();
+        if (root.key-left || root.key-right || root.canvas-direction != "0") {
+            if (root.input-enabled) { root.interrupt-held-input(); }
+            else { root.release-input(); }
+        }
     }
     function release-input() {
+        // Clearing a hold on pause or focus loss is not a demonstrated release.
         root.key-left = false;
         root.key-right = false;
         root.button-left = false;
@@ -612,7 +635,8 @@ export component PracticePage inherits Rectangle {
         root.button-key-left = false;
         root.button-key-right = false;
         root.canvas-direction = "0";
-        root.publish-input();
+        root.key-direction = "0";
+        root.pointer-direction = "0";
     }
     // Focus once when teaching actually starts or resumes with keyboard input.
     property <bool> teaching-keyboard-active: root.teaching && Desk.running && !Desk.paused && root.selected(0);
@@ -643,10 +667,7 @@ export component PracticePage inherits Rectangle {
         root.release-input();
         Desk.action("teach", "");
     }
-    function toggle-pause() {
-        root.release-input();
-        Desk.action("pause", "");
-    }
+    // Pause and resume use fixed intents in their respective controls. OpenAI-Codex_ManualDirectionsAC
     // The play area stays in view while secondary device settings scroll.
     VerticalLayout {
         padding: 6px;
@@ -718,12 +739,25 @@ export component PracticePage inherits Rectangle {
                 label: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
                 invoke => { root.release-input(); Desk.action("stop", ""); }
             }
-            if Desk.running || Desk.paused : DeskButton {
-                label: Desk.paused
-                    ? Desk.tx("Resume", "Resume", "繼續", "繼續", "继续")
-                    : Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+            if Desk.running && !Desk.paused : DeskButton {
+                label: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
                 available: !Desk.busy && !Desk.confirming;
-                invoke => { root.toggle-pause(); }
+                invoke => {
+                    if (Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming) {
+                        root.release-input();
+                        Desk.action("pause", "pause");
+                    }
+                }
+            }
+            if Desk.paused : DeskButton {
+                label: Desk.tx("Resume", "Resume", "繼續", "繼續", "继续");
+                available: !Desk.busy && !Desk.confirming;
+                invoke => {
+                    if (Desk.paused && !Desk.busy && !Desk.confirming) {
+                        root.release-input();
+                        Desk.action("pause", "resume");
+                    }
+                }
             }
         if root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
             spacing: 8px;
@@ -738,6 +772,7 @@ export component PracticePage inherits Rectangle {
                 stop(direction) => { root.button-held(direction, false); }
                 key-start(direction) => { root.button-key-held(direction, true); }
                 key-stop(direction) => { root.button-key-held(direction, false); }
+                abandon => { root.interrupt-held-input(); }
             }
             HoldPointer {
                 label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
@@ -750,6 +785,7 @@ export component PracticePage inherits Rectangle {
                 stop(direction) => { root.button-held(direction, false); }
                 key-start(direction) => { root.button-key-held(direction, true); }
                 key-stop(direction) => { root.button-key-held(direction, false); }
+                abandon => { root.interrupt-held-input(); }
             }
         }
         }

@@ -289,6 +289,8 @@ export component StudioPanel inherits Rectangle {
         spacing: 8px;
         padding: 8px;
         if !root.records-review-active : HorizontalLayout {
+            height: 48px;
+            vertical-stretch: 0;
             spacing: 6px;
             DeskButton {
                 horizontal-stretch: 1;
@@ -586,14 +588,18 @@ export component StudioPanel inherits Rectangle {
                     }
                     return reject;
                 }
-                ScrollView {
+                VerticalLayout {
                     width: parent.width;
                     height: parent.height;
-                    VerticalLayout {
-                        width: root.width - 40px;
-                        height: self.preferred-height;
-                        padding: 12px;
-                        spacing: 10px;
+                    padding: 12px;
+                    spacing: 8px;
+                    ScrollView {
+                        vertical-stretch: 1;
+                        min-height: 32px;
+                        VerticalLayout {
+                            width: max(0px, root.width - 64px);
+                            height: self.preferred-height;
+                            spacing: 10px;
                         Text {
                             text: Desk.tx("Review records copy", "Review records copy", "檢視記錄副本", "檢視記錄副本", "查看记录副本");
                             color: #eef5fa;
@@ -622,11 +628,19 @@ export component StudioPanel inherits Rectangle {
                             color: #a8bbc5;
                             wrap: word-wrap;
                         }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 48px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
                         records-cancel := MigrationCancel {
+                            horizontal-stretch: 1;
                             available: Studio.r-token == "" || (!Studio.r-busy && root.submitted-records-token != Studio.r-token);
                             invoke => { root.cancel-records-review(); }
                         }
                         DeskButton {
+                            horizontal-stretch: 1;
                             caption: Desk.tx("Save new JSONL", "Save new JSONL", "儲存新 JSONL", "儲存新 JSONL", "保存新 JSONL");
                             enabled: root.has-root && !Studio.r-busy && !Desk.busy && !Desk.confirming &&
                                 !Desk.dirty && !Desk.record-dirty && Studio.r-token != "" &&
@@ -651,14 +665,18 @@ export component StudioPanel inherits Rectangle {
                     }
                     return reject;
                 }
-                ScrollView {
+                VerticalLayout {
                     width: parent.width;
                     height: parent.height;
-                    VerticalLayout {
-                        width: root.width - 40px;
-                        height: self.preferred-height;
-                        padding: 12px;
-                        spacing: 10px;
+                    padding: 12px;
+                    spacing: 8px;
+                    ScrollView {
+                        vertical-stretch: 1;
+                        min-height: 32px;
+                        VerticalLayout {
+                            width: max(0px, root.width - 64px);
+                            height: self.preferred-height;
+                            spacing: 10px;
                         Text {
                             text: Desk.tx("Review database migration", "Review database migration", "檢視資料庫遷移", "檢視資料庫移轉", "查看数据库迁移");
                             color: #eef5fa;
@@ -675,11 +693,19 @@ export component StudioPanel inherits Rectangle {
                             color: #a8bbc5;
                             wrap: word-wrap;
                         }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 48px;
+                        vertical-stretch: 0;
+                        spacing: 8px;
                         MigrationCancel {
+                            horizontal-stretch: 1;
                             available: !Studio.m-busy && Studio.m-token != "" && root.submitted-migration-token != Studio.m-token;
                             invoke => { Desk.action("studio-migration-cancel", Studio.m-token); }
                         }
                         DeskButton {
+                            horizontal-stretch: 1;
                             caption: Desk.tx("Create separate v3", "Create separate v3", "建立獨立 v3", "建立獨立 v3", "创建独立 v3");
                             enabled: root.has-root && !Studio.m-busy && !Desk.busy && !Desk.confirming &&
                                 !Desk.dirty && !Desk.record-dirty && Studio.m-token != "" &&
@@ -750,3 +776,4 @@ export component StudioPanel inherits Rectangle {
         }
     }
 }
+// OpenAI-Codex_StudioLayoutAC
