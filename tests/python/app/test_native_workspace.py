@@ -159,7 +159,8 @@ class NativeWorkspaceTests(unittest.TestCase):
                     other = self.action("files")
                     self.assertNotIn("warning", other)
                     self.assertEqual(other["steps"], [])
-                    self.action("root_switch", "0")
+                    returned = self.action("root_switch", "0")
+                    self.assertEqual(returned["warning"], "step_unavailable")
                     self.assertEqual(self.action("files")["warning"], "step_unavailable")
                     self.assertNotIn("warning", self.action("files"))
             self.assertEqual(control.call_count, 2)
@@ -176,6 +177,40 @@ class NativeWorkspaceTests(unittest.TestCase):
         snapshot = self.action("files")
         self.assertEqual(snapshot["steps"], [])
         self.assertEqual(snapshot["warning"], "step_unavailable")
+
+    # OpenAI-Codex_StepsWarningAJ: A completed publication survives a failed history write.
+    def test_studio_completed_file_warning_is_root_scoped_and_not_consumed_by_switch(self):
+        self.action("root_open", str(self.first))
+        self.action("root_open", str(self.second))
+        self.action("root_switch", "0")
+        studio = self.session._studio_session()
+        output = self.first / "completed.jsonl"
+        reply = {"status": "records_saved", "records": {
+            "destination": str(output), "bytes": 3, "sha256": "a" * 64,
+        }}
+
+        def completed(*args):
+            with output.open("xb") as stream:
+                stream.write(b"{}\n")
+            return reply
+
+        with patch.object(studio, "bind"), patch.object(studio, "control", side_effect=completed) as control, \
+                patch.object(self.session._history, "record", side_effect=OSError("synthetic")) as record:
+            result = self.session.handle("workspace_studio", {
+                "action": "records-save", "value": "ticket", "confirmed": True,
+            })
+            self.assertIs(result, reply)
+            control.assert_called_once()
+            record.assert_called_once()
+        self.assertEqual(output.read_bytes(), b"{}\n")
+        other = self.action("root_switch", "1")
+        self.assertNotIn("warning", other)
+        self.assertNotIn("warning", self.action("files"))
+        self.assertEqual(self.action("root_switch", "0")["warning"], "step_unavailable")
+        self.assertEqual(self.action("files")["warning"], "step_unavailable")
+        self.assertNotIn("warning", self.action("files"))
+        self.assertEqual(output.read_bytes(), b"{}\n")
+        self.assertEqual(self.session._snapshot()["steps"], [])
 
     def test_studio_file_step_rejects_external_or_malformed_paths(self):
         self.action("root_open", str(self.first))

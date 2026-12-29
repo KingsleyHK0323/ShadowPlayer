@@ -7,7 +7,7 @@
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use slint::platform::WindowEvent;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -223,6 +223,123 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32, evidence: Option<&P
         }
     }
     Ok(hash)
+}
+
+// OpenAI-Codex_GlyphProbeAJ: Compare only the synthetic footer's leftmost 32 logical pixels.
+fn status_crop(ui: &DeskWindow, scale: f32) -> Result<(usize, Vec<[u8; 3]>), &'static str> {
+    let buffer = ui.window().take_snapshot().map_err(|_| "glyph-snapshot")?;
+    let (width, height) = (buffer.width() as usize, buffer.height() as usize);
+    let pixels = buffer.as_slice();
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
+        return Err("glyph-snapshot");
+    }
+    let right = ((32.0 * scale).floor() as usize).min(width);
+    let top = height.saturating_sub((36.0 * scale).floor() as usize);
+    if right == 0 || top >= height { return Err("glyph-snapshot"); }
+    let mut crop = Vec::with_capacity(right * (height - top));
+    for y in top..height {
+        for p in &pixels[y * width..y * width + right] {
+            crop.push([p.r, p.g, p.b]);
+        }
+    }
+    Ok((right, crop))
+}
+
+// Normalize the ink bounds so a repeated missing-glyph box cannot pass by shifting.
+fn glyph_ink(background: &[[u8; 3]], rendered: &[[u8; 3]], width: usize, scale: f32)
+    -> Option<HashSet<(usize, usize)>>
+{
+    if width == 0 || background.is_empty() || background.len() != rendered.len()
+        || background.len() % width != 0 || !scale.is_finite() || scale <= 0.0
+    { return None; }
+    let expected = [0x14u8, 0x1c, 0x22];
+    if background.iter().any(|p| (0..3).any(|c| p[c].abs_diff(expected[c]) > 4)) {
+        return None;
+    }
+    let points = rendered.iter().zip(background).enumerate().filter_map(|(i, (p, bg))| {
+        let brighter = (0..3).map(|c| i32::from(p[c]) - i32::from(bg[c])).sum::<i32>();
+        (brighter >= 60).then_some((i % width, i / width))
+    }).collect::<Vec<_>>();
+    let minimum = (6.0 * scale * scale).ceil() as usize;
+    if points.len() < minimum { return None; }
+    let min_x = points.iter().map(|p| p.0).min()?;
+    let min_y = points.iter().map(|p| p.1).min()?;
+    Some(points.into_iter().map(|(x, y)| (x - min_x, y - min_y)).collect())
+}
+
+fn same_glyph(a: &HashSet<(usize, usize)>, b: &HashSet<(usize, usize)>) -> bool {
+    let common = a.intersection(b).count();
+    let total = a.len() + b.len() - common;
+    total != 0 && common * 10 >= total * 9
+}
+
+fn check_home_glyphs(ui: &DeskWindow, language: usize, scale: f32) -> Result<(), &'static str> {
+    let glyphs = match language {
+        2 | 3 => ["啟", "查", "與"],
+        4 => ["启", "查", "与"],
+        _ => return Err("glyph-language"),
+    };
+    let desk = ui.global::<Desk>();
+    let original = desk.get_status();
+    // These three glyphs only detect blank or repeated boxes, not full text correctness.
+    let original_pixels = status_crop(ui, scale)?;
+    let result = (|| {
+        desk.set_status("".into());
+        let (width, background) = status_crop(ui, scale)?;
+        let mut seen = Vec::new();
+        let empty_codes = ["glyph-cell-1-empty", "glyph-cell-2-empty", "glyph-cell-3-empty"];
+        let duplicate_codes = ["glyph-cell-1-duplicate", "glyph-cell-2-duplicate", "glyph-cell-3-duplicate"];
+        for (index, glyph) in glyphs.iter().enumerate() {
+            desk.set_status((*glyph).into());
+            let (current_width, rendered) = status_crop(ui, scale)?;
+            if current_width != width { return Err("glyph-snapshot"); }
+            let ink = glyph_ink(&background, &rendered, width, scale).ok_or(empty_codes[index])?;
+            if seen.iter().any(|previous| same_glyph(previous, &ink)) {
+                return Err(duplicate_codes[index]);
+            }
+            seen.push(ink);
+        }
+        Ok(())
+    })();
+    // Restore the original synthetic status even when a snapshot or glyph check fails.
+    desk.set_status(original);
+    if result.is_ok() {
+        let restored = status_crop(ui, scale).map_err(|_| "glyph-restore")?;
+        if restored != original_pixels { return Err("glyph-restore"); }
+    }
+    result
+}
+
+#[cfg(test)]
+mod glyph_probe_tests {
+    use super::{glyph_ink, same_glyph};
+
+    #[test]
+    fn blank_and_repeated_ink_are_rejected() {
+        let bg = vec![[0x14, 0x1c, 0x22]; 64];
+        assert!(glyph_ink(&bg, &bg, 8, 1.0).is_none());
+        let mut first = bg.clone();
+        let mut shifted = bg.clone();
+        let mut different = bg.clone();
+        for i in 0..6 {
+            first[i * 8] = [0xa8, 0xbb, 0xc5];
+            shifted[i * 8 + 2] = [0xa8, 0xbb, 0xc5];
+            different[i] = [0xa8, 0xbb, 0xc5];
+        }
+        let first = glyph_ink(&bg, &first, 8, 1.0).unwrap();
+        let shifted = glyph_ink(&bg, &shifted, 8, 1.0).unwrap();
+        let different = glyph_ink(&bg, &different, 8, 1.0).unwrap();
+        assert!(same_glyph(&first, &shifted));
+        assert!(!same_glyph(&first, &different));
+        assert!(glyph_ink(&bg, &bg[..63], 8, 1.0).is_none());
+        assert!(glyph_ink(&bg, &first_pixels(), 8, 2.0).is_none());
+    }
+
+    fn first_pixels() -> Vec<[u8; 3]> {
+        let mut pixels = vec![[0x14, 0x1c, 0x22]; 64];
+        pixels[0] = [0xa8, 0xbb, 0xc5];
+        pixels
+    }
 }
 
 // OpenAI-Codex_KeyboardPanels: Inject keys into Slint only, never the host OS.
@@ -461,6 +578,8 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The window font follows the platform and the current language before it is shown.
+    ui.set_windows_typography(cfg!(target_os = "windows"));
     let actions = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
     let received = actions.clone();
     let callback_ui = ui.as_weak();
@@ -528,6 +647,13 @@ fn main() {
                     Ok(hash) => hash,
                     Err(code) => { fail(&mut state, code, case); return; }
                 };
+                // Preserve the original snapshot and evidence before changing the synthetic footer.
+                if !case.wide && case.view == 0 && matches!(case.language, 2 | 3 | 4) {
+                    if let Err(code) = check_home_glyphs(&ui, case.language, scale) {
+                        fail(&mut state, code, case);
+                        return;
+                    }
+                }
                 if let Some((previous, old_hash)) = state.previous {
                     if previous.wide == case.wide && previous.language == case.language
                         && previous.view != case.view && old_hash == hash

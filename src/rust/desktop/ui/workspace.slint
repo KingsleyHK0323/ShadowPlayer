@@ -323,11 +323,14 @@ export component WorkspacePage inherits Rectangle {
     }
 
     // OpenAI-Codex_ZipSurfaceAI: Keep navigation compact and let the content scroll.
+    // OpenAI-Codex_FilesLoopAJ: Keep container geometry independent of content measurement.
     VerticalLayout {
+        x: 0px;
+        y: 0px;
         width: parent.width;
         height: parent.height;
-        padding: root.height < 480px ? 8px : 16px;
-        spacing: root.height < 480px ? 6px : 10px;
+        padding: 8px;
+        spacing: 6px;
         if Desk.confirming : Rectangle {
             background: #302519;
             border-color: #ffce8d;
@@ -968,7 +971,7 @@ export component WorkspacePage inherits Rectangle {
                             changed current-token => {
                                 if (page-section.navigation-from != "" && page-section.current-token != "" && page-section.current-token != page-section.navigation-from) {
                                     page-section.navigation-from = "";
-                                    editor-scroll.viewport-y = 0px;
+                                    editor-scroll.content-y = 0px;
                                     if ((previous-page.has-focus || next-page.has-focus) && !Desk.busy && !Desk.confirming && Desk.transfer-review == "") {
                                         editor.focus();
                                         editor.set-selection-offsets(0, 0);
@@ -1028,7 +1031,7 @@ export component WorkspacePage inherits Rectangle {
                                 editor-scroll := ScrollView {
                                     width: parent.width;
                                     height: parent.height;
-                                    viewport-height: max(240px, measure.preferred-height + 24px);
+                                    content-height: max(240px, measure.preferred-height + 24px);
                                     Rectangle {
                                         width: max(1px, editor-scroll.width - 18px);
                                         height: max(240px, measure.preferred-height + 24px);

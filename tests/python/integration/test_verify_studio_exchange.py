@@ -1,5 +1,6 @@
 """Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC. OpenAI-Codex_DomainExchangeAE. OpenAI-Codex_ExchangeOfflineAF."""
 
+# OpenAI-Codex_ReviewExchangeAJ
 from pathlib import Path
 import os
 import sqlite3
@@ -231,6 +232,54 @@ class StudioExchangeTests(unittest.TestCase):
                     with patch.object(exchange, "host_identity", return_value=self.windows):
                         with self.assertRaises(exchange.ExchangeError):
                             exchange.verify(altered)
+
+    # OpenAI-Codex_ReviewExchangeAJ: Exercise the app boundary without media or disk storage.
+    def test_portable_review_reloads_and_reexports_without_fixture_rebuild(self):
+        original = exchange._make_review()
+        outer = exchange.parse_json(original)
+        self.assertEqual(set(outer), {"body", "sha256"})
+        self.assertEqual(outer["body"]["format"], "shadowplayer-video-v1")
+        self.assertEqual(outer["body"]["game_id"], exchange.GAME)
+        self.assertEqual(outer["sha256"], exchange.native_video._digest(outer["body"]))
+        with patch.object(exchange, "_review_seed", side_effect=AssertionError("fixture rebuild")), \
+             patch.object(exchange, "_make_review", side_effect=AssertionError("fixture export")):
+            self.assertEqual(exchange._roundtrip_review(original), original)
+        self.assertEqual(len(exchange.DATA_NAMES), 7)
+        self.assertIn("review.spvideo", exchange.DATA_NAMES)
+        self.assertEqual(len(set(exchange.DATA_NAMES) | {exchange.RECEIPT}), 8)
+
+    def test_portable_review_requires_exact_confirmation_and_rejects_forgery(self):
+        original = exchange._make_review()
+        repository = exchange._ReviewRepository(exports={exchange.REVIEW_PATH: original})
+        controller = exchange.native_video.NativeVideo(storage=exchange._PortableStorage())
+        try:
+            edits = {"transfer_path": exchange.REVIEW_PATH}
+            preview = exchange._review_call(controller, repository, "reload", edits=edits)
+            token = preview["confirmation"]["token"]
+            denied = exchange._review_call(controller, repository, "confirm-review", value=token,
+                                           edits=edits, payload={"trusted_sha256": "0" * 64})
+            self.assertNotEqual(denied["status_code"], "saved")
+            self.assertEqual(repository.read(exchange.GAME, "video"), (0, None))
+            self.assertEqual(repository.read_import(exchange.REVIEW_PATH), original)
+        finally:
+            controller.close()
+        for damage in ("checksum", "model", "game", "sync"):
+            with self.subTest(damage=damage):
+                outer = exchange.parse_json(original)
+                if damage == "checksum":
+                    outer["sha256"] = "0" * 64
+                else:
+                    if damage == "model":
+                        outer["body"]["model_sha256"] = "0" * 64
+                    elif damage == "game":
+                        outer["body"]["game_id"] = exchange.OTHER_GAME
+                    else:
+                        outer["body"]["state"]["sync"][0]["target_ms"] += 1
+                    outer["sha256"] = exchange.native_video._digest(outer["body"])
+                forged = exchange.native_video._canonical(outer)
+                with self.assertRaises(exchange.ExchangeError):
+                    exchange._roundtrip_review(forged)
+                self.assertEqual(exchange.digest(original), exchange.digest(repository.read_import(exchange.REVIEW_PATH)))
 
     def test_cross_source_replay_and_ordered_bindings(self):
         documents = exchange.document_fixtures()

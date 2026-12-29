@@ -333,6 +333,11 @@ component StatusDetailPage inherits Rectangle {
     }
 }
 export component DeskWindow inherits Window {
+    // OpenAI-Codex_FontAppAJ
+    in property <bool> windows-typography: false;
+    // An empty family keeps the platform default and its fallback fonts.
+    default-font-family: root.windows-typography && (Desk.lang == 2 || Desk.lang == 3) ? "Microsoft JhengHei UI" :
+                         root.windows-typography && Desk.lang == 4 ? "Microsoft YaHei UI" : "";
     title: root.workspace-allowed ? "ShadowPlayer" :
            Desk.reset-required ? Desk.tx("ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use",
                                          "ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use",

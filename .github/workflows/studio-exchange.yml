@@ -1,6 +1,7 @@
 # Authored by: OpenAI-Codex_GitHubREPOManager01
 # Modified by: OpenAI-Codex_GitHubREPOManager02
 # Modified by: OpenAI-Codex_StudioRoundtripCIAC
+# Modified by: OpenAI-Codex_ReviewWorkflowAJ
 name: Studio data exchange
 
 on:
@@ -149,16 +150,16 @@ jobs:
           python -B tests/python/integration/verify_studio_exchange.py export "$EXCHANGE_DIR"
           [[ -d "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
           mapfile -d '' files < <(find "$EXCHANGE_DIR" -mindepth 1 -maxdepth 1 -print0)
-          [[ "${#files[@]}" -eq 7 ]]
+          [[ "${#files[@]}" -eq 8 ]]
           for file in "${files[@]}"; do
             [[ -f "$file" && ! -L "$file" && -s "$file" ]]
             [[ "$(stat -c %h -- "$file")" == 1 ]]
             case "${file##*/}" in
-              studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
+              studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|review.spvideo|receipt.json) ;;
               *) exit 1 ;;
             esac
           done
-      - name: Upload the seven synthetic linux files
+      - name: Upload the eight synthetic linux files
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: shadowplayer-studio-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -305,11 +306,11 @@ jobs:
           $root = Get-Item -LiteralPath $env:EXCHANGE_DIR -Force
           if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unsafe exchange directory.' }
           $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIR -Force)
-          $expected = [string[]]@('studio-v2.sqlite3', 'studio-v3.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'receipt.json')
+          $expected = [string[]]@('studio-v2.sqlite3', 'studio-v3.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'review.spvideo', 'receipt.json')
           $actual = [string[]]@($files | ForEach-Object { $_.Name })
           [Array]::Sort($expected, [StringComparer]::Ordinal)
           [Array]::Sort($actual, [StringComparer]::Ordinal)
-          if ($files.Count -ne 7 -or @($files | Where-Object { $_.PSIsContainer -or $_.LinkType -eq 'HardLink' -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
+          if ($files.Count -ne 8 -or @($files | Where-Object { $_.PSIsContainer -or $_.LinkType -eq 'HardLink' -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
           & python -B tests/python/integration/verify_studio_exchange.py verify $env:EXCHANGE_DIR
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Re-export and check the loaded Linux studio data
@@ -325,12 +326,12 @@ jobs:
           $root = Get-Item -LiteralPath $env:EXCHANGE_DIR -Force
           if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unsafe exchange directory.' }
           $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIR -Force)
-          $expected = [string[]]@('studio-v2.sqlite3', 'studio-v3.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'receipt.json')
+          $expected = [string[]]@('studio-v2.sqlite3', 'studio-v3.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'review.spvideo', 'receipt.json')
           $actual = [string[]]@($files | ForEach-Object { $_.Name })
           [Array]::Sort($expected, [StringComparer]::Ordinal)
           [Array]::Sort($actual, [StringComparer]::Ordinal)
-          if ($files.Count -ne 7 -or @($files | Where-Object { $_.PSIsContainer -or $_.LinkType -eq 'HardLink' -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
-      - name: Upload the seven synthetic windows files
+          if ($files.Count -ne 8 -or @($files | Where-Object { $_.PSIsContainer -or $_.LinkType -eq 'HardLink' -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
+      - name: Upload the eight synthetic windows files
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: shadowplayer-studio-windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -478,12 +479,12 @@ jobs:
           for directory in "$ORIGINAL_DIR" "$EXCHANGE_DIR"; do
             [[ -d "$directory" && ! -L "$directory" ]]
             mapfile -d '' files < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
-            [[ "${#files[@]}" -eq 7 ]]
+            [[ "${#files[@]}" -eq 8 ]]
             for file in "${files[@]}"; do
               [[ -f "$file" && ! -L "$file" && -s "$file" ]]
               [[ "$(stat -c %h -- "$file")" == 1 ]]
               case "${file##*/}" in
-                studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
+                studio-v2.sqlite3|studio-v3.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|review.spvideo|receipt.json) ;;
                 *) exit 1 ;;
               esac
             done

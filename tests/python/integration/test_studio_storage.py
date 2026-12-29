@@ -22,6 +22,7 @@ import threading
 import unittest
 
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_ColdSyntaxAJ
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
@@ -516,7 +517,7 @@ class StudioStorageWireTests(unittest.TestCase):
                     "payload": payload or {}, "language": "en-US", "game_id": game})
 
             # OpenAI-Codex_ColdUnboundAG
-OpenAI-Codex_RelinkJourneyAI: A remaining registered path requires independent verification.
+# OpenAI-Codex_RelinkJourneyAI: A remaining registered path requires independent verification.
             unbound_notice = ("Export saved and read back. Independent source binding could not be verified. "
                               "Keep the export and inspect the source before managing it.")
 

@@ -8,6 +8,7 @@
 //! OpenAI-Codex_ReviewVisibilityAD
 //! OpenAI-Codex_ProbeMomentAG
 //! OpenAI-Codex_KnowledgeLocaleAI
+//! OpenAI-Codex_StudioFontAJ
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -448,7 +449,10 @@ fn main() {
         }
     };
     let ui = match DeskWindow::new() {
-        Ok(ui) => ui,
+        Ok(ui) => {
+            ui.set_windows_typography(cfg!(target_os = "windows"));
+            ui
+        }
         Err(_) => {
             println!(r#"{{"probe":"studio-layout","status":"failed","code":"window-create"}}"#);
             std::process::exit(1);
@@ -551,6 +555,7 @@ fn main() {
                         match DeskWindow::new() {
                             Err(_) => Some("window-create"),
                             Ok(next) => {
+                                next.set_windows_typography(cfg!(target_os = "windows"));
                                 let received = actions.clone();
                                 next.global::<Desk>().on_action(move |op, value| {
         let event = if op.as_str() == "video-select-moment" {

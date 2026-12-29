@@ -146,7 +146,7 @@ After background video analysis, if the app lost focus, explicitly recheck the f
 
 ### Studio in the unpublished 1.1.1 candidate
 
-The public Snapshot remains 1.1.0. The new Studio controls described here await integration and hosted acceptance. Snapshot 1.1.0 does not include this new Studio.
+The public Snapshot remains 1.1.0. The new Studio controls are integrated into the 1.1.1 development source. Hosted and human acceptance remain pending. Snapshot 1.1.0 does not include this new Studio.
 
 In **Game data**, save or discard the current draft before switching games, sections or selections. When existing records lack a new field, keep it optional first, fill it in every record in the category, then mark it required.
 
@@ -238,6 +238,8 @@ The request revokes capture access. It uses the selected window only and does no
 
 The candidate supplies guidance for unavailable controls and status details in English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). In **Settings → Language**, choose the display language. The current status and open status details update when the language changes, including during training or workspace operations. Remembering display preferences is separate from notice consent and network permission. The language choice also applies to the notice and controller guidance. Press **Esc** to cancel a confirmation. During a busy or authorized session, **Esc** prioritizes stopping the session and closes open panels. When idle, it closes the language or status-details panel. In **Visual labels**, follow the displayed source, frame and label requirements. A readout may be unknown or conflicting when examples are insufficient or inconsistent. <!-- OpenAI-Codex_native111_docs_h --> <!-- OpenAI-Codex_native111_docs_m -->
 
+On Windows, Traditional Chinese (Hong Kong or Taiwan) selects Microsoft JhengHei UI and Simplified Chinese selects Microsoft YaHei UI. Other languages use the platform default. Rendering and fallback depend on the fonts available on the device. The layout probes cover representative Chinese glyphs and Studio layouts; they do not establish coverage of every character on every PC. See the [Windows font list](https://learn.microsoft.com/en-us/typography/fonts/windows_11_font_list) and [Slint font guidance](https://docs.slint.dev/latest/docs/slint/guide/development/fonts/). <!-- OpenAI-Codex_app_doc_aj -->
+
 ### Candidate safeguards and review
 
 The 1.1.1 candidate asks for an explicit backup acknowledgement before replacing an eligible Windows installation. Silent setup alone does not acknowledge a backup. For recognized Windows MSI installations, the candidate checks the current account registration and the installed main executable identity and contents before replacement. If they do not match or cannot be verified, stop and leave the installation and data in place. Upgrade acceptance remains unverified. The Linux upgrade guard checks the installed tree against the expected package contents before replacement.
@@ -262,13 +264,13 @@ The registered-root repository checks the selected root and game identity before
 
 Opposing controller components are checked before they are combined. Conflicting controller directions or overlapping nonzero manual and controller input pause practice. Release the controls and resume with fresh input. A verified neutral value remains distinct from unavailable input.
 
-The proposed hosted Studio exchange checks synthetic data in both directions between Linux and Windows. It covers v2 and v3 database snapshots, bindings, manual knowledge, video evidence and the numerical model, with receipt, source identity, size and SHA-256 checks. It also checks restored records and history without promoting manual records to training samples. Hosted results remain unverified.
+The proposed hosted Studio exchange checks synthetic data between Linux, Windows and Linux. Its seven files are joined by review.spvideo, created through NativeVideo export, explicitly loaded, used for prediction without the original video and exported again using synthetic storage substitutes. Other exchanges retain seven files. The Studio checks cover database snapshots, bindings, manual knowledge, video evidence and the numerical model, with receipt, identity, size and SHA-256 checks. Hosted and human acceptance remain unverified.
 
 These data-layer components do not themselves capture or decode video, dispatch input, establish authorization, or remove original recordings. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_q2_docs -->
 
 ### Additional unpublished 1.1.1 controls
 
-The following changes describe isolated source candidates. Integration and hosted acceptance remain pending. The published Snapshot remains 1.1.0.
+The following changes are integrated into the 1.1.1 development source. Hosted acceptance and real-device verification remain pending. The published Snapshot remains 1.1.0.
 
 - Local video review can show up to two bounded motion cues within the authorized area. They are short-term estimates from adjacent decoded frames, subject to masks and evidence checks. They do not identify a character or establish which input occurred. An ambiguous or stale pair may show no cue.
 - In Files, the legacy database preview can show counts for sessions, observations, actions, outcomes, annotations, model versions, evaluations, samples and changes. If the inventory is unavailable, it is marked as such. The independently saved JSONL contains the old records only. It does not contain the full inventory or history and grants no training permission.
@@ -309,13 +311,13 @@ Export knowledge to a new .json or .spknowledge file in the authorized workspace
 
 ### Review references before removing an original video
 
-When another registered original makes a reference uncertain, enter one already registered local path for reference checking. The check does not grant permission to read a new original, access another game or delete a file. Unknown or shared references block original deletion.
+Reference checks cover only the explicitly opened workspace and do not scan the disk. If another workspace may hold a reference, cancel and open that workspace to inspect it, or unlink only the reference. The check grants no permission to read a new original or delete a file. Unknown or shared references block original deletion.
 
-Original deletion requires a separately verified export and two explicit confirmations. Both confirmation steps default to Cancel. If the reference or export cannot be verified, keep the original. An uncertain result requires inspection before another attempt.
+Original deletion requires a separately verified export and two explicit confirmations. Both confirmation steps default to Cancel. If the reference or export cannot be verified, keep the original. An uncertain result requires inspection before another attempt. If an archive is retired after refusal, create and verify a new export before proceeding. <!-- OpenAI-Codex_app_doc_aj -->
 
 If several videos share a verified result, deleting the first original retires that shared result for deletion review. Before deleting the next original, export the game results under a new filename, reload and verify the new copy, then complete both confirmations for that original separately. <!-- OpenAI-Codex_studio_docs_af -->
 
-After a successful independent JSONL save or SQLite migration, the workspace records one step for the operation. In **Learning data**, choose **Files → Refresh files**, then open **Steps** to see the refreshed history. Drafts, cancellations and unchanged operations add no step. <!-- OpenAI-Codex_studio_docs_finish_ai -->
+After a successful independent JSONL save or SQLite migration, the workspace records one step for the operation. In **Learning data**, choose **Files → Refresh files**, then open **Steps** to see the refreshed history. Drafts, cancellations and unchanged operations add no step. If recording a file step fails after the file operation succeeds, the successful file operation is not resent. Refresh that workspace and inspect the visible warning. <!-- OpenAI-Codex_studio_docs_finish_ai -->
 
 Video shared-reference counts cover only registered sources whose identities can be verified. On POSIX, file identity checks cannot eliminate every concurrent replacement race with a non-cooperating process running under the same user ID. Keep independent backups and inspect uncertain outcomes before taking further action. <!-- OpenAI-Codex_studio_docs_finish_ai -->
 
@@ -323,7 +325,7 @@ Video shared-reference counts cover only registered sources whose identities can
 
 In **Settings**, custom key and full-frame analysis targets accept whole numbers from 30 to 360 Hz. The full-frame target must not exceed the key target. An unapplied draft is retained when you change pages. Apply or discard it explicitly. These values are targets. Only a recent completed measurement indicates observed analysis speed, and it does not establish game performance.
 
-These additions describe isolated source candidates. Integration, hosted acceptance and real-device verification remain pending. <!-- Signature: OpenAI-Codex_studio_docs_y -->
+These additions are integrated into the 1.1.1 development source. Hosted acceptance and real-device verification remain pending. <!-- Signature: OpenAI-Codex_studio_docs_y -->
 <!-- Signature: OpenAI-Codex_studio_docs_w -->
 
 

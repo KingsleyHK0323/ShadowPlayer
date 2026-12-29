@@ -2,6 +2,8 @@
 
 ## Unreleased — Drafts, display preferences and frame review
 
+- Describe the Studio-only eighth exchange file, review.spvideo, and the NativeVideo export, explicit load, prediction without the original and re-export checks. Other exchanges retain seven files. Clarify workspace-scoped reference checks, retired exports and file-step failure recovery. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_aj -->
+- Select Microsoft JhengHei UI for Traditional Chinese and Microsoft YaHei UI for Simplified Chinese on Windows. Keep the platform default for other languages and include representative glyph and Studio layout checks. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_aj -->
 - Explain saving or discarding a Knowledge draft before switching, and filling existing records while a field is optional before making it required.
 - Clarify that display language is retained only when remembering preferences is enabled.
 - Describe the local full-window read before cropping and masking. After focus loss during background analysis, recheck frames under the same valid authorization before reviewing them. Rechecking grants no permission and adds no step.

@@ -4,6 +4,7 @@ OpenAI-Codex_exchange_compact_qa
 OpenAI-Codex_StudioExchangeAC
 """
 
+# OpenAI-Codex_ReviewExchangeAJ
 from __future__ import annotations
 
 from dataclasses import replace
@@ -25,6 +26,7 @@ SOURCE_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SOURCE_ROOT / "src" / "python"))
 
 from shadowplayer_worker.app import native_knowledge as app_knowledge
+from shadowplayer_worker.app import native_video
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame, VideoModel
 from shadowplayer_worker.workspace import game_bindings as bindings
 from shadowplayer_worker.workspace import game_knowledge as knowledge
@@ -40,7 +42,7 @@ SCHEMA = "shadowplayer-studio-exchange/3"
 MAX_FILE = 32 * 1024 * 1024
 MAX_JSON = 8 * 1024 * 1024
 MAX_RECEIPT = 64 * 1024
-DATA_NAMES = ("bindings.json", "evidence.json", "manual.json", "model.spvideo",
+DATA_NAMES = ("bindings.json", "evidence.json", "manual.json", "model.spvideo", "review.spvideo",
               "studio-v2.sqlite3", "studio-v3.sqlite3")
 DATABASE_VERSIONS = {"studio-v2.sqlite3": 2, "studio-v3.sqlite3": 3}
 RECEIPT = "receipt.json"
@@ -460,6 +462,149 @@ def _check_knowledge(value, revision):
     require(domain.bindings.games[0] == _binding_fixture().games[0], "knowledge bindings differ")
     return domain
 
+# OpenAI-Codex_ReviewExchangeAJ: The host boundary is memory-only and grants no media access.
+class _PortableStorage:
+    def bind_result(self, repository, game, path):
+        require(game == GAME and path in repository.exports, "unexpected portable binding")
+        return {"status": "error", "error": "source_not_bound"}
+
+    def revoke(self):
+        pass
+
+
+class _ReviewRepository:
+    """Minimal isolated host storage for the real NativeVideo controller."""
+
+    def __init__(self, video=None, exports=None):
+        self.video = video
+        self.revision = 0 if video is None else 1
+        self.exports = {} if exports is None else dict(exports)
+
+    def games(self):
+        return [{"id": GAME}]
+
+    def read(self, game, domain):
+        require(game == GAME, "unexpected review game")
+        if domain == "knowledge":
+            return 34, parse_json(canonical(compact_documents()["knowledge"][-1]))
+        require(domain == "video", "unexpected review domain")
+        return self.revision, parse_json(canonical(self.video)) if self.video is not None else None
+
+    def write(self, game, domain, revision, value, summary, *, expected_value):
+        require(game == GAME and domain == "video" and revision == self.revision
+                and canonical(expected_value) == canonical(self.video), "review revision changed")
+        if canonical(value) != canonical(self.video):
+            self.video = parse_json(canonical(value))
+            self.revision += 1
+        return self.revision
+
+    def write_export(self, path, data):
+        require(path in (REVIEW_PATH, REVIEW_REEXPORT) and path not in self.exports
+                and type(data) is bytes and 0 < len(data) <= MAX_JSON, "invalid portable export")
+        self.exports[path] = data
+
+    def read_import(self, path):
+        require(path in self.exports, "unknown portable input")
+        return self.exports[path]
+
+
+REVIEW_PATH = "synthetic-review.spvideo"
+REVIEW_REEXPORT = "synthetic-reexport.spvideo"
+
+
+def _review_call(controller, repository, action, *, value="", edits=None, payload=None):
+    return controller.handle("workspace_video", {
+        "action": action, "value": value, "edits": {} if edits is None else edits,
+        "language": "en-US", "game_id": GAME, "payload": {} if payload is None else payload,
+    }, repository=repository)
+
+
+def _review_seed():
+    book, features = _cross_source_fixture()
+    # Normalize review ordering with the same merge operation used by the app.
+    model = native_video._model(native_video._empty())[2].merge(VideoModel(book, features))
+    packed = parse_json(model.to_bytes())["body"]
+    clips = {}
+    for feature in features:
+        clips[feature.clip_id] = {
+            "id": feature.clip_id, "sha256": feature.clip_sha256, "path": "",
+            "start": 0, "end": 1000, "masks": [], "area": None,
+        }
+    state = native_video._empty()
+    state.update(clips=[clips[key] for key in sorted(clips)], book=packed["book"],
+                 features=[{k: v for k, v in f.items() if k != "sha256"}
+                           for f in packed["features"]],
+                 sync=[{"id": "sync-alpha", "source": "clip-alpha", "target": "cross-clip-a",
+                        "source_ms": 100, "target_ms": 512}])
+    return native_video._state(state)
+
+
+def _export_review(repository, controller, path):
+    view = _review_call(controller, repository, "export", edits={"transfer_path": path})
+    require(view["status_code"] == "saved"
+            and view["status"] == native_video._MESSAGES["export_portable"][0]
+            and view["region_authorized"] is False and view["can_delete_original"] is False,
+            "portable export did not retain the unbound boundary")
+    return repository.read_import(path)
+
+
+def _make_review():
+    repository = _ReviewRepository(_review_seed())
+    controller = native_video.NativeVideo(storage=_PortableStorage())
+    try:
+        return _export_review(repository, controller, REVIEW_PATH)
+    finally:
+        controller.close()
+
+
+def _roundtrip_review(data: bytes) -> bytes:
+    """Confirm and import the supplied outer file, then export the loaded state."""
+    require(type(data) is bytes and 0 < len(data) <= MAX_JSON, "invalid review size")
+    repository = _ReviewRepository(exports={REVIEW_PATH: data})
+    controller = native_video.NativeVideo(storage=_PortableStorage())
+    try:
+        edits = {"transfer_path": REVIEW_PATH}
+        preview = _review_call(controller, repository, "reload", edits=edits)
+        confirmation = preview.get("confirmation")
+        require(preview["status_code"] == "confirm" and type(confirmation) is dict
+                and confirmation["kind"] == "reload"
+                and confirmation["requires_trust_reviews"] is True
+                and confirmation["trusted_sha256"] == digest(data)
+                and repository.read(GAME, "video") == (0, None),
+                "review import did not require explicit confirmation")
+        loaded = _review_call(controller, repository, "confirm-review", value=confirmation["token"],
+                              edits=edits, payload={"trusted_sha256": digest(data)})
+        require(loaded["status_code"] == "saved" and loaded["region_authorized"] is False
+                and loaded["can_delete_original"] is False, "review import granted source access")
+        revision, state = repository.read(GAME, "video")
+        require(revision == 1 and state is not None
+                and all(c["path"] == "" and c["area"] is None for c in state["clips"])
+                and state["sync"] == [{"id": "sync-alpha", "source": "clip-alpha",
+                                       "target": "cross-clip-a", "source_ms": 100, "target_ms": 512}],
+                "review import changed sync or retained source authority")
+        book, _, model = native_video._model(state)
+        require({t.proposal_id for t in book.confirmed_truths()} ==
+                {"proposal-1", "proposal-2", "cross-proposal-a", "cross-proposal-a-alias", "cross-proposal-b"}
+                and all(t.evidence_id != CROSS_TARGET for t in book.confirmed_truths()),
+                "review import changed human truth")
+        prediction = model.predict_other_sources(CROSS_TARGET)
+        require((prediction.status, prediction.label, prediction.sources, prediction.offset_ms)
+                == ("predicted", (SEQUENCE_BINDING, None, None), 2, 12),
+                "portable independent prediction changed")
+        index = next(i for i, c in enumerate(state["clips"]) if c["id"] == "clip-alpha")
+        selected = _review_call(controller, repository, "select-clip", value=str(index))
+        require(selected["region_authorized"] is False and selected["can_analyze"] is False
+                and selected["can_delete_original"] is False, "selection restored source authority")
+        predicted = _review_call(controller, repository, "predict", payload={"evidence_id": "evidence-1"})
+        require(predicted.get("prediction") == {"status": "predicted", "label": [BINDING, None, None], "support": 2},
+                "portable application prediction changed")
+        output = _export_review(repository, controller, REVIEW_REEXPORT)
+        require(output == data and repository.read_import(REVIEW_PATH) == data,
+                "portable application reexport changed input or bytes")
+        return output
+    finally:
+        controller.close()
+
 def _scratch() -> Path:
     # Keep synthetic scratch data for inspection on the hosted runner.
     return _local_path(Path(tempfile.mkdtemp(prefix="shadowplayer-studio-qa-", dir=_runner_temp())))
@@ -816,6 +961,7 @@ def _check_bundle(files: dict[str, bytes]) -> None:
     for name, version in DATABASE_VERSIONS.items():
         _check_database(files[name], version)
     _check_documents(files)
+    _roundtrip_review(files["review.spvideo"])
 
 
 def _load(directory: Path, host: dict, *, original: bool = False) -> tuple[dict[str, bytes], bytes]:
@@ -863,6 +1009,7 @@ def _serialize_loaded(files: dict[str, bytes]) -> dict[str, bytes]:
         "evidence.json": evidence.EvidenceBook.from_json(files["evidence.json"].decode("utf-8")).to_json().encode("utf-8"),
         "model.spvideo": VideoModel.from_bytes(files["model.spvideo"], trusted_reviews=True).to_bytes(),
     }
+    result["review.spvideo"] = _roundtrip_review(files["review.spvideo"])
     for name, version in DATABASE_VERSIONS.items():
         data = files[name]
         _check_sqlite_profile(data, version)
@@ -895,6 +1042,7 @@ def export(directory: Path) -> None:
     database = build_store()
     try:
         files = document_fixtures()
+        files["review.spvideo"] = _make_review()
         files["studio-v2.sqlite3"] = legacy_v2_bytes(database)
         files["studio-v3.sqlite3"] = database.to_bytes()
     finally:

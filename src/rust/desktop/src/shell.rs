@@ -1337,6 +1337,8 @@ pub fn run(smoke: bool) -> Result<bool, slint::PlatformError> {
 // OpenAI-Codex_native111_shell_hook
 pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> Result<bool, slint::PlatformError> {
     let ui = DeskWindow::new()?;
+    // OpenAI-Codex_FontAppAJ
+    ui.set_windows_typography(cfg!(target_os = "windows"));
     let state = Rc::new(RefCell::new(Shell::new(smoke)));
     let timer = Rc::new(Timer::default());
     let period = Rc::new(Cell::new(0));

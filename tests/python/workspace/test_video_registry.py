@@ -8,6 +8,7 @@
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_PeerVideoAA
 # OpenAI-Codex_VideoGroupAF
+# OpenAI-Codex_PeerProofAJ
 
 from dataclasses import replace
 from hashlib import sha256
@@ -292,6 +293,7 @@ class VideoRegistryTests(unittest.TestCase):
         from shadowplayer_worker.workspace import video_storage_io as io
 
         peer, saved = self._bind_reference_peer()
+        original_archive = self.archive.read_bytes()
 
         def replace_peer():
             peer.rename(saved)
@@ -323,8 +325,17 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
         restore_peer()
 
-        # A final-stage failure retires the result binding. Rebind explicitly.
-        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(self.archive))["status"], "ok")
+        # A final-stage failure retires the entire result, including its path.
+        # The old export is preserved but cannot be rebound in this session.
+        denied = self.storage.bind_result(self.repo, self.game, str(self.archive))
+        self.assertEqual((denied["status"], denied["error"]), ("error", "independent_result_stale"))
+        self.assertEqual(self.archive.read_bytes(), original_archive)
+        fresh_archive = self.root / "fresh-result.spvideo"
+        _archive(self.repo, self.game, fresh_archive)
+        fresh_bytes = fresh_archive.read_bytes()
+        self.assertEqual(fresh_bytes, original_archive)
+        rebound = self.storage.bind_result(self.repo, self.game, str(fresh_archive))
+        self.assertEqual((rebound["status"], rebound["info"]["bound"]), ("ok", 1))
 
         first = self.call("review-delete")
         second = self.call("confirm-review", first["token"])
@@ -337,8 +348,9 @@ class VideoRegistryTests(unittest.TestCase):
         with patch.object(io._StagedFile, "move", move_then_change):
             denied = self.call("confirm-review", second["token"])
         self.assertEqual((denied["status"], denied["error"]), ("error", "original_restored"))
-        self.assertTrue(self.source.exists())
-        self.assertTrue(self.archive.exists())
+        self.assertEqual(self.source.read_bytes(), b"\x00\x00\x00\x18ftypisom" + b"synthetic video bytes")
+        self.assertEqual(self.archive.read_bytes(), original_archive)
+        self.assertEqual(fresh_archive.read_bytes(), fresh_bytes)
         self.assertEqual(peer.read_bytes(), b"synthetic replacement")
         restore_peer()
         self.assertEqual(self.call("confirm-review", second["token"])["error"], "invalid_token")

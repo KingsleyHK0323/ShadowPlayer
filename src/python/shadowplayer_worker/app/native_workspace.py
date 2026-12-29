@@ -229,7 +229,7 @@ class NativeWorkspace:
         self._restore_target = None
         self._transfer = None
         self._warning = ""
-        self._studio_step_warning = None
+        self._studio_step_warnings = set()
         self._closed = False
         self._studio = None
 
@@ -354,12 +354,13 @@ class NativeWorkspace:
             _require(recorded is not None)
         except Exception:
             # A history failure cannot undo or repeat an already completed publication.
-            self._studio_step_warning = (root, token)
+            if token is not None:
+                self._studio_step_warnings.add((root, token))
 
     def close(self):
         """Drop session state without writing drafts or touching user files."""
         self._closed = True
-        self._studio_step_warning = None
+        self._studio_step_warnings.clear()
         if self._studio is not None:
             self._studio.close()
             self._studio = None
@@ -542,7 +543,7 @@ class NativeWorkspace:
         _require(row is not None)
         return row
 
-    def _snapshot(self, changed=False):
+    def _snapshot(self, changed=False, *, studio_warning=False):
         path = self._editor_path()
         name = path.relative_to(self._roots[self._root_index]).as_posix() if path is not None else ""
         file_index = self._files.index(name) if name in self._files else -1
@@ -588,11 +589,10 @@ class NativeWorkspace:
         }
         if self._warning:
             result["warning"] = self._warning
-        elif self._root_index >= 0:
+        elif studio_warning and self._root_index >= 0:
             root = self._roots[self._root_index]
-            if self._studio_step_warning == (root, self._root_tokens[root]):
+            if (root, self._root_tokens[root]) in self._studio_step_warnings:
                 result["warning"] = "step_unavailable"
-                self._studio_step_warning = None
         if self._restore_target is not None:
             result["restore_target"] = self._restore_target[1]
         return result
@@ -1059,7 +1059,12 @@ class NativeWorkspace:
             self._record_id = row.id
         elif action in {"record_create", "record_save", "record_delete"}:
             changed = self._database_change(action, value)
-        return self._snapshot(changed)
+        # OpenAI-Codex_StepsWarningAJ: Keep each root's warning until its file list is explicitly refreshed.
+        snapshot = self._snapshot(changed, studio_warning=action in {"root_open", "root_switch", "files"})
+        if action == "files" and not self._warning and snapshot.get("warning") == "step_unavailable":
+            root = self._roots[self._root_index]
+            self._studio_step_warnings.discard((root, self._root_tokens[root]))
+        return snapshot
 
 
 # OpenAI-Codex_WorkspaceData

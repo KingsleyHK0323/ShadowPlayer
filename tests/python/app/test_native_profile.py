@@ -470,9 +470,22 @@ class ProfileTransactionTests(unittest.TestCase):
                 self.first.handle("profile_preferences", {"remember": True, "lang": 4, "language_only": True})
             save.assert_not_called()
         self.assertEqual(self.saved(), before)
+        # OpenAI-Codex_ProfileConsentAJ: A rejected authority also requires a fresh notice decision.
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError) as rejected:
+                self.first.handle("profile_preferences", {"remember": True, "lang": 4})
+            self.assertEqual(rejected.exception.code, "consent_required")
+            save.assert_not_called()
+        self.assertFalse(self.first.handle("profile_check", {})["accepted"])
+        accepted = self.first.handle("profile_accept", {"remember": False, "lang": 4})
+        self.assertTrue(accepted["accepted"])
+        self.assertFalse(accepted["remember"])
+        self.assertEqual(self.saved(), before)
         # Explicitly enabling preferences remains a separate, ordinary action.
         self.first.handle("profile_preferences", {"remember": True, "lang": 4})
         self.assertIs(self.saved()["storage_consent"], True)
+        self.assertEqual(self.saved()["display_language"], "zh-CN")
+        self.assertIs(self.saved()["update_check_permission"], False)
 
     def test_language_only_rechecks_exact_authority_inside_transaction(self):
         self.first.handle("profile_preferences", {"remember": True, "lang": 0})
