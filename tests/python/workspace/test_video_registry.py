@@ -6,6 +6,7 @@
 # OpenAI-Codex_WindowProofX
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_PeerVideoAA
+# OpenAI-Codex_VideoGroupAF
 
 from dataclasses import replace
 from hashlib import sha256
@@ -518,6 +519,120 @@ class VideoRegistryTests(unittest.TestCase):
         self.assertTrue(self.archive.exists())
         self.assertEqual(self.call("confirm-review", second["token"])["status"], "error")
 
+
+    def test_group_finalization_requires_a_new_export_and_fresh_confirmations(self):
+        second = uuid4().hex
+        media = self.root / "second-group.mp4"
+        data = b"\x00\x00\x00\x18ftypisom" + b"second synthetic group video"
+        media.write_bytes(data)
+        digest = sha256(data).hexdigest()
+        revision, _ = self.repo.read(self.game, "video")
+        self.repo.write(self.game, "video", revision, _multi_state((
+            (self.clip, self.digest, self.source), (second, digest, media))), "Synthetic group")
+        archive = self.root / "group.spvideo"
+        _archive(self.repo, self.game, archive)
+        original_archive = archive.read_bytes()
+        for clip, path, checksum in ((self.clip, self.source, self.digest), (second, media, digest)):
+            self.assertEqual(self.storage.bind_source(self.repo, self.game, clip, str(path), checksum)["status"], "ok")
+        for clip, proposal, seq in ((self.clip, "p00", 1), (self.clip, "p01", 2),
+                                    (second, "p10", 3), (second, "p11", 4)):
+            self.assertEqual(self.storage.attest_review(self.repo, self.game, clip, proposal, seq)["status"], "ok")
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(archive))["status"], "ok")
+        alias = self.root / "group-copy.spvideo"
+        _archive(self.repo, self.game, alias)
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(alias))["status"], "ok")
+        folder = self.root / ".shadowplayer-studio" / self.game
+        old_files = list(folder.glob("video-result-*.spdb"))
+        self.assertEqual(len(old_files), 1)
+        old_bytes = old_files[0].read_bytes()
+
+        def request(action, clip, token=""):
+            return self.storage.handle(action, repository=self.repo, game_id=self.game, clip_id=clip, token=token)
+
+        first = request("review-delete", self.clip)
+        self.assertEqual(first["status"], "confirm")
+        final = request("confirm-review", self.clip, first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        self.assertEqual(request("cancel-review", self.clip, final["token"])["status"], "cancelled")
+        self.assertTrue(self.source.exists() and media.exists())
+        self.assertEqual(request("confirm-review", self.clip, final["token"])["error"], "invalid_token")
+
+        other = request("review-delete", second)
+        self.assertEqual(other["status"], "confirm")
+        other_final = request("confirm-review", second, other["token"])
+        self.assertEqual(other_final["stage"], "delete_source")
+
+        first = request("review-delete", self.clip)
+        self.assertEqual(first["status"], "confirm")
+        final = request("confirm-review", self.clip, first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        self.assertEqual(request("confirm-review", self.clip, final["token"])["status"], "ok")
+        self.assertFalse(self.source.exists())
+        self.assertTrue(media.exists())
+        self.assertEqual(request("confirm-review", self.clip, final["token"])["error"], "invalid_token")
+        self.assertEqual(request("confirm-review", second, other_final["token"])["error"], "invalid_token")
+        self.assertEqual(request("review-delete", second)["status"], "error")
+        for old in (archive, alias):
+            rejected = self.storage.bind_result(self.repo, self.game, str(old))
+            self.assertEqual(rejected["error"], "independent_result_stale")
+            self.assertEqual(old.read_bytes(), original_archive)
+        self.assertEqual(old_files[0].read_bytes(), old_bytes)
+
+        # The host writes a new export explicitly; equal portable bytes do not
+        # identify the same file. A new result and two new approvals are required.
+        fresh = self.root / "group-next.spvideo"
+        _archive(self.repo, self.game, fresh)
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(fresh))["status"], "ok")
+        self.assertEqual(len(list(folder.glob("video-result-*.spdb"))), 2)
+        registry, _ = self.storage._registry(self.repo)
+        self.assertNotIn(self.game + "/" + self.clip, registry.results)
+        self.assertIn(self.game + "/" + second, registry.results)
+        first = request("review-delete", second)
+        self.assertEqual(first["status"], "confirm")
+        final = request("confirm-review", second, first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        self.assertEqual(request("cancel-review", second, final["token"])["status"], "cancelled")
+        self.assertTrue(media.exists())
+        first = request("review-delete", second)
+        self.assertEqual(first["status"], "confirm")
+        final = request("confirm-review", second, first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        fresh.write_bytes(b"changed synthetic group export")
+        self.assertEqual(request("confirm-review", second, final["token"])["status"], "error")
+        self.assertTrue(media.exists())
+        self.assertEqual(request("confirm-review", second, final["token"])["error"], "invalid_token")
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(fresh))["status"], "error")
+        fresh = self.root / "group-final.spvideo"
+        _archive(self.repo, self.game, fresh)
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(fresh))["status"], "ok")
+        self.assertEqual(len(list(folder.glob("video-result-*.spdb"))), 3)
+        first = request("review-delete", second)
+        self.assertEqual(first["status"], "confirm")
+        final = request("confirm-review", second, first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        self.assertEqual(request("confirm-review", second, final["token"])["status"], "ok")
+        self.assertFalse(media.exists())
+        self.assertEqual(old_files[0].read_bytes(), old_bytes)
+        self.assertEqual(archive.read_bytes(), original_archive)
+        self.assertTrue(fresh.exists())
+        from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
+        store = LearningStore.from_bytes(old_bytes, self.game)
+        try:
+            self.assertEqual(store.get(1)["payload"]["role"], "video-result/2")
+            self.assertIsNotNone(store.read_document("video")[1])
+        finally:
+            store.close()
+
+    def test_changed_group_archive_cannot_authorize_removal(self):
+        self.bind()
+        first = self.call("review-delete")
+        self.assertEqual(first["status"], "confirm")
+        final = self.call("confirm-review", first["token"])
+        self.assertEqual(final["stage"], "delete_source")
+        self.archive.write_bytes(b"changed synthetic archive")
+        self.assertEqual(self.call("confirm-review", final["token"])["status"], "error")
+        self.assertTrue(self.source.exists())
+        self.assertEqual(self.call("confirm-review", final["token"])["error"], "invalid_token")
 
 if __name__ == "__main__":
     unittest.main()

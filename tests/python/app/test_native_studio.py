@@ -1,4 +1,4 @@
-"""Synthetic studio host tests. OpenAI-Codex_StudioHost56. OpenAI-Codex_RetirementX."""
+"""Synthetic studio host tests. OpenAI-Codex_StudioHost56. OpenAI-Codex_RetirementX. OpenAI-Codex_RetirementFixtureAF."""
 
 import json
 from pathlib import Path
@@ -360,10 +360,12 @@ class StudioHostTests(unittest.TestCase):
     def test_retirement_blocks_switch_and_writes_until_exact_join(self):
         for kind, action in (("preview", "finish-preview"), ("analysis", "cancel-job")):
             with self.subTest(kind=kind):
-                # Each iteration starts with an independent host session.
+                # Each case needs both an independent host and a fresh game root.
                 self.host.close()
                 self.host = NativeWorkspace()
                 self.addCleanup(self.host.close)
+                self.root = self.parent / ("retirement-" + kind)
+                self.root.mkdir()
                 first, second, studio, video, events = self.leased_studio(kind)
                 with self.assertRaises(ValueError):
                     self.control("revoke")

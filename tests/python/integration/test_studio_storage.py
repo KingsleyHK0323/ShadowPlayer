@@ -513,8 +513,13 @@ class StudioStorageWireTests(unittest.TestCase):
                     "action": action, "value": value, "edits": edits or {},
                     "payload": payload or {}, "language": "en-US", "game_id": game})
 
+            # OpenAI-Codex_ColdPathAF: The public status is saved even without a source binding.
+            portable_notice = ("Portable export saved and read back. No verifiable source binding is available. "
+                               "Reload this file to review it. This export grants no deletion permission.")
+
             def reload_export(session, path, expected_bytes):
                 review = cold_video(session, "reload", edits={"transfer_path": str(path)})["confirmation"]
+                self.assertIs(review["requires_trust_reviews"], True)
                 self.assertEqual(review["trusted_sha256"], sha256(expected_bytes).hexdigest())
                 loaded = cold_video(session, "confirm-review", review["token"],
                                     edits={"transfer_path": str(path)},
@@ -522,9 +527,29 @@ class StudioStorageWireTests(unittest.TestCase):
                 self.assertEqual(loaded["status_code"], "saved", loaded)
                 self.assertFalse(loaded["region_authorized"])
                 self.assertFalse(loaded["can_delete_original"])
-                cold_video(session, "select-clip", "0")
+                self.assertNotIn("confirmation", loaded)
+                selected = cold_video(session, "select-clip", "0")
+                self.assertFalse(selected["region_authorized"])
+                self.assertFalse(selected["can_delete_original"])
                 self.assertEqual(cold_video(session, "predict", payload={"evidence_id": evidence})["prediction"],
                                  prediction)
+
+            # OpenAI-Codex_ColdPathAF: Stored paths are metadata, not live source grants.
+            def check_cold_selection(view, index):
+                items = view["storage_items"]
+                self.assertTrue(len(items) == 2 and items[0]["title"] == job["clip_id"]
+                                and items[0]["title"] != items[1]["title"]
+                                and items[0]["clip_sha256"] == digest
+                                and items[1]["clip_sha256"] == digest, "cold_engine_clips")
+                # Deleting the first source cleared its persisted path. The later
+                # changed clip retains its path but has no binding in this session.
+                self.assertTrue(items[0]["path"] == "" and items[1]["path"] == str(changed)
+                                and view["clips"][0]["path"] == ""
+                                and view["clips"][1]["path"] == str(changed)
+                                and view["clip_index"] == index, "cold_engine_metadata")
+                self.assertTrue(view["moments"] == [] and not view["region_authorized"]
+                                and not view["can_delete_original"], "cold_engine_grant")
+                self.assertFalse(source.exists())
 
             # Check the portable model on its own, since reload can merge with workspace data.
             def check_portable_model(data):
@@ -546,27 +571,31 @@ class StudioStorageWireTests(unittest.TestCase):
             try:
                 open_game(cold)
                 selected = cold_video(cold, "select-clip", "0")
-                self.assertFalse(selected["region_authorized"])
-                self.assertFalse(selected["can_delete_original"])
-                self.assertTrue(selected["storage_items"][0]["path"] == str(source), "cold_engine_metadata")
+                check_cold_selection(selected, 0)
                 denied = cold_video(cold, "review-area", edits=_AREA)
                 self.assertNotIn("confirmation", denied)
+                self.assertEqual(denied["status_code"], "invalid")
                 self.assertFalse(denied["region_authorized"])
                 self.assertFalse(denied["can_delete_original"])
+                # An empty persisted path is invalid and revokes the Studio session.
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    cold_video(cold, "refresh")
+                open_game(cold)
+                selected = cold_video(cold, "select-clip", "1")
+                check_cold_selection(selected, 1)
+                denied = cold_video(cold, "review-area", edits=_AREA)
+                self.assertNotIn("confirmation", denied)
                 self.assertEqual(denied["status_code"], "source_required")
-                # Missing binding does not revoke Studio. Explicitly revoke before reselecting.
-                refreshed = cold_video(cold, "refresh")
-                self.assertTrue(not refreshed["region_authorized"] and not refreshed["can_delete_original"],
-                                "cold_engine_grant")
+                self.assertFalse(denied["region_authorized"])
+                self.assertFalse(denied["can_delete_original"])
+                # A stored path without a binding does not revoke Studio.
+                check_cold_selection(cold_video(cold, "refresh"), 1)
                 revoked = cold.handle("workspace_studio", {
                     "action": "revoke", "value": "", "confirmed": False})
                 self.assertEqual(revoked["status"], "revoked")
                 with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
                     cold_video(cold, "refresh")
                 open_game(cold)
-                selected = cold_video(cold, "select-clip", "0")
-                self.assertTrue(selected["moments"] == [] and not selected["region_authorized"]
-                                and not selected["can_delete_original"], "cold_engine_reselected")
                 cold_video(cold, "select-storage", "0")
                 denied = cold_video(cold, "review-delete", "0")
                 self.assertNotIn("confirmation", denied)
@@ -576,12 +605,11 @@ class StudioStorageWireTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
                     cold_video(cold, "refresh")
                 open_game(cold)
-                selected = cold_video(cold, "select-clip", "0")
-                self.assertTrue(selected["moments"] == [] and not selected["region_authorized"]
-                                and not selected["can_delete_original"], "cold_engine_reselected")
+                check_cold_selection(cold_video(cold, "select-clip", "0"), 0)
                 reload_export(cold, archive, original_export)
                 exported = cold_video(cold, "export", edits={"transfer_path": str(cold_export)})
-                self.assertEqual(exported["status_code"], "saved", exported)
+                self.assertEqual(exported["status_code"], "saved")
+                self.assertEqual(exported["status"], portable_notice)
                 self.assertFalse(exported["region_authorized"])
                 self.assertFalse(exported["can_delete_original"])
                 cold_bytes = cold_export.read_bytes()
@@ -641,23 +669,25 @@ class StudioStorageWireTests(unittest.TestCase):
 
             def process_denied(engine):
                 selected = cold_video(engine, "select-clip", "0")
-                no_grant(selected)
-                self.assertTrue(selected["storage_items"][0]["path"] == str(source)
-                                and selected.get("moments") == [], "cold_engine_metadata")
+                check_cold_selection(selected, 0)
+                denied = cold_video(engine, "review-area", edits=_AREA)
+                self.assertTrue("confirmation" not in denied and denied.get("status_code") == "invalid",
+                                "cold_engine_empty_path")
+                no_grant(denied)
+                process_revoked(engine)
+                process_open(engine)
+                selected = cold_video(engine, "select-clip", "1")
+                check_cold_selection(selected, 1)
                 denied = cold_video(engine, "review-area", edits=_AREA)
                 self.assertTrue("confirmation" not in denied and denied.get("status_code") == "source_required",
-                                "cold_engine_area")
+                                "cold_engine_unbound")
                 no_grant(denied)
-                refreshed = cold_video(engine, "refresh")
-                no_grant(refreshed)
+                check_cold_selection(cold_video(engine, "refresh"), 1)
                 revoked = engine.handle("workspace_studio", {
                     "action": "revoke", "value": "", "confirmed": False})
                 self.assertTrue(revoked.get("status") == "revoked", "cold_engine_revoke")
                 process_revoked(engine)
                 process_open(engine)
-                selected = cold_video(engine, "select-clip", "0")
-                no_grant(selected)
-                self.assertTrue(selected.get("moments") == [], "cold_engine_moments")
                 cold_video(engine, "select-storage", "0")
                 denied = cold_video(engine, "review-delete", "0")
                 self.assertTrue("confirmation" not in denied and denied.get("status_code") == "changed",
@@ -665,9 +695,7 @@ class StudioStorageWireTests(unittest.TestCase):
                 no_grant(denied)
                 process_revoked(engine)
                 process_open(engine)
-                selected = cold_video(engine, "select-clip", "0")
-                no_grant(selected)
-                self.assertTrue(selected.get("moments") == [], "cold_engine_moments")
+                check_cold_selection(cold_video(engine, "select-clip", "0"), 0)
 
             with _ColdEngine(root) as first_engine:
                 process_open(first_engine)
@@ -678,7 +706,8 @@ class StudioStorageWireTests(unittest.TestCase):
                 # Export is an explicit new-file action after the trusted reload review.
                 self.assertTrue(not process_export.exists(), "cold_engine_destination")
                 exported = cold_video(first_engine, "export", edits={"transfer_path": str(process_export)})
-                self.assertTrue(exported.get("status_code") == "saved", "cold_engine_export")
+                self.assertTrue(exported.get("status_code") == "saved"
+                                and exported.get("status") == portable_notice, "cold_engine_export")
                 no_grant(exported)
                 process_bytes = _cold_file(process_export)
                 try:
@@ -694,7 +723,8 @@ class StudioStorageWireTests(unittest.TestCase):
             self.assertTrue(second_engine.exited, "cold_engine_stop")
             self.assertTrue(_cold_file(process_export) == process_bytes
                             and _cold_file(archive) == original_export
-                            and _cold_file(portable) == portable_bytes and not source.exists(),
+                            and _cold_file(portable) == portable_bytes and not source.exists()
+                            and _cold_file(changed) == _SYNTHETIC + b"changed",
                             "cold_engine_sources_unchanged")
 
 

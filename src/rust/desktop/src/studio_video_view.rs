@@ -1,3 +1,4 @@
+// OpenAI-Codex_MomentPreviewAF
 //! OpenAI-Codex_SceneCueHostZ
 //! OpenAI-Codex_MomentHostX
 //! OpenAI-Codex_InventoryHostY
@@ -125,13 +126,19 @@ impl Moment {
         let horizontal = crate::messages::tr(lang, "Horizontal", "Horizontal", "水平", "水平", "水平");
         let vertical = crate::messages::tr(lang, "Vertical", "Vertical", "垂直", "垂直", "垂直");
         let unit = crate::messages::tr(lang, "pixels", "pixels", "像素", "像素", "像素");
+        let disclaimer = crate::messages::tr(lang,
+            "Local image estimate only. It does not identify a person or object.",
+            "Local image estimate only. It does not identify a person or object.",
+            "僅為局部畫面估計，無法識別人物或物件。",
+            "僅為局部畫面估算，無法識別人物或物件。",
+            "仅为局部画面估计，无法识别人物或物体。");
         let local = match cue {
             LocalCue::NoHistory => String::new(),
             LocalCue::Unknown => format!(" · {unavailable}"),
             LocalCue::Estimate(c) => match self.frame_ms.checked_sub(c.elapsed_ms) {
                 Some(start) if start < self.frame_ms && c.elapsed_ms <= 250
                     && (1..=1000).contains(&c.change_milli) && (c.dx_px != 0 || c.dy_px != 0) =>
-                    format!(" · {central} {start}→{} ms · {horizontal}: {:+} {unit} · {vertical}: {:+} {unit} · {label}: {} / 1000",
+                    format!(" · {central} {start}→{} ms · {horizontal}: {:+} {unit} · {vertical}: {:+} {unit} · {label}: {} / 1000 · {disclaimer}",
                         self.frame_ms, c.dx_px, c.dy_px, c.change_milli),
                 _ => format!(" · {unavailable}"),
             },
@@ -538,6 +545,14 @@ mod scene_cue_rows {
             assert!(missing.detail.as_str().ends_with(unknown));
             assert_eq!(base.title, shown.title);
             assert_eq!(base.status, shown.status);
+        }
+        for (lang, disclaimer) in [
+            (0, "It does not identify a person or object."),
+            (1, "It does not identify a person or object."),
+            (2, "無法識別人物或物件。"), (3, "無法識別人物或物件。"), (4, "无法识别人物或物体。"),
+        ] {
+            assert!(moment.row(lang, LocalCue::Estimate(cue)).detail.as_str().contains(disclaimer));
+            assert!(!moment.row(lang, LocalCue::NoHistory).detail.as_str().contains(disclaimer));
         }
         let invalid = RegionCue { elapsed_ms:501, ..cue };
         assert!(moment.row(0, LocalCue::Estimate(invalid)).detail.as_str()

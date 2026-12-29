@@ -12,6 +12,8 @@ OpenAI-Codex_StepsServiceV
 OpenAI-Codex_KnowledgeFixW
 """
 
+# OpenAI-Codex_BindingServiceAF
+# OpenAI-Codex_BindingTextAF
 import copy
 import json
 from pathlib import Path
@@ -1031,6 +1033,154 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(len(current["steps"]), 20)
         self.assertEqual(self.repo.writes, writes)
 
+
+
+    def test_binding_names_reject_domain_control_characters(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.call("new-profile")
+        writes = list(self.repo.writes)
+        for char in ("\t", "\n", "\r", chr(1), chr(31), chr(127)):
+            with self.subTest(field="profile", code=ord(char)):
+                view = self.call("edit", edits={"profile-name": "A" + char + "B"})
+                self.assertFalse(view["can_save"])
+                self.assertFalse(self.call("save")["reviewing"])
+                self.assertEqual(self.repo.writes, writes)
+        self.confirm(self.call("save", edits={"profile-name": "配置"}))
+        self.call("new")
+        strokes = json.dumps([{"duration_ms": 10, "controls": [
+            {"source": "keyboard", "code": "A", "slot": None}]}])
+        for char in ("\t", "\n", "\r", chr(1), chr(31), chr(127)):
+            with self.subTest(field="action", code=ord(char)):
+                view = self.call("edit", edits={"binding-action": "A" + char + "B", "strokes": strokes})
+                self.assertFalse(view["can_save"])
+                self.assertFalse(self.call("save")["reviewing"])
+                self.assertEqual(len(self.repo.writes), len(writes) + 1)
+        self.confirm(self.call("save", edits={"binding-action": "跳躍", "strokes": strokes}))
+
+    def test_binding_snapshot_reports_all_selected_conflicts_after_step_nine(self):
+        self.create_game("Game")
+        empty = self.call("section", "1")
+        self.assertEqual((empty["binding_profile_name"], empty["binding_conflicts"]), ("", []))
+        blocked = self.call("new")
+        self.assertFalse(blocked["editing"])
+        self.assertEqual(blocked["notice"], knowledge._t(self.language, "choose-profile"))
+        self.confirm(self._create_binding_profile_review())
+
+        def strokes(last):
+            prefix = [{"duration_ms": 10, "controls": [{"source": "keyboard", "code": "A", "slot": None}]}] * 9
+            controls = [{"source": "keyboard", "code": key, "slot": None} for key in last]
+            return json.dumps(prefix + [{"duration_ms": 10, "controls": controls}])
+
+        for name, last in (("Left", "AB"), ("Center", "A"), ("Right", "AC")):
+            self.call("new")
+            self.confirm(self.call("save", edits={"binding-action": name, "strokes": strokes(last)}))
+        rows = self.call("refresh")["rows"]
+        ids = {r["title"]: r["id"] for r in rows}
+        writes = list(self.repo.writes)
+        selected = self.call("select", ids["Center"])
+        self.assertEqual(selected["binding_profile_name"], "Default")
+        self.assertEqual({(r["id"], r["title"], r["step"]) for r in selected["binding_conflicts"]},
+                         {(ids["Left"], "Left", 10), (ids["Right"], "Right", 10)})
+        self.assertTrue(all(r["conflict_id"] for r in selected["rows"]))
+        located = self.call("locate", ids["Left"], query="hidden", filter_index=1)
+        self.assertEqual(located["selected_id"], ids["Left"])
+        self.assertEqual([(r["id"], r["step"]) for r in located["binding_conflicts"]],
+                         [(ids["Center"], 10)])
+        self.call("new")
+        draft = self.call("edit", edits={"binding-action": "Draft", "strokes": strokes("B")})
+        self.assertEqual(draft["binding_conflicts"], [])
+        self.assertTrue(draft["dirty"])
+        hidden = self.service._snapshot({}, hide=True)
+        self.assertEqual((hidden["binding_profile_name"], hidden["binding_conflicts"]), ("", []))
+        self.assertTrue(self.call("refresh")["dirty"])
+        self.assertEqual(self.repo.writes, writes)
+        self.call("discard")
+        profiles = self.call("profiles")
+        self.assertEqual((profiles["binding_profile_name"], profiles["binding_conflicts"]), ("", []))
+
+    def test_binding_conflict_locate_crosses_pages_without_reusing_selection(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        candidate = self.service._domain.clone()
+        game = knowledge._game_bindings(candidate)
+        profile = game.profile(game.active_profile_id)
+        stroke = knowledge.Stroke((knowledge.Control("keyboard", "A"),), 10)
+        bindings = tuple(knowledge.Binding(f"{i + 1:032x}", f"Action {i}", (stroke,)) for i in range(102))
+        knowledge._set_bindings(candidate, game.edit_profile(profile.id, bindings=bindings))
+        self.service._queue_domain("edit-profile", candidate, profile.id)
+        self.confirm(self.call("refresh"))
+        writes = list(self.repo.writes)
+        self.assertTrue(self.call("refresh")["more"])
+        located = self.call("locate", bindings[-1].id, query="hidden", filter_index=1)
+        self.assertEqual((located["page"], located["selected_id"], located["query"], located["filter"]),
+                         (1, bindings[-1].id, "", 0))
+        self.assertEqual(len(located["binding_conflicts"]), 101)
+        self.assertEqual({r["id"] for r in located["binding_conflicts"]}, {b.id for b in bindings[:-1]})
+        self.assertTrue(all(r["step"] == 1 for r in located["binding_conflicts"]))
+        self.assertEqual(self.repo.writes, writes)
+
+
+    def test_field_delete_requires_clearing_stored_values(self):
+        self.create_game("Game")
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "rarity", "field-label": "Rarity",
+                                              "field-kind": "text", "required": "true"}))
+        first = self.create_record("One", rarity="rare")[0]["id"]
+        second = next(r["id"] for r in self.create_record("Two", rarity="common") if r["title"] == "Two")
+        self.call("fields")
+        self.call("select", "rarity")
+        writes = list(self.repo.writes)
+        blocked = self.call("review-delete-field", "rarity")
+        self.assertFalse(blocked["can_confirm"])
+        self.assertIn(knowledge._t(self.language, "field-in-use"), blocked["notice"])
+        self.assertIn("(2)", blocked["notice"])
+        self.assertEqual(self.repo.writes, writes)
+        self.confirm(self.call("save", edits={"required": "false"}))
+        for record in (first, second):
+            self.call("select", record)
+            self.confirm(self.call("save", edits={"rarity": ""}))
+        self.call("fields")
+        self.call("select", "rarity")
+        self.confirm(self.call("review-delete-field", "rarity"))
+        self.assertNotIn("rarity", {r["id"] for r in self.call("fields")["rows"]})
+
+    def test_catalogue_preview_versions_and_bounded_error_categories(self):
+        game = self.create_game("Game")
+        self.call("section", "3")
+        path = "/synthetic/catalogue.json"
+        batch = {"format": "shadowplayer-catalogue/1", "game_id": game,
+                 "rows": [{"id": "one", "values": {"name": "First"}},
+                          {"id": "two", "values": {"name": "Second"}}]}
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        self.confirm(self.call("preview-import", path))
+        batch["rows"][0]["values"]["name"] = "Changed"
+        batch["rows"].extend([{"id": "three", "values": {"name": "Third"}},
+                              {"id": "private invalid id", "values": {"name": "secret"}},
+                              {"id": "four", "values": {"unknown": "secret"}}])
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        writes = list(self.repo.writes)
+        preview = self.call("preview-import", path)
+        self.assertFalse(preview["can_confirm"])
+        lines = preview["review_lines"]
+        current = knowledge._t(self.language, "current-version")
+        planned = knowledge._t(self.language, "planned-version")
+        self.assertIn(f"{current}: 1 · {planned}: 2", lines[1])
+        self.assertIn(f"{current}: 1 · {planned}: 1", lines[2])
+        self.assertIn(f"{current}: — · {planned}: 1", lines[3])
+        self.assertIn(knowledge._t(self.language, "import-id"), lines[4])
+        self.assertIn(knowledge._t(self.language, "import-field"), lines[5])
+        self.assertNotIn("private", "\n".join(lines))
+        self.assertNotIn("secret", "\n".join(lines))
+        for language in knowledge.LANGUAGES:
+            self.language = language
+            translated = self.call("refresh")
+            self.assertEqual(translated["review_id"], preview["review_id"])
+            self.assertIn(knowledge._t(language, "current-version"), translated["review_lines"][1])
+            self.assertIn(knowledge._t(language, "import-id"), translated["review_lines"][4])
+        self.call("confirm", preview["review_id"])
+        self.assertEqual(self.repo.writes, writes)
 
 
     def test_binding_steps_edit_only_the_current_draft(self):

@@ -2,6 +2,7 @@
 //! OpenAI-Codex_Practice
 //! OpenAI-Codex_SampleLedger
 //! OpenAI-Codex_TrainReady
+//! OpenAI-Codex_PracticeFeedbackAF
 
 use serde_json::{json, Value};
 
@@ -245,6 +246,11 @@ pub struct PracticeView {
     pub paused: bool,
     pub trained: bool,
     pub unsupported: bool,
+    pub imitation_conflict: bool,
+    pub imitation_supported: i32,
+    pub imitation_insufficient: i32,
+    pub imitation_conflicting: i32,
+    pub teach_pending: bool,
 }
 
 /// The host owns consent, focus and input. Pausing must follow loss of focus.
@@ -267,6 +273,7 @@ pub struct Practice {
     imitate: bool,
     replace_pending: bool,
     support: Support,
+    imitation_counts: [i32; 3],
 }
 
 impl Default for Practice {
@@ -289,6 +296,7 @@ impl Default for Practice {
             imitate: false,
             replace_pending: false,
             support: Support::Untrained,
+            imitation_counts: [0; 3],
         }
     }
 }
@@ -310,7 +318,8 @@ impl Practice {
         self.replace_pending = !imitate;
         self.input = Some(Action::Discrete(0));
         self.input_source = SampleSource::Unknown;
-        self.support = if self.model.is_empty() { Support::Untrained } else { Support::Insufficient };
+        self.support = Support::Untrained;
+        self.imitation_counts = [0; 3];
         true
     }
 
@@ -374,6 +383,16 @@ impl Practice {
         let action = if self.imitate {
             let (prediction, support) = predict(&self.model, dx, dy);
             self.support = support;
+            // Count only the prediction actually used by this advancing tick.
+            let index = match support {
+                Support::Supported => Some(0),
+                Support::Insufficient => Some(1),
+                Support::Conflicting => Some(2),
+                Support::Untrained => None,
+            };
+            if let Some(index) = index {
+                self.imitation_counts[index] = self.imitation_counts[index].saturating_add(1);
+            }
             prediction.unwrap_or(0.0)
         } else {
             let Some(input) = self.input else {
@@ -503,6 +522,8 @@ impl Practice {
         }
         self.model = parsed;
         self.model_rows = rows.clone();
+        self.imitation_counts = [0; 3];
+        self.support = Support::Untrained;
         true
     }
 
@@ -518,7 +539,13 @@ impl Practice {
             running: self.running,
             paused: self.paused,
             trained: !self.model.is_empty(),
-            unsupported: self.imitate && self.support != Support::Supported,
+            unsupported: self.running && !self.paused && self.imitate
+                && matches!(self.support, Support::Insufficient | Support::Conflicting),
+            imitation_conflict: self.running && !self.paused && self.imitate && self.support == Support::Conflicting,
+            imitation_supported: self.imitation_counts[0],
+            imitation_insufficient: self.imitation_counts[1],
+            imitation_conflicting: self.imitation_counts[2],
+            teach_pending: self.running && !self.imitate && self.replace_pending,
         }
     }
 }
@@ -770,6 +797,56 @@ mod tests {
         assert!(!practice.install_model(&invalid));
         assert_eq!(practice.trained_rows(), valid);
         assert_eq!(practice.rows(), raw);
+    }
+
+    #[test]
+    fn feedback_counts_only_advancing_imitation_and_preserves_pending_teach() {
+        let mut p = Practice::default();
+        let model = model_rows();
+        assert!(p.install_model(&model));
+        assert!(p.start(false));
+        assert!(p.snapshot().teach_pending);
+        p.set_manual_input(-1, true);
+        p.tick(1);
+        assert!(!p.snapshot().teach_pending);
+        p.stop();
+        let rows = p.rows();
+        assert!(p.start(false));
+        assert!(p.snapshot().teach_pending);
+        assert_eq!(p.rows(), rows);
+        p.pause(true);
+        p.tick(1);
+        assert!(p.snapshot().teach_pending);
+        p.stop();
+        assert!(p.start(true));
+        assert_eq!(p.imitation_counts, [0; 3]);
+        p.tick(1); // The installed model is outside this position's support.
+        assert_eq!(p.imitation_counts, [0, 1, 0]);
+        let dx = COURSE[p.drops] - p.x;
+        let dy = (PAD_CENTER_Y - p.y).max(0.0);
+        let base = Sample { dx, dy, ..sample(Action::Discrete(-1)) };
+        p.model = vec![base; 6];
+        p.model.extend(vec![Sample { action: Action::Discrete(1), ..base }; 6]);
+        p.tick(1);
+        assert_eq!(p.imitation_counts, [0, 1, 1]);
+        let neutral = Sample { dx: COURSE[p.drops] - p.x, dy: (PAD_CENTER_Y - p.y).max(0.0),
+            action: Action::Discrete(0), ..base };
+        p.model = vec![neutral; 3];
+        p.tick(1);
+        assert_eq!(p.imitation_counts, [1, 1, 1]); // Observed neutral is supported.
+        assert!(!p.start(true));
+        p.pause(true);
+        p.tick(1);
+        p.pause(false);
+        p.tick(MAX_GAP_MS + 1);
+        assert_eq!(p.imitation_counts, [1, 1, 1]);
+        p.stop();
+        assert_eq!(p.imitation_counts, [1, 1, 1]);
+        assert!(!p.snapshot().unsupported);
+        assert!(!p.install_model(&json!([])));
+        assert_eq!(p.imitation_counts, [1, 1, 1]);
+        assert!(p.install_model(&model));
+        assert_eq!(p.imitation_counts, [0; 3]);
     }
 
     #[test]

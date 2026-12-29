@@ -11,6 +11,7 @@ OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_VideoServiceFixZ
 OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_CatalogNamesAE
+OpenAI-Codex_VideoCasAF
 """
 import copy
 from contextlib import contextmanager
@@ -1083,6 +1084,9 @@ class NativeVideoTests(unittest.TestCase):
             root, branch = Path(temporary) / "root", Path(temporary) / "branch"
             root.mkdir()
             branch.mkdir()
+            # Resolve Windows short-name temporary paths before recording file identities.
+            root = root.resolve(strict=True)
+            branch = branch.resolve(strict=True)
             repository = StudioRepository(root, registered_roots=(root,))
             game = repository.create_game("Synthetic")
             target = root / ".shadowplayer-studio" / game / "learning.spdb"
@@ -1116,7 +1120,7 @@ class NativeVideoTests(unittest.TestCase):
                     "edits": {"video_path": str(media), "clip_start": "0", "clip_end": "1000"},
                     "language": "en-US", "game_id": game,
                     "payload": {"clip_sha256": digest}}, repository=repository)
-            self.assertEqual(calls, [initial])
+            self.assertEqual(calls, [initial], f"pre-write status: {view['status_code']}")
             self.assertEqual(view["status_code"], "save_uncertain")
             self.assertFalse(view["region_authorized"])
             self.assertIsNone(self.video._permit)

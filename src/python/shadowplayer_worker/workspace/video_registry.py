@@ -8,6 +8,7 @@ supply file capabilities to the physical-removal service.
 # OpenAI-Codex_VideoResultBounded58
 # OpenAI-Codex_WindowProofX
 # OpenAI-Codex_InventoryRegistryY
+# OpenAI-Codex_VideoGroupAF
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -400,6 +401,9 @@ class VideoRegistry:
         self.attested: dict[str, set[str]] = {}
         self.results: dict[str, BoundResult] = {}
         self.owned_intents: set[str] = set()
+        # Archive identities are comparison evidence only, never capabilities.
+        self.archive_history: dict[str, set[FileEvidence]] = {}
+        self.retired_archives: set[FileEvidence] = set()
 
     @contextmanager
     def transaction(self):
@@ -421,6 +425,34 @@ class VideoRegistry:
         self.attested.clear()
         self.results.clear()
         self.owned_intents.clear()
+        self.archive_history.clear()
+        self.retired_archives.clear()
+
+    def check_archive(self, archive):
+        """Reject retired exports, including aliases and replaced paths."""
+        retained = len(self.retired_archives) + sum(len(items) for items in self.archive_history.values())
+        for old in self.retired_archives:
+            if (_identity(old) == _identity(archive)
+                    or (old.platform, _path_key(old)) == (archive.platform, _path_key(archive))):
+                raise StorageError("independent_result_stale")
+        if retained >= 2048:
+            raise StorageError("too_many_requests")
+
+    def remember_archive(self, result_id, archive):
+        self.check_archive(archive)
+        self.archive_history.setdefault(result_id, set()).add(archive)
+
+    def retire_result(self, reference):
+        """Drop the whole result group without modifying any persistent file."""
+        binding = self.results.get(reference)
+        if binding is None:
+            return
+        result_id = binding.receipt.result_id
+        self.retired_archives.update(self.archive_history.pop(result_id, ()))
+        for ref, other in list(self.results.items()):
+            if other.receipt.result_id == result_id:
+                self.retired_archives.add(other.archive)
+                del self.results[ref]
 
 
 class _Transaction:
@@ -763,6 +795,7 @@ def bind_independent_result(registry, repo, game, archive_path):
     if len(data) > 8 * 1024 * 1024:
         raise StorageError("invalid_archive")
     archive = inspect_file(archive_path, sha256(data).hexdigest())
+    registry.check_archive(archive)
     video = _video()
     outer = video._fields(video._json(data), "body sha256")
     body = video._fields(outer["body"], "format game_id state model_sha256")
@@ -833,6 +866,7 @@ def bind_independent_result(registry, repo, game, archive_path):
                 for ref in members:
                     if tx.verify_result(ref) != prior[ref].receipt:
                         raise StorageError("independent_result_unverified")
+                registry.remember_archive(next(iter(prior.values())).receipt.result_id, archive)
             except Exception:
                 registry.results.update(prior)
                 raise
@@ -876,6 +910,7 @@ def bind_independent_result(registry, repo, game, archive_path):
             for ref in members:
                 if tx.verify_result(ref) != new[ref].receipt:
                     raise StorageError("independent_result_unverified")
+            registry.remember_archive(result_id, archive)
         except Exception:
             registry.results = previous
             raise

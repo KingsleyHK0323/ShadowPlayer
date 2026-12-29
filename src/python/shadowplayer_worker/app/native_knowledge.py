@@ -1,6 +1,8 @@
 """Controller for the manual game knowledge workspace. Storage is supplied by the host.
 
 OpenAI-Codex_BindingsServiceAD
+OpenAI-Codex_BindingServiceAF
+OpenAI-Codex_BindingTextAF
 OpenAI-Codex_CatalogueImportAD
 OpenAI-Codex_GamePublishAE
 
@@ -61,6 +63,13 @@ def _string(value, limit, *, nonempty=False):
     except UnicodeError:
         raise KnowledgeServiceError("invalid") from None
     _require("\0" not in value and (not nonempty or bool(value.strip())), "invalid")
+    return value
+
+
+def _binding_text(value, limit):
+    # Binding names and actions follow the single-line domain text contract.
+    value = _string(value, limit, nonempty=True)
+    _require(not any(ord(char) < 32 or ord(char) == 127 for char in value), "invalid")
     return value
 
 
@@ -267,6 +276,29 @@ _VIDEO_CHANGE_ACTIONS = frozenset((
     "confirm-observation", "reject-observation", "save-configuration", "save-sync",
     "relink", "reload", "merge", "unlink", "clear-cache", "delete-source", "recover-source",
 ))
+_TEXT.update({
+    "choose-profile": _words("Create or select a binding profile first.", "請先建立或選取按鍵配置。",
+                             "請先建立或選取按鍵配置。", "请先创建或选择按键配置。"),
+    "field-in-use": _words("Records contain this field. Clear or resolve their values first; make a required field optional before clearing it.",
+                           "記錄含有此欄位。請先清空或處理其值；必填欄位須先改為選填。",
+                           "記錄含有此欄位。請先清空或處理其值；必填欄位須先改為選填。",
+                           "记录含有此字段。请先清空或处理其值；必填字段须先改为选填。"),
+    "current-version": _words("Current version", "現有版本", "目前版本", "现有版本"),
+    "planned-version": _words("Planned version", "預計版本", "預計版本", "预计版本"),
+    "import-id": _words("Invalid identifier", "識別碼無效", "識別碼無效", "标识无效"),
+    "import-repeat": _words("Repeated identifier", "識別碼重複", "識別碼重複", "标识重复"),
+    "import-deleted": _words("Record is deleted", "記錄已刪除", "記錄已刪除", "记录已删除"),
+    "import-field": _words("Unknown field", "未知欄位", "未知欄位", "未知字段"),
+    "import-required": _words("Required value missing", "缺少必填值", "缺少必填值", "缺少必填值"),
+    "import-type": _words("Invalid value type", "值的型別無效", "值的類型無效", "值的类型无效"),
+    "import-invalid": _words("Invalid record", "記錄無效", "記錄無效", "记录无效"),
+})
+_IMPORT_ERRORS = {
+    "invalid_id": "import-id", "duplicate_batch_id": "import-repeat",
+    "deleted_record": "import-deleted", "unknown_field": "import-field",
+    "required_field": "import-required", "invalid_type": "import-type",
+}
+
 # Cover the store limit of 200,000 changes at 20 per page.
 _MAX_CHANGE_PAGES = 10000
 _TEXT.update({
@@ -709,6 +741,7 @@ class NativeKnowledge:
         self._transfer_path = ""
         self._language = "en-US"
         self._notice = "ready"
+        self._field_block_count = 0
         self._uncertain = False
         self._clear_changes()
 
@@ -946,7 +979,7 @@ class NativeKnowledge:
             return "create-field" if mode == "new-field" else "edit-field", key, changed
         if mode in ("new-profile", "copy-profile", "edit-profile"):
             game = _game_bindings(candidate)
-            name = _string(values["profile-name"], 80, nonempty=True)
+            name = _binding_text(values["profile-name"], 80)
             if mode == "new-profile":
                 game, new_id = game.create_profile(name)
                 action = "new-profile"
@@ -962,7 +995,7 @@ class NativeKnowledge:
         if mode in ("binding", "new-binding"):
             game = _game_bindings(candidate)
             profile = game.profile(editor["profile"])
-            binding = Binding(subject, _string(values["binding-action"], 128, nonempty=True),
+            binding = Binding(subject, _binding_text(values["binding-action"], 128),
                               _strokes(values["strokes"]))
             items = list(profile.bindings)
             if mode == "new-binding":
@@ -997,9 +1030,9 @@ class NativeKnowledge:
                          and values["required"] in ("true", "false"))
                 _string(values["field-label"], 80, nonempty=True)
             elif mode in ("new-profile", "copy-profile", "edit-profile"):
-                _string(values["profile-name"], 80, nonempty=True)
+                _binding_text(values["profile-name"], 80)
             else:
-                _string(values["binding-action"], 128, nonempty=True)
+                _binding_text(values["binding-action"], 128)
                 _strokes(values["strokes"])
             return True
         except (ValueError, TypeError, KeyError):
@@ -1068,6 +1101,11 @@ class NativeKnowledge:
             _require(self._view == "fields" and self._section in (0, 2))
             game = candidate.manual if self._section == 0 else candidate.catalogue
             _require(any(f.key == subject for f in game.fields))
+            # Include deleted records and explicit nulls: their stored keys still matter.
+            affected = sum(subject in record.values for record in game.search(include_deleted=True))
+            if affected:
+                self._field_block_count = affected
+                raise KnowledgeServiceError("field-in-use")
             game.set_fields([f for f in game.fields if f.key != subject], confirmed=True)
             action = "delete-field"
         elif self._section in (0, 2) and self._view == "entries":
@@ -1132,8 +1170,17 @@ class NativeKnowledge:
                 plan = candidate.catalogue.preview_import(rows)
                 lines = [("game-id", self._game)]
                 for item in plan.items:
-                    detail = f"#{item.index + 1}" + (f" · {item.id}" if item.id else "")
-                    lines.append((item.status, detail))
+                    # Only validated identifiers and fixed error labels enter the preview.
+                    current = (candidate.catalogue.get(item.id, include_deleted=True)
+                               if item.id and item.status != "error" else None)
+                    before = current.version if current else None
+                    after = (1 if item.status == "new" else current.version + 1
+                             if item.status == "update" and current else current.version
+                             if item.status == "duplicate" and current else None)
+                    error = _IMPORT_ERRORS.get(item.code, "import-invalid") if item.status == "error" else ""
+                    # Keep only validated data and fixed keys until the current language is rendered.
+                    lines.append((item.status, (item.index + 1, item.id if item.status != "error" else "",
+                                                before, after, error)))
                 changed = any(item.status in ("new", "update") for item in plan.items)
                 if not plan.valid or not changed:
                     self._queue("import", source_path=source_path, source_hash=source_hash,
@@ -1390,6 +1437,8 @@ class NativeKnowledge:
             elif self._section in (0, 2):
                 self._record_editor(_new_id(), new=True)
             elif self._section == 1:
+                _require(self._profile and any(p.id == self._profile for p in _game_bindings(self._domain).profiles),
+                         "choose-profile")
                 self._binding_editor(_new_id(), new=True)
             else:
                 raise KnowledgeServiceError("invalid")
@@ -1502,7 +1551,7 @@ class NativeKnowledge:
                                      choices=choices))
         return result
 
-    def _rows(self):
+    def _rows(self, *, binding_conflicts=None):
         if self._domain is None:
             return []
         t = lambda key: _t(self._language, key)
@@ -1553,7 +1602,7 @@ class NativeKnowledge:
             if self._profile:
                 profile = game.profile(self._profile)
                 conflicts = {}
-                for conflict in profile.conflicts():
+                for conflict in (profile.conflicts() if binding_conflicts is None else binding_conflicts):
                     conflicts.setdefault(conflict.first_id, conflict.second_id)
                     conflicts.setdefault(conflict.second_id, conflict.first_id)
                 for binding in profile.bindings:
@@ -1575,7 +1624,26 @@ class NativeKnowledge:
     def _snapshot(self, games, *, hide=False):
         t = lambda key: _t(self._language, key)
         domain = None if hide else self._domain
-        rows = [] if hide or self._section in (3, 4, 5) else self._rows()
+        profile = None
+        conflicts = None
+        profile_name, opponents = "", []
+        if domain is not None and self._game in games and self._section == 1 and self._view == "entries":
+            profile = next((p for p in _game_bindings(domain).profiles if p.id == self._profile), None)
+            if profile is not None:
+                conflicts = profile.conflicts()
+                if not self._uncertain:
+                    profile_name = _string(profile.name, 80)
+                    editor = self._editor
+                    if editor and editor["mode"] == "binding" and editor["id"] == self._selected:
+                        steps = {}
+                        for conflict in conflicts:
+                            if conflict.first_id == self._selected:
+                                steps[conflict.second_id] = conflict.step + 1
+                            elif conflict.second_id == self._selected:
+                                steps[conflict.first_id] = conflict.step + 1
+                        opponents = [{"id": b.id, "title": _string(b.action, 128), "step": steps[b.id]}
+                                     for b in profile.bindings if b.id in steps]
+        rows = [] if hide or self._section in (3, 4, 5) else self._rows(binding_conflicts=conflicts)
         total = len(domain.steps) if domain is not None and self._section == 4 else len(rows)
         if self._section == 5:
             page = 0 if hide else self._page
@@ -1599,6 +1667,16 @@ class NativeKnowledge:
         lines = []
         if review is not None:
             for key, detail in review.lines:
+                if type(detail) is tuple:
+                    number, record_id, before, after, error = detail
+                    parts = [f"#{number}"]
+                    if record_id:
+                        parts.append(record_id)
+                    parts.extend((f"{t('current-version')}: {before if before is not None else '—'}",
+                                  f"{t('planned-version')}: {after if after is not None else '—'}"))
+                    if error:
+                        parts.append(t(error))
+                    detail = " · ".join(parts)
                 lines.append(t(key) + (" · " + detail if detail else ""))
         editor = None if hide else self._editor
         mode = editor["mode"] if editor else ""
@@ -1606,11 +1684,15 @@ class NativeKnowledge:
                           and (mode in ("record", "binding", "field")
                                or self._view == "fields"))
         notice = "dirty" if hide else self._notice
+        notice_text = t(notice)
+        if not hide and notice == "field-in-use":
+            notice_text += f" ({self._field_block_count})"
         return {
             "games": [{"id": key, "title": name} for key, name in sorted(games.items())],
             "game_id": "" if hide else self._game, "section": 0 if hide else self._section,
             "view": 0 if hide else {"entries": 0, "fields": 1, "profiles": 2}[self._view],
             "rows": visible, "selected_id": "" if hide else self._selected,
+            "binding_profile_name": profile_name, "binding_conflicts": opponents,
             "fields": [] if hide else self._ui_fields(),
             "query": "" if hide else self._query, "filter": 0 if hide else self._filter,
             "page": page, "more": more,
@@ -1622,7 +1704,7 @@ class NativeKnowledge:
             "reviewing": review is not None, "review_id": review.token if review else "",
             "review_title": t(review.kind) if review else "", "review_lines": lines,
             "can_confirm": bool(review and review.valid and not self._uncertain),
-            "notice": t(notice),
+            "notice": notice_text,
         }
 
     def handle(self, op, params, *, repository):

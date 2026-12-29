@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Teach readiness and binding review
+
+- Guide new users through the preselected keyboard, sample readiness and explicit training. Describe Imitate coverage as adopted, insufficient and conflicting steps without treating it as accuracy.
+- Explain profile selection before binding creation, conflict step numbers, stored field values and catalogue batch preview.
+- Describe requesting a verified retained frame in the authorized masked preview. After deleting one original in a shared result group, require a new named export and verification before the next original receives its own two confirmations. These changes describe the unpublished candidate and await hosted and human acceptance. <!-- OpenAI-Codex_studio_docs_af -->
+
 ## Unreleased — Studio publication and review refinements
 
 - Describe creating a game with its initial knowledge record in one publication. Refresh after duplicate, stale or uncertain results before starting another review.

@@ -8,6 +8,7 @@
 // OpenAI-Codex_DraftLanguageZ
 //! OpenAI-Codex_KnowledgeLanguageAA
 // OpenAI-Codex_GameStartGate
+// OpenAI-Codex_BindingBridgeAF
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -57,6 +58,15 @@ struct Field {
     choices: Vec<String>,
 }
 
+// Only the selected profile's stored bindings are projected here.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingConflict {
+    id: String,
+    title: String,
+    step: u32,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
@@ -85,6 +95,11 @@ struct Snapshot {
     review_lines: Vec<String>,
     can_confirm: bool,
     notice: String,
+    // Older empty fixtures have no binding projection. Missing data cannot enable New.
+    #[serde(default)]
+    binding_profile_name: String,
+    #[serde(default)]
+    binding_conflicts: Vec<BindingConflict>,
 }
 
 fn game_id(s: &str) -> bool {
@@ -229,9 +244,80 @@ fn filter_view(s: &Snapshot) -> bool {
     s.view == 0 && matches!(s.section, 0 | 1 | 2)
 }
 
+fn binding_scope(s: &Snapshot) -> bool {
+    s.section == 1 && s.view == 0 && game_id(&s.game_id)
+        && s.games.iter().filter(|g| g.id == s.game_id).count() == 1
+}
+
+fn binding_label(s: &str, limit: usize) -> bool {
+    !s.trim().is_empty() && !s.contains('\0') && s.chars().count() <= limit
+}
+
+fn valid_binding_projection(s: &Snapshot) -> bool {
+    if !binding_scope(s) {
+        return s.binding_profile_name.is_empty() && s.binding_conflicts.is_empty();
+    }
+    if !s.binding_profile_name.is_empty() && !binding_label(&s.binding_profile_name, 80) {
+        return false;
+    }
+    if s.binding_conflicts.len() > 255 { return false; }
+    if s.binding_profile_name.is_empty() {
+        return s.binding_conflicts.is_empty();
+    }
+    if !s.binding_conflicts.is_empty() && !game_id(&s.selected_id) { return false; }
+    let mut ids = BTreeSet::new();
+    for conflict in &s.binding_conflicts {
+        if !game_id(&conflict.id) || conflict.id == s.selected_id
+            || !binding_label(&conflict.title, 128) || !(1..=32).contains(&conflict.step)
+            || !ids.insert(conflict.id.as_str())
+            || s.rows.iter().any(|r| r.id == conflict.id && r.title != conflict.title)
+        { return false; }
+    }
+    // The legacy row still identifies the first conflict for the selected binding.
+    if let Some(selected) = s.rows.iter().find(|r| r.id == s.selected_id) {
+        if selected.conflict_id.is_empty() {
+            s.binding_conflicts.is_empty()
+        } else {
+            s.binding_conflicts.iter().any(|c| c.id == selected.conflict_id)
+        }
+    } else { true }
+}
+
+fn binding_projection_reply(old: Option<&Snapshot>, action: &str, value: &str, next: &Snapshot) -> bool {
+    if next.binding_conflicts.is_empty() { return true; }
+    let Some(old) = old else { return false };
+    if !binding_scope(old) || !binding_scope(next) || old.game_id != next.game_id
+    { return false; }
+    // After a failed request, only an explicit row selection can establish the
+    // projection again. The old, cleared profile cannot authorize a locate.
+    if old.binding_profile_name.is_empty() {
+        return action == "select" && next.selected_id == value && old.rows.iter().any(|r| r.id == value);
+    }
+    if old.binding_profile_name != next.binding_profile_name { return false; }
+    match action {
+        "select" => next.selected_id == value && old.rows.iter().any(|r| r.id == value),
+        "locate" => next.selected_id == value && old.binding_conflicts.iter().any(|c| c.id == value),
+        "edit" | "binding-step" | "refresh" | "search" | "filter" | "page" | "save"
+        | "confirm" | "cancel-review" | "review-delete" => next.selected_id == old.selected_id,
+        _ => false,
+    }
+}
+
+fn binding_navigation(s: &Snapshot, action: &str, value: &str) -> bool {
+    if s.section != 1 || s.view != 0 { return true; }
+    if !binding_scope(s) { return !matches!(action, "new" | "locate"); }
+    match action {
+        "new" => value.is_empty() && !s.binding_profile_name.is_empty(),
+        "locate" => !s.dirty && !s.reviewing && !s.selected_id.is_empty()
+            && s.binding_conflicts.iter().any(|c| c.id == value),
+        _ => true,
+    }
+}
+
 fn binding_context(s: &Snapshot) -> Option<(&Field, &Field)> {
     if !game_id(&s.game_id) || s.games.iter().filter(|g| g.id == s.game_id).count() != 1
-        || s.section != 1 || s.view != 0 || !s.editing || s.busy || s.reviewing || s.can_confirm
+        || s.section != 1 || s.view != 0 || s.binding_profile_name.is_empty()
+        || !s.editing || s.busy || s.reviewing || s.can_confirm
         || !s.review_id.is_empty() || s.fields.len() != 2
     { return None; }
     let action = s.fields.iter().find(|f| f.id == "binding-action" && f.kind == "text" && !f.readonly)?;
@@ -375,6 +461,7 @@ fn valid(s: &Snapshot) -> bool {
         && (0..=5).contains(&s.section) && (0..=2).contains(&s.view)
         && (0..=1).contains(&s.filter) && (s.filter == 0 || filter_view(s)) && s.page >= 0 && !s.busy
         && s.games.len() <= 256 && s.games.iter().all(|g| game_id(&g.id))
+        && valid_binding_projection(s)
         && s.rows.len() <= 100 && s.steps.len() <= 100 && s.fields.len() <= 100
         && s.rows.iter().all(|r| item_id(&r.id))
         && s.fields.iter().all(|f| item_id(&f.id) && f.choices.len() <= 16
@@ -548,6 +635,16 @@ fn strings(items: &[String]) -> slint::ModelRc<slint::SharedString> {
     model(items.iter().map(|s| s.as_str().into()).collect())
 }
 
+fn conflict_row(c: &BindingConflict) -> KnowledgeRow {
+    KnowledgeRow {
+        id: c.id.as_str().into(), title: c.title.as_str().into(),
+        detail: c.step.to_string().as_str().into(), origin: "".into(), version: "".into(),
+        cost: "".into(), effect: "".into(), trigger: "".into(), profile: "".into(),
+        combination: "".into(), duration: "".into(), device: "".into(),
+        conflict_id: "".into(), conflict_text: "".into(),
+    }
+}
+
 fn row(r: &Row) -> KnowledgeRow {
     KnowledgeRow {
         id: r.id.as_str().into(), title: r.title.as_str().into(),
@@ -606,7 +703,15 @@ impl KnowledgeHost {
         !draining && !worker_busy && self.pending.is_none() && !self.suspended
     }
 
+    fn clear_binding_projection(&mut self) {
+        if let Some(s) = self.snapshot.as_mut() {
+            s.binding_profile_name.clear();
+            s.binding_conflicts.clear();
+        }
+    }
+
     fn submission_failed(&mut self) {
+        self.clear_binding_projection();
         self.language_pending = false;
         if self.dirty() {
             // Retire the uncertain session before any further requests. Keep
@@ -617,6 +722,7 @@ impl KnowledgeHost {
     }
 
     fn reply_failed(&mut self, write: bool) {
+        self.clear_binding_projection();
         self.failure = Some(write);
         self.suspended = self.dirty() || write;
         self.language_pending = false;
@@ -675,6 +781,8 @@ impl KnowledgeHost {
             st.set_k_games(model(Vec::<KnowledgeGame>::new()));
             st.set_k_game_id("".into());
             st.set_k_rows(model(Vec::<KnowledgeRow>::new()));
+            st.set_k_binding_profile_name("".into());
+            st.set_k_binding_conflicts(model(Vec::<KnowledgeRow>::new()));
             st.set_k_fields(model(Vec::<KnowledgeField>::new()));
             st.set_k_steps(model(Vec::<KnowledgeRow>::new()));
             st.set_k_view(0);
@@ -706,6 +814,13 @@ impl KnowledgeHost {
         st.set_k_section(s.section);
         st.set_k_view(s.view);
         st.set_k_rows(model(s.rows.iter().map(row).collect()));
+        // Do not expose a previous selection while a request is in flight or suspended.
+        let show_bindings = binding_scope(s) && !self.suspended && self.pending.is_none()
+            && st.get_k_game_id().as_str() == s.game_id;
+        st.set_k_binding_profile_name(if show_bindings { s.binding_profile_name.as_str().into() } else { "".into() });
+        st.set_k_binding_conflicts(model(if show_bindings {
+            s.binding_conflicts.iter().map(conflict_row).collect()
+        } else { Vec::new() }));
         st.set_k_selected_id(s.selected_id.as_str().into());
         st.set_k_fields(model(s.fields.iter().map(|f| KnowledgeField {
             id: f.id.as_str().into(), label: f.label.as_str().into(), kind: f.kind.as_str().into(),
@@ -857,6 +972,13 @@ impl KnowledgeHost {
             super::notice(ui, "failed");
             return true;
         }
+        if self.snapshot.as_ref().is_some_and(|s| !binding_navigation(s, action, value)
+            || (binding_scope(s) && matches!(action, "new" | "locate")
+                && ui.global::<Studio>().get_k_game_id().as_str() != s.game_id))
+        {
+            super::notice(ui, "failed");
+            return true;
+        }
         let in_changes = self.snapshot.as_ref().is_some_and(|s| s.section == 5);
         if in_changes || (action == "section" && value == "5") {
             if self.dirty() || !self.snapshot.as_ref().is_some_and(|s| change_request(s, action, value)) {
@@ -881,6 +1003,9 @@ impl KnowledgeHost {
                 reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok()).filter(valid)
             } else { None };
             let decoded = decoded.filter(|next| {
+                if !binding_projection_reply(self.snapshot.as_ref(), &request.action, &request.value, next) {
+                    return false;
+                }
                 if request.action == "filter" && !self.snapshot.as_ref().is_some_and(|old|
                     filter_view(old) && next.section == old.section && next.view == old.view
                         && next.game_id == old.game_id && next.filter.to_string() == request.value && next.page == 0)
@@ -960,6 +1085,7 @@ impl KnowledgeHost {
     // A revoked session cannot safely submit its old draft. Keep the local
     // text available for copying until the user explicitly discards it.
     pub(super) fn suspend(&mut self, ui: &DeskWindow) {
+        self.clear_binding_projection();
         self.edited_after_binding.clear();
         self.review_rearm = false;
         self.language_pending = false;
@@ -1015,6 +1141,103 @@ mod tests {
         assert!(!filter_view(&snapshot) && !valid(&snapshot));
     }
 
+    fn binding_projection_fixture() -> Snapshot {
+        let mut s = audit_snapshot(0, &[2, 1], false);
+        s.section = 1;
+        s.rows = std::mem::take(&mut s.steps);
+        s.rows[0].id = "b".repeat(32);
+        s.rows[0].title = "Jump".into();
+        s.rows[0].conflict_id = "c".repeat(32);
+        s.rows[1].id = "c".repeat(32);
+        s.rows[1].title = "Move".into();
+        s.selected_id = s.rows[0].id.clone();
+        s.binding_profile_name = "Profile".into();
+        s.binding_conflicts = vec![BindingConflict { id: "c".repeat(32), title: "Move".into(), step: 2 }];
+        s
+    }
+
+    #[test]
+    fn binding_projection_is_bounded_and_scoped() {
+        let good = binding_projection_fixture();
+        assert!(valid(&good));
+        assert!(binding_navigation(&good, "new", ""));
+        assert!(binding_navigation(&good, "locate", &"c".repeat(32)));
+        assert!(!binding_navigation(&good, "locate", &"d".repeat(32)));
+        let mut bad = good.clone();
+        bad.dirty = true;
+        assert!(!binding_navigation(&bad, "locate", &"c".repeat(32)));
+        bad = good.clone();
+        bad.binding_profile_name.clear();
+        assert!(!valid(&bad));
+        bad.binding_conflicts.clear();
+        bad.rows[0].conflict_id.clear();
+        assert!(valid(&bad) && !binding_navigation(&bad, "new", ""));
+        for step in [0, 33, u32::MAX] {
+            bad = good.clone();
+            bad.binding_conflicts[0].step = step;
+            assert!(!valid(&bad));
+        }
+        bad = good.clone();
+        bad.binding_conflicts.push(bad.binding_conflicts[0].clone());
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.binding_conflicts[0].id = bad.selected_id.clone();
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.binding_conflicts[0].title = "x".repeat(129);
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.binding_profile_name = "x".repeat(81);
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.section = 0;
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.view = 2;
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.game_id = "d".repeat(32);
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.binding_conflicts = (0..256).map(|n| BindingConflict {
+            id: format!("{n:032x}"), title: "Other".into(), step: 1,
+        }).collect();
+        assert!(!valid(&bad));
+        for wire in [json!({"id":"x","title":"y","step":true}),
+            json!({"id":"x","title":"y","step":1.5}),
+            json!({"id":"x","title":"y","step":1,"extra":0})] {
+            assert!(serde_json::from_value::<BindingConflict>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn binding_projection_rejects_stale_selection_and_revoked_context() {
+        let old = binding_projection_fixture();
+        let mut next = old.clone();
+        assert!(binding_projection_reply(Some(&old), "refresh", "", &next));
+        assert!(!binding_projection_reply(None, "refresh", "", &next));
+        next.game_id = "d".repeat(32);
+        assert!(!binding_projection_reply(Some(&old), "refresh", "", &next));
+        next = old.clone();
+        next.binding_profile_name = "Other".into();
+        assert!(!binding_projection_reply(Some(&old), "refresh", "", &next));
+        next = old.clone();
+        next.selected_id = "c".repeat(32);
+        assert!(binding_projection_reply(Some(&old), "locate", &"c".repeat(32), &next));
+        assert!(!binding_projection_reply(Some(&old), "locate", &"d".repeat(32), &next));
+        assert!(!binding_projection_reply(Some(&old), "refresh", "", &next));
+        next = old.clone();
+        assert!(!binding_projection_reply(Some(&old), "game", &old.game_id, &next));
+        assert!(!binding_projection_reply(Some(&old), "new", "", &next));
+        let mut cleared = old.clone();
+        cleared.binding_profile_name.clear();
+        cleared.binding_conflicts.clear();
+        assert!(binding_projection_reply(Some(&cleared), "select", &old.selected_id, &old));
+        assert!(!binding_projection_reply(Some(&cleared), "locate", &old.selected_id, &old));
+        cleared.game_id = "d".repeat(32);
+        assert!(!binding_projection_reply(Some(&cleared), "select", &old.selected_id, &old));
+    }
+
     #[test]
     fn controller_help_uses_one_based_slots_without_changing_the_protocol() {
         for (slot, label) in [(0_u64, "[1]"), (15_u64, "[16]")] {
@@ -1059,6 +1282,7 @@ mod tests {
         let mut old = audit_snapshot(0, &[], false);
         old.section = 1;
         old.editing = true;
+        old.binding_profile_name = "Profile".into();
         old.selected_id = "binding".into();
         let field = |id: &str, kind: &str, value: &str| Field {
             id: id.into(), kind: kind.into(), value: value.into(), label: String::new(),

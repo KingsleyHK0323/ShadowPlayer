@@ -10,6 +10,8 @@ import { Desk } from "state.slint";
 import { VideoBatch } from "video_batch.slint";
 // OpenAI-Codex_ConsentContrastAE
 // OpenAI-Codex_ConsentContrastAE_ReviewSpacing
+// OpenAI-Codex_MomentSurfaceAF
+// OpenAI-Codex_MomentSurfaceAF_Review
 import { ContrastCheck } from "consent.slint";
 import { LineEdit, ScrollView, Slider } from "std-widgets.slint";
 
@@ -410,6 +412,7 @@ export component VideoLearning inherits Rectangle {
         root.mask-bottom = "";
     }
     function send(name: string, value: string) {
+        if (name != "preview-moment") { root.moment-preview-ms = ""; root.moment-preview-cleared = false; }
         if (name != "add-mask") { root.mask-add-count = -1; }
         // Stop and cancel carry no draft. All other requests belong to the current game.
         if ((name == "cancel-size" && root.size-state == 1) ||
@@ -422,6 +425,7 @@ export component VideoLearning inherits Rectangle {
     // Leaving a tab stops local preview work before showing another section.
     function open-section(index: int) {
         if (index != root.section && (!root.preview-active || root.can-stop-preview)) {
+            root.clear-moment-view();
             if (root.preview-active) { root.send("preview-stop", ""); }
             if (root.size-state == 1) { root.send("cancel-size", ""); }
             root.section = index;
@@ -437,6 +441,34 @@ export component VideoLearning inherits Rectangle {
     // Correction input stays separate until the user submits it.
     property <string> correction-input-time: "";
     property <bool> manual-frame-open: false;
+    // A displayed moment must follow an explicit request and an exact host timestamp.
+    property <string> moment-selected-ms: "";
+    property <string> moment-preview-ms: "";
+    property <bool> moment-preview-cleared: false;
+    property <bool> moment-preview-ready: root.moment-preview-ms != "" &&
+        root.moment-selected-ms == root.moment-preview-ms && root.moment-preview-cleared &&
+        root.panel-active && root.verified && root.draft-current && root.has-preview &&
+        root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 &&
+        root.region-authorized && !root.area-edited && !root.mask-draft &&
+        root.review-stage == 0 && !Desk.confirming && root.annotation-time == root.moment-preview-ms &&
+        root.time-label == root.moment-preview-ms + " ms";
+    property <bool> can-preview-moment: root.can-select-moment && !root.can-discard-draft &&
+        !root.review-pending && !root.preview-active && root.moments.length > 0 &&
+        root.moment-selected-ms != "" && root.annotation-time == root.moment-selected-ms;
+    function clear-moment-view() {
+        root.moment-selected-ms = "";
+        root.moment-preview-ms = "";
+        root.moment-preview-cleared = false;
+    }
+    changed has-preview => {
+        if (root.moment-preview-ms != "" && !root.has-preview) { root.moment-preview-cleared = true; }
+    }
+    changed annotation-time => {
+        if (root.moment-preview-ms != "" && root.annotation-time != root.moment-preview-ms) {
+            root.moment-preview-ms = "";
+            root.moment-preview-cleared = false;
+        }
+    }
     property <bool> can-select-moment: root.panel-active && root.verified && root.can-edit &&
         root.draft-current && root.region-authorized && !root.area-edited && !root.mask-draft &&
         !root.busy && !Desk.confirming && root.review-stage == 0 &&
@@ -449,6 +481,7 @@ export component VideoLearning inherits Rectangle {
         !root.evidence-pending && root.evidence-row-matches && root.observation-index == root.evidence-index &&
         root.evidence-id != "" && root.clip-index >= 0 && root.clip-index < root.clips.length && root.clip-index == root.evidence-clip && root.game-id == root.evidence-game && root.evidence-description != "";
     function reset-evidence-view() {
+        root.clear-moment-view();
         root.evidence-index = -1;
         root.evidence-id = "";
         root.evidence-clip = -1;
@@ -1041,7 +1074,11 @@ export component VideoLearning inherits Rectangle {
                             "选择建议以查看证据。确认或拒绝显示的值。编辑区用于新增或更正。");
                         wrap: word-wrap;
                     }
-                    if root.has-preview && root.region-authorized && !root.area-edited && !root.mask-draft && root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 : Image {
+                    if root.moment-preview-ready : VideoCopy {
+                        text: Desk.tx("Verified masked frame", "Verified masked frame", "已核實遮罩影格", "已核實遮罩影格", "已核实遮罩画面") + " · " + root.time-label;
+                    }
+                    if root.has-preview && root.region-authorized && !root.area-edited && !root.mask-draft && root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 &&
+                        (root.moment-selected-ms == "" || root.preview-active || root.moment-preview-ready) : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
                         image-fit: contain;
@@ -1177,18 +1214,25 @@ export component VideoLearning inherits Rectangle {
                             spacing: 6px;
                             VideoHeading { text: Desk.tx("Choose a retained frame", "Choose a retained frame", "選擇保留的影格", "選擇保留的影格", "选择保留的画面"); }
                             VideoCopy {
-                                text: Desk.tx("Select a frame to set video time. This does not record input or seek playback.",
-                                    "Select a frame to set video time. This does not record input or seek playback.",
-                                    "選擇影格以設定畫面時間，不會記錄輸入或移動播放位置。",
-                                    "選擇影格以設定畫面時間，不會記錄輸入或移動播放位置。",
-                                    "选择画面以设置画面时间，不会记录输入或移动播放位置。");
+                                text: Desk.tx("Select a retained time in milliseconds, then choose View this moment. Selection alone does not play, seek or record.",
+                                    "Select a retained time in milliseconds, then choose View this moment. Selection alone does not play, seek or record.",
+                                    "先選擇保留時間（毫秒），再按「查看此刻」。選取本身不會播放、定位或記錄。",
+                                    "先選擇保留時間（毫秒），再按「查看此刻」。選取本身不會播放、定位或記錄。",
+                                    "先选择保留时间（毫秒），再按“查看此刻”。选择本身不会播放、定位或记录。");
                             }
-                            if root.moments.length == 0 : VideoCopy {
-                                text: Desk.tx("No retained frames for this authorized clip. Analyze it first, or enter frame time manually.",
-                                    "No retained frames for this authorised clip. Analyse it first, or enter frame time manually.",
-                                    "此授權片段沒有保留影格。請先分析，或手動輸入畫面時間。",
-                                    "此授權片段沒有保留影格。請先分析，或手動輸入畫面時間。",
-                                    "此授权片段没有保留画面。请先分析，或手动输入画面时间。");
+                            if !root.region-authorized : VideoCopy {
+                                text: Desk.tx("Review and authorize the clip area before choosing a retained frame.",
+                                    "Review and authorise the clip area before choosing a retained frame.",
+                                    "選擇保留影格前，請先檢視並授權片段範圍。",
+                                    "選擇保留影格前，請先檢視並授權片段範圍。",
+                                    "选择保留画面前，请先查看并授权片段范围。");
+                            }
+                            if root.region-authorized && root.moments.length == 0 : VideoCopy {
+                                text: Desk.tx("No verified retained frames are available. Analyze the authorized clip first. If results expired, analyze it again.",
+                                    "No verified retained frames are available. Analyse the authorised clip first. If results expired, analyse it again.",
+                                    "沒有可用的已核實保留影格。請先分析已授權片段；結果過期時請重新分析。",
+                                    "沒有可用的已核實保留影格。請先分析已授權片段；結果過期時請重新分析。",
+                                    "没有可用的已核实保留画面。请先分析已授权片段；结果过期时请重新分析。");
                             }
                             if root.moments.length > 0 : ScrollView {
                                 height: min(180px, max(96px, root.height * 0.24));
@@ -1200,9 +1244,11 @@ export component VideoLearning inherits Rectangle {
                                         title: "\{moment.title} ms";
                                         detail: moment.detail;
                                         status: moment.status;
-                                        available: root.can-select-moment;
+                                        selected: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title;
+                                        available: root.can-select-moment && !root.can-discard-draft && !root.review-pending;
                                         invoke => {
-                                            if (root.can-select-moment && index < root.moments.length) {
+                                            if (root.can-select-moment && !root.can-discard-draft && !root.review-pending && index < root.moments.length) {
+                                                root.moment-selected-ms = moment.title;
                                                 root.send("select-moment", "\{index}");
                                             }
                                         }
@@ -1210,22 +1256,55 @@ export component VideoLearning inherits Rectangle {
                                 }
                             }
                             VideoCopy {
-                                text: Desk.tx("Frame PTS", "Frame PTS", "畫面時間（PTS）", "畫面時間（PTS）", "画面时间（PTS）")
+                                text: Desk.tx("Frame time (ms)", "Frame time (ms)", "影格時間（毫秒）", "影格時間（毫秒）", "画面时间（毫秒）")
                                     + ": " + (root.annotation-time == "" ? "—" : root.annotation-time);
                                 wrap: char-wrap;
                             }
                             VideoButton {
+                                caption: Desk.tx("View this moment", "View this moment", "查看此刻", "查看此刻", "查看此刻");
+                                available: root.can-preview-moment;
+                                invoke => {
+                                    if (root.can-preview-moment) {
+                                        root.moment-preview-ms = root.moment-selected-ms;
+                                        root.moment-preview-cleared = !root.has-preview;
+                                        root.send("preview-moment", "");
+                                    }
+                                }
+                            }
+                            if root.preview-active : VideoCopy {
+                                text: Desk.tx("Stop the current preview before viewing a retained frame.", "Stop the current preview before viewing a retained frame.",
+                                    "查看保留影格前，請先停止目前預覽。", "查看保留影格前，請先停止目前預覽。", "查看保留画面前，请先停止当前预览。");
+                            }
+                            if root.moment-preview-ms != "" && !root.moment-preview-ready : VideoCopy {
+                                text: Desk.tx("No exact masked frame is shown yet. Check Local preview above. If unavailable, select a retained frame again.",
+                                    "No exact masked frame is shown yet. Check Local preview above. If unavailable, select a retained frame again.",
+                                    "尚未顯示完全相符的遮罩影格。請查看上方本機預覽；若無法顯示，請重新選擇保留影格。",
+                                    "尚未顯示完全相符的遮罩影格。請查看上方本機預覽；若無法顯示，請重新選擇保留影格。",
+                                    "尚未显示完全匹配的遮罩画面。请查看上方本地预览；若无法显示，请重新选择保留画面。");
+                            }
+                            VideoCopy {
+                                text: Desk.tx("Use Local preview above for the masked frame. Central displacement is a local estimate within the image, not a person or object identity.",
+                                    "Use Local preview above for the masked frame. Central displacement is a local estimate within the image, not a person or object identity.",
+                                    "請在上方本機預覽查看遮罩影格。中央位移是畫面內的局部估計，不能識別人物或物件。",
+                                    "請在上方本機預覽查看遮罩影格。中央位移是畫面內的局部估計，不能識別人物或物件。",
+                                    "请在上方本地预览查看遮罩画面。中央位移是画面内的局部估计，不能识别人物或对象。");
+                            }
+                            if root.region-authorized && root.moments.length > 0 : VideoButton {
                                 caption: root.manual-frame-open ?
                                     Desk.tx("Hide manual frame time", "Hide manual frame time", "收起手動時間", "收合手動時間", "收起手动时间") :
                                     Desk.tx("Enter frame time manually", "Enter frame time manually", "手動輸入畫面時間", "手動輸入畫面時間", "手动输入画面时间");
-                                invoke => { root.manual-frame-open = !root.manual-frame-open; }
+                                    available: root.can-select-moment && !root.can-discard-draft && !root.review-pending;
+                                    invoke => { root.manual-frame-open = !root.manual-frame-open; }
                             }
-                            if root.manual-frame-open : VideoField {
+                            if root.manual-frame-open && root.region-authorized && root.moments.length > 0 : VideoField {
                                 caption: Desk.tx("Frame PTS (ms or H:MM:SS)", "Frame PTS (ms or H:MM:SS)", "畫面時間（毫秒或 H:MM:SS）",
                                     "畫面時間（毫秒或 H:MM:SS）", "画面时间（毫秒或 H:MM:SS）");
                                 value <=> root.annotation-time;
-                                edited-value => { root.send("draft-changed", ""); }
-                                available: root.verified && root.can-edit && !root.busy && !Desk.confirming;
+                                edited-value => {
+                                    if (root.annotation-time != root.moment-selected-ms) { root.clear-moment-view(); }
+                                    root.send("draft-changed", "");
+                                }
+                                available: root.can-select-moment && !root.can-discard-draft && !root.review-pending;
                             }
                         }
                         if !root.correction-open : VideoField {
@@ -1419,6 +1498,13 @@ export component VideoLearning inherits Rectangle {
                             text: Desk.tx("This original is shared. It cannot be deleted here.", "This original is shared. It cannot be deleted here.",
                                 "此原片由多項引用共用，無法在此刪除。", "此原片由多項參照共用，無法在此刪除。", "此原片由多项引用共享，无法在此删除。");
                             color: #ffce8d;
+                        }
+                        VideoCopy {
+                            text: Desk.tx("If different videos share one result, after deleting the first original, export to a new filename and verify again before completing both confirmations for the second.",
+                                "If different videos share one result, after deleting the first original, export to a new filename and verify again before completing both confirmations for the second.",
+                                "不同影片共用一份成果時，刪除第一部原片後，須以新檔名再次匯出並核對，再為第二部完成兩次確認。",
+                                "不同影片共用一份成果時，刪除第一部原片後，須以新檔名再次匯出並核對，再為第二部完成兩次確認。",
+                                "不同视频共用一份结果时，删除第一部原片后，须用新文件名再次导出并核对，再为第二部完成两次确认。");
                         }
                         if root.reference-pending == 0 && !root.reference-shared : VideoCopy {
                             text: Desk.tx("No independent result yet? Export under a new name, reload and review it before considering deletion.",

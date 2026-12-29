@@ -689,7 +689,9 @@ export component PracticePage inherits Rectangle {
                 horizontal-stretch: 1;
             }
             Text {
-                text: root.teaching
+                text: root.teaching && Desk.teach-pending
+                    ? Desk.tx("Waiting for first input", "Waiting for first input", "等待首次輸入", "等待首次輸入", "等待首次输入")
+                    : root.teaching
                     ? (Desk.training-ready && !Desk.running && !Desk.paused && !Desk.busy
                         ? Desk.tx("Samples \{Desk.samples} · Ready to train", "Samples \{Desk.samples} · Ready to train", "樣本 \{Desk.samples} · 可訓練", "樣本 \{Desk.samples} · 可訓練", "样本 \{Desk.samples} · 可训练")
                         : Desk.samples-need-variety && !Desk.running && !Desk.paused
@@ -809,9 +811,24 @@ export component PracticePage inherits Rectangle {
         }
         Text {
             text: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
-                : root.keyboard-enabled ? Desk.tx("Hold Left or Right in the play area.", "Hold Left or Right in the play area.", "在遊戲區按住左右方向鍵。", "在遊戲區按住左右方向鍵。", "在游戏区按住左右方向键。")
-                : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
                 : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
+                : root.teaching && Desk.running && Desk.teach-pending
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Hold Left or Right in the play area. Previous samples stay until the first valid input.", "Hold Left or Right in the play area. Previous samples stay until the first valid input.", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在游戏区按住左右键。首次有效输入前会保留上轮样本。")
+                        : Desk.tx("Use a selected input. Previous samples stay until the first valid input.", "Use a selected input. Previous samples stay until the first valid input.", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已选输入。首次有效输入前会保留上轮样本。"))
+                : root.teaching && Desk.running && Desk.training-ready
+                    ? Desk.tx("Ready · Stop, then select Train.", "Ready · Stop, then select Train.", "已就緒 · 請停止，再按訓練。", "已就緒 · 請停止，再按訓練。", "已就绪 · 请停止，再按训练。")
+                : root.teaching && Desk.running && Desk.samples < 12
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Collect 12 samples. Hold Left or Right in the play area.", "Collect 12 samples. Hold Left or Right in the play area.", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 个样本。在游戏区按住左右键。")
+                        : Desk.tx("Collect 12 samples using the selected inputs.", "Collect 12 samples using the selected inputs.", "使用已選裝置收集 12 筆樣本。", "使用已選裝置收集 12 筆樣本。", "使用已选设备收集 12 个样本。"))
+                : root.teaching && Desk.running && Desk.samples-need-variety
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Try both Left and Right in the play area.", "Try both Left and Right in the play area.", "請在遊戲區試用左右鍵。", "請在遊戲區試用左右鍵。", "请在游戏区试用左右键。")
+                        : Desk.tx("Try two different inputs or values.", "Try two different inputs or values.", "請試用兩種不同輸入或數值。", "請試用兩種不同輸入或數值。", "请试用两种不同输入或数值。"))
+                : root.teaching && Desk.running
+                    ? Desk.tx("Stop to check readiness.", "Stop to check readiness.", "請停止以查看訓練條件。", "請停止以查看訓練條件。", "请停止以查看训练条件。")
+                : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
                 : root.teaching && Desk.training-ready ? Desk.tx("Samples ready. Select Train.", "Samples ready. Select Train.", "樣本已就緒，請按訓練。", "樣本已就緒，請按訓練。", "样本已就绪，请按训练。")
                 : root.teaching && Desk.samples-need-variety ? Desk.tx("Start a new round. Try two different inputs or values.", "Start a new round. Try two different inputs or values.", "請開始新一輪，試用兩種不同輸入或數值。", "請開始新一輪，試用兩種不同輸入或數值。", "请开始新一轮，试用两种不同输入或数值。")
                 : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 个样本后，按停止，再按训练。")
@@ -905,6 +922,39 @@ export component PracticePage inherits Rectangle {
             VerticalLayout {
                 width: root.width - 32px;
                 spacing: 12px;
+                if !root.teaching && (Desk.imitation-supported > 0 || Desk.imitation-insufficient > 0 || Desk.imitation-conflicting > 0) : VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: Desk.tx("This round · Training coverage (steps)", "This round · Training coverage (steps)", "本輪 · 訓練覆蓋（步數）", "本輪 · 訓練涵蓋（步數）", "本轮 · 训练覆盖（步数）");
+                        color: #8eeaf1;
+                        font-size: 16px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: Desk.tx("Adopted: \{Desk.imitation-supported} · Needs examples: \{Desk.imitation-insufficient} · Conflicts: \{Desk.imitation-conflicting}", "Adopted: \{Desk.imitation-supported} · Needs examples: \{Desk.imitation-insufficient} · Conflicts: \{Desk.imitation-conflicting}", "採用：\{Desk.imitation-supported} · 示範不足：\{Desk.imitation-insufficient} · 有衝突：\{Desk.imitation-conflicting}", "採用：\{Desk.imitation-supported} · 示範不足：\{Desk.imitation-insufficient} · 有衝突：\{Desk.imitation-conflicting}", "采用：\{Desk.imitation-supported} · 示范不足：\{Desk.imitation-insufficient} · 有冲突：\{Desk.imitation-conflicting}");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if Desk.imitation-insufficient > 0 : Text {
+                        text: Desk.tx("For more coverage, demonstrate different inputs or values in Teach.", "For more coverage, demonstrate different inputs or values in Teach.", "如要補足示範，請到示範頁展示不同輸入或數值。", "如要補足示範，請到示範頁展示不同輸入或數值。", "如要补足示范，请到示范页展示不同输入或数值。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if Desk.imitation-conflicting > 0 : Text {
+                        text: Desk.tx("Review conflicting inputs in Teach. Demonstrate a clear input for the same situation.", "Review conflicting inputs in Teach. Demonstrate a clear input for the same situation.", "請到示範頁檢查衝突，為相同情況示範明確的輸入。", "請到示範頁檢查衝突，為相同情況示範明確的輸入。", "请到示范页检查冲突，为相同情况示范明确的输入。");
+                        color: #ffce8d;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if (Desk.imitation-insufficient > 0 || Desk.imitation-conflicting > 0) && !Desk.running && !Desk.paused && Desk.trained : DeskButton {
+                        label: Desk.tx("Open Teach", "Open Teach", "開啟示範", "開啟示範", "打开示范");
+                        available: !Desk.busy && !Desk.confirming;
+                        invoke => { root.release-input(); Desk.action("page", "2"); }
+                    }
+                }
                 if root.teaching && Desk.samples > 0 && !Desk.running && !Desk.paused : Text {
                     text: Desk.tx("New teaching replaces current samples only after the first valid input.", "New teaching replaces current samples only after the first valid input.", "新示範會在首次有效輸入後才取代目前樣本。", "新示範會在首次有效輸入後才取代目前樣本。", "新示范会在首次有效输入后才替换当前样本。");
                     color: #ffce8d;
@@ -1299,3 +1349,4 @@ export component PracticePage inherits Rectangle {
 // OpenAI-Codex_RateUXW
 // OpenAI-Codex_HomeTeachAD
 // OpenAI-Codex_WorkspaceLayoutAE
+// OpenAI-Codex_JourneyLayoutAF

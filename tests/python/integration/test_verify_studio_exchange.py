@@ -1,9 +1,10 @@
-"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC. OpenAI-Codex_DomainExchangeAE."""
+"""Synthetic contract tests for Studio exchange. OpenAI-Codex_exchange_compact_qa. OpenAI-Codex_StudioExchangeAC. OpenAI-Codex_DomainExchangeAE. OpenAI-Codex_ExchangeOfflineAF."""
 
 from pathlib import Path
 import os
 import sqlite3
 import tempfile
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -66,6 +67,20 @@ class StudioExchangeTests(unittest.TestCase):
                 with self.subTest(value=value), patch.dict(os.environ, {"STUDIO_EXCHANGE_SOURCE_SHA256": value}):
                     with self.assertRaises(exchange.ExchangeError):
                         exchange.host_identity()
+
+    def test_exchange_entrypoints_reject_unverified_host(self):
+        # The real identity gate must reject before any artifact access.
+        first, second = self.root / "first", self.root / "second"
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+             patch.object(exchange, "_exchange_directory", side_effect=AssertionError("unexpected access")), \
+             patch.object(exchange, "build_store", side_effect=AssertionError("unexpected store")):
+            for operation, args in ((exchange.export, (first,)), (exchange.verify, (first,)),
+                                    (exchange.reexport, (first, second)), (exchange.roundtrip, (first, second))):
+                with self.subTest(operation=operation.__name__), \
+                     self.assertRaisesRegex(exchange.ExchangeError, "^GitHub-hosted Actions is required$"):
+                    operation(*args)
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
 
     def test_tracked_digest_uses_relative_paths_and_normalizes_line_endings(self):
         source = self.root / "src/python/shadowplayer_worker/a.py"
@@ -274,15 +289,13 @@ class StudioExchangeTests(unittest.TestCase):
                          and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
                          "hosted migration evidence is required")
     def test_hosted_compact_migration_preserves_complete_domain(self):
-        # Ordinary hosted suites also exercise the migration. Studio jobs must
-        # still prove the full workflow identity before producing evidence.
-        workflow_ref = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)[0]
-        if (os.environ.get("GITHUB_WORKFLOW") == "Studio data exchange"
-                or os.environ.get("GITHUB_JOB") in (exchange.LINUX_EXPORT, exchange.WINDOWS_EXCHANGE,
-                                                    exchange.LINUX_VERIFY)
-                or workflow_ref.endswith("/.github/workflows/" + exchange.WORKFLOW)):
-            exchange.host_identity()
+        # This is a synthetic migration, not a hosted exchange receipt. Avoid
+        # platform.uname/gethostname under the workflow's offline audit hook.
+        self.assertIn(sys.platform, ("linux", "win32"))
+        self.assertEqual(os.environ.get("RUNNER_OS"), "Linux" if sys.platform == "linux" else "Windows")
+        self.assertEqual(os.environ.get("RUNNER_ARCH"), "X64")
         self.assertTrue(self.runner_temp)
+        self.assertTrue(Path(self.runner_temp).is_absolute())
         with patch.dict(os.environ, {"RUNNER_TEMP": self.runner_temp}):
             scratch = exchange._scratch()
             source, backup, destination = (scratch / name for name in

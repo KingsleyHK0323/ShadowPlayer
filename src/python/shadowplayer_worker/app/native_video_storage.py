@@ -6,6 +6,7 @@
 # OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_InventoryCountZ
+# OpenAI-Codex_VideoGroupAF
 
 import json
 import os
@@ -679,15 +680,22 @@ class NativeVideoStorage:
                         try:
                             with self._use_leases.hold(source):
                                 next_step = service.confirm(inner, True)
-                        except StorageError:
+                        except Exception:
+                            # A final-stage failure may have crossed the durable commit.
+                            # Never reuse a group receipt or another pending confirmation.
+                            if stage == "delete_source":
+                                registry.retire_result(ref)
+                                self._invalidate()
                             self._discard(item)
                             raise
                         if next_step is not None:
                             return self._challenge(key, game_id, clip_id, service, next_step)
+                        # The service returns only after the finalized journal readback.
+                        # Other members require a new explicit export and verification.
+                        registry.retire_result(ref)
                         self._invalidate()
                         registry.sources.pop(ref, None)
                         registry.attested.pop(ref, None)
-                        registry.results.pop(ref, None)
                         return _reply("ok", info={"operation": "delete_source"})
                     if kind == "recovery":
                         expected, fingerprint, intent_id, state, digest = payload

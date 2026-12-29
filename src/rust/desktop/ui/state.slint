@@ -1,6 +1,7 @@
 // OpenAI-Codex_UpdateView
 // OpenAI-Codex_VisualRegion
 // Shared desktop state and localization contract.
+// OpenAI-Codex_PracticeFeedbackAF
 // OpenAI-Codex_native111_controlsync
 // OpenAI-Codex_LiveStatus
 export global Desk {
@@ -18,6 +19,11 @@ export global Desk {
     in-out property <string> rate-request-key: "";
     in-out property <string> rate-request-full: "";
     in-out property <int> samples: 0;
+    // OpenAI-Codex_PracticeFeedbackAF: Session-only practice feedback.
+    in-out property <int> imitation-supported: 0;
+    in-out property <int> imitation-insufficient: 0;
+    in-out property <int> imitation-conflicting: 0;
+    in-out property <bool> teach-pending: false;
     // OpenAI-Codex_WorkspaceFormsN: Shared training readiness.
     in-out property <bool> training-ready: false;
     in-out property <bool> samples-need-variety: false;

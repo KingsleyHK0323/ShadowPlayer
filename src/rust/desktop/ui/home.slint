@@ -141,6 +141,8 @@ component HomeStep inherits Rectangle {
 
 export component HomePage inherits Rectangle {
     background: #0c1014;
+    // The keyboard is one bit in the existing multi-select device mask.
+    property <bool> keyboard-selected: Desk.selected-devices - 2 * floor(Desk.selected-devices / 2) == 1;
     preferred-height: content.preferred-height + 24px;
     content := VerticalLayout {
         x: 12px;
@@ -163,7 +165,11 @@ export component HomePage inherits Rectangle {
         }
         HomeStep {
             heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
-            description: Desk.tx("In Teach, choose Keyboard in Input devices. Start, alternate Left and Right, then Stop.", "In Teach, choose Keyboard in Input devices. Start, alternate Left and Right, then Stop.", "在示範教學的「輸入裝置」選鍵盤。開始後輪流按左右鍵，再停止。", "在示範頁的「輸入裝置」選鍵盤。開始後輪流按左右鍵，再停止。", "在示范教学的“输入设备”选键盘。开始后轮流按左右键，再停止。");
+            description: root.keyboard-selected
+                ? Desk.tx("Start in Teach. Alternate Left and Right, then Stop.", "Start in Teach. Alternate Left and Right, then Stop.", "在示範頁開始，輪流按左右鍵，再停止。", "在示範頁開始，輪流按左右鍵，再停止。", "在示范页开始，轮流按左右键，再停止。")
+                : Desk.selected-devices == 0
+                    ? Desk.tx("In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在“输入设备”选键盘或其他设备。开始示范后再停止。")
+                    : Desk.tx("Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已选设备，或在“输入设备”加入键盘。开始示范后再停止。");
             button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
             destination: "2";
             available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
@@ -174,7 +180,9 @@ export component HomePage inherits Rectangle {
             description: Desk.paused
                 ? Desk.tx("Paused · Resume or stop on the active page.", "Paused · Resume or stop on the active page.", "已暫停 · 請在目前頁面繼續或停止。", "已暫停 · 請在目前頁面繼續或停止。", "已暂停 · 请在当前页面继续或停止。")
                 : Desk.running
-                    ? Desk.tx("Running · Stop on the active page when ready.", "Running · Stop on the active page when ready.", "進行中 · 準備好後在目前頁面停止。", "進行中 · 準備好後在目前頁面停止。", "进行中 · 准备好后在当前页面停止。")
+                    ? (Desk.teach-pending
+                        ? Desk.tx("Waiting for first input · Previous samples remain for now.", "Waiting for first input · Previous samples remain for now.", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次输入 · 暂时保留上轮样本。")
+                        : Desk.tx("Running · Stop on the active page when ready.", "Running · Stop on the active page when ready.", "進行中 · 準備好後在目前頁面停止。", "進行中 · 準備好後在目前頁面停止。", "进行中 · 准备好后在当前页面停止。"))
                     : Desk.busy
                         ? Desk.tx("Working · Please wait.", "Working · Please wait.", "處理中 · 請稍候。", "處理中 · 請稍候。", "处理中 · 请稍候。")
                         : Desk.trained && Desk.training-ready
@@ -259,3 +267,4 @@ export component HomePage inherits Rectangle {
 // OpenAI-Codex_Focus49P
 // OpenAI-Codex_FirstLanguageAC
 // OpenAI-Codex_HomeTeachAD
+// OpenAI-Codex_JourneyLayoutAF

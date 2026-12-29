@@ -1,4 +1,5 @@
 //! Desktop coordination. All UI and permission transitions run on the UI thread.
+//! OpenAI-Codex_PracticeFeedbackAF
 //! OpenAI-Codex_ManualGateAC
 //! OpenAI-Codex_native111_shell
 //! OpenAI-Codex_native111_focus
@@ -66,7 +67,7 @@ struct Shell {
     analog: Option<f64>,
     controller_needs_neutral: bool,
     input_observed: bool,
-    unsupported: bool,
+    unsupported: Option<bool>,
     smoke: bool,
     exiting: bool,
     exit_after_direction: bool,
@@ -265,7 +266,7 @@ impl Shell {
             analog: None,
             controller_needs_neutral: false,
             input_observed: false,
-            unsupported: false,
+            unsupported: None,
             smoke,
             exiting: false,
             exit_after_direction: false,
@@ -308,6 +309,10 @@ impl Shell {
         desk.set_object_x(view.object_x);
         desk.set_object_y(view.object_y);
         desk.set_samples(view.samples);
+        desk.set_imitation_supported(view.imitation_supported);
+        desk.set_imitation_insufficient(view.imitation_insufficient);
+        desk.set_imitation_conflicting(view.imitation_conflicting);
+        desk.set_teach_pending(view.teach_pending);
         if let Some((ready, needs_variety)) = self.changed_training_flags(view, Instant::now()) {
             desk.set_training_ready(ready);
             desk.set_samples_need_variety(needs_variety);
@@ -525,7 +530,7 @@ impl Shell {
 
     fn stop_interaction(&mut self, ui: &DeskWindow, pause: bool) {
         self.retire_training();
-        self.unsupported = false;
+        self.unsupported = None;
         self.clear_input();
         if pause && self.practice.snapshot().running {
             self.practice.pause(true);
@@ -854,7 +859,7 @@ impl Shell {
                     return;
                 }
                 self.clear_input();
-                self.unsupported = false;
+                self.unsupported = None;
                 if self.practice.start(imitate) {
                     self.last_tick = Instant::now();
                     say(ui, "Running.", "Running.", "進行中。", "進行中。", "进行中。");
@@ -870,6 +875,12 @@ impl Shell {
                     // Only a real transition retires input and device authority.
                     self.clear_input();
                     self.practice.pause(paused);
+                    self.unsupported = None;
+                    say(ui, if paused { "Practice paused." } else { "Practice resumed." },
+                        if paused { "Practice paused." } else { "Practice resumed." },
+                        if paused { "練習已暫停。" } else { "練習已繼續。" },
+                        if paused { "練習已暫停。" } else { "練習已繼續。" },
+                        if paused { "练习已暂停。" } else { "练习已继续。" });
                     if paused && !self.smoke {
                         self.devices.stop(ui);
                     }
@@ -1095,14 +1106,25 @@ impl Shell {
                 self.clear_input();
                 if !self.smoke { self.devices.stop(ui); }
             }
-            let unsupported = next.unsupported;
-            if desk.get_page() == 3 && unsupported != self.unsupported {
-                self.unsupported = unsupported;
-                if unsupported {
-                    say(ui, "No supported action; using neutral input.", "No supported action; using neutral input.",
-                        "沒有足夠支持的操作，使用中立輸入。", "沒有足夠支持的操作，使用中立輸入。", "没有足够支持的操作，使用中立输入。");
-                } else {
-                    say(ui, "Imitation running.", "Imitation running.", "模仿進行中。", "模仿進行中。", "模仿进行中。");
+            if desk.get_page() == 3 {
+                let feedback = next.unsupported.then_some(next.imitation_conflict);
+                if !next.running {
+                    self.unsupported = None;
+                    say(ui, "Imitation complete.", "Imitation complete.", "模仿已完成。", "模仿已完成。", "模仿已完成。");
+                } else if next.paused {
+                    self.unsupported = None;
+                    say(ui, "Practice paused.", "Practice paused.", "練習已暫停。", "練習已暫停。", "练习已暂停。");
+                } else if feedback != self.unsupported {
+                    self.unsupported = feedback;
+                    match feedback {
+                        Some(false) => say(ui, "Too few nearby examples. Using neutral input.",
+                            "Too few nearby examples. Using neutral input.", "附近示範不足，使用中立輸入。",
+                            "鄰近示範不足，使用中立輸入。", "附近示范不足，使用中立输入。"),
+                        Some(true) => say(ui, "Nearby demonstrations conflict. Using neutral input.",
+                            "Nearby demonstrations conflict. Using neutral input.", "附近示範互相矛盾，使用中立輸入。",
+                            "鄰近示範互相矛盾，使用中立輸入。", "附近示范相互矛盾，使用中立输入。"),
+                        None => say(ui, "Imitation running.", "Imitation running.", "模仿進行中。", "模仿進行中。", "模仿进行中。"),
+                    }
                 }
             }
             self.sync_practice(ui);

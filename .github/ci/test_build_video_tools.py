@@ -13,7 +13,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import build_video_tools as video
 
@@ -229,20 +229,35 @@ class VideoContractTests(unittest.TestCase):
                 video.probe_header_fixture(command, fixture, "private", "mov")
             self.assertEqual(str(error.exception), "synthetic-header-format")
 
+    # OpenAI-Codex_ProbeOutputAF: Verify the complete cross-method order for every fixture.
     def test_smoke_runs_both_probe_rounds_in_order(self):
         with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
              patch.object(video, "encode_fixture") as encode, \
              patch.object(video, "probe_fixture") as decoded, \
              patch.object(video, "probe_header_fixture") as header, \
              patch.object(video, "decode_fixture") as decode, patch("builtins.print") as output:
+            trace = Mock()
+            for operation, name in ((encode, "encode"), (decoded, "probe"),
+                                    (header, "header"), (decode, "decode")):
+                trace.attach_mock(operation, name)
             video.smoke(Path("ffmpeg"), Path("ffprobe"), Path("work"))
-            for index, (extension, demuxer, _muxer, codec) in enumerate(video.SYNTHETIC_CASES):
+            expected = []
+            for index, (extension, demuxer, muxer, codec) in enumerate(video.SYNTHETIC_CASES):
                 fixture = Path("work") / ("synthetic." + extension)
+                rgb = Path("work") / ("synthetic-" + extension + ".rgb")
                 self.assertEqual(decoded.call_args_list[index].args, (Path("ffprobe"), fixture, demuxer, codec))
                 self.assertEqual(header.call_args_list[index].args, (Path("ffprobe"), fixture, extension, demuxer))
+                expected.extend((
+                    call.encode(Path("ffmpeg"), fixture, Path("unused"), extension, muxer, codec),
+                    call.probe(Path("ffprobe"), fixture, demuxer, codec),
+                    call.header(Path("ffprobe"), fixture, extension, demuxer),
+                    call.decode(Path("ffmpeg"), fixture, rgb, demuxer),
+                ))
             for operation in (encode, decoded, header, decode):
                 self.assertEqual(operation.call_count, 5)
-            output.assert_called_once_with("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd")
+            self.assertEqual(trace.mock_calls, expected)
+            output.assert_called_once_with("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
+
 
 
     def test_component_list_parsing(self):

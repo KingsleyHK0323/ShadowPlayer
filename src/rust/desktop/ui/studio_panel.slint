@@ -1,4 +1,5 @@
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_BindingSurfaceAF
 // The host owns tab selection and all review decisions. Editable values live in Studio.
 import { Desk } from "state.slint";
 import { DeskButton } from "home.slint";
@@ -14,6 +15,8 @@ export global Studio {
     in-out property <int> k-section : 0;
     in-out property <int> k-view: 0;
     in-out property <[KnowledgeRow]> k-rows : [];
+    in-out property <string> k-binding-profile-name: "";
+    in-out property <[KnowledgeRow]> k-binding-conflicts: [];
     in-out property <string> k-selected-id : "";
     in-out property <[KnowledgeField]> k-fields : [];
     in-out property <string> k-query : "";
@@ -441,6 +444,8 @@ export component StudioPanel inherits Rectangle {
                 section : Studio.k-section;
                 view: Studio.tab == 1 && root.has-root && root.has-game && !Studio.m-reviewing ? Studio.k-view : 0;
                 rows : Studio.k-rows;
+                binding-profile-name: Studio.k-binding-profile-name;
+                binding-conflicts: Studio.k-binding-conflicts;
                 selected-id : Studio.k-selected-id;
                 fields : Studio.k-fields;
                 query <=> Studio.k-query;

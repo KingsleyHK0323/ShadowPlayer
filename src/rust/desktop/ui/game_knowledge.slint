@@ -1,6 +1,7 @@
 // OpenAI-Codex_RestorePanelY
 // OpenAI-Codex_KnowledgeUI53
 // OpenAI-Codex_EditorFocusAC
+// OpenAI-Codex_BindingSurfaceAF
 // Game knowledge is a view of caller-owned data. The caller validates all requests,
 // preserves drafts on navigation, and supplies localized field labels and values.
 import { Desk } from "state.slint";
@@ -231,6 +232,8 @@ export component GameKnowledge inherits Rectangle {
     // 0 entries, 1 field definitions, 2 binding profiles; supplied by the service.
     in property <int> view: 0;
     in property <[KnowledgeRow]> rows;
+    in property <string> binding-profile-name: "";
+    in property <[KnowledgeRow]> binding-conflicts: [];
     in property <string> selected-id;
     in property <[KnowledgeField]> fields;
     in-out property <string> query: "";
@@ -254,6 +257,15 @@ export component GameKnowledge inherits Rectangle {
     callback request(string, string);
     callback field-edited(string, string);
     property <bool> locked: root.busy || root.reviewing;
+    // The local position only browses the current host-supplied conflict list.
+    property <int> conflict-position: 0;
+    property <int> conflict-count: root.binding-conflicts.length;
+    changed game-id => { root.conflict-position = 0; }
+    changed selected-id => { root.conflict-position = 0; }
+    changed section => { root.conflict-position = 0; }
+    changed view => { root.conflict-position = 0; }
+    changed binding-profile-name => { root.conflict-position = 0; }
+    changed conflict-count => { root.conflict-position = 0; }
     property <bool> raw-strokes-open: false;
     property <bool> binding-steps: root.section == 1 && root.view == 0 && root.game-id != "" && root.editing;
     changed editing => { if (!root.editing) { root.raw-strokes-open = false; } }
@@ -350,11 +362,19 @@ export component GameKnowledge inherits Rectangle {
                         enabled: !root.locked && root.game-id != "";
                         activated => { root.request("fields", ""); }
                     }
+                    if root.section == 1 && root.view == 0 && root.game-id != "" : BodyText {
+                        value: root.binding-profile-name == ""
+                            ? Desk.tx("Create or select a profile in Manage profiles before adding a binding. Return to bindings when ready.", "Create or select a profile in Manage profiles before adding a binding. Return to bindings when ready.", "新增按鍵項目前，請在「管理配置」建立或選用配置，再返回按鍵配置。", "新增按鍵項目前，請在「管理配置」建立或選用配置，再返回按鍵配置。", "添加按键项目前，请在“管理配置”创建或选用配置，再返回按键配置。")
+                            : Desk.tx("Current profile", "Current profile", "目前配置", "目前配置", "当前配置") + " · " + root.binding-profile-name;
+                        wrap: char-wrap;
+                    }
                     if root.section == 1 : DeskButton {
-                        caption: Desk.tx("Manage profiles", "Manage profiles", "管理配置", "管理配置", "管理配置");
+                        caption: root.view == 2
+                            ? Desk.tx("Back to bindings", "Back to bindings", "返回按鍵配置", "返回按鍵配置", "返回按键配置")
+                            : Desk.tx("Manage profiles", "Manage profiles", "管理配置", "管理配置", "管理配置");
                         selected: root.view == 2;
-                        enabled: !root.locked && root.game-id != "";
-                        activated => { root.request("profiles", ""); }
+                        enabled: !root.locked && !root.dirty && root.game-id != "";
+                        activated => { if (!root.locked && !root.dirty) { root.request("profiles", ""); } }
                     }
                     if !root.game-form : VerticalLayout {
                         spacing: 8px;
@@ -374,7 +394,7 @@ export component GameKnowledge inherits Rectangle {
                             value: Desk.tx("Enter field=value, such as name=Example. Empty or invalid filters show no results.", "Enter field=value, such as name=Example. Empty or invalid filters show no results.", "輸入 欄位=值，例如 name=Example。空白或無效條件不會列出結果。", "輸入 欄位=值，例如 name=Example。空白或無效條件不會列出結果。", "输入 字段=值，例如 name=Example。空白或无效条件不显示结果。");
                             warning: root.query == "";
                         }
-                        if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
+                        if root.section == 1 && root.binding-profile-name != "" : BodyText { value: Desk.tx("Choose a binding to inspect its combination, press duration, device and conflicts.", "Choose a binding to inspect its combination, press duration, device and conflicts.", "選擇按鍵項目以查看組合、按壓時長、裝置及衝突。", "選擇按鍵項目以查看組合、按壓時長、裝置及衝突。", "选择按键项目以查看组合、按压时长、设备及冲突。"); }
                         if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
                         if root.rows.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
                         for row in root.rows : VerticalLayout {
@@ -389,9 +409,47 @@ export component GameKnowledge inherits Rectangle {
                             if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
                                 value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
                             }
-                            if row.id == root.selected-id && root.section == 1 && root.view == 0 && row.conflict-id != "" : VerticalLayout {
-                                BodyText { value: row.conflict-text; warning: true; }
-                                DeskButton { caption: Desk.tx("Locate conflict", "Locate conflict", "定位衝突", "定位衝突", "定位冲突"); enabled: !root.locked;  activated => { root.request("locate", row.conflict-id); } }
+                            if row.id == root.selected-id && root.section == 1 && root.view == 0 && (row.conflict-id != "" || root.conflict-count > 0) : VerticalLayout {
+                                spacing: 4px;
+                                if row.conflict-text != "" : BodyText { value: row.conflict-text; warning: true; }
+                                if root.conflict-position >= 0 && root.conflict-position < root.conflict-count : VerticalLayout {
+                                    spacing: 4px;
+                                    BodyText {
+                                        value: Desk.tx("Conflict", "Conflict", "衝突", "衝突", "冲突") + " · \{root.conflict-position + 1} / \{root.conflict-count}";
+                                    }
+                                    BodyText { value: root.binding-conflicts[root.conflict-position].title; wrap: char-wrap; }
+                                    BodyText {
+                                        value: Desk.tx("ID", "ID", "識別碼", "識別碼", "标识") + " · " + root.binding-conflicts[root.conflict-position].id;
+                                        wrap: char-wrap;
+                                    }
+                                    BodyText {
+                                        value: Desk.tx("Step", "Step", "步驟", "步驟", "步骤") + " · " + root.binding-conflicts[root.conflict-position].detail;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        DeskButton {
+                                            horizontal-stretch: 1;
+                                            caption: Desk.tx("Previous", "Previous", "上一個", "上一個", "上一个");
+                                            enabled: !root.locked && root.conflict-position > 0;
+                                            activated => { if (root.conflict-position > 0) { root.conflict-position -= 1; } }
+                                        }
+                                        DeskButton {
+                                            horizontal-stretch: 1;
+                                            caption: Desk.tx("Next", "Next", "下一個", "下一個", "下一个");
+                                            enabled: !root.locked && root.conflict-position + 1 < root.conflict-count;
+                                            activated => { if (root.conflict-position + 1 < root.conflict-count) { root.conflict-position += 1; } }
+                                        }
+                                    }
+                                    DeskButton {
+                                        caption: Desk.tx("Locate conflict", "Locate conflict", "定位衝突", "定位衝突", "定位冲突");
+                                        enabled: !root.locked && !root.dirty && root.binding-conflicts[root.conflict-position].id != "";
+                                        activated => {
+                                            if (!root.locked && !root.dirty && root.conflict-position >= 0 && root.conflict-position < root.conflict-count) {
+                                                root.request("locate", root.binding-conflicts[root.conflict-position].id);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if row.id == root.selected-id && root.section == 2 && root.view == 0 : BodyText {
                                 value: row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
@@ -402,7 +460,15 @@ export component GameKnowledge inherits Rectangle {
                             DeskButton { caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页"); enabled: !root.locked && root.page > 0;  activated => { root.request("page", "\{root.page - 1}"); } }
                             DeskButton { caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页"); enabled: !root.locked && root.more;  activated => { root.request("page", "\{root.page + 1}"); } }
                         }
-                        if root.view == 0 : DeskButton { caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目"); enabled: !root.locked && root.game-id != "";  activated => { root.request("new", ""); } }
+                        if root.view == 0 : DeskButton {
+                            caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目");
+                            enabled: !root.locked && root.game-id != "" && (root.section != 1 || root.binding-profile-name != "");
+                            activated => {
+                                if (!root.locked && root.game-id != "" && (root.section != 1 || root.binding-profile-name != "")) {
+                                    root.request("new", "");
+                                }
+                            }
+                        }
                         if root.view == 1 : DeskButton {
                             caption: Desk.tx("New field", "New field", "新增欄位", "新增欄位", "新增字段");
                             enabled: !root.locked && root.game-id != "";

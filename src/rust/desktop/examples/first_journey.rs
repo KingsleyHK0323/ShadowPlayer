@@ -1,4 +1,5 @@
 //! Hosted first-journey probe. This example is not included in product bundles.
+//! OpenAI-Codex_PracticeFeedbackAF
 //! OpenAI-Codex_JourneyProbe
 //! OpenAI-Codex_ManualJourneyAC
 //! OpenAI-Codex_ManualBlurJourneyAC
@@ -491,7 +492,7 @@ impl Journey {
                     self.fail(ui, "keyboard_selection"); return;
                 }
                 action(ui, "teach", "");
-                if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 {
+                if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 || !desk.get_teach_pending() {
                     self.fail(ui, "teach_start"); return;
                 }
                 self.go(Phase::ProbeReady);
@@ -615,7 +616,7 @@ impl Journey {
             }
             Phase::ProbeLeft => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "readiness_input"); return; }
-                if desk.get_samples() >= 12 && desk.get_player_x() < self.x - 0.003 {
+                if desk.get_samples() >= 12 && !desk.get_teach_pending() && desk.get_player_x() < self.x - 0.003 {
                     // Stop while still holding Left so no released action enters this ledger.
                     self.go(Phase::ProbeStopped);
                     tap_key(ui, ESCAPE);
@@ -663,6 +664,7 @@ impl Journey {
                 if desk.get_samples() >= 5 && desk.get_samples() < self.probe_samples
                     && desk.get_player_x() < self.x - 0.003
                 {
+                    if desk.get_teach_pending() { self.fail(ui, "teach_pending"); return; }
                     // The first valid input replaced the probe. Preserve the original journey below.
                     self.probe_samples = 0;
                     // Pause while the key is still held. The release happens after
@@ -773,12 +775,19 @@ impl Journey {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "imitate_interrupted"); return; }
                 // The taught first direction is left. Require a real supported displacement.
                 if desk.get_player_x() < self.x - 0.002 {
+                    if desk.get_imitation_supported() <= 0 || desk.get_imitation_insufficient() < 0
+                        || desk.get_imitation_conflicting() < 0 || desk.get_teach_pending()
+                    { self.fail(ui, "imitation_feedback"); return; }
+                    self.count = desk.get_imitation_supported();
                     self.go(Phase::StopImitate);
                     tap_key(ui, ESCAPE);
                 }
             }
             Phase::StopImitate => {
                 if desk.get_running() || desk.get_busy() { return; }
+                if desk.get_imitation_supported() < self.count || self.count <= 0 || desk.get_teach_pending() {
+                    self.fail(ui, "imitation_feedback"); return;
+                }
                 if self.mode == Mode::Replay { self.finish(ui); }
                 else {
                     self.go(Phase::Workspace);

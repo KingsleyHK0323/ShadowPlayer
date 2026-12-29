@@ -1,3 +1,4 @@
+// OpenAI-Codex_MomentPreviewAF
 // OpenAI-Codex_VideoLanguageAE
 // OpenAI-Codex_SceneCueHostZ
 // OpenAI-Codex_InventoryHostY
@@ -342,6 +343,15 @@ fn moment_notice(ui: &DeskWindow) {
         "已选择画面帧。如知道实际输入时间，请填写。新增时留空会采用帧时间。输入早于画面为负偏移，晚于画面为正偏移。"));
 }
 
+fn retained_moment_notice(ui: &DeskWindow) {
+    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
+        "The exact retained frame cannot be verified. Select a retained moment in the current authorized clip or analyze it again.",
+        "The exact retained frame cannot be verified. Select a retained moment in the current authorised clip or analyse it again.",
+        "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
+        "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
+        "无法核实所选的确切保留帧。请在当前已授权片段中选择保留时刻，或重新分析。"));
+}
+
 fn interval_error(ui: &DeskWindow) {
     ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
         "Use ASCII milliseconds or H:MM:SS with up to three decimal places. The interval must be at most 120 seconds and end by 3600000 ms.",
@@ -552,7 +562,7 @@ impl ReviewDisplay {
                 lines
             }
             ReviewBody::Import(a) => vec![word("r_trust")?.into(), line("r_game", a.game_id.clone())?,
-                line("r_file", a.path.clone())?, format!("SHA-256: {}", a.sha)],
+                line("r_file", a.path.clone())?, format!("SHA-256: {}", a.sha256)],
             ReviewBody::Storage { key, stage, path, sha, bytes, references, recovery } => {
                 let number = |n: Option<u64>| -> Option<String> {
                     Some(match n { Some(n) => n.to_string(), None => word("s_unknown")?.into() })
@@ -905,7 +915,8 @@ struct StorageReview {
     recovery: Option<RecoveryProof>,
 }
 struct Release { context: Context, epoch: u64, edits: Edits, action: &'static str, value: String }
-struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview }
+struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview,
+    moment: Option<MomentProof> }
 struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
     trusted_sha: Option<String>, storage: Option<StorageReview>, display: Option<ReviewDisplay>,
@@ -951,12 +962,13 @@ fn progress_binding_matches(binding: &ProgressBinding, grant: &Grant, scope: Reg
 }
 
 struct Decode {
+    moment_preview: Option<MomentProof>,
     decoder: VideoDecoder, context: Context, epoch: u64, edits: Edits,
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
     feature: Option<FrameFeature>, cue_scope: Option<RegionScope>, first_frame_ms: Option<u64>,
     progress: Option<AnalysisProgress>, progress_binding: Option<ProgressBinding>,
 }
-struct Seek { position: f64, playback: bool, cancelled: bool }
+struct Seek { position: f64, playback: bool, cancelled: bool, moment: Option<MomentProof> }
 
 // A source and UI scope is never reconstructed from a late worker reply.
 #[derive(Clone)]
@@ -978,8 +990,35 @@ fn review_request(p: &Pending) -> bool {
         "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery" | "confirm-review")
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct MomentChoice { grant: Grant, epoch: u64, revision: i64, moment: view::Moment }
+
+// OpenAI-Codex_MomentPreviewAF: bind a preview to the exact retained evidence.
+#[derive(Clone)]
+struct MomentProof {
+    evidence: DecodedEvidence, moment: view::Moment, choice: Option<MomentChoice>,
+}
+
+// The existing seek protocol accepts a ratio. Only use a ratio that round-trips
+// to the exact retained millisecond under the service's truncation rule.
+fn moment_position(interval: (u64, u64), at: u64) -> Option<f64> {
+    let (start, end) = interval;
+    let duration = end.checked_sub(start)?;
+    if duration == 0 || duration > 120_000 || at < start || at >= end { return None; }
+    let offset = at - start;
+    let mut ratio = offset as f64 / duration as f64;
+    let decoded = |r: f64| (r * duration as f64) as u64;
+    if decoded(ratio) < offset { ratio = f64::from_bits(ratio.to_bits().checked_add(1)?); }
+    else if decoded(ratio) > offset { ratio = f64::from_bits(ratio.to_bits().checked_sub(1)?); }
+    let wire = ratio.to_string().parse::<f64>().ok()?;
+    (wire.is_finite() && (0.0..=1.0).contains(&wire) && decoded(wire) == offset).then_some(wire)
+}
+
+fn same_preview_scope(a: &Job, b: &Job) -> bool {
+    a.game_id == b.game_id && a.clip_id == b.clip_id && a.clip_sha256 == b.clip_sha256
+        && a.scope_id == b.scope_id && a.authorization_id == b.authorization_id
+        && a.rect == b.rect && a.masks == b.masks
+}
 
 // A visible time is usable only while its native decode proof and live grant agree.
 fn moment_proven(moment: &view::Moment, context: &Context, epoch: u64, grant: &Grant,
@@ -996,7 +1035,7 @@ pub(super) struct VideoHost {
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
     invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
-    moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
+    shown_moment: Option<MomentProof>, moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
@@ -1212,6 +1251,35 @@ impl VideoHost {
                 || annotation_ms(&Edits::read(ui).annotation_time) != Some(c.moment.frame_ms)) {
             self.clear_moment(ui);
         }
+    }
+
+    fn moment_preview_current(&self, ui: &DeskWindow, proof: &MomentProof) -> bool {
+        if self.faulted || self.revoke_needed || self.review.is_some()
+            || !ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
+            || self.moment_choice.as_ref() != proof.choice.as_ref() { return false; }
+        let (Some(media), Some(v)) = (self.media_scope(ui), self.view.as_ref()) else { return false; };
+        annotation_ms(&media.edits.annotation_time) == Some(proof.moment.frame_ms)
+            && proof.evidence.matches(&media.grant.context, media.epoch, &media.grant, &media.edits, v, proof.moment.frame_ms)
+            && moment_proven(&proof.moment, &media.grant.context, media.epoch, &media.grant,
+                &media.edits, v, &self.decoded_evidence)
+            && self.decoded_evidence.iter().any(|d| d.job.job_id == proof.evidence.job.job_id
+                && same_preview_scope(&d.job, &proof.evidence.job)
+                && d.matches(&media.grant.context, media.epoch, &media.grant, &media.edits, v, proof.moment.frame_ms))
+    }
+
+    fn retained_moment(&self, ui: &DeskWindow) -> Option<MomentProof> {
+        let media = self.media_scope(ui)?;
+        let v = self.view.as_ref()?;
+        if self.review.is_some() || v.busy || v.paused || !v.stop_jobs.is_empty()
+            || v.extra.contains_key("confirmation") { return None; }
+        let at = annotation_ms(&media.edits.annotation_time)?;
+        let mut rows = self.published_moments.iter().filter(|(_, m)| m.frame_ms == at);
+        let moment = rows.next()?.1.clone();
+        if rows.next().is_some() || self.moment_choice.as_ref().is_some_and(|c| c.moment != moment) { return None; }
+        let evidence = self.decoded_evidence.iter().find(|d|
+            d.matches(&media.grant.context, media.epoch, &media.grant, &media.edits, v, at))?.clone();
+        let proof = MomentProof { evidence, moment, choice:self.moment_choice.clone() };
+        self.moment_preview_current(ui, &proof).then_some(proof)
     }
 
     fn select_moment(&mut self, ui: &DeskWindow, value: &str) {
@@ -1887,7 +1955,7 @@ impl VideoHost {
         }
         self.clear_visual_cues(ui);
         self.decoded_evidence.clear(); self.review_evidence.clear();
-        self.last_frame = None; self.preview_result = None;
+        self.last_frame = None; self.preview_result = None; self.shown_moment = None;
         Self::clear_preview(ui);
         let s = ui.global::<Studio>();
         s.set_v_prediction_current(false); s.set_v_prediction_status("".into());
@@ -2103,7 +2171,8 @@ impl VideoHost {
         true
     }
 
-    fn start_decode(&mut self, ui: &DeskWindow, job: Job, preview: Option<u64>) -> bool {
+    fn start_decode(&mut self, ui: &DeskWindow, job: Job, preview: Option<u64>, exact: bool) -> bool {
+        if exact && preview.is_none() { return false; }
         let Some(context) = self.context.clone() else { return false; };
         let (Some(grant), Some(v)) = (self.grant.as_ref(), self.view.as_ref()) else { return false; };
         let grant = (*grant).clone();
@@ -2115,7 +2184,8 @@ impl VideoHost {
         let Some((start, end)) = supported_interval(&edits.clip_start, &edits.clip_end) else { return false; };
         let (from, to) = if let Some(from) = preview {
             if from < start || from >= end { return false; }
-            (from, from.saturating_add(1000).min(end))
+            // Exact moment review ends immediately after the selected millisecond.
+            (from, from.saturating_add(if exact { 1 } else { 1000 }).min(end))
         } else { (start, end) };
         let rect = |r: [u32; 4]| Rect { x:r[0], y:r[1], w:r[2], h:r[3] };
         let sampler = if preview.is_none() { reduce::ReviewSampler::new(from, to, job.review_budget) } else { None };
@@ -2141,7 +2211,7 @@ impl VideoHost {
             self.cue_session = Some(CueSession { scope, context:context.clone(), epoch:self.epoch,
                 grant:grant.clone(), job:job.clone(), revision });
         }
-        self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job),
+        self.decode = Some(Decode { moment_preview:None, decoder, context, epoch:self.epoch, edits, job:Some(job),
             sampler, preview:None, feature:None, cue_scope, first_frame_ms:None,
             progress: if preview.is_none() { AnalysisProgress::new(start, end) } else { None },
             progress_binding: cue_scope.zip(revision).map(|(scope, revision)|
@@ -2150,12 +2220,12 @@ impl VideoHost {
         true
     }
 
-    fn start_preview(&mut self, ui: &DeskWindow, job: Job, position: f64, at: Option<u64>) -> bool {
+    fn start_preview(&mut self, ui: &DeskWindow, job: Job, position: f64, at: Option<u64>, exact: bool) -> bool {
         let (Some(start), Some(end), Some(at)) = (milliseconds(&Edits::read(ui).clip_start),
             milliseconds(&Edits::read(ui).clip_end), at) else { return false; };
         if start >= end || !position.is_finite() || !(0.0..=1.0).contains(&position) { return false; }
         let expected = start.saturating_add((position * (end - start) as f64) as u64).min(end - 1);
-        job.review_budget == 1 && at == expected && self.start_decode(ui, job, Some(at))
+        job.review_budget == 1 && at == expected && self.start_decode(ui, job, Some(at), exact)
     }
 
     fn send_release(&mut self, ui: &DeskWindow, worker: &mut Worker) {
@@ -2206,6 +2276,10 @@ impl VideoHost {
 
     fn show_preview(&mut self, ui: &DeskWindow) {
         let Some(r) = self.preview_result.take() else { return; };
+        if r.moment.as_ref().is_some_and(|p|
+            r.feature.at_ms != p.moment.frame_ms || !self.moment_preview_current(ui, p)) {
+            retained_moment_notice(ui); return;
+        }
         if !ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false)
             || self.context.as_ref() != Some(&r.context) || Context::read(ui).as_ref() != Some(&r.context)
             || self.epoch != r.epoch || Edits::read(ui) != r.edits
@@ -2217,6 +2291,7 @@ impl VideoHost {
         pixels.make_mut_bytes().copy_from_slice(&r.image.rgb);
         let s = ui.global::<Studio>();
         s.set_v_preview(slint::Image::from_rgb8(pixels)); s.set_v_has_preview(true);
+        self.shown_moment = r.moment;
         self.last_frame = Some((r.job, r.feature, r.edits));
     }
 
@@ -2347,14 +2422,14 @@ impl VideoHost {
             if ready {
                 self.play_cancelled = false;
                 if self.submit(ui, worker, "seek", "0", json!({}), false, None, None) {
-                    self.seek = Some(Seek { position:0.0, playback:true, cancelled:false }); self.play_state = 1;
+                    self.seek = Some(Seek { position:0.0, playback:true, cancelled:false, moment:None }); self.play_state = 1;
                     self.last_frame = None; Self::clear_preview(ui);
                     ui.global::<Studio>().set_v_prediction_current(false);
                 } else { self.play_state = 5; }
             } else { self.play_state = 5; Self::error(ui); }
             return true;
         }
-        if matches!(action, "review-area" | "seek" | "predict" | "analyze") && mask_pending(&Edits::read(ui)) {
+        if matches!(action, "review-area" | "seek" | "preview-moment" | "predict" | "analyze") && mask_pending(&Edits::read(ui)) {
             self.last_frame = None; Self::clear_preview(ui);
             ui.global::<Studio>().set_v_prediction_current(false); mask_notice(ui); return true;
         }
@@ -2473,12 +2548,23 @@ impl VideoHost {
                 { Self::error(ui); return true; }
                 let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
             }
+            "preview-moment" => {
+                if !value.is_empty() { retained_moment_notice(ui); return true; }
+                let Some(proof) = self.retained_moment(ui) else { retained_moment_notice(ui); return true; };
+                let Some(position) = moment_position(proof.evidence.interval, proof.moment.frame_ms)
+                    else { retained_moment_notice(ui); return true; };
+                if self.submit(ui, worker, "seek", &position.to_string(), json!({}), false, None, None) {
+                    self.seek = Some(Seek { position, playback:false, cancelled:false, moment:Some(proof) });
+                    self.last_frame = None; self.shown_moment = None; Self::clear_preview(ui);
+                    ui.global::<Studio>().set_v_prediction_current(false);
+                } else { retained_moment_notice(ui); }
+            }
             "seek" => {
                 let Some(position) = value.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
                     else { Self::error(ui); return true; };
                 self.last_frame = None; Self::clear_preview(ui);
                 ui.global::<Studio>().set_v_prediction_current(false);
-                self.seek = Some(Seek { position, playback:false, cancelled:false });
+                self.seek = Some(Seek { position, playback:false, cancelled:false, moment:None });
                 let _ = self.submit(ui, worker, "seek", value, json!({}), false, None, None);
             }
             "refresh" => { let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None); }
@@ -3060,7 +3146,7 @@ impl VideoHost {
                         } else if p.action == "analyze" {
                             let job = v.extra.get("job").cloned().and_then(|j| serde_json::from_value::<Job>(j).ok());
                             let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id, 32));
-                            if !job.is_some_and(|j| self.start_decode(ui, j, None)) {
+                            if !job.is_some_and(|j| self.start_decode(ui, j, None, false)) {
                                 if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", id); }
                                 else { self.revoke_needed = true; }
                                 Self::error(ui);
@@ -3071,20 +3157,30 @@ impl VideoHost {
                                     let job = serde_json::from_value::<Job>(raw.clone()).ok();
                                     let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
                                     let at = v.extra.get("preview_at_ms").and_then(Value::as_u64);
-                                    let ok = if seek.cancelled { false } else if seek.playback {
+                                    let moment_request = seek.moment.is_some();
+                                    let ok = if seek.cancelled { false } else if let Some(proof) = seek.moment.as_ref() {
+                                        at == Some(proof.moment.frame_ms) && self.moment_preview_current(ui, proof)
+                                            && job.is_some_and(|j| same_preview_scope(&j, &proof.evidence.job)
+                                                && self.start_preview(ui, j, seek.position, at, true)
+                                                && self.decode.as_mut().is_some_and(|d| {
+                                                    d.moment_preview = Some(proof.clone()); true
+                                                }))
+                                    } else if seek.playback {
                                         !self.play_cancelled && job.is_some_and(|j| self.start_playback_reply(ui, &p, j, at))
                                     } else {
-                                        job.is_some_and(|j| self.start_preview(ui, j, seek.position, at))
+                                        job.is_some_and(|j| self.start_preview(ui, j, seek.position, at, false))
                                     };
                                     if !ok {
                                         if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id); }
                                         else { self.revoke_needed = true; }
                                         if seek.playback { self.play_state = if self.play_cancelled { 0 } else { 5 }; }
-                                        if !seek.cancelled && (!seek.playback || !self.play_cancelled) { Self::error(ui); }
+                                        if !seek.cancelled && moment_request { retained_moment_notice(ui); }
+                                        else if !seek.cancelled && (!seek.playback || !self.play_cancelled) { Self::error(ui); }
                                     }
                                 } else {
                                     if seek.playback { self.play_state = 5; self.revoke_needed = true; }
                                     else if v.extra.contains_key("preview_at_ms") { self.revoke_needed = true; }
+                                    if seek.moment.is_some() && !seek.cancelled { retained_moment_notice(ui); }
                                 }
                             } else {
                                 self.abandon_reply(&p, Some(&v));
@@ -3114,11 +3210,20 @@ impl VideoHost {
             // Bound UI work even when the decoder channel is full.
             for _ in 0..8 {
                 let Some(d) = self.decode.as_ref() else { break; };
+                if d.moment_preview.as_ref().is_some_and(|p| !self.moment_preview_current(ui, p)) {
+                    self.retire(); self.last_frame = None; Self::clear_preview(ui);
+                    retained_moment_notice(ui); break;
+                }
                 if d.epoch != self.epoch || active.as_ref() != Some(&d.context) || d.edits != Edits::read(ui) {
                     self.retire(); self.last_frame = None; Self::clear_preview(ui); Self::error(ui); break;
                 }
                 match self.decode.as_mut().and_then(|d| d.decoder.poll()) {
                     Some(DecoderEvent::Frame(frame)) => {
+                        if self.decode.as_ref().is_some_and(|d| d.preview.is_none()
+                            && d.moment_preview.as_ref().is_some_and(|p| frame.feature.at_ms != p.moment.frame_ms)) {
+                            self.retire(); self.last_frame = None; Self::clear_preview(ui);
+                            retained_moment_notice(ui); break;
+                        }
                         let d = self.decode.as_mut().unwrap();
                         if let Some(sampler) = d.sampler.as_mut() {
                             if d.first_frame_ms.is_none() {
@@ -3157,11 +3262,12 @@ impl VideoHost {
                             }
                         } else {
                             let id = d.job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
+                            let moment_request = d.moment_preview.is_some();
                             if let (Some(job), Some(feature), Some(image), Some(_)) =
                                 (d.job.take(), d.feature.take(), d.preview.take(), id.as_ref()) {
                                 self.preview_result = Some(PreviewResult { context:d.context.clone(), epoch:d.epoch,
-                                    edits:d.edits.clone(), job, feature, image });
-                            } else { Self::error(ui); }
+                                    edits:d.edits.clone(), job, feature, image, moment:d.moment_preview.take() });
+                            } else if moment_request { retained_moment_notice(ui); } else { Self::error(ui); }
                             if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
                             else { self.revoke_needed = true; }
                         }
@@ -3170,11 +3276,12 @@ impl VideoHost {
                     Some(DecoderEvent::Failed(reason)) => {
                         // A terminal event already joined the decoder and child processes.
                         let analysis = self.decode.as_ref().is_some_and(|d| d.sampler.is_some());
+                        let moment_request = self.decode.as_ref().is_some_and(|d| d.moment_preview.is_some());
                         if let Some(d) = self.decode.take() { self.finish_decoder(d); }
                         self.last_frame = None; Self::clear_preview(ui);
                         if analysis && matches!(reason, "timeout" | "decode_limit") {
                             self.status_display = Some(StatusDisplay::limit(ui, reason == "timeout"));
-                        } else { Self::error(ui); }
+                        } else if moment_request { retained_moment_notice(ui); } else { Self::error(ui); }
                         break;
                     }
                     None => break,
@@ -3268,6 +3375,11 @@ impl VideoHost {
             if self.review.as_ref().is_some_and(|r| r.edits != current) {
                 if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
                 self.clear_review(ui);
+            }
+            if self.last_frame.is_none() { self.shown_moment = None; }
+            if self.shown_moment.as_ref().is_some_and(|p| !self.moment_preview_current(ui, p)) {
+                self.shown_moment = None; self.last_frame = None; Self::clear_preview(ui);
+                s.set_v_prediction_current(false);
             }
             if self.last_frame.as_ref().is_some_and(|(_,_,e)| *e != current) {
                 self.last_frame = None; Self::clear_preview(ui); s.set_v_prediction_current(false);
@@ -3381,6 +3493,48 @@ mod tests {
         }
     }
 
+    // OpenAI-Codex_MomentPreviewAF: the service truncates the seek ratio to milliseconds.
+    #[test]
+    fn retained_seek_ratio_round_trips_only_exact_in_range_times() {
+        for start in [0u64, 1234, 3_000_000] {
+            for duration in [1u64, 3, 7, 1001, 120_000] {
+                let end = start + duration;
+                for offset in [0, duration / 3, duration / 2, duration - 1] {
+                    let ratio = moment_position((start, end), start + offset).unwrap();
+                    let wire = ratio.to_string().parse::<f64>().unwrap();
+                    assert_eq!((wire * duration as f64) as u64, offset);
+                }
+                assert!(moment_position((start, end), end).is_none());
+                if start != 0 { assert!(moment_position((start, end), start - 1).is_none()); }
+            }
+        }
+        assert!(moment_position((5, 5), 5).is_none());
+        assert!(moment_position((6, 5), 5).is_none());
+        assert!(moment_position((0, 120_001), 0).is_none());
+    }
+
+    #[test]
+    fn retained_preview_requires_the_same_source_and_authorization() {
+        let original = Job { job_id:"a".repeat(32), game_id:"b".repeat(32),
+            clip_id:"c".repeat(32), clip_sha256:"d".repeat(64), scope_id:"e".repeat(32),
+            authorization_id:"f".repeat(32), rect:[1, 2, 30, 40], masks:vec![[3, 4, 5, 6]], review_budget:8 };
+        let mut preview = original.clone(); preview.job_id = "1".repeat(32); preview.review_budget = 1;
+        assert!(same_preview_scope(&original, &preview));
+        for field in 0..7 {
+            let mut wrong = preview.clone();
+            match field {
+                0 => wrong.game_id = "2".repeat(32),
+                1 => wrong.clip_id = "2".repeat(32),
+                2 => wrong.clip_sha256 = "2".repeat(64),
+                3 => wrong.scope_id = "2".repeat(32),
+                4 => wrong.authorization_id = "2".repeat(32),
+                5 => wrong.rect[0] += 1,
+                _ => wrong.masks.clear(),
+            }
+            assert!(!same_preview_scope(&original, &wrong));
+        }
+    }
+
     #[test]
     fn area_and_import_reviews_keep_exact_values_in_all_languages() {
         let area = ReviewDisplay { shown:String::new(), body:ReviewBody::Area(AreaDisplay {
@@ -3396,7 +3550,7 @@ mod tests {
             assert!(a.contains("/local/原片.mp4") && a.contains(&"a".repeat(64)));
             assert!(a.contains("(2, 3, 10, 12)") && a.contains("1. (3, 4, 5, 7)"));
             let i = import.wire(lang).unwrap();
-            assert!(i.contains("/local/export.json") && i.contains(&"b".repeat(64)));
+            assert!(i.contains("/local/export.json") && i.contains(&format!("SHA-256: {}", "b".repeat(64))));
         }
         assert!(import.wire(0).unwrap().contains("does not establish reviewer identity"));
         assert!(import.wire(4).unwrap().contains("无法证明审阅者身份"));
