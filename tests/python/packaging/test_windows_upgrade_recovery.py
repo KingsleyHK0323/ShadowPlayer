@@ -429,3 +429,66 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "VerifyLegacyExecutable(legacy)", "ReadSourceListPackageName(legacy.ProductCode)")
         self.assertIn("@('ShadowPlayerPreflight','NOT Installed',110)", self.build)
         self.assertIn("@('RemoveExistingProducts',$removePreviousCondition,1550)", self.build)
+
+    def test_setup_failure_marker_is_fixed_and_silent_only(self):
+        # OpenAI-Codex_SetupTestsAV: Inspect the diagnostic boundary without running Setup.
+        start = self.setup.index("private static void WriteCheckFailure(")
+        marker = self.setup[start:self.setup.index("#if FRESH_ONLY", start)]
+        self.assertIn("if (silent && Console.IsErrorRedirected)", marker)
+        self.assertEqual(self.setup.count("SP_SETUP_CHECK_V1:"), 1)
+        self.assertRegex(marker, r'Console\.Error\.WriteLine\("SP_SETUP_CHECK_V1:\{0\}:\{1\}"')
+        self.assertIn("checkPhase.ToString(System.Globalization.CultureInfo.InvariantCulture)", marker)
+        self.assertIn("checkResult.ToString(System.Globalization.CultureInfo.InvariantCulture)", marker)
+        self.assertNotRegex(marker, r"exception|\.Message|StackTrace|FileName|Path\.|ReadToEnd")
+        catch = self.setup[self.setup.index("catch (Exception exception)"):]
+        self.assert_order(catch, "WriteCheckFailure(silent)", "return SetupFailure;")
+        self.assertIn("if (!silent)", self.setup[self.setup.index("private static void ShowMessage("):])
+
+    def test_setup_check_capture_is_bounded_and_refusal_remains_strict(self):
+        # OpenAI-Codex_SetupTestsAV: The diagnostic cannot authorize an upgrade.
+        start = self.installed.index("public sealed class SetupCheckSink")
+        sink = self.installed[start:self.installed.index("\n    }\n", start)]
+        for evidence in (
+            "new byte[96]", "count > data.Length - used", "overflow = true",
+            "overflow || used == 0", "data[used - 1] != 10",
+            '"SP_SETUP_CHECK_V1:"', "data[i] != (byte)prefix[i]",
+            "uint.MaxValue", "data[start] != 48", "phase < 1 || phase > 99",
+            "data[pos++] != 58", "pos != end", "Phase = (int)phase",
+            "ResultCode = result", "VerifySynthetic()", "4294967296",
+        ):
+            self.assertIn(evidence, sink)
+        self.assertNotRegex(sink, r"Console\.|WriteLine|\.Message|ReadToEnd")
+        start = self.installed.index("function Get-InstallerReturnCode")
+        helper = self.installed[start:self.installed.index("\nfunction ", start + 1)]
+        self.assert_order(helper, "if ($CaptureSetupCheck)", "$Arguments.Count -ne 1",
+                          "$Arguments[0] -cne '--ci-silent'", "Invalid setup check request.")
+        self.assertIn("StandardError.BaseStream.CopyToAsync($setupSink)", helper)
+        self.assertIn("StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)", helper)
+        self.assert_order(helper, "$setupRead.Wait(5000)", "$setupSink.Complete()",
+                          "Phase = $setupSink.Phase; Rc = $setupSink.ResultCode")
+        self.assertNotIn("ReadToEnd", helper)
+        self.assertEqual(self.installed.count("-CaptureSetupCheck"), 1)
+        start = self.installed.index("$currentStep = 'unconfirmed upgrade refusal'")
+        refusal = self.installed[start:self.installed.index("Assert-Registration -ProductCode $baseline.ProductCode", start)]
+        self.assert_order(refusal, "$consentCode -ne 1603", "LaunchConditions",
+                          "Get-InstallerReturnCode -Executable $setupPath",
+                          "@('--ci-silent')", "-CaptureSetupCheck", "$consentCode -ne 1602")
+        self.assertIn("Check = $script:consentSetupCheck", refusal)
+        self.assertIn("throw 'Unconfirmed Setup upgrade did not return cancellation.'", refusal)
+
+    def test_setup_refusal_preserves_identity_and_reports_only_numeric_check(self):
+        # OpenAI-Codex_SetupTestsAV: Preserve preflight checks and bounded reporting.
+        select = self.setup[self.setup.index("private static RecoveryMsi SelectRecoveryMsi()"):]
+        self.assert_order(select, "MsiEnumRelatedProductsW(UpgradeCode",
+                          "VerifyUninstallRegistrations(registeredProduct)",
+                          "VerifyInstalledProduct(legacy.ProductCode, legacy.PackageCode",
+                          "VerifyLegacyExecutable(legacy)", "ReadSourceListPackageName(legacy.ProductCode)")
+        self.assert_order(self.setup, "RecoveryMsi legacy = SelectRecoveryMsi()",
+                          "legacy != null && silent && !backupConfirmed", "return 1602;",
+                          "CreateUniqueDirectory(Path.GetTempPath()")
+        start = self.installed.index("if ($failureStage -ceq 'unconfirmed upgrade refusal' -and $null -ne $consentRefusalDiagnostic) {")
+        report = self.installed[start:self.installed.index("if ($installReturnCode", start)]
+        self.assertIn("$consentRefusalDiagnostic.Code.ToString($invariant)", report)
+        self.assertIn("$consentRefusalDiagnostic.Check.Phase.ToString($invariant)", report)
+        self.assertIn("$consentRefusalDiagnostic.Check.Rc.ToString($invariant)", report)
+        self.assertNotRegex(report, r"\$_|\.Exception|\.Message|\.Path|ReadAllText")

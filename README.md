@@ -457,6 +457,8 @@ The candidate Linux installed-window check accepts the standard X11 TrueColor la
 
 The Linux hosted installed Teach probe uses a short-lived private D-Bus session without host services. Focus failure categories are diagnostic only and do not establish layout, journey or packaging acceptance. <!-- OpenAI-Codex_docs_au -->
 
+The hosted Windows silent-rejection check reports fixed stages and numeric diagnostics without paths or user data. The rejection threshold and exit-code checks remain in place. Returning-profile Windows Home checks classify failures by reason. Linux and Windows first-journey checks distinguish stopped practice, paused practice and insufficient demonstration support. Synthetic cases cover clearly separated left and right demonstrations and irregular clocks. <!-- OpenAI-Codex_docs_as -->
+
 The [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code) contains the Python worker, the native Rust/Slint desktop candidate and the earlier .NET host. See Native desktop development for the candidate boundary and hosted workflow. From the root of a source checkout, run the mock application to create and verify a synthetic demonstration in a new file.
 
 ```powershell

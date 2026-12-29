@@ -433,7 +433,7 @@ def verify_probe(probe, expected_hash, deadline):
 
 
 # OpenAI-Codex_JourneyDiagnosticsAG: only fixed Rust failure codes cross the diagnostic boundary.
-# OpenAI-Codex_CacheWireAP: Accept only the named cache journey failure stages.
+# OpenAI-Codex_JourneyCodesAV: Accept only the named journey failure stages.
 JOURNEY_FAILURES = frozenset("""
 arguments environment engine_location initial_file shutdown unsafe_path file_access
 export_file language_state language_export readiness_start readiness_single
@@ -441,7 +441,9 @@ readiness_varied readiness_input readiness_submitted key_overlap exit_state
 profile teach_start readiness teach_input pause training training_language imitate
 export export_language load exit path_encoding profile_state consent_state
 keyboard_selection teach_interrupted pause_state pause_key pause_samples resume_samples
-sample_count imitate_interrupted export_exists export_early cancel_wrote
+sample_count imitate_interrupted imitation_feedback teach_pending export_exists export_early cancel_wrote
+imitate_paused imitate_stopped imitate_stopped_conflict imitate_stopped_insufficient imitate_stopped_supported
+replay_imitate_paused replay_imitate_stopped replay_imitate_stopped_conflict replay_imitate_stopped_insufficient replay_imitate_stopped_supported
 load_state load_confirmation profile_ui_error profile_busy profile_not_ready profile_notice profile_unverified
 studio_profile studio_root studio_game studio_entry studio_video studio_return studio_exit
 studio_unexpected_authority studio_environment studio_shutdown studio_initial studio_consent

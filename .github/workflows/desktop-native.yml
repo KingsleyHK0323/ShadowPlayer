@@ -301,6 +301,15 @@ jobs:
           $annotationNames = @($annotation | Where-Object { $_ -cmatch '^test annotation_frame_tests::requires_one_complete_outline_and_interior_ink \.\.\. ok$' })
           $annotationResults = @($annotation | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' })
           if ($annotationRuns.Count -ne 1 -or $annotationNames.Count -ne 1 -or $annotationResults.Count -ne 1) { throw 'Exactly one Studio annotation test must pass.' }
+          # OpenAI-Codex_ProbeCIAV: require the exact synthetic interruption test.
+          $journey = @(& cargo test --release --locked --offline --example first_journey journey_interruption_tests::published_state_classifies_without_inferring_a_cause -- --exact 2>&1 | ForEach-Object { $_.ToString() })
+          $journeyExit = $LASTEXITCODE
+          $journey | ForEach-Object { Write-Host $_ }
+          if ($journeyExit -ne 0) { throw 'Journey interruption test failed.' }
+          $journeyRuns = @($journey | Where-Object { $_ -cmatch '^running 1 test$' })
+          $journeyNames = @($journey | Where-Object { $_ -cmatch '^test journey_interruption_tests::published_state_classifies_without_inferring_a_cause \.\.\. ok$' })
+          $journeyResults = @($journey | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' })
+          if ($journeyRuns.Count -ne 1 -or $journeyNames.Count -ne 1 -or $journeyResults.Count -ne 1) { throw 'Exactly one journey interruption test must pass.' }
           # OpenAI-Codex_AnnotationGateAS: run both synthetic video example tests.
           $videoStages = @(& cargo test --release --locked --offline --example video_decode_qa stage_tests:: 2>&1 | ForEach-Object { $_.ToString() })
           $videoStagesExit = $LASTEXITCODE

@@ -232,6 +232,82 @@ namespace ShadowPlayerBeta {
             return new MsiProductQueryResult(errorCode, valueBuffer.ToString());
         }
     }
+    // OpenAI-Codex_InstallerCheckAV: Drain stderr while retaining only a bounded fixed record.
+    public sealed class SetupCheckSink : System.IO.Stream {
+        private readonly byte[] data = new byte[96];
+        private int used;
+        private bool overflow;
+        public int Phase { get; private set; }
+        public uint ResultCode { get; private set; }
+        public override bool CanRead { get { return false; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return true; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position {
+            get { throw new NotSupportedException(); }
+            set { throw new NotSupportedException(); }
+        }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+        public override long Seek(long offset, System.IO.SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) {
+            if (overflow) { return; }
+            if (count > data.Length - used) { overflow = true; return; }
+            Buffer.BlockCopy(buffer, offset, data, used, count);
+            used += count;
+        }
+        // OpenAI-Codex_InstallerCheckAV: Exercise only synthetic bounded records.
+        public static bool VerifySynthetic() {
+            return Accepts("SP_SETUP_CHECK_V1:1:0\n")
+                && Accepts("SP_SETUP_CHECK_V1:99:4294967295\r\n")
+                && !Accepts("SP_SETUP_CHECK_V1:0:0\n")
+                && !Accepts("SP_SETUP_CHECK_V1:100:0\n")
+                && !Accepts("SP_SETUP_CHECK_V1:01:0\n")
+                && !Accepts("SP_SETUP_CHECK_V1:1:00\n")
+                && !Accepts("SP_SETUP_CHECK_V1:1:4294967296\n")
+                && !Accepts("SP_SETUP_CHECK_V1:1:0\nextra\n")
+                && !Accepts(new string('x', 97));
+        }
+        private static bool Accepts(string text) {
+            byte[] bytes = System.Text.Encoding.ASCII.GetBytes(text);
+            using (var sink = new SetupCheckSink()) {
+                sink.Write(bytes, 0, bytes.Length);
+                return sink.Complete();
+            }
+        }
+        private bool Number(ref int pos, int end, out uint value) {
+            value = 0;
+            int start = pos;
+            while (pos < end && data[pos] >= 48 && data[pos] <= 57) {
+                uint digit = (uint)(data[pos] - 48);
+                if (value > (uint.MaxValue - digit) / 10) { return false; }
+                value = value * 10 + digit;
+                pos++;
+            }
+            return pos > start && (pos == start + 1 || data[start] != 48);
+        }
+        public bool Complete() {
+            Phase = 0;
+            ResultCode = 0;
+            if (overflow || used == 0 || data[used - 1] != 10) { return false; }
+            int end = used - 1;
+            if (end > 0 && data[end - 1] == 13) { end--; }
+            const string prefix = "SP_SETUP_CHECK_V1:";
+            if (end <= prefix.Length) { return false; }
+            for (int i = 0; i < prefix.Length; i++) {
+                if (data[i] != (byte)prefix[i]) { return false; }
+            }
+            int pos = prefix.Length;
+            uint phase, result;
+            if (!Number(ref pos, end, out phase) || phase < 1 || phase > 99
+                || pos >= end || data[pos++] != 58
+                || !Number(ref pos, end, out result) || pos != end) { return false; }
+            Phase = (int)phase;
+            ResultCode = result;
+            return true;
+        }
+    }
 }
 '@
 
@@ -1564,6 +1640,7 @@ function Test-InstalledReturningHome {
         [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedSha256
     )
 
+    $script:homeCheckReason = 'prepare'
     Assert-NoReparseAncestors -Path $ExecutablePath
     if ((Get-Sha256Hex -Path $ExecutablePath) -cne $ExpectedSha256) {
         throw 'The installed GUI no longer matches the verified payload.'
@@ -1611,17 +1688,41 @@ function Test-InstalledReturningHome {
         # Confirm rendered client content twice on the same responsive native window.
         $homeEvidence = $null
         while ($deadline.ElapsedMilliseconds -lt 60000) {
-            if ($process.HasExited) { throw 'The installed GUI exited before the main window was verified.' }
+            if ($process.HasExited) { $script:homeCheckReason = 'process-exited'; throw 'The installed GUI exited before the main window was verified.' }
             $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
             $matchingWindows = @($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' })
-            if ($matchingWindows.Count -gt 1) { throw 'The installed main window was ambiguous.' }
+            if ($matchingWindows.Count -gt 1) {
+                $script:homeCheckReason = 'multiple-matching'
+                throw 'The installed main window was ambiguous.'
+            }
             $observedEvidence = $null
-            if ($windows.Count -eq 1 -and $matchingWindows.Count -eq 1 -and
-                -not $matchingWindows[0].Minimized -and $matchingWindows[0].Width -gt 0 -and $matchingWindows[0].Height -gt 0 -and
-                [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($matchingWindows[0].Handle, $processId, 3000)) {
-                $observedEvidence = [ShadowPlayerFirstRunUi.NativeClientProof]::Capture(
-                    $matchingWindows[0].Handle, $processId, 'ShadowPlayer', 1500
-                )
+            if ($windows.Count -eq 0) { $script:homeCheckReason = 'no-window' }
+            elseif ($windows.Count -ne 1) { $script:homeCheckReason = 'multiple-windows' }
+            elseif ($matchingWindows.Count -ne 1) { $script:homeCheckReason = 'other-title' }
+            elseif ($matchingWindows[0].Minimized) { $script:homeCheckReason = 'minimized' }
+            elseif ($matchingWindows[0].Width -le 0 -or $matchingWindows[0].Height -le 0) { $script:homeCheckReason = 'no-size' }
+            else {
+                $script:homeCheckReason = 'not-responsive'
+                if ([ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($matchingWindows[0].Handle, $processId, 3000)) {
+                    $script:homeCheckReason = 'capture-error'
+                    $capture = [ShadowPlayerFirstRunUi.NativeClientProof]::CaptureDetailed(
+                        $matchingWindows[0].Handle, $processId, 'ShadowPlayer', 1500
+                    )
+                    $observedEvidence = $capture.Evidence
+                    if ($null -eq $observedEvidence) {
+                        $script:homeCheckReason = switch ($capture.Reason) {
+                            1 { 'capture-identity' }
+                            2 { 'capture-size' }
+                            3 { 'capture-dc' }
+                            4 { 'capture-bitmap' }
+                            5 { 'capture-select' }
+                            6 { 'capture-print' }
+                            7 { 'capture-pixels' }
+                            8 { 'capture-changed' }
+                            default { 'capture-error' }
+                        }
+                    }
+                }
             }
             if ($null -ne $observedEvidence) {
                 $observedHandle = $matchingWindows[0].Handle
@@ -1631,6 +1732,7 @@ function Test-InstalledReturningHome {
                     $startupWatch.Stop()
                     break
                 }
+                $script:homeCheckReason = if ($previousHandle -eq [IntPtr]::Zero) { 'repeat-pending' } else { 'repeat-window-changed' }
                 $previousHandle = $observedHandle
             }
             else { $previousHandle = [IntPtr]::Zero }
@@ -1780,7 +1882,12 @@ function Test-HostedSetupSourceEvidence {
 }
 
 function Get-InstallerReturnCode {
-    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory, [switch]$TrackFreshRefusal)
+    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory, [switch]$TrackFreshRefusal, [switch]$CaptureSetupCheck)
+    if ($CaptureSetupCheck) {
+        if ($Arguments.Count -ne 1 -or $Arguments[0] -cne '--ci-silent') { throw 'Invalid setup check request.' }
+        if (-not [ShadowPlayerBeta.SetupCheckSink]::VerifySynthetic()) { throw 'setup check parser self-check failed' }
+        $script:consentSetupCheck = $null
+    }
     if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process prepare' }
     $startInfo = [Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $Executable
@@ -1798,11 +1905,23 @@ function Get-InstallerReturnCode {
         if (-not $process.Start()) { throw 'process start failed' }
         if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process wait' }
         [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
-        [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $setupSink = $null
+        $setupRead = $null
+        if ($CaptureSetupCheck) {
+            $setupSink = [ShadowPlayerBeta.SetupCheckSink]::new()
+            $setupRead = $process.StandardError.BaseStream.CopyToAsync($setupSink)
+        }
+        else { [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null) }
         if (-not $process.WaitForExit(180000)) {
             try { $process.Kill($true) } catch { }
 
             throw 'process timed out after 180 seconds'
+        }
+        if ($CaptureSetupCheck) {
+            if (-not $setupRead.Wait(5000)) { throw 'setup check output timed out' }
+            if ($setupSink.Complete()) {
+                $script:consentSetupCheck = @{ Phase = $setupSink.Phase; Rc = $setupSink.ResultCode }
+            }
         }
         if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture install' }
         return [int]$process.ExitCode
@@ -2798,6 +2917,11 @@ namespace ShadowPlayerFirstRunUi {
         public ulong Signature { get; set; }
     }
 
+    // OpenAI-Codex_InstallerCheckAV: Reasons contain only fixed capture stages.
+    public sealed class ClientCaptureResult {
+        public ClientEvidence Evidence { get; set; }
+        public int Reason { get; set; }
+    }
     public static class NativeClientProof {
         [StructLayout(LayoutKind.Sequential)]
         private struct Rect { public int Left, Top, Right, Bottom; }
@@ -2892,10 +3016,12 @@ namespace ShadowPlayerFirstRunUi {
                 && String.Equals(title.ToString(), expectedTitle, StringComparison.Ordinal);
         }
 
-        private static ClientEvidence Sample(IntPtr window, uint process, string title) {
+        private static ClientEvidence Sample(IntPtr window, uint process, string title, out int reason) {
+            reason = 1;
             Rect client, outer, after;
             if (!Matches(window, process, title) || !GetClientRect(window, out client)
                 || !GetWindowRect(window, out outer)) return null;
+            reason = 2;
             int width = client.Right - client.Left, height = client.Bottom - client.Top;
             if (width < 100 || height < 100 || width > 4096 || height > 4096
                 || (long)width * height > 16000000) return null;
@@ -2905,16 +3031,20 @@ namespace ShadowPlayerFirstRunUi {
             info.Header.Height = -height;
             info.Header.Planes = 1;
             info.Header.BitCount = 32;
+            reason = 3;
             IntPtr dc = CreateCompatibleDC(IntPtr.Zero);
             if (dc == IntPtr.Zero) return null;
             IntPtr bitmap = IntPtr.Zero, previous = IntPtr.Zero;
             try {
                 IntPtr bits;
+                reason = 4;
                 bitmap = CreateDIBSection(dc, ref info, 0, out bits, IntPtr.Zero, 0);
                 if (bitmap == IntPtr.Zero || bits == IntPtr.Zero) return null;
+                reason = 5;
                 previous = SelectObject(dc, bitmap);
                 if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return null;
                 // PW_CLIENTONLY | PW_RENDERFULLCONTENT. No desktop DC or saved image is used.
+                reason = 6;
                 if (!Matches(window, process, title) || !PrintWindow(window, dc, 3)) return null;
                 var pixels = new byte[checked(width * height * 4)];
                 Marshal.Copy(bits, pixels, 0, pixels.Length);
@@ -2931,9 +3061,12 @@ namespace ShadowPlayerFirstRunUi {
                     }
                 }
                 Array.Clear(pixels, 0, pixels.Length);
-                if (colors.Count < 8 || nonBlack < 100 || !Matches(window, process, title)
-                    || !GetClientRect(window, out after) || after.Right - after.Left != width
-                    || after.Bottom - after.Top != height) return null;
+                reason = 7;
+                if (colors.Count < 8 || nonBlack < 100) return null;
+                reason = 8;
+                if (!Matches(window, process, title) || !GetClientRect(window, out after)
+                    || after.Right - after.Left != width || after.Bottom - after.Top != height) return null;
+                reason = 0;
                 return new ClientEvidence { Width = width, Height = height, OuterWidth = outer.Right - outer.Left,
                     OuterHeight = outer.Bottom - outer.Top, Signature = signature };
             } finally {
@@ -2943,12 +3076,22 @@ namespace ShadowPlayerFirstRunUi {
             }
         }
 
-        public static ClientEvidence Capture(IntPtr window, uint process, string title, int timeoutMs) {
+        private static ClientCaptureResult SampleDetailed(IntPtr window, uint process, string title) {
+            int reason;
+            ClientEvidence evidence = Sample(window, process, title, out reason);
+            return new ClientCaptureResult { Evidence = evidence, Reason = reason };
+        }
+
+        public static ClientCaptureResult CaptureDetailed(IntPtr window, uint process, string title, int timeoutMs) {
             // PrintWindow can block on an unresponsive renderer. A timeout ends this check.
-            var task = Task.Factory.StartNew(() => Sample(window, process, title), CancellationToken.None,
+            var task = Task.Factory.StartNew(() => SampleDetailed(window, process, title), CancellationToken.None,
                 TaskCreationOptions.LongRunning, TaskScheduler.Default);
             if (!task.Wait(timeoutMs)) throw new TimeoutException("Client rendering did not respond.");
             return task.Result;
+        }
+
+        public static ClientEvidence Capture(IntPtr window, uint process, string title, int timeoutMs) {
+            return CaptureDetailed(window, process, title, timeoutMs).Evidence;
         }
 
         public static bool Resize(IntPtr window, uint process, string title, int width, int height) {
@@ -3731,6 +3874,8 @@ if ($is110Scenario) { $script:externalCanaries = @(New-SyntheticExternalCanaries
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
+$script:homeCheckReason = $null
+$consentRefusalDiagnostic = $null
 $cleanupFailure = $null
 $failureStage = $null
 $failureScriptLine = $null
@@ -3871,6 +4016,7 @@ try {
                     -Arguments @('/i',$msiPath,'/qn','/norestart','REBOOT=ReallySuppress','/L*v',$consentLog) -WorkingDirectory $runnerTemp
                 if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
                 if ($consentCode -ne 1603 -or -not (Test-Path -LiteralPath $consentLog -PathType Leaf)) {
+                    $consentRefusalDiagnostic = @{ Kind = 'msi'; Code = [int]$consentCode; Check = $null }
                     throw 'Unconfirmed MSI upgrade did not fail at LaunchConditions.'
                 }
                 Assert-NoReparseAncestors -Path $consentLog
@@ -3883,9 +4029,12 @@ try {
                 }
             }
             else {
-                $consentCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
+                $consentCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp -CaptureSetupCheck
                 if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
-                if ($consentCode -ne 1602) { throw 'Unconfirmed Setup upgrade did not return cancellation.' }
+                if ($consentCode -ne 1602) {
+                    $consentRefusalDiagnostic = @{ Kind = 'exe'; Code = [int]$consentCode; Check = $script:consentSetupCheck }
+                    throw 'Unconfirmed Setup upgrade did not return cancellation.'
+                }
             }
             Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
             Assert-GuardedProductAbsent -ProductCode $productCode
@@ -4426,6 +4575,14 @@ try {
     $currentStep = 'synthetic learning snapshot after first-run UI check'
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 
+    # OpenAI-Codex_InstallerCheckAV: Verify a separate read-only synthetic profile before the UI.
+    if ($Scenario -ceq 'fresh') {
+        $currentStep = 'installed isolated read-only profile precheck'
+        $precheckEngine = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayerEngine.exe' })
+        if ($precheckEngine.Count -ne 1) { throw 'The verified MSI did not identify exactly one engine.' }
+        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp -ExpectedSha256 $precheckEngine[0].Sha256 -KnownReceipt
+    }
+
     $currentStep = 'installed returning-visitor main window check'
         $installedGuiPayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
         if ($installedGuiPayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one main executable.' }
@@ -4467,6 +4624,23 @@ catch {
     $failureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
     $failure = "Candidate $Kind validation failed at $failureStage."
     if ($null -ne $failureScriptLine) { $failure += " InvocationInfo.ScriptLineNumber=$failureScriptLine." }
+    if ($failureStage -ceq 'installed returning-visitor main window check' -and
+        $script:homeCheckReason -cin @('prepare','process-exited','no-window','multiple-matching',
+            'multiple-windows','other-title','minimized','no-size','not-responsive','capture-error',
+            'capture-identity','capture-size','capture-dc','capture-bitmap','capture-select','capture-print',
+            'capture-pixels','capture-changed','repeat-pending','repeat-window-changed')) {
+        $failure += " Home check reason=$script:homeCheckReason."
+    }
+    if ($failureStage -ceq 'unconfirmed upgrade refusal' -and $null -ne $consentRefusalDiagnostic) {
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        $consentExit = $consentRefusalDiagnostic.Code.ToString($invariant)
+        $failure += " Consent refusal kind=$($consentRefusalDiagnostic.Kind) exit=$consentExit."
+        if ($null -ne $consentRefusalDiagnostic.Check) {
+            $phase = $consentRefusalDiagnostic.Check.Phase.ToString($invariant)
+            $rc = $consentRefusalDiagnostic.Check.Rc.ToString($invariant)
+            $failure += " Setup check phase=$phase rc=$rc."
+        }
+    }
     if ($installReturnCode -is [int]) { $failure += " Installer exit code=$installReturnCode." }
     if ($failureStage -match ' executable self-check$' -and $selfCheckExitCode -is [int]) {
         $failure += " Self-check exit code=$selfCheckExitCode."

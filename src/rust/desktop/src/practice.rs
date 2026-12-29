@@ -923,4 +923,300 @@ mod tests {
         assert_eq!(practice.snapshot().samples, CAPACITY as i32);
         assert_eq!(practice.trained_rows(), model);
     }
+
+    // OpenAI-Codex_MotionAV: Model the independent controller poll and practice tick clocks.
+    struct MotionClock {
+        now: u64,
+        next_poll: u64,
+        tick_ms: u64,
+        poll_first: bool,
+    }
+
+    impl MotionClock {
+        fn new(practice: &mut Practice, tick_ms: u64, phase: u64, poll_first: bool) -> Self {
+            assert!(phase < 20 && tick_ms > 0 && tick_ms <= MAX_GAP_MS);
+            // A verified first poll precedes the first advancing tick.
+            practice.set_analog(-1.0);
+            Self { now: phase, next_poll: 20, tick_ms, poll_first }
+        }
+
+        fn advance(&mut self, practice: &mut Practice, input: Option<f64>) {
+            let end = self.now + self.tick_ms;
+            while self.next_poll < end || (self.poll_first && self.next_poll == end) {
+                if let Some(value) = input {
+                    practice.set_analog(value);
+                }
+                self.next_poll += 20;
+            }
+            practice.tick(self.tick_ms);
+            self.now = end;
+        }
+
+        fn fresh_poll(&mut self, practice: &mut Practice, value: f64) {
+            self.now = self.next_poll;
+            self.next_poll += 20;
+            practice.set_analog(value);
+        }
+    }
+
+    fn motion_demonstration(
+        tick_ms: u64, phase: u64, poll_first: bool, extra: usize, extended: bool,
+    ) -> Practice {
+        let mut practice = Practice::default();
+        assert!(practice.start(false));
+        let origin = practice.snapshot().player_x;
+        let mut clock = MotionClock::new(&mut practice, tick_ms, phase, poll_first);
+        let mut reached = false;
+        for _ in 0..80 {
+            clock.advance(&mut practice, Some(-1.0));
+            let view = practice.snapshot();
+            if view.samples >= 16 && origin - view.player_x >= 0.26 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached);
+        for _ in 0..extra {
+            clock.advance(&mut practice, Some(-1.0));
+        }
+        if extended {
+            // A longer left demonstration supplies support beyond the acceptance boundary.
+            for _ in 0..40 {
+                if practice.snapshot().samples >= 40 { break; }
+                clock.advance(&mut practice, Some(-1.0));
+            }
+        }
+        let left_count = practice.rows.len();
+        assert!(left_count >= 16);
+        assert!(practice.rows.iter().all(|row| row.action.value() == -1.0));
+
+        practice.pause(true);
+        let paused_rows = practice.rows();
+        let paused_x = practice.snapshot().player_x;
+        // A release during pause must not add a demonstration or move the pad.
+        for _ in 0..3 { clock.advance(&mut practice, Some(0.0)); }
+        assert!(practice.snapshot().paused);
+        assert_eq!(practice.rows(), paused_rows);
+        assert_eq!(practice.snapshot().player_x, paused_x);
+        practice.pause(false);
+        assert_eq!(practice.rows(), paused_rows);
+        clock.fresh_poll(&mut practice, 1.0);
+        for _ in 0..8 { clock.advance(&mut practice, Some(1.0)); }
+        assert_eq!(practice.rows.len(), left_count + 8);
+        assert!(practice.rows[left_count..].iter().all(|row| row.action.value() == 1.0));
+        clock.fresh_poll(&mut practice, 0.0);
+        for _ in 0..4 { clock.advance(&mut practice, Some(0.0)); }
+        assert_eq!(practice.rows.len(), left_count + 12);
+        assert!(practice.rows[left_count + 8..].iter().all(|row| row.action.value() == 0.0));
+        practice.stop();
+        assert!(practice.training_ready());
+        let rows = practice.rows();
+        let sources = practice.training_sources(&rows).expect("recorded demonstration");
+        assert!(sources.as_array().unwrap().iter().all(|source| source == "manual_game_controller"));
+        practice
+    }
+
+    #[test]
+    fn motion_demonstration_handles_poll_order_and_pause_without_extra_samples() {
+        for tick_ms in [15, 16, 17, 19, 20, 21, 24] {
+            for phase in [0, 1, 7, 19] {
+                for poll_first in [false, true] {
+                    for extra in 0..=2 {
+                        let practice = motion_demonstration(tick_ms, phase, poll_first, extra, false);
+                        let left = practice.rows.iter().take_while(|row| row.action.value() == -1.0).count();
+                        assert!(left >= 16);
+                        assert_eq!(practice.rows.len(), left + 12);
+                    }
+                }
+            }
+        }
+    }
+
+    fn autonomous_left(practice: &mut Practice, tick_ms: u64, phase: u64, poll_first: bool) -> Vec<f32> {
+        let recorded = practice.rows();
+        assert!(practice.start(true));
+        let origin = practice.snapshot().player_x;
+        // No demonstration input is supplied during autonomous playback.
+        let mut clock = MotionClock { now: phase, next_poll: 20, tick_ms, poll_first };
+        let mut positions = Vec::new();
+        let mut previous = origin;
+        let mut reached = false;
+        for _ in 0..80 {
+            let before = practice.snapshot();
+            clock.advance(practice, None);
+            let after = practice.snapshot();
+            assert!(after.running && !after.paused && !after.unsupported);
+            assert_eq!(after.imitation_supported, before.imitation_supported + 1);
+            assert_eq!(after.imitation_insufficient, 0);
+            assert_eq!(after.imitation_conflicting, 0);
+            assert!(after.player_x < previous);
+            previous = after.player_x;
+            positions.push(previous);
+            if positions.len() >= 16 && origin - previous >= 0.26 {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached && positions.len() >= 2);
+        let before_gap = practice.snapshot();
+        practice.tick(MAX_GAP_MS + 1);
+        let paused = practice.snapshot();
+        assert!(paused.running && paused.paused);
+        assert_eq!(paused.player_x, before_gap.player_x);
+        assert_eq!(paused.imitation_supported, before_gap.imitation_supported);
+        practice.tick(tick_ms);
+        assert_eq!(practice.snapshot().player_x, paused.player_x);
+        practice.pause(false);
+        clock.advance(practice, None);
+        assert_eq!(practice.snapshot().imitation_supported, paused.imitation_supported + 1);
+        assert!(practice.snapshot().player_x < paused.player_x);
+        practice.stop();
+        assert_eq!(practice.rows(), recorded);
+        positions
+    }
+
+    #[test]
+    fn motion_demonstration_trains_and_cold_reload_moves_without_teacher_input() {
+        for (train_ms, phase, poll_first) in [
+            (15, 0, true), (16, 1, false), (19, 7, true), (20, 19, false), (24, 0, false),
+        ] {
+            for playback_ms in [15, 16, 17, 19, 20, 21, 24] {
+                let mut warm = motion_demonstration(train_ms, phase, poll_first, 0, true);
+                let rows = warm.rows();
+                assert!(warm.install_model(&rows));
+                let encoded = serde_json::to_string(&warm.trained_rows()).unwrap();
+                let decoded: Value = serde_json::from_str(&encoded).unwrap();
+                let mut cold = Practice::default();
+                assert!(cold.install_model(&decoded));
+                let warm_positions = autonomous_left(&mut warm, playback_ms, phase, poll_first);
+                let cold_positions = autonomous_left(&mut cold, playback_ms, phase, poll_first);
+                assert_eq!(warm_positions.len(), cold_positions.len());
+                for (a, b) in warm_positions.iter().zip(cold_positions.iter()) {
+                    assert!((a - b).abs() < 0.000001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn motion_abstention_and_delayed_tick_do_not_move_or_record() {
+        let mut practice = Practice::default();
+        let initial = practice.snapshot();
+        let dx = COURSE[0] - practice.x;
+        let dy = PAD_CENTER_Y - practice.y;
+        let conflicting = Value::Array((0..12).map(|index| {
+            json!([index as f64 * 0.016, dx, dy, if index < 6 { -1 } else { 1 }])
+        }).collect());
+        assert!(practice.install_model(&conflicting));
+        assert!(practice.start(true));
+        practice.tick(16);
+        let conflict = practice.snapshot();
+        assert!(conflict.imitation_conflict);
+        assert_eq!(conflict.imitation_conflicting, 1);
+        assert_eq!(conflict.player_x, initial.player_x);
+        assert_eq!(conflict.samples, 0);
+        practice.tick(MAX_GAP_MS + 1);
+        let paused = practice.snapshot();
+        assert!(paused.paused);
+        assert_eq!(paused.imitation_conflicting, 1);
+        assert_eq!(paused.player_x, conflict.player_x);
+        practice.stop();
+        assert!(practice.install_model(&model_rows()));
+        assert!(practice.start(true));
+        practice.tick(16);
+        let unsupported = practice.snapshot();
+        assert!(unsupported.unsupported && !unsupported.imitation_conflict);
+        assert_eq!(unsupported.imitation_insufficient, 1);
+        assert_eq!(unsupported.player_x, initial.player_x);
+        assert_eq!(unsupported.samples, 0);
+    }
+
+    #[test]
+    fn keyboard_short_demonstration_supports_warm_and_reloaded_left() {
+        // OpenAI-Codex_MotionAV: Record only the demonstrated route and explicit releases.
+        for teach_ms in [16, 20, 24] {
+            let mut teacher = Practice::default();
+            assert!(teacher.start(false));
+            let origin = teacher.snapshot().player_x;
+            teacher.set_manual_input(-1, true);
+            for _ in 0..80 {
+                teacher.tick(teach_ms);
+                let view = teacher.snapshot();
+                if view.samples >= 16 && origin - view.player_x >= 0.26 {
+                    break;
+                }
+            }
+            let left = teacher.snapshot();
+            assert!(left.samples >= 16 && origin - left.player_x >= 0.26);
+            teacher.pause(true);
+            let paused_rows = teacher.rows();
+            teacher.set_manual_input(0, true);
+            teacher.tick(teach_ms);
+            assert_eq!(teacher.rows(), paused_rows);
+            assert_eq!(teacher.snapshot().player_x, left.player_x);
+            teacher.pause(false);
+            teacher.set_manual_input(1, true);
+            for _ in 0..8 { teacher.tick(teach_ms); }
+            teacher.set_manual_input(0, true);
+            for _ in 0..4 { teacher.tick(teach_ms); }
+            teacher.stop();
+
+            let rows = teacher.rows();
+            let entries = rows.as_array().unwrap();
+            let left_count = left.samples as usize;
+            assert_eq!(entries.len(), left_count + 12);
+            let sources = teacher.training_sources(&rows).unwrap();
+            let sources = sources.as_array().unwrap();
+            assert_eq!(sources.len(), entries.len());
+            for (index, (entry, source)) in entries.iter().zip(sources).enumerate() {
+                let expected = if index < left_count { -1 } else if index < left_count + 8 { 1 } else { 0 };
+                assert_eq!(entry[3].as_i64(), Some(expected));
+                assert_eq!(source.as_str(), Some("manual_keyboard"));
+                for field in 0..3 {
+                    assert!(entry[field].as_f64().is_some_and(f64::is_finite));
+                }
+            }
+
+            let encoded = serde_json::to_string(&rows).unwrap();
+            let decoded: Value = serde_json::from_str(&encoded).unwrap();
+            let decoded_entries = decoded.as_array().unwrap();
+            assert_eq!(decoded_entries.len(), entries.len());
+            for (original, restored) in entries.iter().zip(decoded_entries) {
+                for field in 0..3 {
+                    let a = original[field].as_f64().unwrap();
+                    let b = restored[field].as_f64().unwrap();
+                    assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0));
+                }
+                assert_eq!(original[3].as_i64(), restored[3].as_i64());
+            }
+            assert!(teacher.install_model(&rows));
+            let mut cold = Practice::default();
+            assert!(cold.install_model(&decoded));
+            for play_ms in [16, 20, 24] {
+                let mut positions = Vec::new();
+                for practice in [&mut teacher, &mut cold] {
+                    assert!(practice.start(true));
+                    let mut previous = practice.snapshot().player_x;
+                    let mut observed = Vec::new();
+                    // No keyboard events are supplied to imitation.
+                    for tick in 1..=2 {
+                        practice.tick(play_ms);
+                        let view = practice.snapshot();
+                        assert!(view.running && !view.paused && !view.unsupported);
+                        assert_eq!(view.imitation_supported, tick);
+                        assert_eq!(view.imitation_insufficient, 0);
+                        assert_eq!(view.imitation_conflicting, 0);
+                        assert!(view.player_x < previous);
+                        previous = view.player_x;
+                        observed.push(previous);
+                    }
+                    practice.stop();
+                    positions.push(observed);
+                }
+                assert_eq!(positions[0], positions[1]);
+            }
+            assert_eq!(teacher.rows(), rows);
+            assert_eq!(cold.snapshot().samples, 0);
+        }
+    }
 }

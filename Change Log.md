@@ -2,6 +2,8 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Add fixed-stage numeric diagnostics to hosted Windows silent rejection and classify returning Home failures by reason. Distinguish stopped and paused practice from insufficient demonstration support in Linux and Windows first journeys. Include separated left and right demonstrations and irregular-clock regression cases. <!-- OpenAI-Codex_docs_as -->
+
 - Include VideoTools/ in the Windows candidate payload boundary and require its nine files, SHA-256 values, platform, build information and source identity to be checked before packaging. <!-- OpenAI-Codex_docs_au -->
 
 - Summarize Clips batch drafts, the selected clip, area authorization and draft masks in narrow windows. Require fresh review for area or mask edits. Isolate the Linux hosted installed Teach probe on a private D-Bus session and retain strict stderr checks. Focus failure categories are diagnostic. <!-- OpenAI-Codex_docs_as -->

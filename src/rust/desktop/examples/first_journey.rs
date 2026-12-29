@@ -497,6 +497,26 @@ fn profile_wait_code(ui: &DeskWindow) -> &'static str {
     else { "profile_state" }
 }
 
+// OpenAI-Codex_JourneyAV: classify only the published state and counters.
+fn imitation_interruption(mode: Mode, running: bool, paused: bool, supported: i32,
+    insufficient: i32, conflicting: i32) -> Option<&'static str>
+{
+    if running && !paused { return None; }
+    let state = if paused { 0 } else if supported > 0 { 4 } else if conflicting > 0 { 2 }
+        else if insufficient > 0 { 3 } else { 1 };
+    Some(match (mode, state) {
+        (Mode::Teach, 0) => "imitate_paused",
+        (Mode::Teach, 2) => "imitate_stopped_conflict",
+        (Mode::Teach, 3) => "imitate_stopped_insufficient",
+        (Mode::Teach, 4) => "imitate_stopped_supported",
+        (Mode::Teach, _) => "imitate_stopped",
+        (Mode::Replay, 0) => "replay_imitate_paused",
+        (Mode::Replay, 2) => "replay_imitate_stopped_conflict",
+        (Mode::Replay, 3) => "replay_imitate_stopped_insufficient",
+        (Mode::Replay, 4) => "replay_imitate_stopped_supported",
+        (Mode::Replay, _) => "replay_imitate_stopped",
+    })
+}
 struct Journey {
     mode: Mode,
     phase: Phase,
@@ -738,7 +758,7 @@ impl Journey {
             }
             Phase::ProbeLeft => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "readiness_input"); return; }
-                if desk.get_samples() >= 12 && !desk.get_teach_pending() && desk.get_player_x() < self.x - 0.003 {
+                if desk.get_samples() >= 40 && !desk.get_teach_pending() && desk.get_player_x() < self.x - 0.003 {
                     // Stop while still holding Left so no released action enters this ledger.
                     self.go(Phase::ProbeStopped);
                     tap_key(ui, ESCAPE);
@@ -748,7 +768,7 @@ impl Journey {
                 if desk.get_running() || desk.get_busy() { return; }
                 self.release_key(ui);
                 if self.entered.elapsed() < Duration::from_millis(40) { return; }
-                if desk.get_samples() < 12 || desk.get_trained() || desk.get_training_ready()
+                if desk.get_samples() < 40 || desk.get_trained() || desk.get_training_ready()
                     || !desk.get_samples_need_variety() || desk.get_confirming()
                 { self.fail(ui, "readiness_single"); return; }
                 self.probe_samples = desk.get_samples();
@@ -783,8 +803,9 @@ impl Journey {
             }
             Phase::Left => {
                 if !desk.get_running() || desk.get_paused() { self.fail(ui, "teach_interrupted"); return; }
-                if desk.get_samples() >= 5 && desk.get_samples() < self.probe_samples
-                    && desk.get_player_x() < self.x - 0.003
+                // OpenAI-Codex_JourneyAV: separate the left and right feature regions.
+                if desk.get_samples() >= 16 && desk.get_samples() < self.probe_samples
+                    && desk.get_player_x() < self.x - 0.26 && desk.get_player_x() < self.x - 0.003
                 {
                     if desk.get_teach_pending() { self.fail(ui, "teach_pending"); return; }
                     // The first valid input replaced the probe. Preserve the original journey below.
@@ -894,7 +915,12 @@ impl Journey {
                 }
             }
             Phase::Imitating => {
-                if !desk.get_running() || desk.get_paused() { self.fail(ui, "imitate_interrupted"); return; }
+                if let Some(code) = imitation_interruption(self.mode, desk.get_running(), desk.get_paused(),
+                    desk.get_imitation_supported(), desk.get_imitation_insufficient(), desk.get_imitation_conflicting())
+                {
+                    self.fail(ui, code);
+                    return;
+                }
                 // The taught first direction is left. Require a real supported displacement.
                 if desk.get_player_x() < self.x - 0.002 {
                     if desk.get_imitation_supported() <= 0 || desk.get_imitation_insufficient() < 0
@@ -1102,5 +1128,25 @@ fn main() {
     } else {
         eprintln!("SHADOWPLAYER_JOURNEY_FAILED {}", journey.failure.unwrap_or("shutdown"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod journey_interruption_tests {
+    use super::{imitation_interruption, Mode};
+
+    #[test]
+    fn published_state_classifies_without_inferring_a_cause() {
+        assert_eq!(imitation_interruption(Mode::Teach, true, false, 0, 0, 0), None);
+        assert_eq!(imitation_interruption(Mode::Teach, true, true, 1, 0, 0), Some("imitate_paused"));
+        assert_eq!(imitation_interruption(Mode::Teach, false, false, 0, 1, 1), Some("imitate_stopped_conflict"));
+        assert_eq!(imitation_interruption(Mode::Teach, false, false, 0, 1, 0), Some("imitate_stopped_insufficient"));
+        assert_eq!(imitation_interruption(Mode::Teach, false, false, 1, 1, 1), Some("imitate_stopped_supported"));
+        assert_eq!(imitation_interruption(Mode::Teach, false, false, 0, 0, 0), Some("imitate_stopped"));
+        assert_eq!(imitation_interruption(Mode::Replay, true, true, 0, 0, 0), Some("replay_imitate_paused"));
+        assert_eq!(imitation_interruption(Mode::Replay, false, false, 0, 0, 1), Some("replay_imitate_stopped_conflict"));
+        assert_eq!(imitation_interruption(Mode::Replay, false, false, 0, 1, 0), Some("replay_imitate_stopped_insufficient"));
+        assert_eq!(imitation_interruption(Mode::Replay, false, false, 1, 0, 0), Some("replay_imitate_stopped_supported"));
+        assert_eq!(imitation_interruption(Mode::Replay, false, false, 0, 0, 0), Some("replay_imitate_stopped"));
     }
 }

@@ -663,6 +663,43 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
             self.assertEqual(failure.exception.code, "journey_wrong_line")
 
+    # OpenAI-Codex_JourneyCodesAV: preserve exact bounded failure envelopes for both modes.
+    def test_imitate_failure_codes_are_fixed_and_never_echo_extra_output(self):
+        codes = (
+            "imitation_feedback", "teach_pending",
+            "imitate_paused", "imitate_stopped", "imitate_stopped_conflict",
+            "imitate_stopped_insufficient", "imitate_stopped_supported",
+            "replay_imitate_paused", "replay_imitate_stopped", "replay_imitate_stopped_conflict",
+            "replay_imitate_stopped_insufficient", "replay_imitate_stopped_supported",
+        )
+        for code in codes:
+            line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii")
+            for ending in (b"\n", b"\r\n"):
+                with self.subTest(code=code, ending=ending):
+                    parsed, seen, overflow = journey.read_journey_stderr(io.BytesIO(line + ending))
+                    self.assertEqual((parsed, seen, overflow), (code, True, False))
+                    child = FakeChild([b""], exit_ok=False)
+                    child.failure_code = parsed
+                    with self.assertRaises(journey.qa.Failure) as failure:
+                        journey.run_phase(None, "replay", {}, "linux", time.monotonic() + 30, lambda *_: child)
+                    self.assertEqual(failure.exception.code, "journey_child_" + code)
+                    self.assertTrue(child.closed)
+            for data in (line + b" private\n", line + b"\n" + line + b"\n",
+                         b"prefix " + line + b"\n", line + b"_unknown\n"):
+                with self.subTest(code=code, malformed=data):
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(data)), (None, True, False))
+        for code in ("imitate_unknown", "replay_imitate_unknown", "private"):
+            line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + b"\n"
+            parsed, seen, overflow = journey.read_journey_stderr(io.BytesIO(line))
+            self.assertEqual((parsed, seen, overflow), (None, True, False))
+            child = FakeChild([b""], exit_ok=False)
+            child.failure_code = parsed
+            with self.assertRaises(journey.qa.Failure) as failure:
+                journey.run_phase(None, "replay", {}, "linux", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(failure.exception.code, "journey_no_output")
+            self.assertTrue(child.closed)
+
+
     def test_stderr_accepts_only_one_exact_fixed_code(self):
         known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single"
         self.assertEqual(journey.read_journey_stderr(io.BytesIO(known + b"\r\n")),
