@@ -2,6 +2,7 @@
 # Modified by: OpenAI-Codex_FfmpegWinP
 # Modified by: OpenAI-Codex_FfmpegBuildQ
 # Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
+# Modified by: OpenAI-Codex_FfmpegRepair
 """Build pinned FFmpeg command-line tools on GitHub-hosted x64 runners."""
 
 from __future__ import annotations
@@ -324,6 +325,42 @@ def capability_names(report: str) -> set[str]:
     return names
 
 
+def protocol_schema(report: str) -> bool:
+    """Require exactly the local protocols in both FFmpeg protocol sections."""
+    if not isinstance(report, str) or len(report) > 16384:
+        return False
+    sections = {}
+    current = None
+    for line in report.splitlines():
+        value = line.strip()
+        if not value or value == "Supported file protocols:":
+            continue
+        if value in ("Input:", "Output:"):
+            if value in sections:
+                return False
+            current = value
+            sections[current] = set()
+        elif current is None or not line.startswith("  ") or not re.fullmatch(r"[a-z0-9_]+", value):
+            return False
+        elif value in sections[current]:
+            return False
+        else:
+            sections[current].add(value)
+    allowed = {"file", "pipe", "fd"}
+    return sections == {"Input:": allowed, "Output:": allowed}
+
+
+def lgpl21_or_later(text: str) -> bool:
+    """Require the complete FFmpeg LGPL 2.1-or-later grant, without conflicting terms."""
+    normalized = " ".join(text.split()).casefold()
+    grant = ("under the terms of the gnu lesser general public license as published by the free software "
+             "foundation; either version 2.1 of the license, or (at your option) any later version")
+    forbidden = (r"\bgnu (?:affero )?general public license\b|\b(?:a?gpl)(?:[-\s]*v?\d+(?:\.\d+)?)?\b|"
+                 r"\b(?:version\s*3(?:\.0)?|(?:a?gpl|lgpl)[-\s]*v?3(?:\.0)?)\b|"
+                 r"\bnon[-\s]*free\b|\bnot (?:under|licensed|legally redistributable)\b|\bunredistributable\b")
+    return grant in normalized and re.search(forbidden, normalized) is None
+
+
 def verify_binary(path: Path, platform: str) -> None:
     check("binary-name", path.stem in ("ffmpeg", "ffprobe"))
     prefix = path.stem + "-"
@@ -347,20 +384,18 @@ def verify_binary(path: Path, platform: str) -> None:
           not any(flag in configuration for flag in ("--enable-gpl", "--enable-nonfree",
                   "--enable-network", "--enable-autodetect")))
     license_text = stage(prefix + "license", run, [str(path), "-L"])
-    check(prefix + "license", "GNU Lesser General Public License" in license_text and
-          "not legally redistributable" not in license_text.lower())
+    check(prefix + "license", lgpl21_or_later(license_text))
     protocols = stage(prefix + "protocols", run, [str(path), "-protocols"])
-    entries = {line.strip() for line in protocols.splitlines() if line.startswith("  ") and line.strip()}
-    check(prefix + "protocols", entries == {"file", "pipe", "fd"})
-    for category, required in (("decoders", {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4", "mjpeg", "rawvideo", "ffv1"}),
-                               ("demuxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo"})):
+    check(prefix + "protocols", protocol_schema(protocols))
+    for category, required in (("decoders", {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4", "mjpeg", "rawvideo", "ffv1", "wrapped_avframe"}),
+                               ("demuxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo", "ivf", "m4v"})):
         code = prefix + category
         names = capability_names(stage(code, run, [str(path), "-" + category]))
         check(code, required <= names)
     if path.stem == "ffmpeg":
         for category, required in (("encoders", {"rawvideo", "ffv1", "mpeg4", "mjpeg"}),
-                                   ("muxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo"}),
-                                   ("filters", {"testsrc", "testsrc2", "scale", "format"})):
+                                   ("muxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo", "ivf", "m4v"}),
+                                   ("filters", {"testsrc", "testsrc2", "scale", "format", "null", "trim", "setpts", "showinfo", "crop", "drawbox", "transpose"})):
             code = prefix + category
             names = capability_names(stage(code, run, [str(path), "-" + category]))
             check(code, required <= names)
@@ -438,36 +473,76 @@ def synthetic_ivf(work: Path) -> Path:
     return ivf
 
 
+def probe_schema(report: str, codec: str) -> bool:
+    """Accept only the bounded ffprobe schema for the fixed synthetic fixtures."""
+    if codec not in ("mpeg4", "ffv1", "vp8") or not isinstance(report, str) or len(report) > 16384:
+        return False
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return obj
+
+    def invalid_constant(_value):
+        raise ValueError("Invalid JSON constant")
+
+    try:
+        doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
+        if type(doc) is not dict or not {"streams"} <= doc.keys() <= {"streams", "programs", "stream_groups"}:
+            return False
+        if any(type(doc[key]) is not list or doc[key] for key in ("programs", "stream_groups") if key in doc):
+            return False
+        streams = doc["streams"]
+        if type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict:
+            return False
+        stream = streams[0]
+        return (type(stream.get("width")) is int and type(stream.get("height")) is int and
+                stream == {"codec_name": codec, "width": 64, "height": 48,
+                           "nb_read_frames": "2", "r_frame_rate": "2/1"})
+    except (ValueError, TypeError):
+        return False
+
+
+def encode_fixture(ffmpeg: Path, fixture: Path, ivf: Path, extension: str, muxer: str, codec: str) -> None:
+    if extension == "webm":
+        run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "ivf", "-i", str(ivf),
+             "-c:v", "copy", "-f", muxer, str(fixture)], timeout=60)
+    else:
+        run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", codec,
+             "-threads", "1", "-f", muxer, str(fixture)], timeout=60)
+    require(0 < fixture.stat().st_size <= 1048576, "Synthetic container size mismatch")
+    if extension in ("mp4", "mov"):
+        require(tail_moov(fixture.read_bytes()), "Synthetic trailing moov missing")
+
+
+def probe_fixture(ffprobe: Path, fixture: Path, demuxer: str, codec: str) -> None:
+    with fixture.open("rb") as incoming:
+        report = run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
+                      "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
+                      "stream=codec_name,width,height,nb_read_frames,r_frame_rate",
+                      "-of", "json", "-i", "fd:"], stdin=incoming, timeout=60)
+    require(probe_schema(report, codec), "Synthetic seekable probe mismatch")
+
+
+def decode_fixture(ffmpeg: Path, fixture: Path, rgb: Path, demuxer: str) -> None:
+    with fixture.open("rb") as incoming:
+        run([str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "fd",
+             "-f", demuxer, "-i", "fd:", "-frames:v", "1", "-pix_fmt", "rgb24",
+             "-threads", "1", "-f", "rawvideo", str(rgb)], stdin=incoming, timeout=60)
+    require(rgb.stat().st_size == 64 * 48 * 3, "Synthetic seekable RGB mismatch")
+
+
 def smoke(ffmpeg: Path, ffprobe: Path, work: Path) -> None:
-    # Exercise each container through a seekable regular stdin with only fd: allowed.
-    ivf = synthetic_ivf(work)
+    # Only fixed extensions and phase names reach the diagnostic whitelist.
+    ivf = stage("fixture-ivf", synthetic_ivf, work)
     for extension, demuxer, muxer, codec in SYNTHETIC_CASES:
         fixture = work / ("synthetic." + extension)
-        if extension == "webm":
-            run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "ivf", "-i", str(ivf),
-                 "-c:v", "copy", "-f", muxer, str(fixture)], timeout=60)
-        else:
-            run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-                 "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", codec,
-                 "-threads", "1", "-f", muxer, str(fixture)], timeout=60)
-        require(0 < fixture.stat().st_size <= 1048576, "Synthetic container size mismatch")
-        if extension in ("mp4", "mov"):
-            require(tail_moov(fixture.read_bytes()), "Synthetic trailing moov missing")
-        with fixture.open("rb") as incoming:
-            probe = json.loads(run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
-                                    "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
-                                    "stream=codec_name,width,height,nb_read_frames,r_frame_rate",
-                                    "-of", "json", "-i", "fd:"],
-                                   stdin=incoming, timeout=60))
-        require(probe.get("streams") == [{"codec_name": codec, "width": 64, "height": 48,
-                                          "nb_read_frames": "2", "r_frame_rate": "2/1"}],
-                "Synthetic seekable probe mismatch")
         rgb = work / ("synthetic-" + extension + ".rgb")
-        with fixture.open("rb") as incoming:
-            run([str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "fd",
-                 "-f", demuxer, "-i", "fd:", "-frames:v", "1", "-pix_fmt", "rgb24",
-                 "-threads", "1", "-f", "rawvideo", str(rgb)], stdin=incoming, timeout=60)
-        require(rgb.stat().st_size == 64 * 48 * 3, "Synthetic seekable RGB mismatch")
+        stage("synthetic-" + extension + "-encode", encode_fixture, ffmpeg, fixture, ivf, extension, muxer, codec)
+        stage("synthetic-" + extension + "-probe", probe_fixture, ffprobe, fixture, demuxer, codec)
+        stage("synthetic-" + extension + "-decode", decode_fixture, ffmpeg, fixture, rgb, demuxer)
     print("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
 
 

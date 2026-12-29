@@ -2,10 +2,12 @@
 # Modified by: OpenAI-Codex_FfmpegWinP
 # Modified by: OpenAI-Codex_FfmpegBuildQ
 # Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
+# Modified by: OpenAI-Codex_FfmpegRepair
 """Offline contracts for the hosted FFmpeg builder. No network or compilation."""
 
 import hashlib
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -15,7 +17,65 @@ from unittest.mock import patch
 import build_video_tools as video
 
 
+# FFmpeg's official license banner wraps the grant across lines.
+LGPL_TEXT = ("ffmpeg is free software; you can redistribute it and/or\n"
+             "modify it under the terms of the GNU Lesser General Public\n"
+             "License as published by the Free Software Foundation; either\n"
+             "version 2.1 of the License, or (at your option) any later version.\n")
+
+
 class VideoContractTests(unittest.TestCase):
+    def test_lgpl_banner_requires_unambiguous_grant(self):
+        self.assertTrue(video.lgpl21_or_later(LGPL_TEXT))
+        self.assertTrue(video.lgpl21_or_later(LGPL_TEXT.replace("\n", "\r\n")))
+        for text in (LGPL_TEXT.replace("version 2.1", "version 3"),
+                     LGPL_TEXT.replace("any later version", "this version only"),
+                     LGPL_TEXT.replace("Lesser ", ""),
+                     LGPL_TEXT + "GNU General Public License",
+                     LGPL_TEXT + "GPLv3", LGPL_TEXT + "LGPL-3.0",
+                     LGPL_TEXT + "non-free", LGPL_TEXT + "not legally redistributable",
+                     "GNU Lesser General Public License"):
+            with self.subTest(text=text):
+                self.assertFalse(video.lgpl21_or_later(text))
+
+    def test_protocol_schema_checks_both_directions(self):
+        report = "Supported file protocols:\nInput:\n  fd\n  file\n  pipe\nOutput:\n  fd\n  file\n  pipe\n"
+        self.assertTrue(video.protocol_schema(report))
+        self.assertTrue(video.protocol_schema(report.replace("\n", "\r\n")))
+        for bad in (report.replace("Output:\n  fd\n", "Output:\n"),
+                    report + "  https\n", report.replace("  fd\n", "  fd\n  fd\n", 1),
+                    report.replace("Output:", "Input:")):
+            with self.subTest(bad=bad):
+                self.assertFalse(video.protocol_schema(bad))
+
+    def test_probe_schema_rejects_unexpected_or_ambiguous_fields(self):
+        stream = {"codec_name": "mpeg4", "width": 64, "height": 48,
+                  "nb_read_frames": "2", "r_frame_rate": "2/1"}
+        report = json.dumps({"streams": [stream], "programs": [], "stream_groups": []})
+        self.assertTrue(video.probe_schema(report, "mpeg4"))
+        for bad in (json.dumps({"streams": [stream, stream]}),
+                    json.dumps({"streams": [{**stream, "width": 64.0}]}),
+                    json.dumps({"streams": [{**stream, "extra": 1}]}),
+                    json.dumps({"streams": [stream], "programs": [1]}),
+                    json.dumps({"streams": [stream], "unexpected": []}),
+                    report.replace('"width": 64', '"width": 64, "width": 64'),
+                    report.replace('"width": 64', '"width": NaN'), "x" * 16385):
+            with self.subTest(bad=bad[:80]):
+                self.assertFalse(video.probe_schema(bad, "mpeg4"))
+        self.assertFalse(video.probe_schema(report, "unknown"))
+
+    def test_smoke_reports_each_fixed_phase(self):
+        with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \
+             patch.object(video, "encode_fixture") as encode, \
+             patch.object(video, "probe_fixture") as probe, \
+             patch.object(video, "decode_fixture") as decode:
+            for phase, operation in (("encode", encode), ("probe", probe), ("decode", decode)):
+                operation.side_effect = RuntimeError("untrusted")
+                with self.subTest(phase=phase), self.assertRaises(video.StageFailure) as failure:
+                    video.smoke(Path("unused"), Path("unused"), Path("unused"))
+                self.assertEqual(str(failure.exception), "synthetic-mp4-" + phase)
+                operation.side_effect = None
+
     def test_component_list_parsing(self):
         report = " D  mov,mp4,m4a QuickTime\n V....D h264 decoder\n ... testsrc source\n"
         self.assertEqual(video.capability_names(report), {"mov", "mp4", "m4a", "h264", "testsrc"})
@@ -214,7 +274,7 @@ class VideoContractTests(unittest.TestCase):
                 return " ".join(("--disable-network", "--disable-autodetect", "--disable-gpl",
                                  "--disable-nonfree", "--disable-shared"))
             if flag == "-L":
-                return "GNU Lesser General Public License"
+                return LGPL_TEXT
             return "  file\n  pipe\n  fd\n  https\n"
 
         def windows_output(args, **kwargs):
