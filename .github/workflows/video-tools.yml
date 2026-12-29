@@ -1,5 +1,6 @@
 # Authored by: OpenAI-Codex_FfmpegPreflight52
-name: FFmpeg source preflight
+# Modified by: OpenAI-Codex_FfmpegBuildQ
+name: FFmpeg hosted build
 
 on:
   push:
@@ -8,14 +9,15 @@ on:
       - .github/workflows/video-tools.yml
       - .github/ci/build_video_tools.py
       - .github/ci/test_build_video_tools.py
+      - packaging/windows/beta/requirements-build.txt
 
 permissions:
   contents: read
 
 jobs:
-  preflight:
+  build:
     if: ${{ !github.event.repository.private && github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' && github.event_name == 'push' }}
-    timeout-minutes: 15
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -32,14 +34,57 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.14.11'
+      - name: Set up isolated Windows UCRT64 toolchain
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: UCRT64
+          path-type: strict
+          release: true
+          cache: false
+          location: ${{ runner.temp }}
+          install: make diffutils pkgconf mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+      - name: Prepare hash-locked Windows synthetic fixture encoder
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'shadowplayer-video-fixture-venv'
+          $req = Join-Path $env:RUNNER_TEMP 'shadowplayer-video-fixture-requirements.txt'
+          if ((Test-Path -LiteralPath $venv) -or (Test-Path -LiteralPath $req)) { throw 'Fixture path occupied.' }
+          $pin = 'pillow==13.0.0 --hash=sha256:f7cbb7a64e7ec664775195e4f81923bc8a93d9451b963f844e59118f63147a7a'
+          $lines = @(Get-Content -LiteralPath packaging/windows/beta/requirements-build.txt | Where-Object { $_ -cmatch '^pillow==' })
+          if ($lines.Count -ne 1 -or $lines[0] -cne $pin) { throw 'Fixture pin mismatch.' }
+          $stream = [IO.File]::Open($req, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+          try { $bytes = [Text.UTF8Encoding]::new($false).GetBytes($pin + "`n"); $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+          python -B -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$venv/Scripts/python.exe" -B -m pip --isolated install --no-cache-dir --no-deps --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r $req
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare Ubuntu synthetic fixture encoder
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-pil
       - name: Run offline contract tests
         shell: pwsh
         run: |
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'GitHub-hosted x64 required.' }
           ${{ matrix.python }} -B -m unittest discover -s .github/ci -p test_build_video_tools.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify official source signature and report SHA-256
+      - name: Build and verify Windows video tools
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          SHADOWPLAYER_MSYS2: ${{ steps.msys2.outputs.msys2-location }}
         run: |
-          ${{ matrix.python }} -B .github/ci/build_video_tools.py --preflight
+          & "$env:RUNNER_TEMP/shadowplayer-video-fixture-venv/Scripts/python.exe" -B .github/ci/build_video_tools.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and verify Linux video tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B .github/ci/build_video_tools.py

@@ -1,5 +1,7 @@
 # Authored by: OpenAI-Codex_Ffmpeg52
 # Modified by: OpenAI-Codex_FfmpegWinP
+# Modified by: OpenAI-Codex_FfmpegBuildQ
+# Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
 """Offline contracts for the hosted FFmpeg builder. No network or compilation."""
 
 import hashlib
@@ -20,7 +22,7 @@ class VideoContractTests(unittest.TestCase):
 
     def test_pins_and_build_flags(self):
         self.assertEqual(video.VERSION, "8.0.4")
-        self.assertIsNone(video.SOURCE_SHA256)
+        self.assertEqual(video.SOURCE_SHA256, "4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a")
         self.assertRegex(video.SIGNING_FINGERPRINT, r"^[0-9A-F]{40}$")
         for flag in ("--disable-network", "--disable-gpl", "--disable-nonfree",
                      "--disable-autodetect", "--disable-shared", "--enable-static",
@@ -34,9 +36,31 @@ class VideoContractTests(unittest.TestCase):
             self.assertFalse(video.official_url(url))
 
     def test_unpinned_build_is_blocked_before_io(self):
-        with patch.object(video, "hosted_context") as context, self.assertRaises(ValueError):
+        with patch.object(video, "SOURCE_SHA256", None), \
+             patch.object(video, "hosted_context") as context, self.assertRaises(ValueError):
             video.main()
         context.assert_not_called()
+
+    def test_synthetic_container_contract(self):
+        self.assertEqual(tuple(case[0] for case in video.SYNTHETIC_CASES),
+                         ("mp4", "mov", "mkv", "avi", "webm"))
+        self.assertEqual(video.SYNTHETIC_CASES[-1], ("webm", "matroska", "webm", "vp8"))
+
+    def test_webp_vp8_framing(self):
+        # Synthetic framing only; the hosted smoke test decodes a real Pillow frame.
+        frame = b"\x10\x00\x00\x9d\x01\x2a\x40\x00\x30\x00"
+        chunk = b"VP8 " + len(frame).to_bytes(4, "little") + frame
+        webp = b"RIFF" + (len(chunk) + 4).to_bytes(4, "little") + b"WEBP" + chunk
+        self.assertEqual(video.webp_vp8(webp), frame)
+        for bad in (webp[:-1], webp.replace(b"VP8 ", b"VP8L"),
+                    webp.replace(b"\x40\x00", b"\x41\x00"), webp + b"\x00"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                video.webp_vp8(bad)
+
+    def test_windows_toolchain_requires_fixed_runner_location(self):
+        with patch.dict(video.os.environ, {"RUNNER_TEMP": "unused", "SHADOWPLAYER_MSYS2": "other"}, clear=True):
+            with self.assertRaises(ValueError):
+                video.windows_toolchain()
 
     def test_tail_moov_requires_valid_trailing_atom(self):
         mdat = b"\x00\x00\x00\x09mdatX"
@@ -45,6 +69,44 @@ class VideoContractTests(unittest.TestCase):
         self.assertFalse(video.tail_moov(moov + mdat))
         self.assertFalse(video.tail_moov(mdat + moov[:-1]))
         self.assertFalse(video.tail_moov(b"\x00\x00\x00\x00mdat" + moov))
+
+    def test_pillow_pin_matches_product_requirements(self):
+        root = Path(__file__).resolve().parents[2]
+        requirements = (root / "packaging/windows/beta/requirements-build.txt").read_text(encoding="utf-8")
+        pins = [line.split()[0] for line in requirements.splitlines() if line.startswith("pillow==")]
+        self.assertEqual(pins, ["pillow==" + video.PILLOW_VERSION])
+
+    def test_fixed_diagnostics_do_not_expose_untrusted_values(self):
+        self.assertEqual(str(video.StageFailure("untrusted /path")), "internal")
+        self.assertEqual(str(video.StageFailure("synthetic-webm-decode")), "synthetic-webm-decode")
+        self.assertEqual(str(video.StageFailure("synthetic-other-decode")), "internal")
+        with self.assertRaises(video.StageFailure) as failure:
+            video.check("ffprobe-license", False)
+        self.assertEqual(str(failure.exception), "ffprobe-license")
+
+    def test_fixture_encoder_diagnostics(self):
+        for response, code in (("location", "fixture-pillow-location"),
+                               ("version", "fixture-pillow-version"), ("webp", "fixture-pillow-webp"),
+                               ("untrusted output", "fixture-pillow-import")):
+            with self.subTest(code=code), patch.object(video, "run", return_value=response):
+                with self.assertRaises(video.StageFailure) as failure:
+                    video.check_fixture_encoder("win32")
+                self.assertEqual(str(failure.exception), code)
+        with patch.object(video, "run", return_value="ok") as invoke:
+            video.check_fixture_encoder("linux")
+            self.assertEqual(invoke.call_args.args[0][0], "/usr/bin/python3")
+
+    def test_configure_failure_is_separate_from_make(self):
+        def fail_configure(args, **kwargs):
+            if "./configure" in args:
+                raise video.subprocess.CalledProcessError(1, args, stderr="untrusted")
+            return "x86_64-linux-gnu\n"
+
+        with patch.object(video, "run", side_effect=fail_configure) as invoke:
+            with self.assertRaises(video.StageFailure) as failure:
+                video.compile_tools(Path("unused"), "linux")
+            self.assertEqual(str(failure.exception), "linux-configure")
+            self.assertEqual(invoke.call_count, 2)
 
     def test_stage_diagnostics_are_fixed(self):
         def fail():
@@ -160,9 +222,11 @@ class VideoContractTests(unittest.TestCase):
                 return "    DLL Name: kernel32.dll\n"
             return output(args, **kwargs)
 
-        with patch.object(video, "run", side_effect=windows_output):
-            with self.assertRaises(ValueError):
+        with patch.object(video, "windows_toolchain", return_value={"objdump": Path("objdump.exe")}), \
+             patch.object(video, "run", side_effect=windows_output):
+            with self.assertRaises(video.StageFailure) as failure:
                 video.verify_binary(Path("ffmpeg.exe"), "win32")
+            self.assertEqual(str(failure.exception), "ffmpeg-protocols")
 
 
 if __name__ == "__main__":

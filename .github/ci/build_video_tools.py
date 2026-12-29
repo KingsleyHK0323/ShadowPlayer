@@ -1,5 +1,7 @@
 # Authored by: OpenAI-Codex_Ffmpeg52
 # Modified by: OpenAI-Codex_FfmpegWinP
+# Modified by: OpenAI-Codex_FfmpegBuildQ
+# Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
 """Build pinned FFmpeg command-line tools on GitHub-hosted x64 runners."""
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -20,10 +23,11 @@ import urllib.parse
 import urllib.request
 
 VERSION = "8.0.4"
+PILLOW_VERSION = "13.0.0"  # Matches the Windows build requirements pin.
 ARCHIVE = f"ffmpeg-{VERSION}.tar.xz"
 SOURCE_URL = f"https://ffmpeg.org/releases/{ARCHIVE}"
-# OpenAI-Codex_FfmpegPreflight52: pin only after the signed hosted preflight.
-SOURCE_SHA256 = None
+# OpenAI-Codex_FfmpegBuildQ: matched signed Windows and Linux preflights.
+SOURCE_SHA256 = "4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a"
 SIGNING_KEY_URL = "https://ffmpeg.org/ffmpeg-devel.asc"
 SIGNING_FINGERPRINT = "FCF986EA15E6E293A5644F10B4322F04D67658D8"
 REPOSITORY = "KingsleyHK0323/ShadowPlayer"
@@ -43,6 +47,10 @@ CONFIG = (
 )
 MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_EXTRACTED = 512 * 1024 * 1024
+# OpenAI-Codex_FfmpegBuildQ: format, demuxer, muxer and decoded codec.
+SYNTHETIC_CASES = (("mp4", "mov", "mp4", "mpeg4"), ("mov", "mov", "mov", "mpeg4"),
+                   ("mkv", "matroska", "matroska", "ffv1"), ("avi", "avi", "avi", "mpeg4"),
+                   ("webm", "matroska", "webm", "vp8"))
 WINDOWS_SYSTEM_DLL = frozenset({
     "advapi32.dll", "bcrypt.dll", "crypt32.dll", "gdi32.dll", "kernel32.dll",
     "msvcrt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "shell32.dll",
@@ -258,29 +266,52 @@ def hosted_context() -> tuple[Path, str]:
     return temp, platform
 
 
+def windows_toolchain() -> dict[str, Path]:
+    """Resolve only the MSYS2 installation created in this runner's temporary directory."""
+    root = Path(os.environ.get("SHADOWPLAYER_MSYS2", ""))
+    expected = Path(os.environ["RUNNER_TEMP"]) / "msys64"
+    require(root.is_absolute() and root == expected, "Unexpected MSYS2 location")
+    tools = {"bash": root / "usr/bin/bash.exe", "make": root / "usr/bin/make.exe",
+             "gcc": root / "ucrt64/bin/gcc.exe", "objdump": root / "ucrt64/bin/objdump.exe",
+             "pkgconf": root / "usr/bin/pkgconf.exe"}
+    for path in tools.values():
+        for part in (path, *path.parents):
+            info = part.lstat()
+            require(not part.is_symlink() and not (getattr(info, "st_file_attributes", 0) & 0x400),
+                    "Linked MSYS2 tool")
+        require(stat.S_ISREG(path.lstat().st_mode), "Missing MSYS2 tool")
+    return tools
+
+
 def compile_tools(source: Path, platform: str) -> dict:
+    platform_flags = []
     if platform == "linux":
         gcc, make = "/usr/bin/gcc", "/usr/bin/make"
-        require(run([gcc, "-dumpmachine"]).strip() == "x86_64-linux-gnu", "Unexpected Linux compiler")
-        run(["/bin/sh", "./configure", f"--cc={gcc}", *CONFIG], cwd=source)
-        run([make, "-j4", "ffmpeg", "ffprobe"], cwd=source)
-        compiler = run([gcc, "--version"]).splitlines()[0]
+        check("linux-gcc-target", stage("linux-gcc-target", run, [gcc, "-dumpmachine"]).strip()
+              == "x86_64-linux-gnu")
+        stage("linux-configure", lambda: run(["/bin/sh", "./configure", f"--cc={gcc}", *CONFIG],
+                                            cwd=source, timeout=5400))
+        stage("linux-make", lambda: run([make, "-j4", "ffmpeg", "ffprobe"], cwd=source, timeout=5400))
+        compiler = stage("linux-compiler-version", run, [gcc, "--version"]).splitlines()
     else:
-        # Fixed hosted MSYS2 tools are build-only and never part of the application PATH.
-        bash = Path(r"C:\msys64\usr\bin\bash.exe")
-        gcc = Path(r"C:\msys64\mingw64\bin\gcc.exe")
-        require(bash.is_file() and gcc.is_file(), "Hosted MSYS2 mingw64 toolchain unavailable")
-        require(run([str(gcc), "-dumpmachine"]).strip() == "x86_64-w64-mingw32",
-                "Unexpected Windows compiler")
-        shell = ('set -eu; export PATH=/mingw64/bin:/usr/bin; '
-                 'cd "$(cygpath -u "$1")"; shift; '
-                 '/usr/bin/bash ./configure --target-os=mingw32 --arch=x86_64 '
-                 '--cc=/mingw64/bin/gcc --extra-ldflags=-static "$@"; /usr/bin/make -j4 ffmpeg.exe ffprobe.exe')
-        run([str(bash), "--noprofile", "--norc", "-c", shell, "video-build", str(source), *CONFIG],
-            env={**os.environ, "MSYSTEM": "MINGW64", "CHERE_INVOKING": "1"})
-        compiler = run([str(gcc), "--version"]).splitlines()[0]
-    require(len(compiler) <= 200 and "\n" not in compiler, "Invalid compiler identity")
-    return {"compiler": compiler, "configure": list(CONFIG), "platform": platform}
+        tools = stage("windows-toolchain-path", windows_toolchain)
+        gcc = str(tools["gcc"])
+        check("windows-gcc-target", stage("windows-gcc-target", run, [gcc, "-dumpmachine"]).strip()
+              == "x86_64-w64-mingw32")
+        platform_flags = ["--target-os=mingw32", "--arch=x86_64",
+                          "--cc=/ucrt64/bin/gcc", "--extra-ldflags=-static"]
+        prefix = ('set -eu; export PATH=/ucrt64/bin:/usr/bin; '
+                  'cd "$(/usr/bin/cygpath -u "$1")"; shift; ')
+        child_env = {**os.environ, "MSYSTEM": "UCRT64", "CHERE_INVOKING": "1",
+                     "PATH": os.pathsep.join((str(tools["gcc"].parent), str(tools["bash"].parent)))}
+        bash = [str(tools["bash"]), "--noprofile", "--norc", "-c"]
+        stage("windows-configure", lambda: run([*bash, prefix + '/usr/bin/bash ./configure "$@"',
+              "video-configure", str(source), *platform_flags, *CONFIG], env=child_env, timeout=5400))
+        stage("windows-make", lambda: run([*bash, prefix + "/usr/bin/make -j4 ffmpeg.exe ffprobe.exe",
+              "video-make", str(source)], env=child_env, timeout=5400))
+        compiler = stage("windows-compiler-version", lambda: run([gcc, "--version"], env=child_env)).splitlines()
+    check("compiler-identity", bool(compiler) and len(compiler[0]) <= 200)
+    return {"compiler": compiler[0], "configure": [*platform_flags, *CONFIG], "platform": platform}
 
 
 def capability_names(report: str) -> set[str]:
@@ -294,47 +325,45 @@ def capability_names(report: str) -> set[str]:
 
 
 def verify_binary(path: Path, platform: str) -> None:
+    check("binary-name", path.stem in ("ffmpeg", "ffprobe"))
+    prefix = path.stem + "-"
     if platform == "linux":
-        program = run(["/usr/bin/readelf", "-l", "-d", str(path)])
+        program = stage(prefix + "dependencies", run, ["/usr/bin/readelf", "-l", "-d", str(path)])
         needed = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", program))
-        require(needed <= {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1"},
-                "Unexpected Linux runtime dependency")
+        check(prefix + "dependencies", needed <= {"libc.so.6", "libm.so.6", "libpthread.so.0",
+                                                  "libdl.so.2", "librt.so.1"})
     else:
-        objdump = r"C:\msys64\mingw64\bin\objdump.exe"
-        report = run([objdump, "-p", str(path)])
+        objdump = str(stage("windows-toolchain-path", windows_toolchain)["objdump"])
+        report = stage(prefix + "dependencies", run, [objdump, "-p", str(path)])
         dlls = re.findall(r"(?im)^\s*DLL Name:\s*(\S+)", report)
-        require(bool(dlls) and all(name.lower() in WINDOWS_SYSTEM_DLL or
-                name.lower().startswith(("api-ms-win-", "ext-ms-win-")) for name in dlls),
-                "Unexpected Windows runtime dependency")
-    version = run([str(path), "-version"])
-    require(re.search(rf"(?m)^{re.escape(path.stem)} version {re.escape(VERSION)}(?:\s|$)", version)
-            is not None, "Unexpected FFmpeg version")
-    configuration = run([str(path), "-buildconf"])
-    require(all(flag in configuration for flag in ("--disable-network", "--disable-autodetect",
-                "--disable-gpl", "--disable-nonfree", "--disable-shared")) and
-            not any(flag in configuration for flag in ("--enable-gpl", "--enable-nonfree",
-                "--enable-network", "--enable-autodetect")), "Unsafe FFmpeg build configuration")
-    license_text = run([str(path), "-L"])
-    require("GNU Lesser General Public License" in license_text and
-            "not legally redistributable" not in license_text.lower(), "Unexpected FFmpeg license")
-    protocols = run([str(path), "-protocols"])
-    entries = {line.strip() for line in protocols.splitlines()
-               if line.startswith("  ") and line.strip()}
-    require(entries == {"file", "pipe", "fd"}, "Unexpected FFmpeg protocols")
-
-    decoders = capability_names(run([str(path), "-decoders"]))
-    demuxers = capability_names(run([str(path), "-demuxers"]))
-    require({"h264", "hevc", "vp8", "vp9", "av1", "mpeg4", "mjpeg", "rawvideo", "ffv1"} <= decoders,
-            "Required FFmpeg decoders are missing")
-    require({"mov", "mp4", "matroska", "webm", "avi", "rawvideo"} <= demuxers,
-            "Required FFmpeg demuxers are missing")
+        check(prefix + "dependencies", bool(dlls) and all(name.lower() in WINDOWS_SYSTEM_DLL or
+              name.lower().startswith(("api-ms-win-", "ext-ms-win-")) for name in dlls))
+    version = stage(prefix + "version", run, [str(path), "-version"])
+    check(prefix + "version", re.search(rf"(?m)^{re.escape(path.stem)} version {re.escape(VERSION)}(?:\s|$)",
+                                       version) is not None)
+    configuration = stage(prefix + "buildconf", run, [str(path), "-buildconf"])
+    check(prefix + "buildconf", all(flag in configuration for flag in ("--disable-network", "--disable-autodetect",
+          "--disable-gpl", "--disable-nonfree", "--disable-shared")) and
+          not any(flag in configuration for flag in ("--enable-gpl", "--enable-nonfree",
+                  "--enable-network", "--enable-autodetect")))
+    license_text = stage(prefix + "license", run, [str(path), "-L"])
+    check(prefix + "license", "GNU Lesser General Public License" in license_text and
+          "not legally redistributable" not in license_text.lower())
+    protocols = stage(prefix + "protocols", run, [str(path), "-protocols"])
+    entries = {line.strip() for line in protocols.splitlines() if line.startswith("  ") and line.strip()}
+    check(prefix + "protocols", entries == {"file", "pipe", "fd"})
+    for category, required in (("decoders", {"h264", "hevc", "vp8", "vp9", "av1", "mpeg4", "mjpeg", "rawvideo", "ffv1"}),
+                               ("demuxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo"})):
+        code = prefix + category
+        names = capability_names(stage(code, run, [str(path), "-" + category]))
+        check(code, required <= names)
     if path.stem == "ffmpeg":
-        require({"rawvideo", "ffv1"} <= capability_names(run([str(path), "-encoders"])),
-                "Required FFmpeg encoders are missing")
-        require({"mov", "mp4", "matroska", "webm", "avi", "rawvideo"} <=
-                capability_names(run([str(path), "-muxers"])), "Required FFmpeg muxers are missing")
-        require({"testsrc", "testsrc2", "scale", "format"} <=
-                capability_names(run([str(path), "-filters"])), "Required FFmpeg filters are missing")
+        for category, required in (("encoders", {"rawvideo", "ffv1", "mpeg4", "mjpeg"}),
+                                   ("muxers", {"mov", "mp4", "matroska", "webm", "avi", "rawvideo"}),
+                                   ("filters", {"testsrc", "testsrc2", "scale", "format"})):
+            code = prefix + category
+            names = capability_names(stage(code, run, [str(path), "-" + category]))
+            check(code, required <= names)
 
 
 # OpenAI-Codex_FfmpegPreflight52
@@ -351,35 +380,95 @@ def tail_moov(data: bytes) -> bool:
     return offset == len(data) and b"mdat" in atoms and b"moov" in atoms and atoms.index(b"mdat") < atoms.index(b"moov")
 
 
+# OpenAI-Codex_FfmpegBuildQ: Pillow is used only to construct a synthetic VP8 fixture.
+def webp_vp8(data: bytes) -> bytes:
+    require(12 <= len(data) <= 1048576 and data[:4] == b"RIFF" and data[8:12] == b"WEBP" and
+            int.from_bytes(data[4:8], "little") + 8 == len(data), "Invalid synthetic WebP")
+    offset, frames = 12, []
+    while offset + 8 <= len(data):
+        kind = data[offset:offset + 4]
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        start, end = offset + 8, offset + 8 + size
+        require(end + (size & 1) <= len(data), "Invalid synthetic WebP chunk")
+        require(kind == b"VP8 ", "Unexpected synthetic WebP chunk")
+        frames.append(data[start:end])
+        offset = end + (size & 1)
+    require(offset == len(data) and len(frames) == 1, "Invalid synthetic VP8 frame")
+    frame = frames[0]
+    require(len(frame) >= 10 and not (frame[0] & 1) and frame[3:6] == b"\x9d\x01\x2a" and
+            (int.from_bytes(frame[6:8], "little") & 0x3fff) == 64 and
+            (int.from_bytes(frame[8:10], "little") & 0x3fff) == 48, "Invalid synthetic VP8 dimensions")
+    return frame
+
+
+def check_fixture_encoder(platform: str) -> None:
+    # Windows uses the product's pinned Pillow; Ubuntu uses its signed distribution package.
+    interpreter = "/usr/bin/python3" if platform == "linux" else sys.executable
+    program = ("import sys; from pathlib import Path; import PIL; from PIL import features; "
+               "p=Path(PIL.__file__).resolve(); "
+               "location=(p.as_posix().startswith('/usr/lib/python3/dist-packages/PIL/') if sys.platform=='linux' "
+               "else p.is_relative_to(Path(sys.prefix).resolve())); "
+               "print('location' if not location else 'version' if sys.platform=='win32' and "
+               "PIL.__version__!='" + PILLOW_VERSION + "' else 'webp' if not features.check('webp') else 'ok')")
+    result = stage("fixture-pillow-import", lambda: run([interpreter, "-I", "-B", "-c", program], timeout=60)).strip()
+    if result == "location":
+        raise StageFailure("fixture-pillow-location")
+    if result == "version":
+        raise StageFailure("fixture-pillow-version")
+    if result == "webp":
+        raise StageFailure("fixture-pillow-webp")
+    check("fixture-pillow-import", result == "ok")
+
+
+def synthetic_ivf(work: Path) -> Path:
+    # Ubuntu uses the distribution's Pillow; Windows uses the hash-locked fixture venv.
+    interpreter = "/usr/bin/python3" if sys.platform == "linux" else sys.executable
+    webp = work / "synthetic.webp"
+    program = ("from PIL import Image; import sys; "
+               "Image.new('RGB',(64,48),(24,96,160)).save(sys.argv[1],format='WEBP',lossless=False,quality=75)")
+    run([interpreter, "-I", "-B", "-c", program, str(webp)], timeout=60)
+    require(webp.stat().st_size <= 1048576, "Synthetic WebP too large")
+    frame = webp_vp8(webp.read_bytes())
+    ivf = work / "synthetic.ivf"
+    with ivf.open("xb") as stream:
+        stream.write(struct.pack("<4sHH4sHHIIII", b"DKIF", 0, 32, b"VP80", 64, 48, 2, 1, 2, 0))
+        for timestamp in range(2):
+            stream.write(struct.pack("<IQ", len(frame), timestamp))
+            stream.write(frame)
+    return ivf
+
+
 def smoke(ffmpeg: Path, ffprobe: Path, work: Path) -> None:
-    fixture = work / "synthetic.mkv"
-    run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-         "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", "ffv1", str(fixture)])
-    probe = json.loads(run([str(ffprobe), "-v", "error", "-select_streams", "v:0",
-                           "-show_entries", "stream=codec_name,width,height", "-of", "json", str(fixture)]))
-    require(probe.get("streams") == [{"codec_name": "ffv1", "width": 64, "height": 48}],
-            "Synthetic video probe mismatch")
-    rgb = work / "synthetic.rgb"
-    run([str(ffmpeg), "-nostdin", "-v", "error", "-i", str(fixture), "-frames:v", "1",
-         "-pix_fmt", "rgb24", "-f", "rawvideo", str(rgb)])
-    require(rgb.stat().st_size == 64 * 48 * 3, "Synthetic RGB output size mismatch")
-    mp4 = work / "synthetic-tail.mp4"
-    run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-         "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", "mpeg4", str(mp4)])
-    require(mp4.stat().st_size <= 1048576 and tail_moov(mp4.read_bytes()), "Synthetic MP4 layout mismatch")
-    # The inherited regular stdin is seekable; no path protocol is allowed for input.
-    with mp4.open("rb") as incoming:
-        report = json.loads(run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
-                                 "-f", "mov", "-show_entries", "stream=codec_name,width,height",
-                                 "-of", "json", "-i", "fd:"], stdin=incoming))
-    require(report.get("streams") == [{"codec_name": "mpeg4", "width": 64, "height": 48}],
-            "Synthetic seekable MP4 probe mismatch")
-    decoded = work / "synthetic-tail.rgb"
-    with mp4.open("rb") as incoming:
-        run([str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "fd",
-             "-f", "mov", "-i", "fd:", "-frames:v", "1", "-pix_fmt", "rgb24",
-             "-f", "rawvideo", str(decoded)], stdin=incoming)
-    require(decoded.stat().st_size == 64 * 48 * 3, "Synthetic seekable MP4 decode mismatch")
+    # Exercise each container through a seekable regular stdin with only fd: allowed.
+    ivf = synthetic_ivf(work)
+    for extension, demuxer, muxer, codec in SYNTHETIC_CASES:
+        fixture = work / ("synthetic." + extension)
+        if extension == "webm":
+            run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "ivf", "-i", str(ivf),
+                 "-c:v", "copy", "-f", muxer, str(fixture)], timeout=60)
+        else:
+            run([str(ffmpeg), "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                 "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", codec,
+                 "-threads", "1", "-f", muxer, str(fixture)], timeout=60)
+        require(0 < fixture.stat().st_size <= 1048576, "Synthetic container size mismatch")
+        if extension in ("mp4", "mov"):
+            require(tail_moov(fixture.read_bytes()), "Synthetic trailing moov missing")
+        with fixture.open("rb") as incoming:
+            probe = json.loads(run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
+                                    "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
+                                    "stream=codec_name,width,height,nb_read_frames,r_frame_rate",
+                                    "-of", "json", "-i", "fd:"],
+                                   stdin=incoming, timeout=60))
+        require(probe.get("streams") == [{"codec_name": codec, "width": 64, "height": 48,
+                                          "nb_read_frames": "2", "r_frame_rate": "2/1"}],
+                "Synthetic seekable probe mismatch")
+        rgb = work / ("synthetic-" + extension + ".rgb")
+        with fixture.open("rb") as incoming:
+            run([str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "fd",
+                 "-f", demuxer, "-i", "fd:", "-frames:v", "1", "-pix_fmt", "rgb24",
+                 "-threads", "1", "-f", "rawvideo", str(rgb)], stdin=incoming, timeout=60)
+        require(rgb.stat().st_size == 64 * 48 * 3, "Synthetic seekable RGB mismatch")
+    print("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
 
 
 def copy_exclusive(source: Path, target: Path) -> None:
@@ -389,8 +478,36 @@ def copy_exclusive(source: Path, target: Path) -> None:
 
 
 # OpenAI-Codex_FfmpegPreflight52
+# OpenAI-Codex_FfmpegBuildQ: Only these fixed codes may reach hosted logs.
+FAILURE_CODES = frozenset({
+    "internal", "build", "identity", "toolchain-availability", "temporary-directory",
+    "source-fetch", "signature-fetch", "key-fetch", "source-digest", "source-digest-mismatch",
+    "gpg-discovery", "signature-verify", "signature-primary-invalid", "signature-status-revoked",
+    "signature-status-expired", "signature-status-bad-signature", "signature-status-invalid",
+    "toolchain", "source-extract", "compile", "binary-name", "binary-verify", "binary-digest",
+    "synthetic-smoke", "windows-toolchain-path", "windows-gcc-target", "linux-gcc-target",
+    "windows-configure", "windows-make", "linux-configure", "linux-make", "linux-readelf",
+    "windows-objdump", "windows-pkgconf", "windows-compiler-version", "linux-compiler-version",
+    "compiler-identity", "fixture-pillow-import", "fixture-pillow-location", "fixture-pillow-version",
+    "fixture-pillow-webp", "fixture-ivf",
+} | {name + "-" + phase for name in ("ffmpeg", "ffprobe")
+     for phase in ("dependencies", "version", "buildconf", "license", "protocols", "decoders",
+                   "demuxers", "encoders", "muxers", "filters")}
+  | {"synthetic-" + ext + "-" + phase for ext in ("mp4", "mov", "mkv", "avi", "webm")
+     for phase in ("encode", "probe", "decode")}
+  | {label + "-" + result for label in ("gpg-version", "signature-import", "signature-key-list", "signature-check")
+     for result in ("timeout", "start", "output", "exit-1", "exit-2", "exit-other")})
+
+
 class StageFailure(Exception):
     """A fixed diagnostic code safe for hosted logs."""
+    def __init__(self, code: str):
+        super().__init__(code if code in FAILURE_CODES else "internal")
+
+
+def check(code: str, condition: bool) -> None:
+    if not condition:
+        raise StageFailure(code)
 
 
 def stage(code: str, operation, *args):
@@ -403,44 +520,41 @@ def stage(code: str, operation, *args):
 
 
 def trusted_gpg(platform: str) -> str:
-    paths = (("C:/Program Files/Git/usr/bin/gpg.exe",
-              "C:/Program Files/GnuPG/bin/gpg.exe",
-              "C:/Program Files (x86)/GnuPG/bin/gpg.exe",
-              "C:/msys64/usr/bin/gpg.exe") if platform == "win32" else ("/usr/bin/gpg",))
-    for name in paths:
-        if Path(name).is_file():
-            return name
-    raise ValueError("Hosted GnuPG unavailable")
+    # Windows uses the Git-provided GnuPG verified by the signed preflight.
+    path = "C:/Program Files/Git/usr/bin/gpg.exe" if platform == "win32" else "/usr/bin/gpg"
+    require(Path(path).is_file(), "Hosted GnuPG unavailable")
+    return path
 
 
 def check_toolchain(platform: str, gpg: str) -> None:
     """Check hosted build tools without printing environment values."""
     gpg_call(gpg, ["--no-options", "--version"], Path(gpg).parent, "gpg-version")
     if platform == "linux":
-        require(run(["/usr/bin/gcc", "-dumpmachine"], timeout=60).strip() == "x86_64-linux-gnu",
-                "Unexpected Linux compiler")
-        run(["/usr/bin/make", "--version"], timeout=60)
+        target = stage("linux-gcc-target", run, ["/usr/bin/gcc", "-dumpmachine"])
+        check("linux-gcc-target", target.strip() == "x86_64-linux-gnu")
+        for name, tool in (("linux-make", "/usr/bin/make"), ("linux-readelf", "/usr/bin/readelf")):
+            stage(name, run, [tool, "--version"])
     else:
-        for tool in (r"C:\msys64\usr\bin\bash.exe", r"C:\msys64\usr\bin\make.exe",
-                     r"C:\msys64\mingw64\bin\gcc.exe", r"C:\msys64\mingw64\bin\objdump.exe"):
-            require(Path(tool).is_file(), "Hosted MSYS2 tool unavailable")
-        require(run([r"C:\msys64\mingw64\bin\gcc.exe", "-dumpmachine"], timeout=60).strip() ==
-                "x86_64-w64-mingw32", "Unexpected Windows compiler")
-        run([r"C:\msys64\usr\bin\make.exe", "--version"], timeout=60)
-        run([r"C:\msys64\mingw64\bin\objdump.exe", "--version"], timeout=60)
+        tools = stage("windows-toolchain-path", windows_toolchain)
+        target = stage("windows-gcc-target", run, [str(tools["gcc"]), "-dumpmachine"])
+        check("windows-gcc-target", target.strip() == "x86_64-w64-mingw32")
+        for tool in ("make", "objdump", "pkgconf"):
+            stage("windows-" + tool, run, [str(tools[tool]), "--version"])
 
 
 def toolchain_availability(platform: str) -> None:
     """Report availability only; signature verification remains the mandatory gate."""
-    paths = ({"gcc": "C:/msys64/mingw64/bin/gcc.exe", "make": "C:/msys64/usr/bin/make.exe",
-              "objdump": "C:/msys64/mingw64/bin/objdump.exe"} if platform == "win32" else
-             {"gcc": "/usr/bin/gcc", "make": "/usr/bin/make", "objdump": "/usr/bin/objdump"})
+    root = Path(os.environ.get("RUNNER_TEMP", "")) / "msys64"
+    paths = ({"gcc": root / "ucrt64/bin/gcc.exe", "make": root / "usr/bin/make.exe",
+              "objdump": root / "ucrt64/bin/objdump.exe"} if platform == "win32" else
+             {"gcc": Path("/usr/bin/gcc"), "make": Path("/usr/bin/make"),
+              "objdump": Path("/usr/bin/objdump")})
     try:
         trusted_gpg(platform)
         gpg = 1
     except (OSError, ValueError):
         gpg = 0
-    flags = " ".join(f"{name}={int(Path(path).is_file())}" for name, path in paths.items())
+    flags = " ".join(f"{name}={int(path.is_file())}" for name, path in paths.items())
     print(f"VIDEO_TOOLCHAIN_AVAILABLE {flags} gpg={gpg}", file=sys.stderr, flush=True)
 
 
@@ -464,20 +578,22 @@ def main() -> None:
     require(isinstance(SOURCE_SHA256, str) and re.fullmatch(r"[0-9a-f]{64}", SOURCE_SHA256) is not None,
             "FFmpeg source SHA-256 has not been pinned")
     temp, platform = hosted_context()
-    gpg = trusted_gpg(platform)
-    check_toolchain(platform, gpg)
+    gpg = stage("gpg-discovery", trusted_gpg, platform)
     work = temp / "shadowplayer-video-build"
     output = temp / "shadowplayer-video-tools"
     work.mkdir(mode=0o700)
     output.mkdir(mode=0o700)
     archive, signature, key = work / ARCHIVE, work / (ARCHIVE + ".asc"), work / "release-key.asc"
-    for url, path, limit in ((SOURCE_URL, archive, MAX_ARCHIVE),
-                             (SOURCE_URL + ".asc", signature, 65536), (SIGNING_KEY_URL, key, 131072)):
-        fetch(url, path, limit)
-    require(digest(archive) == SOURCE_SHA256, "FFmpeg source SHA-256 mismatch")
-    verify_signature(archive, signature, key, work / "gnupg", gpg)
-    source = extract_source(archive, work)
-    build_info = compile_tools(source, platform)
+    for code, url, path, limit in (("source-fetch", SOURCE_URL, archive, MAX_ARCHIVE),
+            ("signature-fetch", SOURCE_URL + ".asc", signature, 65536), ("key-fetch", SIGNING_KEY_URL, key, 131072)):
+        stage(code, fetch, url, path, limit)
+    if stage("source-digest", digest, archive) != SOURCE_SHA256:
+        raise StageFailure("source-digest-mismatch")
+    stage("signature-verify", verify_signature, archive, signature, key, work / "gnupg", gpg)
+    stage("toolchain", check_toolchain, platform, gpg)
+    stage("fixture-pillow-import", check_fixture_encoder, platform)
+    source = stage("source-extract", extract_source, archive, work)
+    build_info = stage("compile", compile_tools, source, platform)
     suffix = ".exe" if platform == "win32" else ""
     hashes = {}
     for name in ("ffmpeg", "ffprobe"):
@@ -485,9 +601,9 @@ def main() -> None:
         copy_exclusive(source / (name + suffix), binary)
         if platform == "linux":
             binary.chmod(0o755)
-        verify_binary(binary, platform)
-        hashes[name] = digest(binary)
-    smoke(output / ("ffmpeg" + suffix), output / ("ffprobe" + suffix), work)
+        stage("binary-verify", verify_binary, binary, platform)
+        hashes[name] = stage("binary-digest", digest, binary)
+    stage("synthetic-smoke", smoke, output / ("ffmpeg" + suffix), output / ("ffprobe" + suffix), work)
     evidence = output / "source"
     evidence.mkdir()
     for item in (archive, signature, key):
