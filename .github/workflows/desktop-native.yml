@@ -1,3 +1,4 @@
+# Modified by: OpenAI-Codex_GitHubREPOManager01
 # Modified by: OpenAI-Codex_FontFix
 # Modified by: OpenAI-Codex_LayoutCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
@@ -288,6 +289,9 @@ jobs:
           # OpenAI-Codex_LayoutCI
           & cargo build --release --locked --offline --example layout_probe
           if ($LASTEXITCODE -ne 0) { throw 'Layout probe build failed.' }
+          # OpenAI-Codex_GitHubREPOManager01
+          & cargo build --release --locked --offline --example studio_layout_probe
+          if ($LASTEXITCODE -ne 0) { throw 'Studio layout probe build failed.' }
       - name: Check and smoke-test on Linux
         if: ${{ runner.os == 'Linux' }}
         shell: bash
@@ -390,6 +394,115 @@ jobs:
                 }
                 if ($process.ExitCode -ne 0) { throw "Layout probe failed at scale $($scale): $($process.ExitCode)" }
               } finally { $process.Dispose() }
+            }
+          } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
+
+      - name: Verify Studio layout at each Linux scale
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_ARCH" == X64 ]]
+          [[ "$GITHUB_JOB" == native && "$CARGO_TARGET_DIR" == "$RUNNER_TEMP/shadowplayer-desktop-target" ]]
+          probe="$CARGO_TARGET_DIR/release/examples/studio_layout_probe"
+          [[ -f "$probe" && -x "$probe" && ! -L "$probe" ]]
+          results="$RUNNER_TEMP/shadowplayer-studio-layout-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir "$results"
+          for scale in 1 1.25 1.5 2; do
+            result="$results/scale-$scale.json"
+            printf 'Studio layout scale=%s\n' "$scale"
+            SLINT_SCALE_FACTOR="$scale" timeout --signal=TERM --kill-after=5s 120s \
+              xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale" > "$result"
+            python3 -B - "$result" "$scale" <<'PY'
+          import json, pathlib, sys
+
+          def pairs(items):
+              result = {}
+              for key, value in items:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key")
+                  result[key] = value
+              return result
+
+          def invalid(value):
+              raise ValueError("Non-finite JSON number")
+
+          path = pathlib.Path(sys.argv[1])
+          if path.stat().st_size > 4096:
+              raise SystemExit("Studio probe output is too large")
+          value = json.loads(path.read_bytes().decode("utf-8", "strict"),
+                             object_pairs_hook=pairs, parse_constant=invalid)
+          if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
+                  or value["probe"] != "studio-layout" or value["status"] != "passed"
+                  or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
+                  or type(value["cases"]) is not int or value["cases"] != 80):
+              raise SystemExit("Invalid Studio probe result")
+          PY
+          done
+
+      - name: Verify Studio layout at each Windows scale
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+              $env:RUNNER_ARCH -cne 'X64' -or $env:GITHUB_JOB -cne 'native' -or
+              [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) -ine [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-desktop-target'))) {
+            throw 'Unexpected Studio probe runner or target.'
+          }
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'release/examples/studio_layout_probe.exe'
+          $item = Get-Item -LiteralPath $probe -Force
+          if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid Studio probe.' }
+          $results = Join-Path $env:RUNNER_TEMP "shadowplayer-studio-layout-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $null = New-Item -ItemType Directory -Path $results
+          $validator = @'
+          import json, pathlib, sys
+
+          def pairs(items):
+              result = {}
+              for key, value in items:
+                  if key in result:
+                      raise ValueError("Duplicate JSON key")
+                  result[key] = value
+              return result
+
+          def invalid(value):
+              raise ValueError("Non-finite JSON number")
+
+          path = pathlib.Path(sys.argv[1])
+          if path.stat().st_size > 4096:
+              raise SystemExit("Studio probe output is too large")
+          value = json.loads(path.read_bytes().decode("utf-8", "strict"),
+                             object_pairs_hook=pairs, parse_constant=invalid)
+          if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
+                  or value["probe"] != "studio-layout" or value["status"] != "passed"
+                  or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
+                  or type(value["cases"]) is not int or value["cases"] != 80):
+              raise SystemExit("Invalid Studio probe result")
+          '@
+          $previousScale = $env:SLINT_SCALE_FACTOR
+          try {
+            foreach ($scale in @('1', '1.25', '1.5', '2')) {
+              $env:SLINT_SCALE_FACTOR = $scale
+              $result = Join-Path $results "scale-$scale.json"
+              Write-Output "Studio layout scale=$scale"
+              $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow -RedirectStandardOutput $result
+              try {
+                $null = $process.Handle
+                if (-not $process.WaitForExit(120000)) {
+                  $process.Kill()
+                  $null = $process.WaitForExit(5000)
+                  throw "Studio probe timed out at scale $scale."
+                }
+                $process.WaitForExit()
+                if ($process.ExitCode -ne 0) { throw "Studio probe failed at scale $($scale): $($process.ExitCode)" }
+              } finally { $process.Dispose() }
+              & python -B -c $validator $result $scale
+              if ($LASTEXITCODE -ne 0) { throw 'Invalid Studio probe result.' }
             }
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
 

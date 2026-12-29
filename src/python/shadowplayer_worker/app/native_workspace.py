@@ -228,10 +228,74 @@ class NativeWorkspace:
         self._transfer = None
         self._warning = ""
         self._closed = False
+        self._studio = None
+
+    def _studio_session(self):
+        if self._studio is None:
+            from .native_studio import NativeStudio
+            self._studio = NativeStudio()
+        return self._studio
+
+    def revoke_record_preview(self):
+        """Invalidate pending record exports before unrelated engine operations."""
+        if self._studio is not None:
+            self._studio.revoke_records()
+
+    def _studio_handle(self, op, params):
+        studio = self._studio_session()
+        if self._root_index < 0:
+            studio.revoke()
+            if op == "workspace_studio":
+                return {"games": [], "game_id": "", "status": "no_root"}
+            raise ValueError("workspace_studio_no_root")
+        try:
+            roots = tuple(self._checked_root(i) for i in range(len(self._roots)))
+            root = self._root()
+            key = (root, tuple((item, self._root_tokens[item]) for item in roots))
+            studio.bind(root, roots, key)
+        except (OSError, ValueError, TypeError, ImportError):
+            studio.revoke()
+            if op == "workspace_studio":
+                return {"games": [], "game_id": "", "status": "root_changed"}
+            raise ValueError("workspace_studio_root") from None
+        def check_root():
+            for index in range(len(self._roots)):
+                self._checked_root(index)
+            return self._root()
+
+        try:
+            if op == "workspace_studio":
+                _require(type(params) is dict and set(params) == {"action", "value", "confirmed"})
+                action, value, confirmed = params["action"], params["value"], params["confirmed"]
+                _require(type(action) is str and type(value) is str and type(confirmed) is bool
+                         and "\x00" not in value and len(value.encode("utf-8")) <= 16384)
+                if self._dirty() and action in {"select", "migration-preview", "migration-apply", "records-preview", "records-save"}:
+                    studio.revoke()
+                    return studio._view("dirty")
+                return studio.control(action, value, confirmed, root, check_root)
+            return studio.delegate(op, params)
+        except Exception as error:
+            studio.revoke()
+            if op == "workspace_studio":
+                action = params.get("action") if type(params) is dict else None
+                status = ("migration_invalid" if action == "migration-preview"
+                          else "migration_stale" if action == "migration-apply"
+                          else "records_invalid" if action == "records-preview"
+                          else "records_unknown" if action == "records-save" and error.args == ("legacy_records_unknown",)
+                          else "records_stale" if action in ("records-save", "records-cancel")
+                          else "invalid")
+                try:
+                    return studio._view(status)
+                except (OSError, ValueError, TypeError):
+                    return {"games": [], "game_id": "", "status": "unavailable"}
+            raise ValueError("workspace_studio") from None
 
     def close(self):
         """Drop session state without writing drafts or touching user files."""
         self._closed = True
+        if self._studio is not None:
+            self._studio.close()
+            self._studio = None
         self._transfer = None
         self._roots.clear()
         self._root_tokens.clear()
@@ -431,12 +495,16 @@ class NativeWorkspace:
             if index == self._root_index:
                 return False
         else:
+            if self._studio is not None:
+                self._studio.ensure_switch()
             _require(_json_size([str(item) for item in (*self._roots, root)]) <= _ROOT_LIST_JSON_LIMIT)
             root = store.register_game_root(root, self._roots)
             token = _root_token(root)
             self._roots.append(root)
             self._root_tokens[root] = token
             index = len(self._roots) - 1
+        if self._studio is not None:
+            self._studio.unbind()
         self._root_index = index
         self._clear_editor()
         self._refresh()
@@ -697,8 +765,16 @@ class NativeWorkspace:
             raise
 
     def handle(self, op: str, params: dict) -> dict:
+        # A record ticket survives only its immediately following save/cancel.
+        if not (type(op) is str and op == "workspace_studio" and type(params) is dict
+                and params.get("action") in ("records-save", "records-cancel")):
+            self.revoke_record_preview()
         previous_transfer, self._transfer = self._transfer, None
         _require(not self._closed and type(op) is str and op.startswith("workspace_"))
+        if op in {"workspace_studio", "workspace_knowledge", "workspace_video"}:
+            return self._studio_handle(op, params)
+        if self._studio is not None:
+            self._studio.revoke()
         action = op[len("workspace_"):]
         _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
         value, confirmed = params["value"], params["confirmed"]
@@ -732,6 +808,8 @@ class NativeWorkspace:
             changed = self._select_root(root)
         elif action == "root_create":
             self._clean_required()
+            if self._studio is not None:
+                self._studio.ensure_switch()
             path = _absolute(value)
             _require(bool(path.name))
             _require(_json_size([str(item) for item in (*self._roots, path)]) <= _ROOT_LIST_JSON_LIMIT)
@@ -745,6 +823,8 @@ class NativeWorkspace:
             if index != self._root_index:
                 self._clean_required()
                 store.register_game_root(self._roots[index])
+                if self._studio is not None:
+                    self._studio.unbind()
                 self._root_index = index
                 self._clear_editor()
                 self._refresh()
@@ -867,3 +947,5 @@ class NativeWorkspace:
 
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_RootSession
+# OpenAI-Codex_StudioHost56
+# OpenAI-Codex_LegacyRecordsHost

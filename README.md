@@ -118,6 +118,31 @@ To copy data, choose **Import copy** or **Export copy** and enter a local absolu
 
 In **Settings**, allow automatic update checks only if you want them, or choose **Check for updates now** for a manual check. An available update can be reviewed from Home through **Review in Settings**. Check the version, source and SHA-256 before confirming a download. Opening the installer requires a separate confirmation. A successful handoff does not confirm installation. Finish the system prompts and verify the installed version. If Linux reports that manual download is required, copy the official Releases address and open it yourself. Verify the version and SHA-256 before installing the matching package. Keep any downloaded file unopened if you decline installation. <!-- OpenAI-Codex_native111_docs_i -->
 
+### Studio in the unpublished 1.1.1 candidate
+
+The public Snapshot remains 1.1.0. The new Studio controls described here await integration and hosted acceptance. Snapshot 1.1.0 does not include this new Studio.
+
+1. Open **Learning data → Files** and select the workspace folder you intend to use. Open **Game data**, choose an existing game or select **New game**, enter its name and review the change. Select the game before opening its data or video workspace.
+2. In **Data** or **Catalogue**, use **Manage fields** to define text, integer, number or Boolean fields and mark required fields. Add an entry, fill in its fields and save the changes. In **Bindings**, create or select a profile and enter the action and stroke details for a binding. Review any reported conflict before saving. Cancel edits to discard the draft.
+3. Use **Import / export** to enter a local path and preview an import or export. Check the displayed operation and destination before confirming. Cancel leaves the proposed operation unapplied. **Steps** shows completed changes and offers a separate review before restoration.
+
+To convert an older database, open **Files → Create v3 from v1/v2**. Enter the existing source and two unused .sqlite3 paths inside the authorized workspace for the backup and the new v3 database. Choose **Preview migration**, check the paths and record count, then confirm or cancel. The source remains in place. The separate v3 file is not automatically registered as a game or granted media or control access. If the result is unknown, inspect the files before starting a new preview.
+
+In **Files → Inspect records / Save JSONL**, enter an absolute v2 or v3 database path within the authorized workspace. Leave the destination empty for a read-only preview, or enter a new .jsonl path in the same workspace. Choose **Preview records**, review the source, count and destination, then choose **Save new JSONL** or cancel. The independent copy contains records only, without full history or training permissions. It is not registered automatically; open it in Files to edit it. Existing files are not overwritten. If saving has started, it cannot be cancelled. If the outcome is unknown, inspect the destination before starting another preview. <!-- OpenAI-Codex_studio_docs_qa -->
+
+### Local video learning
+
+In **Learning data → Video learning**, select the game and add a local clip with its start and end times. Enter milliseconds or H:MM:SS.sss. Each clip may span at most 120 seconds, and its end must be at or before one hour. Set the visible rectangle and any masks in **Setup**, then choose **Review area permission**. Check the clip, rectangle and masks before confirming. Changing masks requires new authorization. A saved reference alone does not grant permission to analyze a clip.
+
+Choose **Start analysis** only after authorization. Analysis requires the packaged, verified FFmpeg and FFprobe tools. If they are missing, disabled or cannot be verified, decoding is unavailable. Do not substitute an unverified executable. You can pause, resume or cancel the job. Cancellation does not save partial samples. The candidate keeps bounded representative evidence, and it does not establish the meaning of a game scene from one frame.
+
+In **Review**, inspect the proposed observations and explicitly confirm, correct or reject them. **Predict this frame** uses local evidence and may return no supported result. A prediction is not a confirmed annotation. Link only the controls, objects or catalogue entries you have entered in **Game data**. These labels describe your examples and do not establish complete game recognition.
+
+In **Storage**, enter a new absolute local path and choose **Export video learning results for this game**. The independent export covers the selected game video learning results, including clip identifiers, features, annotations, mappings, synchronization and model checks. Review the contents before sharing. It excludes original videos, media paths, permissions and other games. To import one existing file, trust the human annotations only if appropriate, then choose **Review import and merge**. Cancel if the proposed merge is unsuitable. Import does not authorize access to the original video. Use **Reconnect original** to select a source whose SHA-256 matches the reference, then review area permission again before analysis. **Review unlink** removes the reference, and cache removal leaves the original intact.
+
+Original deletion is separate from unlinking and requires two confirmations, a verified independent result and checks for shared files. On Linux, removal also requires a supported local filesystem, a writable source owned by the current user in a private owner-controlled directory, and the required cooperative locks. Shared or unverified sources cannot be deleted through this flow. If recovery is requested or the result is uncertain, inspect the retained files before further changes. Successful store transactions retain bounded protocol-managed recovery copies; unrelated legacy backups are left untouched.
+
+<!-- OpenAI-Codex_studio_r_docs -->
 ### Visual labels in Game Monitor
 
 For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. The visual readout does not request AI services or send game input.

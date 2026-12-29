@@ -19,6 +19,7 @@ import argparse
 from array import array
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,40 @@ def _fixture_document():
 
 
 
+# OpenAI-Codex_VideoInstallLinux: Load only the checked repository helper.
+def _video_tools_module(environment):
+    workspace = Path(environment.get("GITHUB_WORKSPACE", ""))
+    repository = Path(__file__).absolute().parents[3]
+    _require(workspace == repository and _is_real_path(repository), "video_helper_path")
+    path = repository / "packaging" / "shared" / "video_tools.py"
+    _require(_is_real_path(path), "video_helper_path")
+    try:
+        info = path.lstat()
+    except OSError:
+        raise AcceptanceFailure("video_helper_path") from None
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+             and 0 < info.st_size <= 1024 * 1024, "video_helper_path")
+    spec = importlib.util.spec_from_file_location("shadowplayer_installed_video_tools", path)
+    _require(spec is not None and spec.loader is not None, "video_helper_path")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _verify_installed_video_tools(executable: Path, environment) -> None:
+    expected = {
+        "ffmpeg": environment.get("SHADOWPLAYER_FFMPEG_SHA256"),
+        "ffprobe": environment.get("SHADOWPLAYER_FFPROBE_SHA256"),
+    }
+    _require(all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+                 for value in expected.values()), "video_expected_hash")
+    try:
+        helper = _video_tools_module(environment)
+        actual = helper.verify_video_tools(executable.parent, platform="linux", expected=expected)
+    except (OSError, ValueError, ImportError, AttributeError):
+        raise AcceptanceFailure("installed_video_tools") from None
+    _require(actual == expected, "installed_video_tools")
+
 def _preflight(executable_arg: str) -> tuple[Path, Path, Path, str, str, dict[str, str]]:
     _require(sys.platform == "linux", "hosted_linux_only")
     _require(sys.implementation.name == "cpython", "python_implementation")
@@ -301,6 +336,8 @@ def _preflight(executable_arg: str) -> tuple[Path, Path, Path, str, str, dict[st
             and int.from_bytes(header[18:20], "little") == 62,
             "bundle_elf_architecture",
         )
+
+    _verify_installed_video_tools(executable, environment)
 
     try:
         child_home = Path(tempfile.mkdtemp(

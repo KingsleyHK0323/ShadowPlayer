@@ -502,17 +502,45 @@ def expected_root_token(root):
     ).hexdigest()
 
 
-def workspace_state(root, *, file_index=-1, file_name="", document="", steps=(),
-                    records=(), record_index=-1, dirty=False, changed=False, warning=None, files=None):
+# OpenAI-Codex_NativeContractQ3: Derive expectations only from synthetic fixture inputs.
+def fixture_text_change(number, kind, before, after):
+    old, new = json.loads(before), json.loads(after)
+    path = "$[0].count" if kind == "jsonl_text" else "$.count"
+    return {"number": number, "kind": kind,
+            "before": [True, 1, len(before), 1], "after": [True, 1, len(after), 1],
+            "fields": [[path, old["count"], new["count"]]], "limited": False}
+
+
+def fixture_changes(initial, draft, database_size):
+    """Describe the seven fixed operations without consulting engine responses."""
+    return [
+        fixture_text_change(1, "json_text", initial, draft),
+        fixture_text_change(2, "json_text", initial, draft),
+        fixture_text_change(3, "jsonl_text", initial, draft),
+        fixture_text_change(4, "jsonl_text", initial, draft),
+        {"number": 5, "kind": "sqlite_row", "before": [False, 0, None, None],
+         "after": [True, 1, None, None], "fields": [], "limited": True},
+        {"number": 6, "kind": "sqlite_row", "before": [True, 1, None, None],
+         "after": [True, 1, None, None], "fields": [["$.payload.count", 1, 2]], "limited": False},
+        {"number": 7, "kind": "file", "before": [False, 0, None, None],
+         "after": [True, 1, database_size, None], "fields": [], "limited": True},
+    ]
+
+
+def workspace_state(root, *, file_index=-1, file_name="", document="", steps=(), step_changes=(),
+                    records=(), record_index=-1, dirty=False, changed=False, warning=None, files=None,
+                    folders=()):
     """Expected snapshot for the fixed synthetic workspace."""
     state = {
         "roots": [str(root)], "root_index": 0,
         "files": list(files) if files is not None else ["data.json", "lines.jsonl", "records.sqlite3"],
+        "folders": list(folders), "step_changes": list(step_changes),
         "file_index": file_index, "file_name": file_name, "document": document,
         "steps": list(steps), "records": list(records), "record_index": record_index,
         "record_page": 0, "more_records": False, "can_save": dirty, "dirty": dirty,
         "workspace_path": str(root), "root_token": expected_root_token(root), "changed": changed,
     }
+    require(len(state["steps"]) == len(state["step_changes"]), "fixture_steps")
     if warning is not None:
         state["warning"] = warning
     return state
@@ -622,8 +650,19 @@ def verify_engine(engine, home):
     def check(op, expected, value="", confirmed=False):
         require_same(engine.workspace(op, value, confirmed), expected, "workspace_" + op)
 
+    # Build the expected history before sending workspace requests.
+    draft_bytes = b'{"count": 2}\n'
+    changes = fixture_changes(initial, draft_bytes, len(original_bytes[database]))
+    names = ["1: edit_draft | data.json | draft", "2: save_text | data.json | saved",
+             "3: edit_draft | lines.jsonl | draft", "4: save_text | lines.jsonl | saved",
+             "5: database_row_insert | records.sqlite3 | saved",
+             "6: database_row_update | records.sqlite3 | saved",
+             "7: create_file | z-new.sqlite3 | saved"]
+
     def state(**kwargs):
-        return workspace_state(root, **kwargs)
+        steps = list(kwargs.get("steps", ()))
+        require(steps == names[:len(steps)], "fixture_steps")
+        return workspace_state(root, step_changes=changes[:len(steps)], **kwargs)
 
     check("root_open", state(changed=True), str(root))
     check("files", state())
@@ -803,3 +842,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync
 # OpenAI-Codex_RootSession
+# OpenAI-Codex_NativeContractQ3

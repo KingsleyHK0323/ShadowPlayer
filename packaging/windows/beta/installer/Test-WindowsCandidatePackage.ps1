@@ -4,6 +4,7 @@
 # OpenAI-Codex_SourceCode05
 # OpenAI-Codex_SourceCode03: verify the native desktop and engine identities.
 # OpenAI-Codex_SourceCode02: Verify fresh-only and upgrade packages independently.
+# OpenAI-Codex_SourceCode02_VideoPackWindows
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PackageDirectory,
@@ -385,6 +386,8 @@ try {
     foreach ($row in $componentRows) { $componentMap.Add([string]$row.Component, $row) }
     $fileRows = @(Read-MsiRows -Database $database -Table 'File' -Columns @('File','Component_','FileName','FileSize','Attributes','Sequence'))
     $manifestFiles = @($manifest.Data.files)
+    # OpenAI-Codex_VideoPackWindows: require the pinned tool files in both package modes.
+    Assert-VideoToolsPayloadRecords -Entries $manifestFiles
     if ($fileRows.Count -ne $manifestFiles.Count) { throw 'MSI File table count differs from the external payload manifest.' }
     if ($componentRows.Count -ne ($fileRows.Count + 1)) { throw 'MSI must contain one component per payload file and one Start Menu component.' }
     foreach ($component in $componentRows) {
@@ -680,6 +683,9 @@ try {
         $expected = $payloadById[$candidateFile.Name]
         if ([long]$candidateFile.Length -ne [long]$expected.size -or (Get-Sha256Hex -Path $candidateFile.FullName) -cne [string]$expected.sha256) {
             throw "Embedded cabinet payload bytes differ from the external manifest for file key $($candidateFile.Name)."
+        }
+        if ([string]$expected.path -ceq 'VideoTools/build-info.json') {
+            Assert-VideoToolsPayloadRecords -Entries $manifestFiles -BuildInfoPath $candidateFile.FullName
         }
         if ([string]$expected.path -ceq 'ShadowPlayer.exe') {
             Assert-CandidatePeIdentity -Path $candidateFile.FullName -Description 'ShadowPlayer'

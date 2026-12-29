@@ -50,9 +50,11 @@ class FakeStore:
         return revision, deepcopy(value)
 
     def write_document(self, domain, expected_revision, value, summary):
-        revision, _ = self.read_document(domain)
+        revision, previous = self.read_document(domain)
         if revision != expected_revision:
             raise ValueError("revision")
+        if revision and repo._same_json(previous, value):
+            return revision
         revision += 1
         self.documents[domain] = (revision, deepcopy(value))
         self.changes.setdefault(domain, []).append(
@@ -101,7 +103,141 @@ class StudioRepositoryTests(unittest.TestCase):
         self.store_patch = patch.object(repo, "LearningStore", FakeStore)
         self.store_patch.start()
         self.addCleanup(self.store_patch.stop)
+        self.version_patch = patch.object(repo, "_store_version", return_value=3)
+        self.version_patch.start()
+        self.addCleanup(self.version_patch.stop)
         self.repo = repo.StudioRepository(self.root, registered_roots=(self.root,))
+
+
+    def test_retention_is_bounded_and_legacy_files_are_untouched(self):
+        game = self.repo.create_game("Retention")
+        directory = self.root / ".shadowplayer-studio" / game
+        legacy = directory / (".backup-" + "a" * 32 + ".spdb")
+        unknown = directory / ".recovery-v1-unknown.spdb"
+        legacy.write_bytes(b"legacy evidence")
+        unknown.write_bytes(b"unrecognized")
+        for revision in range(50):
+            self.assertEqual(self.repo.write(game, "video", revision,
+                                             {"sample": revision}, "change"), revision + 1)
+        self.assertEqual(legacy.read_bytes(), b"legacy evidence")
+        self.assertEqual(unknown.read_bytes(), b"unrecognized")
+        copies = [p for p in directory.iterdir() if repo._RECOVERY_NAME.fullmatch(p.name)]
+        self.assertEqual(len(copies), 2)
+        self.assertFalse(any(p.name.startswith(".retire-v1-") for p in directory.iterdir()))
+        reopened = repo.StudioRepository(self.root, registered_roots=(self.root,))
+        self.assertEqual(reopened.read(game, "video"), (50, {"sample": 49}))
+        with patch.object(reopened, "_publish") as publish:
+            self.assertEqual(reopened.write(game, "video", 50, {"sample": 49}, "same"), 50)
+            publish.assert_not_called()
+        with self.assertRaises(repo.WorkspaceConflict):
+            reopened.write(game, "video", 49, {"sample": 50}, "stale")
+        self.assertEqual(len(reopened.history(game, "video")), 50)
+
+    def test_unknown_receipt_and_replaced_copy_are_never_removed(self):
+        game = self.repo.create_game("Unknown")
+        directory = self.root / ".shadowplayer-studio" / game
+        receipt = directory / repo._RECEIPT
+        receipt.write_bytes(b"unrelated")
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.write(game, "knowledge", 0, {"a": 1}, "first")
+        self.assertEqual(receipt.read_bytes(), b"unrelated")
+        self.assertEqual(self.repo.read(game, "knowledge"), (0, None))
+        other = self.repo.create_game("Replacement")
+        directory = self.root / ".shadowplayer-studio" / other
+        self.repo.write(other, "knowledge", 0, {"a": 1}, "first")
+        record = json.loads((directory / repo._RECEIPT).read_bytes())
+        copy = directory / record["current"]["name"]
+        replacement = directory / "unrelated.tmp"
+        replacement.write_bytes(b"foreign")
+        os.replace(replacement, copy)
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.write(other, "knowledge", 1, {"a": 2}, "second")
+        self.assertEqual(copy.read_bytes(), b"foreign")
+        self.assertEqual(self.repo.read(other, "knowledge"), (1, {"a": 1}))
+
+
+    def test_failed_readback_restores_original_and_preserves_receipt(self):
+        game = self.repo.create_game("Readback")
+        directory = self.root / ".shadowplayer-studio" / game
+        target = directory / "learning.spdb"
+        self.repo.write(game, "video", 0, {"x": 1}, "first")
+        original = target.read_bytes()
+        replace, read = os.replace, repo._read_file
+        published = False
+        failed = False
+
+        def observe_replace(source, destination):
+            nonlocal published
+            result = replace(source, destination)
+            if Path(destination) == target:
+                published = True
+            return result
+
+        def fail_readback(path):
+            nonlocal failed
+            if path == target and published and not failed:
+                failed = True
+                raise repo.WorkspaceConflict("synthetic readback failure")
+            return read(path)
+
+        with patch.object(repo.os, "replace", side_effect=observe_replace):
+            with patch.object(repo, "_read_file", side_effect=fail_readback):
+                with self.assertRaisesRegex(repo.WorkspaceConflict, "original was restored"):
+                    self.repo.write(game, "video", 1, {"x": 2}, "failed")
+        self.assertTrue(failed)
+        self.assertEqual(target.read_bytes(), original)
+        receipt = json.loads((directory / repo._RECEIPT).read_bytes())
+        self.assertEqual(receipt["state"], "prepared")
+        self.assertEqual((directory / receipt["current"]["name"]).read_bytes(), original)
+        reopened = repo.StudioRepository(self.root, registered_roots=(self.root,))
+        self.assertEqual(reopened.read(game, "video"), (1, {"x": 1}))
+        with self.assertRaises(repo.WorkspaceConflict):
+            reopened.write(game, "video", 1, {"x": 3}, "retry")
+
+    def test_interrupted_publication_keeps_evidence_and_blocks_retry(self):
+        game = self.repo.create_game("Interrupted")
+        directory = self.root / ".shadowplayer-studio" / game
+        target = directory / "learning.spdb"
+        self.repo.write(game, "video", 0, {"x": 1}, "first")
+        original = target.read_bytes()
+        replace = os.replace
+
+        def fail_target(source, destination):
+            if Path(destination) == target:
+                raise OSError("synthetic publication failure")
+            return replace(source, destination)
+
+        with patch.object(repo.os, "replace", side_effect=fail_target):
+            with self.assertRaises(OSError):
+                self.repo.write(game, "video", 1, {"x": 2}, "failed")
+        self.assertEqual(target.read_bytes(), original)
+        receipt = json.loads((directory / repo._RECEIPT).read_bytes())
+        self.assertEqual(receipt["state"], "prepared")
+        self.assertEqual((directory / receipt["current"]["name"]).read_bytes(), original)
+        reopened = repo.StudioRepository(self.root, registered_roots=(self.root,))
+        self.assertEqual(reopened.read(game, "video"), (1, {"x": 1}))
+        with self.assertRaises(repo.WorkspaceConflict):
+            reopened.write(game, "video", 1, {"x": 3}, "retry")
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_receipt_commit_failure_reports_published_state(self):
+        game = self.repo.create_game("Commit failure")
+        directory = self.root / ".shadowplayer-studio" / game
+        receipt = directory / repo._RECEIPT
+        replace = os.replace
+
+        def fail_commit(source, destination):
+            if Path(destination) == receipt and receipt.exists():
+                raise OSError("synthetic receipt failure")
+            return replace(source, destination)
+
+        with patch.object(repo.os, "replace", side_effect=fail_commit):
+            with self.assertRaisesRegex(repo.WorkspaceConflict, "Store published"):
+                self.repo.write(game, "knowledge", 0, {"a": 1}, "first")
+        self.assertEqual(self.repo.read(game, "knowledge"), (1, {"a": 1}))
+        self.assertEqual(json.loads(receipt.read_bytes())["state"], "prepared")
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.write(game, "knowledge", 1, {"a": 2}, "retry")
 
     def test_readback_rejects_equal_values_with_different_json_types(self):
         game = self.repo.create_game("Typed")
@@ -289,6 +425,45 @@ class StoreIntegrationTests(unittest.TestCase):
             self.assertEqual(repository.read(game, "knowledge"), (revision, {"note": "example"}))
             self.assertEqual(repository.history(game, "knowledge")[-1]["summary"], "initial")
 
+
+
+    def test_v2_upgrade_retains_independent_original_without_rotation(self):
+        import sqlite3
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw).resolve(strict=True)
+            repository = repo.StudioRepository(root, registered_roots=(root,))
+            game = repository.create_game("Legacy")
+            directory = root / ".shadowplayer-studio" / game
+            target = directory / "learning.spdb"
+            db = sqlite3.connect(":memory:")
+            try:
+                db.deserialize(target.read_bytes())
+                db.execute("PRAGMA user_version=2")
+                original = db.serialize()
+            finally:
+                db.close()
+            check = repo.LearningStore.from_bytes(original, game)
+            check.close()
+            target.write_bytes(original)
+            self.assertEqual(repository.read(game, "knowledge"), (0, None))
+            self.assertFalse((directory / repo._RECEIPT).exists())
+            repository.write(game, "knowledge", 0, {"value": 1}, "upgrade")
+            receipt = json.loads((directory / repo._RECEIPT).read_bytes())
+            legacy = directory / receipt["v2"]["name"]
+            self.assertEqual(legacy.read_bytes(), original)
+            self.assertEqual(repo._store_version(target.read_bytes()), 3)
+            with patch.object(repository, "_publish") as publish:
+                self.assertEqual(repository.write(game, "knowledge", 1,
+                                                  {"value": 1}, "unchanged"), 1)
+                publish.assert_not_called()
+            for revision in range(1, 5):
+                repository.write(game, "knowledge", revision, {"value": revision + 1}, "change")
+            self.assertEqual(legacy.read_bytes(), original)
+            reopened = repo.StudioRepository(root, registered_roots=(root,))
+            self.assertEqual(reopened.read(game, "knowledge"), (5, {"value": 5}))
+            self.assertEqual(len([p for p in directory.iterdir()
+                                  if repo._V2_NAME.fullmatch(p.name)]), 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ VERSION = "1.1.1"  # OpenAI-Codex_SourceCode02
 MAX_FILES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+VIDEO_SOURCE_SHA256 = "4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a"
 MANIFEST_KEYS = {"schema", "version", "architecture", "files"}
 FILE_KEYS = {"path", "size", "sha256"}
 
@@ -200,7 +201,7 @@ def _archive_has_bounded_file(archive_path: Path, member_name: str) -> bool:
 def _validate_runtime_shape(root: Path, files: list[tuple[str, Path, int]], expected_commit: str):
     top = {item.name for item in root.iterdir()}
     required = {"ShadowPlayer.exe", "ShadowPlayerEngine.exe", "ShadowPlayerPractice.exe",
-                "_internal", "LICENSE", "ThirdPartyNotices"}
+                "_internal", "LICENSE", "ThirdPartyNotices", "VideoTools"}
     if top != required:
         raise BundleValidationError("The payload root does not match the one-folder layout.")
     file_names = {PurePosixPath(relative).as_posix() for relative, _path, _size in files}
@@ -211,6 +212,7 @@ def _validate_runtime_shape(root: Path, files: list[tuple[str, Path, int]], expe
         "LICENSE",
         "ThirdPartyNotices/README.txt",
         "ThirdPartyNotices/shadowplayer-native-notices.txt",
+        "VideoTools/ffmpeg.exe", "VideoTools/ffprobe.exe", "VideoTools/build-info.json",
         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.ico",
         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
         "_internal/shadowplayer_worker/assets/build-commit.txt",
@@ -223,6 +225,10 @@ def _validate_runtime_shape(root: Path, files: list[tuple[str, Path, int]], expe
         stage_bundle.validate_native_notices(root / "ThirdPartyNotices" / stage_bundle.NATIVE_NOTICE_NAME)
     except stage_bundle.BundleStageError as error:
         raise BundleValidationError(str(error)) from None
+    try:
+        video_digests = stage_bundle.video_tools.verify_video_tools(root, platform="win32")
+    except (stage_bundle.video_tools.VideoToolsError, OSError):
+        raise BundleValidationError("The required video tools are invalid.") from None
     notice_names = {PurePosixPath(name).name.casefold() for name in file_names
                     if name.startswith("ThirdPartyNotices/")}
     if any(not any(token in name for name in notice_names)
@@ -256,6 +262,7 @@ def _validate_runtime_shape(root: Path, files: list[tuple[str, Path, int]], expe
         raise BundleValidationError("The public build identity could not be read.") from None
     if commit != expected_commit.encode("ascii") + b"\n":
         raise BundleValidationError("The payload identity does not match this GitHub revision.")
+    return video_digests
 
 
 def _manifest_path_is_external(payload_root: Path, manifest_path: Path) -> Path:
@@ -290,11 +297,17 @@ def create_payload_manifest(payload_root: Path, manifest_path: Path, expected_co
     files = _walk_payload(root)
     if not files or len(files) > MAX_FILES:
         raise BundleValidationError("The payload file list is invalid.")
-    _validate_runtime_shape(root, files, expected_commit)
+    video_digests = _validate_runtime_shape(root, files, expected_commit)
     entries = [
         {"path": relative, "size": size, "sha256": _file_sha256(path, size)}
         for relative, path, size in files
     ]
+    by_path = {entry["path"]: entry["sha256"] for entry in entries}
+    if any(by_path.get(f"VideoTools/{name}.exe") != video_digests.get(name)
+           or not video_digests.get(name) for name in ("ffmpeg", "ffprobe")):
+        raise BundleValidationError("The video tools changed after verification.")
+    if by_path.get("VideoTools/source/ffmpeg-8.0.4.tar.xz") != VIDEO_SOURCE_SHA256:
+        raise BundleValidationError("The FFmpeg source archive does not match its pin.")
     manifest = {
         "schema": SCHEMA,
         "version": VERSION,
@@ -353,3 +366,4 @@ if __name__ == "__main__":
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_snapshot111_identity
+# OpenAI-Codex_SourceCode02_VideoPackWindows

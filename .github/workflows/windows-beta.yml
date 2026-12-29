@@ -4,6 +4,7 @@
 # Authored by: OpenAI-Codex
 # Modified by: OpenAI-Codex_GitHubREPOManager02
 # Modified by: OpenAI-Codex_GitHubREPOManager01
+# OpenAI-Codex_VideoWorkflow: Preserve the verified hosted video-tool handoff.
 name: Windows beta candidate
 
 on:
@@ -14,6 +15,9 @@ on:
       - src/**
       - tests/**
       - packaging/windows/beta/**
+      - packaging/shared/**
+      - .github/ci/build_video_tools.py
+      - .github/ci/test_build_video_tools.py
       - .github/scripts/verify_rust_grid_build.py
       - .github/scripts/build_native_desktop.py
       - .github/scripts/test_build_native_desktop.py
@@ -84,6 +88,10 @@ jobs:
       journey_sha256: ${{ steps.fresh_package.outputs.journey_sha256 }}
       journey_count: ${{ steps.fresh_package.outputs.journey_count }}
       journey_upload_result: ${{ steps.journey_upload.outcome }}
+      video_ffmpeg_sha256: ${{ steps.video_handoff.outputs.ffmpeg_sha256 }}
+      video_ffprobe_sha256: ${{ steps.video_handoff.outputs.ffprobe_sha256 }}
+      video_source_sha256: ${{ steps.video_handoff.outputs.source_sha256 }}
+      video_commit: ${{ steps.video_handoff.outputs.commit }}
     steps:
       - name: Checkout the triggering Source_Code commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -119,6 +127,13 @@ jobs:
             'src/python/shadowplayer_worker/perception/frame_grid_native.py',
             'tests/python/integration/verify_rust_grid.py',
             '.github/scripts/verify_rust_grid_build.py',
+            # OpenAI-Codex_VideoWorkflow: Require all hosted video inputs.
+            'src/rust/desktop/examples/video_decode_qa.rs',
+            'src/rust/desktop/src/video_decoder.rs',
+            'src/rust/desktop/src/video_features.rs',
+            '.github/ci/build_video_tools.py',
+            '.github/ci/test_build_video_tools.py',
+            'packaging/shared/video_tools.py',
             '.github/scripts/build_native_desktop.py',
             '.github/scripts/test_build_native_desktop.py',
             '.github/desktop/Cargo.toml',
@@ -637,6 +652,58 @@ jobs:
           [Array]::Sort($expectedNames, [StringComparer]::Ordinal)
           if (($actualNames -join '|') -cne ($expectedNames -join '|')) { throw 'The license directory must contain only the two pinned text files.' }
 
+      - name: Set up isolated hosted Windows video toolchain
+        id: video_msys2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: UCRT64
+          path-type: strict
+          release: true
+          cache: false
+          location: ${{ runner.temp }}
+          install: make diffutils pkgconf mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+
+      - name: Check hosted video build contracts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:SHADOWPLAYER_PYTHON -B -m unittest discover -s .github/ci -p test_build_video_tools.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and verify the hosted video tools
+        shell: pwsh
+        env:
+          SHADOWPLAYER_MSYS2: ${{ steps.video_msys2.outputs.msys2-location }}
+          VIDEO_PUBLIC_REPOSITORY: ${{ !github.event.repository.private }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VIDEO_PUBLIC_REPOSITORY -cne 'true' -or $env:GITHUB_JOB -cne 'build') { throw 'Public hosted build required.' }
+          & $env:SHADOWPLAYER_PYTHON -B .github/ci/build_video_tools.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the video tools handoff
+        id: video_handoff
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'shadowplayer-video-tools'))
+          if ($env:SHADOWPLAYER_VIDEO_TOOLS -cne $tools -or $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $env:SHADOWPLAYER_VIDEO_SOURCE_SHA256 -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a') { throw 'Invalid video handoff.' }
+          foreach ($path in @($env:RUNNER_TEMP, $tools, (Join-Path $tools 'ffmpeg.exe'), (Join-Path $tools 'ffprobe.exe'),
+                              (Join-Path $tools 'build-info.json'), (Join-Path $tools 'source'))) {
+            $item = Get-Item -LiteralPath $path -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked video handoff is forbidden.' }
+          }
+          foreach ($pair in @(@('ffmpeg', $env:SHADOWPLAYER_FFMPEG_SHA256), @('ffprobe', $env:SHADOWPLAYER_FFPROBE_SHA256))) {
+            $path = Join-Path $tools ($pair[0] + '.exe')
+            if ($pair[1] -cnotmatch '\A[0-9a-f]{64}\z' -or -not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pair[1]) { throw 'Video binary hash mismatch.' }
+          }
+          "ffmpeg_sha256=$env:SHADOWPLAYER_FFMPEG_SHA256" >> $env:GITHUB_OUTPUT
+          "ffprobe_sha256=$env:SHADOWPLAYER_FFPROBE_SHA256" >> $env:GITHUB_OUTPUT
+          "source_sha256=$env:SHADOWPLAYER_VIDEO_SOURCE_SHA256" >> $env:GITHUB_OUTPUT
+          "commit=$env:GITHUB_SHA" >> $env:GITHUB_OUTPUT
+
       - name: Check native desktop build helper contracts
         shell: pwsh
         run: |
@@ -764,6 +831,20 @@ jobs:
           if (($rootKeys -join '|') -cne 'architecture|files|schema|version') { throw 'The manifest has an unexpected top-level schema.' }
           if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.1.1' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
           $files = @($manifest.files)
+          # Bind the installer manifest to the verified hosted FFmpeg binaries.
+          foreach ($name in @('ffmpeg', 'ffprobe')) {
+            $expected = if ($name -ceq 'ffmpeg') { $env:SHADOWPLAYER_FFMPEG_SHA256 } else { $env:SHADOWPLAYER_FFPROBE_SHA256 }
+            $relative = "VideoTools/$name.exe"
+            $entries = @($files | Where-Object { $_.path -ceq $relative })
+            $binary = Join-Path $payload $relative
+            $item = Get-Item -LiteralPath $binary -Force
+            if ($expected -cnotmatch '\A[0-9a-f]{64}\z' -or $entries.Count -ne 1 -or $item.PSIsContainer -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or
+                $entries[0].sha256 -cne $expected -or
+                (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+              throw 'Installer manifest video identity mismatch.'
+            }
+          }
           if ($files.Count -eq 0) { throw 'The manifest file list must be non-empty.' }
           $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
           $previous = $null
@@ -1443,6 +1524,20 @@ jobs:
           if (($rootKeys -join '|') -cne 'architecture|files|schema|version') { throw 'The manifest has an unexpected top-level schema.' }
           if ($manifest.schema -cne 'shadowplayer-windows-payload/1' -or $manifest.version -cne '1.1.1' -or $manifest.architecture -cne 'x64') { throw 'The manifest identity is invalid.' }
           $files = @($manifest.files)
+          # Bind the installer manifest to the verified hosted FFmpeg binaries.
+          foreach ($name in @('ffmpeg', 'ffprobe')) {
+            $expected = if ($name -ceq 'ffmpeg') { $env:SHADOWPLAYER_FFMPEG_SHA256 } else { $env:SHADOWPLAYER_FFPROBE_SHA256 }
+            $relative = "VideoTools/$name.exe"
+            $entries = @($files | Where-Object { $_.path -ceq $relative })
+            $binary = Join-Path $payload $relative
+            $item = Get-Item -LiteralPath $binary -Force
+            if ($expected -cnotmatch '\A[0-9a-f]{64}\z' -or $entries.Count -ne 1 -or $item.PSIsContainer -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or
+                $entries[0].sha256 -cne $expected -or
+                (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+              throw 'Installer manifest video identity mismatch.'
+            }
+          }
           if ($files.Count -eq 0) { throw 'The manifest file list must be non-empty.' }
           $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
           $previous = $null
@@ -1689,8 +1784,16 @@ jobs:
           UPGRADE_BASELINE_MODE: ${{ needs.build.outputs.baseline_mode }}
           ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           BUILD_SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          VIDEO_COMMIT: ${{ needs.build.outputs.video_commit }}
+          VIDEO_FFMPEG: ${{ needs.build.outputs.video_ffmpeg_sha256 }}
+          VIDEO_FFPROBE: ${{ needs.build.outputs.video_ffprobe_sha256 }}
+          VIDEO_SOURCE: ${{ needs.build.outputs.video_source_sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # OpenAI-Codex_VideoWorkflow: Bind installed checks to the same run's verified build.
+          if ($env:VIDEO_COMMIT -cne $env:GITHUB_SHA -or $env:VIDEO_FFMPEG -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:VIDEO_FFPROBE -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:VIDEO_SOURCE -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a') { throw 'Invalid video build identity.' }
           if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Tests require a GitHub-hosted Actions environment.' }
           if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows') { throw 'Tests are restricted to the official Source_Code Windows run.' }
           if ($env:CANDIDATE_KIND -cnotin @('msi', 'exe')) { throw 'Unknown installation test kind.' }
@@ -2248,6 +2351,10 @@ jobs:
         env:
           BUILD_SOURCE_SHA: ${{ needs.build.outputs.fresh_source_sha }}
           ARTIFACT_NAME: ${{ needs.build.outputs.fresh_artifact_name }}
+          VIDEO_COMMIT: ${{ needs.build.outputs.video_commit }}
+          VIDEO_FFMPEG: ${{ needs.build.outputs.video_ffmpeg_sha256 }}
+          VIDEO_FFPROBE: ${{ needs.build.outputs.video_ffprobe_sha256 }}
+          VIDEO_SOURCE: ${{ needs.build.outputs.video_source_sha256 }}
           MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
           SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
           ARTIFACT_DIRECTORY: ${{ runner.temp }}/fresh-candidate-${{ matrix.kind }}
@@ -2272,6 +2379,19 @@ jobs:
         with:
           name: ${{ needs.build.outputs.fresh_artifact_name }}
           path: ${{ runner.temp }}/fresh-candidate-${{ matrix.kind }}
+
+      - name: Verify the same-run video identity for fresh installation
+        shell: pwsh
+        env:
+          VIDEO_COMMIT: ${{ needs.build.outputs.video_commit }}
+          VIDEO_FFMPEG: ${{ needs.build.outputs.video_ffmpeg_sha256 }}
+          VIDEO_FFPROBE: ${{ needs.build.outputs.video_ffprobe_sha256 }}
+          VIDEO_SOURCE: ${{ needs.build.outputs.video_source_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VIDEO_COMMIT -cne $env:GITHUB_SHA -or $env:VIDEO_FFMPEG -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:VIDEO_FFPROBE -cnotmatch '\A[0-9a-f]{64}\z' -or
+              $env:VIDEO_SOURCE -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a') { throw 'Invalid video build identity.' }
 
       - name: Verify the fresh-only installers and checksums
         shell: pwsh

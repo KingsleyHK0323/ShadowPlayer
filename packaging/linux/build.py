@@ -32,6 +32,15 @@ if _guard_spec is None or _guard_spec.loader is None:
 upgrade_guard = importlib.util.module_from_spec(_guard_spec)
 _guard_spec.loader.exec_module(upgrade_guard)
 
+# OpenAI-Codex_VideoPackLinux: load only the repository's shared verifier.
+_video_spec = importlib.util.spec_from_file_location(
+    "shadowplayer_shared_video_tools", Path(__file__).resolve().parents[1] / "shared" / "video_tools.py",
+)
+if _video_spec is None or _video_spec.loader is None:
+    raise ImportError("The shared video tools verifier is unavailable.")
+video_tools = importlib.util.module_from_spec(_video_spec)
+_video_spec.loader.exec_module(video_tools)
+
 
 VERSION = "1.1.1"
 PRODUCT_VERSION_LABEL = f"ShadowPlayer Snapshot v{VERSION}"
@@ -749,11 +758,18 @@ def _tree_entries(root: Path):
     return tuple(sorted(results, key=lambda item: item[0]))
 
 
+def _stage_video_tools(app_root: Path, runner_temp: Path) -> None:
+    try:
+        video_tools.stage_video_tools(app_root, runner_temp, platform="linux")
+    except video_tools.VideoToolsError:
+        raise LinuxBuildError("The hosted video tools could not be staged.") from None
+
+
 def _validate_payload(app_root: Path, commit: str) -> None:
     entries = _tree_entries(app_root)
     top_names = {PurePosixPath(name).parts[0] for name, _path, _kind, _size in entries}
     if top_names != {
-        "ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice", "_internal", "LICENSE", "ThirdPartyNotices",
+        "ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice", "_internal", "LICENSE", "ThirdPartyNotices", "VideoTools",
     }:
         raise LinuxBuildError("The PyInstaller payload does not match the one-folder layout.")
     expected_files = (
@@ -786,6 +802,10 @@ def _validate_payload(app_root: Path, commit: str) -> None:
     )
     if commit_data != commit.encode("ascii") + b"\n":
         raise LinuxBuildError("The payload build identity does not match the requested commit.")
+    try:
+        video_tools.verify_video_tools(app_root, platform="linux")
+    except video_tools.VideoToolsError:
+        raise LinuxBuildError("The Linux payload video tools are invalid.") from None
 
 
 def _elf_inventory(app_root: Path):
@@ -2108,7 +2128,10 @@ def _write_tarball(app_root: Path, output_path: Path) -> None:
                             info.mode = 0o777
                             archive.addfile(info)
                         elif kind == "file":
-                            info.mode = 0o755 if relative in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice") else 0o644
+                            info.mode = 0o755 if relative in (
+                                "ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice",
+                                "VideoTools/ffmpeg", "VideoTools/ffprobe",
+                            ) else 0o644
                             with path.open("rb") as source:
                                 archive.addfile(info, source)
                         else:
@@ -2192,6 +2215,7 @@ def _run_packager(source_root: Path, spec_dir: Path, commit: str,
         _write_exclusive(app_root / "LICENSE", license_data)
         _prepare_notices(app_root / "ThirdPartyNotices")
         _stage_native_desktop(app_root, runner_temp)
+        _stage_video_tools(app_root, runner_temp)
         _validate_payload(app_root, commit)
         _debian_package(app_root, output_dir / DEB_FILENAME, work_root, previous_manifest)
         _write_tarball(app_root, output_dir / TAR_FILENAME)
@@ -2246,3 +2270,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
 
 # Signature: OpenAI-Codex_LinuxPack
+# OpenAI-Codex_VideoPackLinux

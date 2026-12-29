@@ -24,14 +24,17 @@ import zipfile
 
 # OpenAI-Codex_JourneyDiagnosis
 # OpenAI-Codex_windows_journey_audit
+# OpenAI-Codex_studio_journey_qa
 
 if __package__:
     from . import verify_native_desktop as qa
+    from .verify_windows_profile import verify_windows_profile
 else:
     # Isolated Python omits the script directory. Import only the checked sibling.
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
     try:
         import verify_native_desktop as qa
+        from verify_windows_profile import verify_windows_profile
     finally:
         sys.path.pop(0)
 
@@ -44,6 +47,7 @@ ENTRY_LIMIT = 100_000
 EVIDENCE = {
     "teach": b"SHADOWPLAYER_JOURNEY_TEACH_OK",
     "replay": b"SHADOWPLAYER_JOURNEY_REPLAY_OK",
+    "studio": b"SHADOWPLAYER_JOURNEY_STUDIO_OK",
 }
 
 
@@ -163,6 +167,10 @@ def child_environment(env, home, system):
     owned_directory(home, system)
     for name in ("tmp", "appdata", "localappdata", "config", "cache", "data", "state", "runtime"):
         owned_directory(home / name, system)
+    if system == "win32":
+        # SHGetFolderPathW verifies the default folders under USERPROFILE.
+        for name in ("Local", "Roaming"):
+            owned_directory(home / "appdata" / name, system)
     child = {} if system == "win32" else {
         key: env[key] for key in ("DISPLAY", "XAUTHORITY") if key in env
     }
@@ -335,6 +343,11 @@ export export_language load exit path_encoding profile_state consent_state
 keyboard_selection teach_interrupted pause_state pause_key pause_samples resume_samples
 sample_count imitate_interrupted export_exists export_early cancel_wrote
 load_state load_confirmation profile_ui_error profile_busy profile_not_ready profile_notice profile_unverified
+studio_profile studio_root studio_game studio_entry studio_video studio_return studio_exit
+studio_unexpected_authority studio_environment studio_shutdown studio_initial studio_consent
+studio_path studio_root_early studio_root_identity studio_not_empty studio_game_review
+studio_game_identity studio_game_selection studio_entry_review studio_game_changed
+studio_video_identity studio_video_authority studio_return_identity studio_exit_state
 """.split())
 FAILURE_LINES = {
     b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending: code
@@ -511,6 +524,112 @@ def require_archive_unchanged(path, expected, validator=validate_project):
     qa.require(archive_digest(path, validator) == expected, "archive_changed")
 
 
+def validate_studio_domain(game_id, revision, domain, knowledge_type):
+    """Validate the persisted manual record and its exact two-step audit trail."""
+    qa.require(type(revision) is int and revision == 2 and type(domain) is dict
+               and set(domain) == {"schema", "game_id", "manual", "catalogue", "bindings", "steps"}
+               and domain["schema"] == "shadowplayer-knowledge-domain/1"
+               and domain["game_id"] == game_id, "studio_domain")
+    manual = knowledge_type.from_dict(domain["manual"])
+    catalogue = knowledge_type.from_dict(domain["catalogue"])
+    qa.require(manual.game_id == catalogue.game_id == game_id
+               and not catalogue.search(include_deleted=True) and not catalogue.fields
+               and len(catalogue.steps) == 1 and not manual.fields
+               and len(manual.steps) == 2 and manual.steps[1].action == "create_record", "studio_domain")
+    rows = manual.search()
+    qa.require(len(rows) == 1 and rows[0].version == 1 and rows[0].deleted is False
+               and rows[0].values == {"name": "Journey manual entry"}, "studio_domain")
+    qa.require(type(domain["steps"]) is list and all(
+        type(step) is dict and type(step.get("number")) is int and type(step.get("section")) is int
+        for step in domain["steps"]), "studio_domain")
+    qa.require(domain["steps"] == [
+        {"number": 1, "action": "create-game", "section": 0, "subject": game_id},
+        {"number": 2, "action": "save", "section": 0, "subject": rows[0].id},
+    ], "studio_domain")
+
+
+def studio_environment(child_env, system):
+    """Expose only the hosted markers required by the Studio probe."""
+    qa.require(system in ("win32", "linux"), "unsupported_platform")
+    return dict(child_env, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                RUNNER_OS="Windows" if system == "win32" else "Linux")
+
+
+def studio_manifest(root, deadline):
+    """Reject unexpected names and links before reading any Studio file content."""
+    def children(directory, limit):
+        qa.regular_path(directory, directory=True)
+        names = []
+        with os.scandir(directory) as listing:
+            for item in listing:
+                within_budget(deadline)
+                qa.require(len(names) < limit, "studio_tree")
+                names.append(item.name)
+        return names
+
+    namespace = ".shadowplayer-studio"
+    qa.require(children(root, 1) == [namespace], "studio_tree")
+    games = children(root / namespace, 1)
+    qa.require(len(games) == 1 and re.fullmatch(r"[0-9a-f]{32}", games[0]) is not None, "studio_tree")
+    game_id = games[0]
+    folder = root / namespace / game_id
+    names = children(folder, 9)
+    qa.require("learning.spdb" in names and all(
+        name == "learning.spdb" or re.fullmatch(r"\.backup-[0-9a-f]{32}\.spdb", name) is not None
+        for name in names), "studio_tree")
+    files = {}
+    for name in sorted(names):
+        path = qa.regular_path(folder / name)
+        qa.require(0 < path.lstat().st_size <= 32 * 1024 * 1024, "studio_tree")
+        files[name] = file_copy_or_hash(path, deadline)
+    return game_id, folder / "learning.spdb", files
+
+def verify_studio(home, deadline):
+    """Read only the fixed synthetic Studio root after the hosted UI probe exits."""
+    within_budget(deadline)
+    root = home / "studio"
+    before = studio_manifest(root, deadline)
+    game_id, primary, _ = before
+
+    # Windows hosted steps do not consistently retain PYTHONPATH. Use the same
+    # explicit checkout source location as validate_project.
+    source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+    sys.path.insert(0, source)
+    try:
+        from shadowplayer_worker.workspace.game_bindings import BindingLibrary, GameBindings
+        from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+        from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        repository = StudioRepository(root, registered_roots=(root,))
+        qa.require(repository.games() == [{"id": game_id, "name": "Journey synthetic game"}], "studio_game")
+        revision, domain = repository.read(game_id, "knowledge")
+        validate_studio_domain(game_id, revision, domain, GameKnowledge)
+        bindings = BindingLibrary.from_json(json.dumps(domain["bindings"]))
+        qa.require(bindings == BindingLibrary((GameBindings(game_id),))
+                   and repository.read(game_id, "video") == (0, None), "studio_authority")
+        # The public file opener rejects internal Studio paths. Read the verified
+        # file through the verifier and validate the SQLite bytes in memory.
+        store = LearningStore.from_bytes(qa.read_small(primary, 32 * 1024 * 1024), game_id)
+        try:
+            items = store.list_items()
+            qa.require(len(items) == 1 and items[0]["id"] == 1 and items[0]["kind"] == "session"
+                       and items[0]["payload"] == {"role": "studio-game", "name": "Journey synthetic game"}
+                       and store.samples() == () and store.read_document("video") == (0, None)
+                       and store.read_document("knowledge") == (revision, domain), "studio_authority")
+        finally:
+            store.close()
+    finally:
+        sys.path.pop(0)
+    qa.require(studio_manifest(root, deadline) == before, "studio_changed")
+    within_budget(deadline)
+
+def verify_hosted_windows_profile(system, child_env, home, deadline):
+    """Run the separate Windows diagnosis only after the hosted target is approved."""
+    if system == "win32":
+        verify_windows_profile(child_env, home, deadline)
+
+
 def verify(executable):
     started = time.monotonic()
     # Leave time for owned process-tree cleanup within the overall budget.
@@ -543,11 +662,17 @@ def verify(executable):
     qa.require(not os.path.lexists(archive), "archive_exists")
     # The preflight must leave the same synthetic home unchanged for Teach.
     home_before = tree_manifest(home, deadline)
+    verify_hosted_windows_profile(system, child_env, home, deadline)
+    qa.require(tree_manifest(home, deadline) == home_before, "windows_profile_modified")
     verify_engine_profile(sandbox_engine, child_env, system, deadline)
     qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
     run_phase(sandbox_probe, "teach", child_env, system, deadline)
     archive_hash = archive_digest(archive)
     run_phase(sandbox_probe, "replay", child_env, system, deadline)
+    require_archive_unchanged(archive, archive_hash)
+    qa.require(not os.path.lexists(home / "studio"), "studio_exists")
+    run_phase(sandbox_probe, "studio", studio_environment(child_env, system), system, deadline)
+    verify_studio(home, deadline)
     require_archive_unchanged(archive, archive_hash)
     qa.require(file_copy_or_hash(executable, deadline) == original_main
                and file_copy_or_hash(engine, deadline) == engine_hash

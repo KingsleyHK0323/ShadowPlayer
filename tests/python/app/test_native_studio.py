@@ -1,0 +1,331 @@
+"""Synthetic studio host tests. OpenAI-Codex_StudioHost56."""
+
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+_SOURCE = str(Path(__file__).resolve().parents[3] / "src" / "python")
+if not sys.path or sys.path[0] != _SOURCE:
+    sys.path.insert(0, _SOURCE)
+
+from shadowplayer_worker.app.native_workspace import NativeWorkspace
+from shadowplayer_worker.workspace import learning_store_v2 as store
+from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+
+class StudioHostTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.parent = Path(temporary.name).resolve()
+        self.root = self.parent / "game-root"
+        self.other = self.parent / "other-root"
+        self.root.mkdir()
+        self.other.mkdir()
+        self.host = NativeWorkspace()
+        self.addCleanup(self.host.close)
+
+    def control(self, action, value="", confirmed=False):
+        return self.host.handle("workspace_studio", dict(action=action, value=value, confirmed=confirmed))
+
+    def workspace(self, action, value="", confirmed=False):
+        return self.host.handle("workspace_" + action, dict(value=value, confirmed=confirmed))
+
+    def knowledge(self, action, value="", edits=None):
+        return self.host.handle("workspace_knowledge", dict(
+            action=action, value=value, edits=edits or {}, query="", filter=0, language="en-US"))
+
+    def video(self, game):
+        return self.host.handle("workspace_video", dict(
+            action="cancel-job", value="", edits={}, language="en-US", game_id=game, payload={}))
+
+    def open_games(self):
+        self.workspace("root_open", str(self.root))
+        repo = StudioRepository(self.root, registered_roots=(self.root,))
+        return repo.create_game("First"), repo.create_game("Second")
+
+    # OpenAI-Codex_LegacyRecordsHost: Exercise the real helper through workspace_studio.
+    def test_records_preview_cancel_save_and_interleaved_operations(self):
+        self.workspace("root_open", str(self.root))
+        source, target = self.root / "legacy.sqlite3", self.root / "editable.jsonl"
+        game_id = "0123456789abcdef0123456789abcdef"
+        opened = store.LearningStore.create(game_id)
+        try:
+            opened.import_records(b'{"n":1}\n', format="jsonl")
+            original = opened.to_bytes()
+        finally:
+            opened.close()
+        source.write_bytes(original)
+        request = json.dumps(dict(source=str(source), destination=str(target)))
+        readonly = self.control("records-preview", json.dumps(dict(source=str(source), destination="")))
+        self.assertEqual(readonly["status"], "records_preview")
+        self.assertEqual(readonly["records"]["ticket"], "")
+        self.assertEqual(readonly["records"]["game_id"], game_id)
+        preview = self.control("records-preview", request)
+        self.assertEqual(preview["status"], "records_preview")
+        ticket = preview["records"]["ticket"]
+        self.assertEqual(self.control("records-cancel", ticket)["status"], "cancelled")
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        for operation in ("files", "virtual"):
+            ticket = self.control("records-preview", request)["records"]["ticket"]
+            if operation == "virtual":
+                with self.assertRaises(ValueError):
+                    self.workspace(operation)
+            else:
+                self.workspace(operation)
+            self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_saved")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(json.loads(target.read_bytes())["payload"], {"n": 1})
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+
+    def test_records_edit_and_migration_invalidate_each_others_tickets(self):
+        self.workspace("root_open", str(self.root))
+        source, target = self.root / "legacy.sqlite3", self.root / "editable.jsonl"
+        game_id = "0123456789abcdef0123456789abcdef"
+        db = store._connection()
+        store._install(db, game_id)
+        opened = store.LearningStore(db, game_id)
+        try:
+            opened.import_records(b'{"n":1}\n', format="jsonl")
+            source.write_bytes(opened.to_bytes())
+        finally:
+            opened.close()
+        draft = self.root / "draft.jsonl"
+        draft.write_bytes(b'{"a":1}\n')
+        listing = self.workspace("files")
+        self.workspace("file_open", str(listing["files"].index("draft.jsonl")))
+        request = json.dumps(dict(source=str(source), destination=str(target)))
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        self.workspace("edit", '{"a":2}\n')
+        self.assertIn(self.control("records-save", ticket, True)["status"], ("dirty", "records_stale"))
+        self.workspace("discard", "", True)
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        self.assertEqual(draft.read_bytes(), b'{"a":1}\n')
+        self.assertFalse(target.exists())
+        migration = json.dumps(dict(source=str(source), backup=str(self.root / "backup.sqlite3"),
+                                    destination=str(self.root / "new.sqlite3")))
+        ticket = self.control("migration-preview", migration)["migration"]["ticket"]
+        records = self.control("records-preview", request)["records"]["ticket"]
+        self.assertEqual(self.control("migration-apply", ticket, True)["status"], "migration_stale")
+        self.assertEqual(self.control("records-save", records, True)["status"], "records_stale")
+
+    def test_records_knowledge_revoke_root_and_source_changes_invalidate(self):
+        first, _ = self.open_games()
+        self.assertEqual(self.control("select", first)["game_id"], first)
+        source, target = self.root / "legacy.sqlite3", self.root / "editable.jsonl"
+        opened = store.LearningStore.create("0123456789abcdef0123456789abcdef")
+        try:
+            opened.import_records(b'{"n":1}\n', format="jsonl")
+            original = opened.to_bytes()
+        finally:
+            opened.close()
+        source.write_bytes(original)
+        request = json.dumps(dict(source=str(source), destination=str(target)))
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        self.knowledge("refresh")
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        self.control("revoke")
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        source.write_bytes(b"invalid database")
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        self.assertFalse(target.exists())
+        source.write_bytes(original)
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        self.workspace("root_open", str(self.other))
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+        self.assertFalse(target.exists())
+
+    def test_records_unknown_write_is_not_reported_as_a_safe_retry(self):
+        from unittest.mock import patch
+        self.workspace("root_open", str(self.root))
+        source, target = self.root / "legacy.sqlite3", self.root / "editable.jsonl"
+        opened = store.LearningStore.create("0123456789abcdef0123456789abcdef")
+        try:
+            opened.import_records(b'{"n":1}\n', format="jsonl")
+            source.write_bytes(opened.to_bytes())
+        finally:
+            opened.close()
+        request = json.dumps(dict(source=str(source), destination=str(target)))
+        ticket = self.control("records-preview", request)["records"]["ticket"]
+        with patch.object(self.host._studio._records, "save", side_effect=ValueError("legacy_records_unknown")):
+            self.assertEqual(self.control("records-save", ticket, True)["status"], "records_unknown")
+        self.assertEqual(self.control("records-save", ticket, True)["status"], "records_stale")
+
+    def test_selection_reuses_repository_and_revocation_keeps_draft(self):
+        first, second = self.open_games()
+        self.assertEqual(self.control("select", first)["game_id"], first)
+        repository = self.host._studio._repository
+        self.assertEqual(self.knowledge("new-game")["editing"], True)
+        draft = self.knowledge("field-edited", "game-name", {"game-name": "Unsaved"})
+        self.assertTrue(draft["dirty"])
+        self.assertIs(self.host._studio._repository, repository)
+        self.assertEqual(self.control("revoke")["status"], "revoked")
+        with self.assertRaises(ValueError):
+            self.video(first)
+        self.assertEqual(self.control("select", second)["status"], "dirty")
+        self.assertEqual(self.control("reset")["status"], "dirty")
+        with self.assertRaises(ValueError):
+            self.workspace("root_open", str(self.other))
+        self.assertEqual(self.host._root(), self.root)
+        refreshed = self.knowledge("refresh")
+        self.assertTrue(refreshed["dirty"])
+        self.assertIs(self.host._studio._repository, repository)
+        self.knowledge("discard")
+        self.assertEqual(self.control("select", second)["game_id"], second)
+        with self.assertRaises(ValueError):
+            self.video(first)
+        self.assertEqual(self.control("select", second)["game_id"], second)
+        self.assertIn("busy", self.video(second))
+
+    def test_no_root_and_unknown_game_do_not_create_or_authorize(self):
+        self.assertEqual(self.control("games")["status"], "no_root")
+        with self.assertRaises(ValueError):
+            self.video("0" * 32)
+        self.assertFalse((self.root / ".shadowplayer-studio").exists())
+        self.workspace("root_open", str(self.root))
+        self.assertEqual(self.control("games")["games"], [])
+        self.assertEqual(self.control("select", "0" * 32)["status"], "invalid")
+        self.assertFalse((self.root / ".shadowplayer-studio").exists())
+
+    # OpenAI-Codex_StudioMigration: Build a validated v2 fixture with distinct data origins.
+    def legacy_v2(self, game_id):
+        db = store._connection()
+        store._install(db, game_id)
+        old = store.LearningStore(db, game_id)
+        try:
+            session = old.add("session", {"name": "Synthetic"})
+            observed = old.add("observation", {"x": 1}, session_id=session, origin="observed")
+            old.add("observation", {"note": "manual"}, session_id=session, origin="manual")
+            proof = old.sample_source(observed)
+            old.confirm_sample(observed, expected_revision=1, source_sha256=proof["sha256"],
+                               reviewer="Synthetic reviewer", confirmed=True)
+            previous = None
+            for revision, value in enumerate(({"count": 1}, {"count": 1.0}), 1):
+                encoded = store._encode(value)
+                current = store._document_encoded("knowledge", revision, "Synthetic edit", encoded)
+                with old.transaction():
+                    db.execute("INSERT OR REPLACE INTO user_documents VALUES (?,?,?,?)",
+                               ("knowledge", revision, "Synthetic edit", encoded))
+                    old._audit("document", store.DOMAINS["knowledge"], revision, previous, current)
+                previous = current
+            return old.to_bytes(), old.history(), old.samples()
+        finally:
+            old.close()
+
+    def test_v2_migration_preserves_identity_history_and_separate_samples(self):
+        self.workspace("root_open", str(self.root))
+        source, backup, destination = (self.root / n for n in ("v2.sqlite3", "backup.sqlite3", "v3.sqlite3"))
+        game_id = "0123456789abcdef0123456789abcdef"
+        original, history, samples = self.legacy_v2(game_id)
+        source.write_bytes(original)
+        request = json.dumps(dict(source=str(source), backup=str(backup), destination=str(destination)))
+        preview = self.control("migration-preview", request)["migration"]
+        self.assertEqual((preview["source_version"], preview["target_version"], preview["game_id"]),
+                         (2, 3, game_id))
+        self.assertEqual(self.control("migration-cancel", preview["ticket"])["status"], "cancelled")
+        self.assertFalse(backup.exists())
+        self.assertFalse(destination.exists())
+        preview = self.control("migration-preview", request)["migration"]
+        self.assertEqual(self.control("migration-apply", preview["ticket"], True)["status"], "migrated")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(store.discover_game_id(destination.read_bytes()), game_id)
+        migrated = store.LearningStore.open_file(destination, game_id)
+        try:
+            self.assertEqual(store._version(migrated._db), 3)
+            self.assertEqual(migrated.history(), history)
+            self.assertEqual(migrated.samples(), samples)
+            self.assertEqual(migrated.read_document("knowledge"), (2, {"count": 1.0}))
+            self.assertIs(type(migrated.read_document("knowledge")[1]["count"]), float)
+        finally:
+            migrated.close()
+        self.assertEqual(self.control("migration-apply", preview["ticket"], True)["status"], "migration_stale")
+
+    def test_v2_source_replacement_corruption_and_nonportable_id_are_rejected(self):
+        self.workspace("root_open", str(self.root))
+        source, backup, destination = (self.root / n for n in ("v2.sqlite3", "backup.sqlite3", "v3.sqlite3"))
+        original, _, _ = self.legacy_v2("0123456789abcdef0123456789abcdef")
+        other, _, _ = self.legacy_v2("fedcba9876543210fedcba9876543210")
+        request = json.dumps(dict(source=str(source), backup=str(backup), destination=str(destination)))
+        source.write_bytes(original)
+        ticket = self.control("migration-preview", request)["migration"]["ticket"]
+        source.write_bytes(other)
+        self.assertEqual(self.control("migration-apply", ticket, True)["status"], "migration_stale")
+        source.write_bytes(original + b"corrupt")
+        self.assertEqual(self.control("migration-preview", request)["status"], "migration_invalid")
+        db = store._connection()
+        try:
+            store._install(db, "legacy-nonportable-id")
+            db.commit()
+            source.write_bytes(db.serialize())
+        finally:
+            db.close()
+        self.assertEqual(self.control("migration-preview", request)["status"], "migration_invalid")
+        self.assertFalse(backup.exists())
+        self.assertFalse(destination.exists())
+
+    def test_migration_preview_cancel_change_and_success(self):
+        self.workspace("root_open", str(self.root))
+        source, backup, destination = (self.root / n for n in ("old.sqlite3", "backup.sqlite3", "new.sqlite3"))
+        db = sqlite3.connect(":memory:")
+        try:
+            store._install(db)
+            db.execute("INSERT INTO records VALUES (1,'Example','manual',?)", ('{"n":1}',))
+            db.execute("UPDATE metadata SET value=2 WHERE key='next_id'")
+            db.commit()
+            original = db.serialize()
+        finally:
+            db.close()
+        source.write_bytes(original)
+        value = json.dumps(dict(source=str(source), backup=str(backup), destination=str(destination)))
+        preview = self.control("migration-preview", value)
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual((preview["migration"]["source_version"],
+                          preview["migration"]["target_version"]), (1, 3))
+        ticket = preview["migration"]["ticket"]
+        self.assertFalse(backup.exists())
+        self.assertFalse(destination.exists())
+        self.assertEqual(self.control("migration-cancel", ticket)["status"], "cancelled")
+        self.assertEqual(self.control("migration-apply", ticket, True)["status"], "migration_stale")
+        output = self.root / "output"
+        output.mkdir()
+        moved = self.root / "moved"
+        redirected = json.dumps(dict(source=str(source), backup=str(output / "backup.sqlite3"),
+                                     destination=str(output / "new.sqlite3")))
+        ticket = self.control("migration-preview", redirected)["migration"]["ticket"]
+        output.rename(moved)
+        output.mkdir()
+        self.assertEqual(self.control("migration-apply", ticket, True)["status"], "migration_stale")
+        self.assertEqual(list(output.iterdir()), [])
+        self.assertEqual(list(moved.iterdir()), [])
+        ticket = self.control("migration-preview", value)["migration"]["ticket"]
+        source.write_bytes(original + b"changed")
+        self.assertEqual(self.control("migration-apply", ticket, True)["status"], "migration_stale")
+        self.assertFalse(backup.exists())
+        self.assertFalse(destination.exists())
+        source.write_bytes(original)
+        preview = self.control("migration-preview", value)["migration"]
+        result = self.control("migration-apply", preview["ticket"], True)
+        self.assertEqual(result["status"], "migrated")
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(backup.read_bytes(), original)
+        migrated = store.LearningStore.open_file(destination, preview["game_id"])
+        try:
+            self.assertEqual(json.loads(migrated.export_records(format="json"))[0]["payload"], {"n": 1})
+        finally:
+            migrated.close()
+        self.assertEqual(self.control("migration-preview", value)["status"], "migration_invalid")
+        self.assertEqual(backup.read_bytes(), original)
+
+
+# OpenAI-Codex_StudioHost56
+if __name__ == "__main__":
+    unittest.main()
+# OpenAI-Codex_LegacyRecordsHost

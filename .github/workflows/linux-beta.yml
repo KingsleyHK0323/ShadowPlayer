@@ -3,6 +3,7 @@
 # Authored by: OpenAI-Codex_LinuxCI
 # Modified by: OpenAI-Codex_GitHubREPOManager02
 # Modified by: OpenAI-Codex_GitHubREPOManager01
+# OpenAI-Codex_VideoWorkflow: Preserve the verified hosted video-tool handoff.
 name: Linux beta candidate
 
 on:
@@ -15,6 +16,9 @@ on:
       - src/**
       - tests/**
       - packaging/linux/**
+      - packaging/shared/**
+      - .github/ci/build_video_tools.py
+      - .github/ci/test_build_video_tools.py
       - packaging/windows/beta/requirements-build.txt
       - .github/scripts/verify_rust_grid_build.py
       - .github/scripts/build_native_desktop.py
@@ -65,6 +69,13 @@ jobs:
         run: |
           set -euo pipefail
           required=(
+            # OpenAI-Codex_VideoWorkflow: Require all hosted video inputs.
+            src/rust/desktop/examples/video_decode_qa.rs
+            src/rust/desktop/src/video_decoder.rs
+            src/rust/desktop/src/video_features.rs
+            .github/ci/build_video_tools.py
+            .github/ci/test_build_video_tools.py
+            packaging/shared/video_tools.py
             # OpenAI-Codex_GitHubREPOManager01
             src/rust/frame_grid/Cargo.toml
             src/rust/frame_grid/Cargo.lock
@@ -853,6 +864,13 @@ jobs:
             src/python/shadowplayer_worker/perception/frame_grid_native.py
             tests/python/integration/verify_rust_grid.py
             .github/scripts/verify_rust_grid_build.py
+            # OpenAI-Codex_VideoWorkflow: Require all hosted video inputs.
+            src/rust/desktop/examples/video_decode_qa.rs
+            src/rust/desktop/src/video_decoder.rs
+            src/rust/desktop/src/video_features.rs
+            .github/ci/build_video_tools.py
+            .github/ci/test_build_video_tools.py
+            packaging/shared/video_tools.py
             .github/scripts/build_native_desktop.py
             .github/scripts/test_build_native_desktop.py
             .github/desktop/Cargo.toml
@@ -1033,7 +1051,7 @@ jobs:
             libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0 \
             libwayland-client0 libwayland-cursor0 libwayland-egl1 fonts-dejavu-core \
             libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev \
-            file binutils dpkg-dev \
+            python3-pil file binutils dpkg-dev \
             libc6:amd64 libc-bin:amd64 libgcc-s1:amd64 libstdc++6:amd64 \
             libglib2.0-0t64:amd64 zlib1g:amd64 libssl3t64:amd64 libpng16-16t64:amd64
           verify_ubuntu_indexes
@@ -1174,6 +1192,37 @@ jobs:
             "$previous_dir/ShadowPlayer_1.1.0_amd64.deb" \
             "$previous_dir/ShadowPlayer_1.1.0_linux-x86_64.tar.gz" >> "$GITHUB_OUTPUT"
 
+
+      - name: Check hosted video build contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(command -v python)" == "$RUNNER_TEMP/shadowplayer-linux-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python" ]]
+          [[ -x /usr/bin/python3 ]]
+          python -B -m unittest discover -s .github/ci -p test_build_video_tools.py
+
+      - name: Build and verify the hosted video tools
+        shell: bash
+        env:
+          VIDEO_PUBLIC_REPOSITORY: ${{ !github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          [[ "$VIDEO_PUBLIC_REPOSITORY" == true && "$GITHUB_JOB" == linux-exchange-package ]]
+          python -B .github/ci/build_video_tools.py
+
+      - name: Verify the video tools handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/shadowplayer-video-tools"
+          [[ "$SHADOWPLAYER_VIDEO_TOOLS" == "$tools" && "$SHADOWPLAYER_VIDEO_SOURCE_SHA256" == '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a' ]]
+          for path in "$RUNNER_TEMP" "$tools" "$tools/ffmpeg" "$tools/ffprobe" "$tools/build-info.json" "$tools/source"; do
+            [[ ! -L "$path" && "$(realpath -e -- "$path")" == "$path" ]]
+          done
+          [[ "$SHADOWPLAYER_FFMPEG_SHA256" =~ ^[0-9a-f]{64}$ && "$SHADOWPLAYER_FFPROBE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          ffmpeg_hash="$(sha256sum -- "$tools/ffmpeg")"
+          ffprobe_hash="$(sha256sum -- "$tools/ffprobe")"
+          [[ "${ffmpeg_hash%% *}" == "$SHADOWPLAYER_FFMPEG_SHA256" && "${ffprobe_hash%% *}" == "$SHADOWPLAYER_FFPROBE_SHA256" ]]
 
       - name: Check native desktop build helper contracts
         shell: bash

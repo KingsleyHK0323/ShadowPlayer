@@ -279,6 +279,11 @@ def make_validator_payload(root: Path, *, commit=PUBLIC_COMMIT):
     notices = payload / "ThirdPartyNotices"
     assets.mkdir(parents=True)
     notices.mkdir(parents=True)
+    # The shared verifier has its own tests; these bytes exercise bundle orchestration.
+    for name in ("ffmpeg.exe", "ffprobe.exe", "build-info.json", "source/ffmpeg-8.0.4.tar.xz"):
+        path = payload / "VideoTools" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic video tool")
     (payload / "ShadowPlayer.exe").write_bytes(native_pe())
     (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
     (payload / "ShadowPlayerPractice.exe").write_bytes(native_pe())
@@ -939,6 +944,12 @@ class NoticeStagingTests(unittest.TestCase):
             self.assertFalse((runner_temp / prepare_bundle.NOTICE_STAGE_NAME).exists())
 
     # OpenAI-Codex_native111_package_contract: resolve synthetic roots before constructing inputs.
+    def setUp(self):
+        # Existing notice tests isolate the shared video staging boundary.
+        stage = patch.object(stage_bundle.video_tools, "stage_video_tools", return_value=None)
+        stage.start()
+        self.addCleanup(stage.stop)
+
     def test_cargo_hardlink_is_copied_but_linked_notice_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             runner = Path(temporary).resolve(strict=True) / "runner"
@@ -1040,7 +1051,69 @@ class NoticeStagingTests(unittest.TestCase):
                 stage_bundle.stage_payload(source_root, runner_temp, **native)
 
 
+class VideoToolsPayloadTests(unittest.TestCase):
+    def test_stage_rejects_shared_verifier_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = Path(temporary).resolve(strict=True) / "runner"
+            payload = runner / "ShadowPlayerDist" / stage_bundle.DIST_NAME
+            payload.mkdir(parents=True)
+            (payload / "ShadowPlayerEngine.exe").write_bytes(native_pe())
+            notices = runner / stage_bundle.NOTICE_STAGE_NAME / "ThirdPartyNotices"
+            notices.mkdir(parents=True)
+            (notices / "README.txt").write_bytes(b"notices")
+            native = native_stage_inputs(runner)
+            with (patch.object(stage_bundle.video_tools, "stage_video_tools",
+                               side_effect=stage_bundle.video_tools.VideoToolsError("invalid_video_tools")) as stage,
+                  self.assertRaises(stage_bundle.BundleStageError)):
+                stage_bundle.stage_payload(SOURCE_ROOT, runner, **native)
+            stage.assert_called_once_with(payload, runner, platform="win32")
+            self.assertFalse((payload / "ShadowPlayer.exe").exists())
+
+    def test_manifest_rejects_shared_verifier_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = make_validator_payload(root)
+            with (patch.object(stage_bundle.video_tools, "verify_video_tools",
+                               side_effect=stage_bundle.video_tools.VideoToolsError("invalid_video_tools")) as verify,
+                  self.assertRaises(validate_bundle.BundleValidationError)):
+                validate_bundle.create_payload_manifest(payload, root / "manifest.json", PUBLIC_COMMIT)
+            verify.assert_called_once_with(payload.resolve(), platform="win32")
+            self.assertFalse((root / "manifest.json").exists())
+
+    def test_manifest_rejects_changed_binary_and_source_identity(self):
+        for changed in ("binary", "source"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                payload = make_validator_payload(root)
+                correct = hashlib.sha256(b"synthetic video tool").hexdigest()
+                digests = {"ffmpeg": correct, "ffprobe": correct}
+                with (patch.object(stage_bundle.video_tools, "verify_video_tools", return_value=digests),
+                      patch.object(validate_bundle, "VIDEO_SOURCE_SHA256",
+                                   correct if changed == "binary" else "0" * 64)):
+                    if changed == "binary":
+                        (payload / "VideoTools" / "ffmpeg.exe").write_bytes(b"changed")
+                    with self.assertRaises(validate_bundle.BundleValidationError):
+                        validate_bundle.create_payload_manifest(payload, root / "manifest.json", PUBLIC_COMMIT)
+                self.assertFalse((root / "manifest.json").exists())
+
+
 class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        # Other manifest tests use synthetic tool bytes, not executable FFmpeg builds.
+        def fixture_digests(root, *, platform):
+            self.assertEqual(platform, "win32")
+            return {name: hashlib.sha256((root / "VideoTools" / f"{name}.exe").read_bytes()).hexdigest()
+                    for name in ("ffmpeg", "ffprobe")}
+
+        verify = patch.object(stage_bundle.video_tools, "verify_video_tools", side_effect=fixture_digests)
+        source_pin = patch.object(validate_bundle, "VIDEO_SOURCE_SHA256",
+                                  hashlib.sha256(b"synthetic video tool").hexdigest())
+        # Source archive identity remains enforced by the production verifier.
+        verify.start()
+        self.addCleanup(verify.stop)
+        source_pin.start()
+        self.addCleanup(source_pin.stop)
+
     def test_payload_requires_a_verified_single_link(self):
         # OpenAI-Codex_WinTreeStat: emulate Windows DirEntry metadata without hard links.
         with tempfile.TemporaryDirectory() as temporary:
@@ -1539,3 +1612,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_SourceCode01
 # Signature: OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
+# OpenAI-Codex_SourceCode02_VideoPackWindows

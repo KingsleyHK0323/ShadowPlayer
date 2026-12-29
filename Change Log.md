@@ -2,6 +2,13 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
+- Add a read-only Files preview for v2/v3 records and an explicitly confirmed, independent JSONL copy without full history or training permissions. The copy is not registered automatically. Cancel before saving; inspect the destination if a submitted save has an unknown outcome. <!-- OpenAI-Codex_studio_docs_qa -->
+- Describe verified video relinking and renewed area permission, per-game export and single-file import review, clip time limits, and the additional Linux requirements for original deletion. These remain unpublished candidate controls pending hosted acceptance. <!-- OpenAI-Codex_studio_docs_qa -->
+
+- Describe the unpublished Studio candidate for game selection, manual fields, bindings and catalogue entries, including reviewed imports and cancellation. Add the independent v1/v2 to v3 migration flow and its authorization limits.
+- Describe local video scope and mask review, explicit analysis and annotation review, and the limits of missing or unverified FFmpeg tools. Document game-wide portable export, sharing limits, shared references and the separate two-stage original deletion review. Integration and hosted acceptance remain pending.
+
+- Retain bounded recovery copies for future successful store transactions. Leave unrelated legacy backups untouched. <!-- OpenAI-Codex_studio_r_docs -->
 - Add candidate v2/v3 store compatibility and compact document history. Read v2 without rewriting it; publish a verified changed snapshot or explicitly migrate to a separate v3 file with a backup. Keep manual and imported records separate from explicitly reviewed training samples.
 - Check registered root and game identity and compare Windows file identity across path and open-file views. Pause practice for conflicting controller directions or overlapping nonzero manual and controller input; require fresh input to resume.
 - Describe proposed bidirectional hosted Studio exchange checks for v2 and v3 databases, bindings, manual knowledge, video evidence and the numerical model. Verify receipts, source identity, sizes, hashes and restored history. Hosted execution and acceptance remain unverified.

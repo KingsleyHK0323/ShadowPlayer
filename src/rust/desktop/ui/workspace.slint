@@ -13,10 +13,16 @@ component WorkButton inherits FocusScope {
     property <bool> usable: root.available && (root.allow-while-blocked || (!Desk.busy && !Desk.confirming))
         && (root.allow-while-review || Desk.transfer-review == "");
     callback invoke();
+    in property <string> spoken-label: "";
+    property <string> down-key: "";
+    enabled: root.usable;
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed usable => { if (!root.usable) { root.down-key = ""; } }
     min-height: max(44px, caption.preferred-height + 12px);
     min-width: 80px;
     accessible-role: button;
-    accessible-label: root.label;
+    accessible-label: root.spoken-label == "" ? root.label : root.spoken-label;
+    accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
     Rectangle {
         background: !root.usable ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.selected ? #21414a : #182229;
         border-width: root.has-focus ? 2px : 1px;
@@ -36,11 +42,19 @@ component WorkButton inherits FocusScope {
     }
     hit := TouchArea {
         enabled: root.usable;
-        clicked => { root.focus(); root.invoke(); }
+        clicked => { root.down-key = ""; root.focus(); root.invoke(); }
     }
     key-pressed(event) => {
         if (root.usable && (event.text == " " || event.text == Key.Return)) {
-            root.invoke();
+            if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = "";
+            if (root.usable && root.has-focus) { root.invoke(); }
             return accept;
         }
         return reject;
@@ -1007,6 +1021,7 @@ export component WorkspacePage inherits Rectangle {
                                 spacing: 8px;
                                 WorkButton {
                                     label: "\{index + 1}";
+                                    spoken-label: Desk.tx("Record \{index + 1}, page \{Desk.record-page + 1}", "Record \{index + 1}, page \{Desk.record-page + 1}", "第 \{Desk.record-page + 1} 頁，記錄 \{index + 1}", "第 \{Desk.record-page + 1} 頁，記錄 \{index + 1}", "第 \{Desk.record-page + 1} 页，记录 \{index + 1}");
                                     selected: index == Desk.record-index;
                                     available: !root.record-draft && !Desk.busy;
                                     invoke => { Desk.action("record", "\{index}"); }
@@ -1173,3 +1188,4 @@ export component WorkspacePage inherits Rectangle {
     }
 }
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_Focus49P

@@ -49,7 +49,7 @@ export component SettingsAction inherits FocusScope {
     }
     key-pressed(event) => {
         if (root.available && (event.text == " " || event.text == Key.Return)) {
-            if (root.down-key == "") { root.down-key = event.text; }
+            if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
             return accept;
         }
         return reject;
@@ -87,31 +87,31 @@ export component LanguageChoices inherits VerticalLayout {
         root.chosen();
     }
     SettingsAction {
-        caption: Desk.tx("English (US)", "English (US)", "英文（美國）", "英文（美國）", "英语（美国）");
+        caption: "English (US)";
         selected: Desk.lang == 0;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(0); }
     }
     SettingsAction {
-        caption: Desk.tx("English (UK)", "English (UK)", "英文（英國）", "英文（英國）", "英语（英国）");
+        caption: "English (UK)";
         selected: Desk.lang == 1;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(1); }
     }
     SettingsAction {
-        caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁体中文（香港）");
+        caption: "繁體中文（香港）";
         selected: Desk.lang == 2;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(2); }
     }
     SettingsAction {
-        caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁体中文（台湾）");
+        caption: "繁體中文（台灣）";
         selected: Desk.lang == 3;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(3); }
     }
     SettingsAction {
-        caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文");
+        caption: "简体中文";
         selected: Desk.lang == 4;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(4); }
@@ -345,3 +345,4 @@ export component SettingsPage inherits Rectangle {
         }
     }
 }
+// OpenAI-Codex_Focus49P

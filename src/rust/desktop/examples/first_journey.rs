@@ -4,6 +4,7 @@
 //! OpenAI-Codex_JourneyLanguage
 //! OpenAI-Codex_JourneyReadiness
 //! OpenAI-Codex_windows_journey_audit
+//! OpenAI-Codex_StudioJourneyR
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -23,6 +24,8 @@ mod shell;
 mod worker;
 #[path = "../src/workspace.rs"]
 mod workspace;
+#[path = "support/studio_journey.rs"]
+mod studio_journey;
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -710,6 +713,14 @@ impl Journey {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "studio") {
+        let zip = match isolated_path() {
+            Ok(path) => path,
+            Err(code) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}"); std::process::exit(1); }
+        };
+        studio_journey::run(zip);
+        return;
+    }
     let mode = match args.as_slice() {
         [arg] if arg == "teach" => Mode::Teach,
         [arg] if arg == "replay" => Mode::Replay,

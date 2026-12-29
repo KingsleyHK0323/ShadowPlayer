@@ -1,0 +1,850 @@
+// Local video learning and storage review.
+// OpenAI-Codex_VS_Designer01
+import { Desk } from "state.slint";
+import { CheckBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+
+export struct VideoClip {
+    title: string,
+    path: string,
+    start: string,
+    end: string,
+    status: string,
+}
+
+export struct VideoEntry {
+    title: string,
+    detail: string,
+    status: string,
+}
+
+export struct VideoStorageItem {
+    title: string,
+    path: string,
+    size: string,
+    references: string,
+    delete-token: string,
+}
+
+component VideoButton inherits FocusScope {
+    in property <string> caption;
+    in property <bool> available: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback invoke();
+    property <string> down-key: "";
+    min-height: max(44px, label-text.preferred-height + 16px);
+    enabled: root.available;
+    accessible-role: button;
+    accessible-label: root.caption;
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed available => { if (!root.available) { root.down-key = ""; } }
+    key-pressed(event) => {
+        if (root.available && root.has-focus && (event.text == Key.Return || event.text == " ")) {
+            if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = "";
+            if (root.available && root.has-focus) { root.invoke(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: !root.available ? #182128 : hit.pressed || root.down-key != "" ? #31515a :
+            hit.has-hover ? #243b44 : root.danger ? #542a27 : root.primary ? #8eeaf1 : #182229;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : root.danger ? #ffb3a4 : #354650;
+        border-radius: 5px;
+    }
+    label-text := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.caption;
+        font-size: 14px;
+        font-weight: 600;
+        color: !root.available ? #a8bbc5 : root.primary && !root.danger && !hit.has-hover && !hit.pressed && root.down-key == "" ? #0c1014 : #eef5fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.down-key = ""; root.focus(); root.invoke(); }
+    }
+}
+
+component VideoCopy inherits Text {
+    color: #a8bbc5;
+    font-size: 14px;
+    wrap: word-wrap;
+}
+
+component VideoHeading inherits Text {
+    color: #eef5fa;
+    font-size: 20px;
+    font-weight: 700;
+    wrap: word-wrap;
+}
+
+component VideoField inherits VerticalLayout {
+    in property <string> caption;
+    in property <bool> available: true;
+    in-out property <string> value;
+    callback edited-value();
+    spacing: 4px;
+    VideoCopy { text: root.caption; }
+    LineEdit {
+        text <=> root.value;
+        edited => { root.edited-value(); }
+        enabled: root.available;
+        accessible-label: root.caption;
+        min-height: 40px;
+    }
+}
+
+component VideoRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> status;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback invoke();
+    background: root.selected ? #1a3038 : #141c22;
+    border-width: 1px;
+    border-color: root.selected ? #8eeaf1 : #26323b;
+    border-radius: 5px;
+    preferred-height: row-content.preferred-height + 16px;
+    row-content := VerticalLayout {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px;
+        height: self.preferred-height;
+        spacing: 4px;
+        VideoButton {
+            caption: root.title;
+            available: root.available;
+            invoke => { root.invoke(); }
+        }
+        VideoCopy { text: root.detail; color: #c6d3df; wrap: char-wrap; }
+        if root.status != "" : VideoCopy { text: root.status; }
+    }
+}
+
+// Select trusted knowledge entries by index. The host resolves IDs and validates the links.
+component VideoLinkPicker inherits VerticalLayout {
+    in property <[VideoEntry]> entries;
+    in-out property <string> query: "";
+    in property <int> binding-index: -1;
+    in property <int> object-index: -1;
+    in property <int> card-index: -1;
+    in property <string> binding-label;
+    in property <string> object-label;
+    in property <string> card-label;
+    in property <bool> available: false;
+    callback request(string, string);
+    spacing: 6px;
+    VideoHeading { text: Desk.tx("Choose linked names", "Choose linked names", "選擇關聯名稱", "選擇關聯名稱", "选择关联名称"); }
+    VideoCopy { text: Desk.tx("Select a control, object or card from Game data. Leave unused links empty.", "Select a control, object or card from Game data. Leave unused links empty.", "從遊戲資料選取控制、物件或卡片；未使用的關聯可留空。", "從遊戲資料選取控制、物件或卡片；未使用的關聯可留空。", "从游戏数据选择控制、对象或卡片；未使用的关联可留空。"); }
+    VideoCopy { text: Desk.tx("Control", "Control", "控制", "控制", "控制") + ": " + root.binding-label; }
+    VideoCopy { text: Desk.tx("Object", "Object", "物件", "物件", "对象") + ": " + root.object-label; }
+    VideoCopy { text: Desk.tx("Card", "Card", "卡片", "卡片", "卡片") + ": " + root.card-label; }
+    VideoField {
+        caption: Desk.tx("Search Game data", "Search Game data", "搜尋遊戲資料", "搜尋遊戲資料", "搜索游戏数据");
+        value <=> root.query;
+        available: root.available;
+        edited-value => { root.request("search-catalog", ""); }
+    }
+    for entry[index] in root.entries : VideoRow {
+        title: entry.title;
+        detail: entry.status == "binding_id" ? Desk.tx("Control", "Control", "控制", "控制", "控制") :
+                entry.status == "object_id" ? Desk.tx("Object", "Object", "物件", "物件", "对象") :
+                Desk.tx("Card", "Card", "卡片", "卡片", "卡片");
+        status: "";
+        selected: index == root.binding-index || index == root.object-index || index == root.card-index;
+        available: root.available;
+        invoke => {
+            if (entry.status == "binding_id") { root.request("select-binding", "\{index}"); }
+            if (entry.status == "object_id") { root.request("select-object", "\{index}"); }
+            if (entry.status == "card_id") { root.request("select-card", "\{index}"); }
+        }
+    }
+    VideoButton {
+        caption: Desk.tx("Clear linked names", "Clear linked names", "清除關聯名稱", "清除關聯名稱", "清除关联名称");
+        available: root.available && (root.binding-index >= 0 || root.object-index >= 0 || root.card-index >= 0);
+        invoke => { root.request("clear-links", ""); }
+    }
+    if root.entries.length == 0 : VideoCopy {
+        text: Desk.tx("Add names in Game data first.", "Add names in Game data first.", "請先在遊戲資料新增名稱。", "請先在遊戲資料新增名稱。", "请先在游戏数据添加名称。");
+    }
+}
+
+export component VideoLearning inherits Rectangle {
+    // Host-owned snapshots. Requests express intent and never grant permission.
+    in property <[VideoClip]> clips: [];
+    in property <[VideoEntry]> masks: [];
+    in property <[VideoEntry]> observations: [];
+    in property <[VideoEntry]> configurations: [];
+    in property <[VideoEntry]> catalog: [];
+    in property <[VideoEntry]> sync-maps: [];
+    in property <[VideoStorageItem]> storage-items: [];
+    in property <int> clip-index: -1;
+    in property <int> mask-index: -1;
+    in property <int> observation-index: -1;
+    in property <int> configuration-index: -1;
+    in property <int> catalog-index: -1;
+    in property <int> sync-index: -1;
+    in property <int> storage-index: -1;
+    in property <image> preview;
+    in property <bool> has-preview: false;
+    in property <float> position: 0;
+    in property <string> time-label;
+    in property <string> region-summary;
+    in property <bool> region-authorized: false;
+    in property <int> area-revision: 0;
+    in property <string> progress-label;
+    in property <float> progress: 0;
+    in property <string> status;
+    in property <bool> verified: false;
+    in property <bool> busy: false;
+    in property <bool> paused: false;
+    in property <bool> can-edit: false;
+    in property <bool> can-analyze: false;
+    in property <bool> can-pause: false;
+    in property <bool> can-resume: false;
+    in property <bool> can-cancel: false;
+    in property <bool> can-review: false;
+    in property <bool> can-configure: false;
+    in property <bool> can-transfer: false;
+    in property <bool> can-relink: false;
+    in property <bool> can-unlink: false;
+    in property <bool> can-clear-cache: false;
+    in property <bool> can-delete-original: false;
+    in-out property <string> video-path: "";
+    in-out property <string> clip-start: "";
+    in-out property <string> clip-end: "";
+    in-out property <string> region-left: "";
+    in-out property <string> region-top: "";
+    in-out property <string> region-right: "";
+    in-out property <string> region-bottom: "";
+    in-out property <string> mask-left: "";
+    in-out property <string> mask-top: "";
+    in-out property <string> mask-right: "";
+    in-out property <string> mask-bottom: "";
+    in-out property <string> annotation-time: "";
+    in-out property <string> annotation-label: "";
+    in-out property <string> annotation-value: "";
+    in-out property <string> configuration-name: "";
+    in-out property <string> configuration-value: "";
+    in-out property <string> catalog-query: "";
+    in-out property <string> sync-source-clip: "";
+    in-out property <string> sync-target-clip: "";
+    in-out property <string> sync-source-time: "";
+    in-out property <string> sync-target-time: "";
+    in-out property <string> transfer-path: "";
+    // request(name, argument) is an intent; the host validates every operation.
+    callback request(string, string);
+    property <int> section: 0;
+    // Review tickets and stages belong to the host.
+    in property <int> review-stage: 0;
+    // The host advances this after every review response, including failures.
+    in property <int> review-response: 0;
+    in property <string> review-kind: "";
+    in property <string> review-token: "";
+    in property <string> review-path: "";
+    in property <string> review-detail: "";
+    in property <bool> game-selected: false;
+    in property <string> game-id: "";
+    in property <string> draft-owner: "";
+    in property <bool> can-discard-draft: false;
+    property <bool> draft-current: root.game-selected && root.game-id != "" && root.draft-owner == root.game-id;
+    function send(name: string, value: string) {
+        // Stop and cancel carry no draft. All other requests belong to the current game.
+        if (name == "cancel-job" || (root.draft-current &&
+            (!root.can-discard-draft || name == "discard-draft" || name == "cancel-review"))) {
+            root.request(name, value);
+        }
+    }
+    property <bool> area-edited: true;
+    property <bool> review-pending: false;
+    property <bool> review-invalid: false;
+    in-out property <bool> trust-import: false;
+    in property <int> binding-index: -1;
+    in property <int> object-index: -1;
+    in property <int> card-index: -1;
+    in property <string> binding-label: "";
+    in property <string> object-label: "";
+    in property <string> card-label: "";
+    in property <bool> can-compose: false;
+    in property <bool> can-predict: false;
+    in property <bool> prediction-current: false;
+    in property <string> prediction-status: "";
+    in property <string> prediction-label: "";
+    in property <string> prediction-support: "";
+    property <bool> review-valid: root.verified && root.draft-current && !root.can-discard-draft && !root.busy &&
+        !root.review-pending && !root.review-invalid && root.review-token != "" &&
+        (root.review-kind != "delete_source" || root.review-path != "") &&
+        ((root.review-stage == 1 && (root.review-kind == "delete_source" ||
+          root.review-kind == "unlink_reference" || root.review-kind == "clear_cache" ||
+          root.review-kind == "area" && root.clip-index >= 0 ||
+          (root.review-kind == "merge" || root.review-kind == "reload") && root.trust-import)) ||
+         (root.review-stage == 2 && root.review-kind == "delete_source"));
+    function begin-review(kind: string, argument: string) {
+        if (root.verified && root.draft-current && !root.can-discard-draft && !root.busy && !root.review-pending && root.review-stage == 0) {
+            root.review-invalid = false;
+            root.review-pending = true;
+            root.send(kind, argument);
+        }
+    }
+    function cancel-review() {
+        if (!root.review-pending && !root.busy && root.review-token != "") {
+            root.review-pending = true;
+            root.send("cancel-review", root.review-token);
+        }
+    }
+    changed review-token => { root.review-pending = false; }
+    changed review-response => {
+        root.review-pending = false;
+        if (root.review-stage == 0) { root.review-invalid = false; }
+    }
+    changed review-stage => {
+        if (root.review-stage == 0) {
+            root.review-pending = false;
+            root.review-invalid = false;
+            root.trust-import = false;
+        }
+    }
+    changed area-revision => { root.area-edited = false; }
+    changed game-id => {
+        root.area-edited = true;
+        root.trust-import = false;
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed draft-owner => {
+        root.area-edited = true;
+        root.trust-import = false;
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed video-path => {
+        root.area-edited = true;
+        root.trust-import = false;
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed region-authorized => {
+        if (!root.region-authorized) {
+            root.area-edited = true;
+            if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+        }
+    }
+    changed region-left => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-top => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-right => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-bottom => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed clip-index => {
+        root.area-edited = true;
+        root.trust-import = false;
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed storage-index => {
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed transfer-path => {
+        root.trust-import = false;
+        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+    }
+    changed game-selected => {
+        if (!root.game-selected) {
+            root.trust-import = false;
+            root.area-edited = true;
+            if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+        }
+    }
+    changed busy => { if (!root.busy && root.review-stage == 0) { root.review-pending = false; } }
+    background: #0c1014;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        if !root.draft-current : VideoCopy {
+            text: Desk.tx("Waiting for this game's video workspace.", "Waiting for this game's video workspace.", "正在等待此遊戲的影片工作區。", "正在等待此遊戲的影片工作區。", "正在等待此游戏的视频工作区。");
+        }
+        if !root.draft-current && root.busy : VideoButton {
+            caption: Desk.tx("Cancel job", "Cancel job", "取消工作", "取消工作", "取消任务");
+            available: root.can-cancel;
+            invoke => { root.send("cancel-job", ""); }
+        }
+        if root.draft-current && root.can-discard-draft && root.review-stage == 0 : VerticalLayout {
+            spacing: 6px;
+            VideoCopy {
+                text: Desk.tx("Access was removed. Discard the local draft before continuing.", "Access was removed. Discard the local draft before continuing.", "授權已撤銷。請先捨棄本機草稿再繼續。", "授權已撤銷。請先捨棄本機草稿再繼續。", "授权已撤销。请先丢弃本地草稿再继续。");
+            }
+            VideoButton {
+                caption: Desk.tx("Discard revoked draft", "Discard revoked draft", "捨棄已撤權草稿", "捨棄已撤權草稿", "丢弃已撤权草稿");
+                available: !root.busy && !root.review-pending;
+                invoke => { root.send("discard-draft", ""); }
+            }
+        }
+        if root.review-stage == 0 && root.draft-current && !root.can-discard-draft : ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: root.width - 40px;
+                height: self.preferred-height;
+                spacing: 10px;
+                VideoHeading { text: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习"); }
+                VideoCopy { text: Desk.tx("Review local clips and confirm observations before using them.", "Review local clips and confirm observations before using them.", "檢視本機片段，確認觀察結果後再使用。", "檢視本機片段，確認觀察結果後再使用。", "查看本地片段，确认观察结果后再使用。"); }
+                HorizontalLayout {
+                    spacing: 6px;
+                    VideoButton {
+                        caption: Desk.tx("Clips", "Clips", "片段", "片段", "片段");
+                        primary: root.section == 0;
+                        invoke => { root.section = 0; }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Review", "Review", "審閱", "檢視", "审阅");
+                        primary: root.section == 1;
+                        invoke => { root.section = 1; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    VideoButton {
+                        caption: Desk.tx("Setup", "Setup", "配置", "配置", "配置");
+                        primary: root.section == 2;
+                        invoke => { root.section = 2; }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Storage", "Storage", "儲存管理", "儲存管理", "存储管理");
+                        primary: root.section == 3;
+                        invoke => { root.section = 3; }
+                    }
+                }
+                if !root.verified : VideoCopy {
+                    text: Desk.tx("Actions require host verification.", "Actions require host verification.", "操作需要主程式核實。", "操作需要主程式核實。", "操作需要主程序核实。");
+                }
+                if root.status != "" : VideoCopy { text: root.status; color: #ffce8d; }
+                if root.busy : VideoCopy { text: root.progress-label; }
+                if root.busy : Rectangle {
+                    height: 6px;
+                    background: #26323b;
+                    Rectangle {
+                        width: parent.width * max(0, min(1, root.progress));
+                        height: parent.height;
+                        background: #8eeaf1;
+                    }
+                }
+                if root.busy || root.paused : HorizontalLayout {
+                    spacing: 6px;
+                    VideoButton {
+                        caption: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
+                        available: root.can-pause;
+                        invoke => { root.send("pause", ""); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Resume", "Resume", "繼續", "繼續", "继续");
+                        available: root.can-resume;
+                        invoke => { root.send("resume", ""); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Cancel job", "Cancel job", "取消工作", "取消工作", "取消任务");
+                        available: root.can-cancel;
+                        invoke => { root.send("cancel-job", ""); }
+                    }
+                }
+                if root.section == 0 : VerticalLayout {
+                    spacing: 8px;
+                    VideoHeading { text: Desk.tx("Local clips", "Local clips", "本機片段", "本機片段", "本地片段"); }
+                    VideoCopy {
+                        text: Desk.tx("New clip times: ASCII digits only. Enter integer milliseconds or H:MM:SS with optional .f, .ff or .fff. Minutes and seconds need two digits (00–59).", "New clip times: ASCII digits only. Enter integer milliseconds or H:MM:SS with optional .f, .ff or .fff. Minutes and seconds need two digits (00–59).", "新增片段時間只用 ASCII 數字。輸入整數毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用兩位數（00–59）。", "新增片段時間只用 ASCII 數字。輸入整數毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用兩位數（00–59）。", "新片段时间只用 ASCII 数字。输入整数毫秒或 H:MM:SS，可加 .f、.ff 或 .fff。分秒各用两位数（00–59）。");
+                    }
+                    VideoCopy {
+                        text: Desk.tx("End must follow start and be at most 1 hour. A new clip can be at most 2 minutes long.", "End must follow start and be at most 1 hour. A new clip can be at most 2 minutes long.", "結束時間須晚於開始，且不得超過 1 小時。新片段最長 2 分鐘。", "結束時間須晚於開始，且不得超過 1 小時。新片段最長 2 分鐘。", "结束时间须晚于开始，且不得超过 1 小时。新片段最长 2 分钟。");
+                    }
+                    VideoField {
+                        caption: Desk.tx("Local video path", "Local video path", "本機影片路徑", "本機影片路徑", "本地视频路径");
+                        value <=> root.video-path; edited-value => { root.send("draft-changed", ""); }
+                        available: root.verified && root.can-edit && !root.busy;
+                    }
+                    VideoField {
+                        caption: Desk.tx("Clip start time", "Clip start time", "片段開始時間", "片段開始時間", "片段开始时间");
+                        value <=> root.clip-start; edited-value => { root.send("draft-changed", ""); }
+                        available: root.verified && root.can-edit && !root.busy;
+                    }
+                    VideoField {
+                        caption: Desk.tx("Clip end time", "Clip end time", "片段結束時間", "片段結束時間", "片段结束时间");
+                        value <=> root.clip-end; edited-value => { root.send("draft-changed", ""); }
+                        available: root.verified && root.can-edit && !root.busy;
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Add clip", "Add clip", "新增片段", "新增片段", "添加片段");
+                        available: root.verified && root.can-edit && !root.busy && root.video-path != "" && root.clip-start != "" && root.clip-end != "";
+                        invoke => { root.send("add-clip", ""); }
+                    }
+                    for clip[index] in root.clips : VideoRow {
+                        title: clip.title;
+                        detail: "\{clip.path}\n\{clip.start} – \{clip.end}";
+                        status: clip.status;
+                        selected: index == root.clip-index;
+                        available: !root.busy;
+                        invoke => { root.send("select-clip", "\{index}"); }
+                    }
+                    if root.clips.length == 0 : VideoCopy {
+                        text: Desk.tx("No clips yet. Add a local video and its time range.", "No clips yet. Add a local video and its time range.", "尚無片段。請新增本機影片及起訖時間。", "尚無片段。請新增本機影片及起訖時間。", "暂无片段。请添加本地视频及起止时间。");
+                    }
+                    if root.has-preview : Image {
+                        source: root.preview;
+                        height: min(260px, root.width * 0.5);
+                        image-fit: contain;
+                    }
+                    if root.clip-index >= 0 : VideoCopy { text: root.time-label; }
+                    if root.clip-index >= 0 : Slider {
+                        minimum: 0;
+                        maximum: 1;
+                        value: max(0, min(1, root.position));
+                        enabled: !root.busy;
+                        accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
+                        changed(value) => { root.send("seek", "\{value}"); }
+                    }
+                    if root.clip-index >= 0 : VerticalLayout {
+                        spacing: 8px;
+                        VideoHeading { text: Desk.tx("Authorized area and masks", "Authorized area and masks", "授權區域與遮罩", "授權範圍與遮罩", "授权区域与遮罩"); }
+                        VideoCopy { text: Desk.tx("Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "为所选片段设置可见范围与遮罩，查看实际范围后再授权。"); }
+                        VideoCopy { text: root.region-summary; }
+                        VideoCopy {
+                            text: root.region-authorized
+                                ? Desk.tx("Area authorized", "Area authorized", "區域已授權", "範圍已授權", "区域已授权")
+                                : Desk.tx("Area not authorized", "Area not authorized", "區域尚未授權", "範圍尚未授權", "区域尚未授权");
+                        }
+                        VideoField { caption: Desk.tx("Left", "Left", "左", "左", "左"); value <=> root.region-left; available: root.verified && root.can-edit && !root.busy; edited-value => { root.area-edited = true; root.send("draft-changed", ""); } }
+                        VideoField { caption: Desk.tx("Top", "Top", "上", "上", "上"); value <=> root.region-top; available: root.verified && root.can-edit && !root.busy; edited-value => { root.area-edited = true; root.send("draft-changed", ""); } }
+                        VideoField { caption: Desk.tx("Right", "Right", "右", "右", "右"); value <=> root.region-right; available: root.verified && root.can-edit && !root.busy; edited-value => { root.area-edited = true; root.send("draft-changed", ""); } }
+                        VideoField { caption: Desk.tx("Bottom", "Bottom", "下", "下", "下"); value <=> root.region-bottom; available: root.verified && root.can-edit && !root.busy; edited-value => { root.area-edited = true; root.send("draft-changed", ""); } }
+                        VideoButton {
+                            caption: Desk.tx("Review area permission", "Review area permission", "檢視區域授權", "檢視範圍授權", "查看区域授权");
+                            available: root.verified && root.can-edit && !root.busy;
+                            invoke => { root.area-edited = true; root.begin-review("review-area", ""); }
+                        }
+                        VideoField { caption: Desk.tx("Mask Left", "Mask Left", "遮罩左邊", "遮罩左邊", "遮罩左边"); value <=> root.mask-left; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                        VideoField { caption: Desk.tx("Mask Top", "Mask Top", "遮罩上邊", "遮罩上邊", "遮罩上边"); value <=> root.mask-top; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                        VideoField { caption: Desk.tx("Mask Right", "Mask Right", "遮罩右邊", "遮罩右邊", "遮罩右边"); value <=> root.mask-right; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                        VideoField { caption: Desk.tx("Mask Bottom", "Mask Bottom", "遮罩下邊", "遮罩下邊", "遮罩下边"); value <=> root.mask-bottom; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                        VideoButton {
+                            caption: Desk.tx("Add mask", "Add mask", "新增遮罩", "新增遮罩", "添加遮罩");
+                            available: root.verified && root.can-edit && !root.busy;
+                            invoke => { root.send("add-mask", ""); }
+                        }
+                        for mask[index] in root.masks : VideoRow {
+                            title: mask.title;
+                            detail: mask.detail;
+                            status: mask.status;
+                            selected: index == root.mask-index;
+                            available: !root.busy;
+                            invoke => { root.send("select-mask", "\{index}"); }
+                        }
+                        VideoButton {
+                            caption: Desk.tx("Remove selected mask", "Remove selected mask", "移除所選遮罩", "移除所選遮罩", "移除所选遮罩");
+                            available: root.verified && root.can-edit && !root.busy && root.mask-index >= 0 && root.mask-index < root.masks.length;
+                            invoke => { root.send("remove-mask", "\{root.mask-index}"); }
+                        }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Predict this frame", "Predict this frame", "預測目前畫格", "預測目前影格", "预测当前画面");
+                        available: root.verified && root.can-predict && !root.busy && root.region-authorized && !root.area-edited && root.clip-index >= 0;
+                        invoke => { root.send("predict", ""); }
+                    }
+                    if root.prediction-current && root.region-authorized && !root.area-edited && root.clip-index >= 0 && root.prediction-status != "" : VerticalLayout {
+                        spacing: 4px;
+                        VideoHeading { text: Desk.tx("Frame prediction", "Frame prediction", "畫格預測", "影格預測", "画面预测"); }
+                        VideoCopy { text: root.prediction-status; wrap: word-wrap; }
+                        VideoCopy { text: root.prediction-label; wrap: word-wrap; }
+                        VideoCopy { text: root.prediction-support; wrap: word-wrap; }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Start analysis", "Start analysis", "開始分析", "開始分析", "开始分析");
+                        primary: true;
+                        available: root.verified && root.can-analyze && !root.busy && root.region-authorized && !root.area-edited && root.clip-index >= 0;
+                        invoke => { root.send("analyze", ""); }
+                    }
+                }
+                if root.section == 1 : VerticalLayout {
+                    spacing: 8px;
+                    VideoHeading { text: Desk.tx("Review observations", "Review observations", "審閱觀察結果", "檢視觀察結果", "审阅观察结果"); }
+                    VideoCopy { text: Desk.tx("Suggestions remain unconfirmed until you choose a decision.", "Suggestions remain unconfirmed until you choose a decision.", "建議須由你決定後才會確認。", "建議須由你決定後才會確認。", "建议须由你决定后才会确认。"); }
+                    if root.has-preview : Image {
+                        source: root.preview;
+                        height: min(260px, root.width * 0.5);
+                        image-fit: contain;
+                    }
+                    if root.clip-index >= 0 : VideoCopy { text: root.time-label; }
+                    if root.clip-index >= 0 : Slider {
+                        minimum: 0;
+                        maximum: 1;
+                        value: max(0, min(1, root.position));
+                        enabled: !root.busy;
+                        accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
+                        changed(value) => { root.send("seek", "\{value}"); }
+                    }
+                    for observation[index] in root.observations : VideoRow {
+                        title: observation.title;
+                        detail: observation.detail;
+                        status: observation.status;
+                        selected: index == root.observation-index;
+                        available: !root.busy;
+                        invoke => { root.send("select-observation", "\{index}"); }
+                    }
+                    if root.observations.length == 0 : VideoCopy {
+                        text: Desk.tx("No observations to review.", "No observations to review.", "尚無可審閱的觀察結果。", "尚無可檢視的觀察結果。", "暂无可审阅的观察结果。");
+                    }
+                    VideoField { caption: Desk.tx("Time", "Time", "時間", "時間", "时间"); value <=> root.annotation-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                    VideoCopy { text: Desk.tx("Choose a saved configuration or select names below. No ID or JSON is needed.", "Choose a saved configuration or select names below. No ID or JSON is needed.", "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。", "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。", "选择已保存的配置，或在下方选择名称，无需输入 ID 或 JSON。"); }
+                    for entry[index] in root.configurations : VideoRow {
+                        title: entry.title;
+                        detail: "";
+                        status: "";
+                        selected: index == root.configuration-index;
+                        available: root.verified && root.can-edit && !root.busy;
+                        invoke => { root.send("use-configuration", "\{index}"); }
+                    }
+                    VideoField { caption: Desk.tx("Time", "Time", "時間", "時間", "时间"); value <=> root.annotation-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
+                    VideoLinkPicker {
+                        entries: root.catalog;
+                        query <=> root.catalog-query;
+                        binding-index: root.binding-index;
+                        object-index: root.object-index;
+                        card-index: root.card-index;
+                        binding-label: root.binding-label;
+                        object-label: root.object-label;
+                        card-label: root.card-label;
+                        available: root.verified && root.can-edit && !root.busy;
+                        request(name, value) => { root.send(name, value); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Save manual annotation", "Save manual annotation", "儲存手動標註", "儲存手動標註", "保存手动标注");
+                        available: root.verified && root.can-edit && root.can-compose && !root.busy && root.annotation-time != "";
+                        invoke => { root.send("save-annotation", ""); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Confirm suggestion", "Confirm suggestion", "確認建議", "確認建議", "确认建议");
+                        primary: true;
+                        available: root.verified && root.can-review && !root.busy && root.observation-index >= 0 && root.observation-index < root.observations.length;
+                        invoke => { root.send("confirm-observation", "\{root.observation-index}"); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Reject suggestion", "Reject suggestion", "拒絕建議", "拒絕建議", "拒绝建议");
+                        available: root.verified && root.can-review && !root.busy && root.observation-index >= 0 && root.observation-index < root.observations.length;
+                        invoke => { root.send("reject-observation", "\{root.observation-index}"); }
+                    }
+                }
+                if root.section == 2 : VerticalLayout {
+                    spacing: 8px;
+                    VideoHeading { text: Desk.tx("Manual configuration", "Manual configuration", "手動配置", "手動配置", "手动配置"); }
+                    for entry[index] in root.configurations : VideoRow {
+                        title: entry.title;
+                        detail: entry.detail;
+                        status: entry.status;
+                        selected: index == root.configuration-index;
+                        available: !root.busy;
+                        invoke => { root.send("select-configuration", "\{index}"); }
+                    }
+                    VideoField { caption: Desk.tx("Configuration name", "Configuration name", "配置名稱", "配置名稱", "配置名称"); value <=> root.configuration-name; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
+                    VideoLinkPicker {
+                        entries: root.catalog;
+                        query <=> root.catalog-query;
+                        binding-index: root.binding-index;
+                        object-index: root.object-index;
+                        card-index: root.card-index;
+                        binding-label: root.binding-label;
+                        object-label: root.object-label;
+                        card-label: root.card-label;
+                        available: root.verified && root.can-configure && !root.busy;
+                        request(name, value) => { root.send(name, value); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Save configuration", "Save configuration", "儲存配置", "儲存配置", "保存配置");
+                        available: root.verified && root.can-configure && root.can-compose && !root.busy && root.configuration-name != "";
+                        invoke => { root.send("save-configuration", ""); }
+                    }
+                    VideoHeading { text: Desk.tx("Time mapping", "Time mapping", "時間對映", "時間對映", "时间映射"); }
+                    for entry[index] in root.sync-maps : VideoRow {
+                        title: entry.title;
+                        detail: entry.detail;
+                        status: entry.status;
+                        selected: index == root.sync-index;
+                        available: !root.busy;
+                        invoke => { root.send("select-sync", "\{index}"); }
+                    }
+                    VideoField { caption: Desk.tx("Source clip", "Source clip", "來源片段", "來源片段", "来源片段"); value <=> root.sync-source-clip; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
+                    VideoField { caption: Desk.tx("Target clip", "Target clip", "目標片段", "目標片段", "目标片段"); value <=> root.sync-target-clip; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
+                    VideoField { caption: Desk.tx("Source time", "Source time", "來源時間", "來源時間", "来源时间"); value <=> root.sync-source-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
+                    VideoField { caption: Desk.tx("Target time", "Target time", "目標時間", "目標時間", "目标时间"); value <=> root.sync-target-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
+                    VideoButton {
+                        caption: Desk.tx("Save time mapping", "Save time mapping", "儲存時間對映", "儲存時間對映", "保存时间映射");
+                        available: root.verified && root.can-configure && !root.busy && root.sync-source-clip != "" && root.sync-target-clip != "" && root.sync-source-time != "" && root.sync-target-time != "";
+                        invoke => { root.send("save-sync", ""); }
+                    }
+                }
+                if root.section == 3 : VerticalLayout {
+                    spacing: 8px;
+                    VideoHeading { text: Desk.tx("Storage references", "Storage references", "儲存引用", "儲存引用", "存储引用"); }
+                    for item[index] in root.storage-items : VideoRow {
+                        title: item.title;
+                        detail: "\{item.path}\n\{item.size}\n\{item.references}";
+                        status: "";
+                        selected: index == root.storage-index;
+                        available: !root.busy;
+                        invoke => { root.send("select-storage", "\{index}"); }
+                    }
+                    if root.storage-items.length == 0 : VideoCopy {
+                        text: Desk.tx("No stored references.", "No stored references.", "沒有儲存引用。", "沒有儲存引用。", "没有存储引用。");
+                    }
+                    if !root.game-selected : VideoCopy {
+                        text: Desk.tx("Select a game workspace first.", "Select a game workspace first.", "請先選取遊戲工作區。", "請先選取遊戲工作區。", "请先选择游戏工作区。");
+                        color: #ffce8d;
+                    }
+                    VideoCopy {
+                        text: Desk.tx("Enter an absolute local path. Export needs a new file; import reviews an existing file before merging it into this game.", "Enter an absolute local path. Export needs a new file; import reviews an existing file before merging it into this game.", "輸入本機絕對路徑。匯出須用新檔；匯入會先檢視現有檔案，再合併至此遊戲。", "輸入本機絕對路徑。匯出須用新檔；匯入會先檢視現有檔案，再合併至此遊戲。", "输入本地绝对路径。导出须用新文件；导入会先审阅现有文件，再合并至此游戏。");
+                    }
+                    VideoField {
+                        caption: Desk.tx("Local file path", "Local file path", "本機檔案路徑", "本機檔案路徑", "本地文件路径");
+                        value <=> root.transfer-path; edited-value => { root.send("draft-changed", ""); }
+                        available: root.verified && root.game-selected && root.can-transfer && !root.busy && !root.review-pending;
+                    }
+                    VideoCopy {
+                        text: Desk.tx("Export includes clip identifiers, features, annotations, mappings, synchronization and model checks for this game. It excludes original videos, media paths, permissions and other games.", "Export includes clip identifiers, features, annotations, mappings, synchronization and model checks for this game. It excludes original videos, media paths, permissions and other games.", "匯出包含此遊戲的片段識別、特徵、標註、對映、同步及模型校驗。內容不含原片、媒體路徑、權限或其他遊戲。", "匯出包含此遊戲的片段識別、特徵、標註、對映、同步及模型驗證。內容不含原片、媒體路徑、權限或其他遊戲。", "导出包含此游戏的片段标识、特征、标注、映射、同步和模型校验。内容不含原片、媒体路径、权限或其他游戏。");
+                        wrap: word-wrap;
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Export video learning results for this game", "Export video learning results for this game", "匯出此遊戲的影片學習成果", "匯出此遊戲的影片學習成果", "导出此游戏的视频学习成果");
+                        available: root.verified && root.game-selected && root.can-transfer && !root.busy && !root.review-pending &&
+                            !Desk.confirming && root.review-stage == 0 && root.transfer-path != "";
+                        invoke => { root.send("export", ""); }
+                    }
+                    CheckBox {
+                        text: Desk.tx("I trust the imported human annotations", "I trust the imported human annotations", "我信任匯入的人工作業標註", "我信任匯入的人工標註", "我信任导入的人工标注");
+                        checked <=> root.trust-import;
+                        enabled: root.verified && root.game-selected && !root.busy && !root.review-pending && root.review-stage == 0;
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Review import and merge", "Review import and merge", "檢視匯入及合併", "檢視匯入及合併", "审阅导入和合并");
+                        available: root.verified && root.game-selected && root.can-transfer && !root.busy && !root.review-pending && root.trust-import && root.transfer-path != "";
+                        invoke => { root.begin-review("reload", ""); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Reconnect original", "Reconnect original", "重新連結原片", "重新連結原片", "重新连接原片");
+                        available: root.verified && root.game-selected && root.can-relink && !root.busy && !root.review-pending &&
+                            root.storage-index >= 0 && root.storage-index < root.storage-items.length;
+                        invoke => { root.send("relink", ""); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Review unlink", "Review unlink", "檢視解除引用", "檢視解除引用", "审阅解除引用");
+                        available: root.verified && root.game-selected && root.can-unlink && !root.busy && !root.review-pending &&
+                            root.storage-index >= 0 && root.storage-index < root.storage-items.length;
+                        invoke => { root.begin-review("review-unlink", "\{root.storage-index}"); }
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除");
+                        available: root.verified && root.game-selected && root.can-clear-cache && !root.busy && !root.review-pending &&
+                            root.storage-index >= 0 && root.storage-index < root.storage-items.length;
+                        invoke => { root.begin-review("review-clear-cache", "\{root.storage-index}"); }
+                    }
+                    VideoCopy {
+                        text: Desk.tx("Unlinking or clearing cache does not delete the original video.", "Unlinking or clearing cache does not delete the original video.", "解除引用或清除快取不會刪除原始影片。", "解除引用或清除快取不會刪除原始影片。", "解除引用或清除缓存不会删除原始视频。");
+                    }
+                    VideoCopy {
+                        text: Desk.tx("On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，删除原片需要由当前账户拥有的私有来源目录，所有者须有写入和搜索权限，组和其他人不可访问。只读原片与游戏共享的来源无法在此删除。");
+                    }
+                    VideoButton {
+                        caption: Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片");
+                        danger: true;
+                        available: root.verified && root.game-selected && root.can-delete-original && !root.busy && !root.review-pending &&
+                            root.storage-index >= 0 && root.storage-index < root.storage-items.length;
+                        invoke => { root.begin-review("review-delete", "\{root.storage-index}"); }
+                    }
+
+                }
+            }
+        }
+        if root.review-stage != 0 && root.draft-current : FocusScope {
+            vertical-stretch: 1;
+            property <string> ticket: root.review-token;
+            changed ticket => { cancel-button.focus(); }
+            property <int> stage: root.review-stage;
+            changed stage => { cancel-button.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    if (!event.repeat) { root.cancel-review(); }
+                    return accept;
+                }
+                return reject;
+            }
+            ScrollView {
+                width: parent.width;
+                height: parent.height;
+                VerticalLayout {
+                    width: root.width - 40px;
+                    height: self.preferred-height;
+                    spacing: 10px;
+                    VideoHeading {
+                        text: root.review-kind == "area" ? Desk.tx("Review area permission", "Review area permission", "檢視區域授權", "檢視範圍授權", "查看区域授权") :
+                              root.review-kind == "delete_source" ? Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片") :
+                              root.review-kind == "unlink_reference" ? Desk.tx("Review unlink", "Review unlink", "檢視解除引用", "檢視解除引用", "审阅解除引用") :
+                              root.review-kind == "clear_cache" ? Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除") :
+                              root.review-kind == "merge" ? Desk.tx("Review merge", "Review merge", "檢視合併", "檢視合併", "审阅合并") :
+                              root.review-kind == "reload" ? Desk.tx("Review reload", "Review reload", "檢視重載", "檢視重新載入", "审阅重载") :
+                              Desk.tx("Review unavailable", "Review unavailable", "無法檢視", "無法檢視", "无法审阅");
+                    }
+                    if root.review-kind == "delete_source" : VideoCopy {
+                        text: Desk.tx("Original file path", "Original file path", "原始檔案路徑", "原始檔案路徑", "原始文件路径");
+                    }
+                    VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
+                    VideoCopy { text: root.review-detail; wrap: char-wrap; }
+                    if root.review-kind == "area" : VideoCopy {
+                        text: Desk.tx("Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核对所选片段、范围及遮罩。若有误请取消，此处不会开始分析。");
+                    }
+                    if root.review-kind == "reload" || root.review-kind == "merge" : VideoCopy {
+                        text: Desk.tx("Only confirm if you trust the imported human annotations. Cancel leaves the workspace unchanged.", "Only confirm if you trust the imported human annotations. Cancel leaves the workspace unchanged.", "僅在信任外來人工標註時確認。取消不會變更工作區。", "僅在信任外來人工標註時確認。取消不會變更工作區。", "仅在信任外来人工标注时确认。取消不会更改工作区。");
+                    }
+                    if root.review-kind == "delete_source" && root.review-stage == 1 : VideoCopy {
+                        text: Desk.tx("Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核对完整路径。继续至最终确认，此时尚未删除。");
+                    }
+                    if root.review-stage == 2 : VideoCopy {
+                        text: Desk.tx("Step 2 of 2. Permanently delete the original at the path above. This cannot be undone.", "Step 2 of 2. Permanently delete the original at the path above. This cannot be undone.", "第 2 步，共 2 步。永久刪除上述路徑的原片，無法復原。", "第 2 步，共 2 步。永久刪除上述路徑的原片，無法復原。", "第 2 步，共 2 步。永久删除上述路径的原片，无法撤销。");
+                        color: #ffce8d;
+                    }
+                    if root.review-invalid : VideoCopy {
+                        text: Desk.tx("Selection changed. Cancel and review again.", "Selection changed. Cancel and review again.", "選取內容已變更。請取消並重新檢視。", "選取內容已變更。請取消並重新檢視。", "选择内容已更改。请取消并重新审阅。");
+                        color: #ffce8d;
+                    }
+                    if root.review-pending || root.busy || root.review-token == "" : VideoCopy {
+                        text: Desk.tx("Waiting for review…", "Waiting for review…", "正在等待核對…", "正在等待核對…", "正在等待核对…");
+                    }
+                    cancel-button := VideoButton {
+                        caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                        primary: true;
+                        available: !root.review-pending && !root.busy && root.review-token != "";
+                        invoke => { root.cancel-review(); }
+                        init => { self.focus(); }
+                    }
+                    VideoButton {
+                        caption: root.review-stage == 2
+                            ? Desk.tx("Delete original permanently", "Delete original permanently", "永久刪除原始影片", "永久刪除原始影片", "永久删除原始视频")
+                            : root.review-kind == "delete_source"
+                                ? Desk.tx("Continue to final confirmation", "Continue to final confirmation", "繼續至最後確認", "繼續至最後確認", "继续至最终确认")
+                                : Desk.tx("Confirm reviewed action", "Confirm reviewed action", "確認已檢視操作", "確認已檢視操作", "确认已审阅操作");
+                        danger: root.review-kind == "delete_source";
+                        available: root.review-valid;
+                        invoke => {
+                            if (root.review-valid) {
+                                root.review-pending = true;
+                                root.send("confirm-review", root.review-token);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// OpenAI-Codex_VS_Designer01

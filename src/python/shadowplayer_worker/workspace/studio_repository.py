@@ -8,6 +8,8 @@ publishes verified snapshots and retains originals as exclusive backups.
 
 from contextlib import contextmanager
 import ctypes
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -164,6 +166,282 @@ def _metadata(store, game_id: str) -> str:
         raise WorkspaceError("The studio game metadata is ambiguous")
     return _name(payload["name"])
 
+
+
+# Recovery receipts cover only the new protocol. Legacy backup names are never
+# discovered or adopted. An interrupted publication leaves its receipt and files.
+_RECOVERY_NAME = re.compile(r"\.recovery-v1-([0-9a-f]{32})\.spdb")
+_V2_NAME = re.compile(r"\.v2-original-([0-9a-f]{32})\.spdb")
+_RECEIPT = ".retention-v1.json"
+_RECEIPT_FORMAT = "shadowplayer-studio-retention/1"
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _store_version(data):
+    if len(data) < 100 or not data.startswith(b"SQLite format 3\0"):
+        raise WorkspaceError("Unrecognized studio store")
+    version = int.from_bytes(data[60:64], "big")
+    if version not in (2, 3):
+        raise WorkspaceError("Unsupported studio store version")
+    return version
+
+
+def _receipt_bytes(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=True) + "\n").encode("ascii")
+
+
+def _reference(path, data):
+    actual, stamp = _read_file(path)
+    if actual != data:
+        raise WorkspaceConflict("The recovery copy changed")
+    return dict(name=path.name, sha256=_digest(data), device=str(stamp[0]), inode=str(stamp[1]))
+
+
+def _reference_shape(ref, pattern):
+    if (type(ref) is not dict or set(ref) != {"name", "sha256", "device", "inode"}
+            or type(ref["name"]) is not str or not pattern.fullmatch(ref["name"])
+            or type(ref["sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])
+            or type(ref["device"]) is not str or not re.fullmatch(r"0|[1-9][0-9]*", ref["device"])
+            or type(ref["inode"]) is not str or not re.fullmatch(r"[1-9][0-9]*", ref["inode"])
+            or len(ref["device"]) > 24 or len(ref["inode"]) > 40):
+        raise WorkspaceConflict("Unrecognized studio recovery reference")
+
+
+def _check_reference(directory, ref, pattern, game_id, *, missing=False):
+    _reference_shape(ref, pattern)
+    path = directory / ref["name"]
+    if missing and not os.path.lexists(path):
+        return None
+    data, stamp = _read_file(path)
+    if (str(stamp[0]) != ref["device"] or str(stamp[1]) != ref["inode"]
+            or _digest(data) != ref["sha256"]):
+        raise WorkspaceConflict("The recovery copy identity changed")
+    if pattern is _V2_NAME and _store_version(data) != 2:
+        raise WorkspaceConflict("The original version 2 copy changed")
+    check = LearningStore.from_bytes(data, game_id)
+    try:
+        _metadata(check, game_id)
+    finally:
+        check.close()
+    return data, stamp
+
+
+def _move_noreplace(source, destination, source_id, destination_id):
+    # Both directories must still be the directories checked by the caller.
+    if (_directory_id(source.parent) != source_id
+            or _directory_id(destination.parent) != destination_id
+            or os.path.lexists(destination)):
+        raise WorkspaceConflict("The recovery staging directory changed")
+    if os.name == "nt":
+        os.rename(source, destination)
+    elif sys.platform.startswith("linux"):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        src_fd = os.open(source.parent, flags)
+        try:
+            dst_fd = os.open(destination.parent, flags)
+            try:
+                for fd, expected in ((src_fd, source_id), (dst_fd, destination_id)):
+                    info = os.fstat(fd)
+                    if (info.st_dev, info.st_ino) != expected:
+                        raise WorkspaceConflict("The recovery staging directory changed")
+                try:
+                    rename = ctypes.CDLL(None, use_errno=True).renameat2
+                except AttributeError:
+                    raise WorkspaceError("Exclusive recovery staging is unavailable") from None
+                rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                   ctypes.c_char_p, ctypes.c_uint]
+                rename.restype = ctypes.c_int
+                if rename(src_fd, os.fsencode(source.name), dst_fd,
+                          os.fsencode(destination.name), 1) != 0:
+                    raise WorkspaceConflict("Exclusive recovery staging failed")
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+    else:
+        raise WorkspaceError("Exclusive recovery staging is unavailable")
+    if (_directory_id(source.parent) != source_id
+            or _directory_id(destination.parent) != destination_id):
+        raise WorkspaceConflict("The recovery staging directory changed")
+
+
+
+def _sync_directory(path, identity):
+    if _directory_id(path) != identity:
+        raise WorkspaceConflict("The studio game directory changed")
+    if sys.platform.startswith("linux"):
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != identity:
+                raise WorkspaceConflict("The recovery directory changed")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    # Windows does not expose a portable directory fsync through Python.
+
+
+def _remove_captured(path, data, stamp):
+    if os.name != "nt":
+        # The file was moved without replacement into a newly created 0700
+        # directory. Do not unlink if its identity or contents changed.
+        if _read_file(path) != (data, stamp):
+            raise WorkspaceConflict("Recovery staging requires manual review")
+        path.unlink()
+        return
+    # Delete the verified Windows file by handle, without sharing write/delete.
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    set_info = kernel.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+
+    class Disposition(ctypes.Structure):
+        _fields_ = [("delete_file", ctypes.c_ubyte)]
+
+    handle = create(str(path), 0x80010000, 1, None, 3, 0x00200080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        opened = os.fstat(fd)
+        if (_reparse(opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or _cross_stamp(opened) != _cross_stamp(path.lstat())
+                or (opened.st_dev, opened.st_ino) != stamp[:2]
+                or opened.st_size != len(data)):
+            raise WorkspaceConflict("Recovery staging requires manual review")
+        actual = bytearray()
+        while len(actual) <= len(data):
+            block = os.read(fd, min(1024 * 1024, len(data) + 1 - len(actual)))
+            if not block:
+                break
+            actual.extend(block)
+        if bytes(actual) != data or _stamp(opened) != _stamp(os.fstat(fd)):
+            raise WorkspaceConflict("Recovery staging requires manual review")
+        disposition = Disposition(1)
+        if not set_info(handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        os.close(fd)
+
+
+def _retire_reference(directory, directory_id, ref, game_id):
+    _reference_shape(ref, _RECOVERY_NAME)
+    match = _RECOVERY_NAME.fullmatch(ref["name"])
+    private = directory / (".retire-v1-" + match.group(1))
+    # A leftover staging directory is unresolved evidence, never reclaimed.
+    if os.path.lexists(private):
+        raise WorkspaceConflict("Recovery staging requires manual review")
+    checked = _check_reference(directory, ref, _RECOVERY_NAME, game_id, missing=True)
+    if checked is None:
+        return
+    original, stamp = checked
+    private.mkdir(mode=0o700)
+    private_id = _directory_id(private)
+    if os.name != "nt":
+        info = private.lstat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise WorkspaceConflict("Private recovery staging is unavailable")
+    source = directory / ref["name"]
+    captured = private / "copy.spdb"
+    if _read_file(source) != (original, stamp):
+        raise WorkspaceConflict("The recovery copy changed before staging")
+    _move_noreplace(source, captured, directory_id, private_id)
+    try:
+        data, moved_stamp = _read_file(captured)
+        # Rename can change ctime. Identity and exact bytes must survive it.
+        if (data != original or moved_stamp[:2] != stamp[:2]
+                or _directory_id(private) != private_id):
+            raise WorkspaceConflict("The staged recovery copy changed")
+    except (OSError, WorkspaceError):
+        # Never overwrite a new source or delete an unrecognized capture.
+        try:
+            _move_noreplace(captured, source, private_id, directory_id)
+        except (OSError, WorkspaceError):
+            pass
+        raise WorkspaceConflict("Recovery staging requires manual review") from None
+    if (_directory_id(directory) != directory_id or _directory_id(private) != private_id
+            or _read_file(captured) != (data, moved_stamp)):
+        raise WorkspaceConflict("Recovery staging requires manual review")
+    _remove_captured(captured, data, moved_stamp)
+    _sync_directory(private, private_id)
+    if _directory_id(private) != private_id:
+        raise WorkspaceConflict("Recovery staging requires manual review")
+    private.rmdir()
+    _sync_directory(directory, directory_id)
+
+
+def _read_receipt(directory, game_id, original):
+    path = directory / _RECEIPT
+    if not os.path.lexists(path):
+        return None, None
+    data, stamp = _read_file(path)
+    if len(data) > 4096:
+        raise WorkspaceConflict("Unrecognized studio recovery receipt")
+    try:
+        value = json.loads(data.decode("ascii"))
+        if (type(value) is not dict
+                or set(value) != {"format", "game_id", "state", "published_sha256",
+                                  "current", "retired", "v2"}
+                or value["format"] != _RECEIPT_FORMAT or value["game_id"] != game_id
+                or value["state"] != "committed"
+                or value["published_sha256"] != _digest(original)
+                or _receipt_bytes(value) != data):
+            raise ValueError
+        _reference_shape(value["current"], _RECOVERY_NAME)
+        if value["retired"] is not None:
+            _reference_shape(value["retired"], _RECOVERY_NAME)
+        if value["v2"] is not None:
+            _reference_shape(value["v2"], _V2_NAME)
+        names = [ref["name"] for ref in (value["current"], value["retired"], value["v2"])
+                 if ref is not None]
+        if len(set(names)) != len(names):
+            raise ValueError
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise WorkspaceConflict("Recovery receipt requires manual review") from None
+    _check_reference(directory, value["current"], _RECOVERY_NAME, game_id)
+    if value["v2"] is not None:
+        _check_reference(directory, value["v2"], _V2_NAME, game_id)
+    return value, (data, stamp)
+
+
+def _write_receipt(directory, directory_id, value, previous):
+    path = directory / _RECEIPT
+    data = _receipt_bytes(value)
+    if _directory_id(directory) != directory_id:
+        raise WorkspaceConflict("The studio game directory changed")
+    if previous is None:
+        write_verified_exclusive(path, data)
+    else:
+        stage = directory / (".stage-" + uuid.uuid4().hex + ".spdb")
+        write_verified_exclusive(stage, data)
+        staged, stamp = _read_file(stage)
+        if (staged != data or _directory_id(directory) != directory_id
+                or _read_file(path) != previous or _read_file(stage) != (staged, stamp)):
+            raise WorkspaceConflict("The recovery receipt changed")
+        os.replace(stage, path)
+    _sync_directory(directory, directory_id)
+    actual = _read_file(path)
+    if actual[0] != data or _directory_id(directory) != directory_id:
+        raise WorkspaceConflict("The recovery receipt could not be verified")
+    return actual
 
 class StudioRepository:
     """Use only a specifically registered root and its bounded studio namespace."""
@@ -420,7 +698,7 @@ class StudioRepository:
                 replacement = store.to_bytes()
             finally:
                 store.close()
-            if replacement == original:
+            if updated_revision == revision or replacement == original:
                 return updated_revision
             check = LearningStore.from_bytes(replacement, game_id)
             try:
@@ -437,43 +715,84 @@ class StudioRepository:
         if (self._path(game_id) != target or _directory_id(target.parent) != directory_id
                 or _read_file(target) != (original, stamp)):
             raise WorkspaceConflict("The studio store changed")
-        # Keep the original even when a later check or publication fails.
-        backup = target.parent / (".backup-" + uuid.uuid4().hex + ".spdb")
+        before_version = _store_version(original)
+        after_version = _store_version(replacement)
+        if after_version < before_version:
+            raise WorkspaceConflict("The studio store version changed")
+        directory = target.parent
+        receipt, receipt_stamp = _read_receipt(directory, game_id, original)
+        if receipt is not None and receipt["retired"] is not None:
+            if _read_file(target) != (original, stamp):
+                raise WorkspaceConflict("The studio store changed")
+            _retire_reference(directory, directory_id, receipt["retired"], game_id)
+        permanent = receipt["v2"] if receipt is not None else None
+        if before_version == 2 and after_version == 3:
+            if permanent is not None:
+                raise WorkspaceConflict("The original version 2 copy already exists")
+            legacy = directory / (".v2-original-" + uuid.uuid4().hex + ".spdb")
+            write_verified_exclusive(legacy, original)
+            permanent = _reference(legacy, original)
+            _check_reference(directory, permanent, _V2_NAME, game_id)
+        # Retain the exact pre-change store. Only receipts from this protocol
+        # can retire a prior copy; unrelated legacy backups are never touched.
+        backup = directory / (".recovery-v1-" + uuid.uuid4().hex + ".spdb")
         write_verified_exclusive(backup, original)
-        stage = target.parent / (".stage-" + uuid.uuid4().hex + ".spdb")
+        current = _reference(backup, original)
+        _check_reference(directory, current, _RECOVERY_NAME, game_id)
+        stage = directory / (".stage-" + uuid.uuid4().hex + ".spdb")
         write_verified_exclusive(stage, replacement)
         staged, stage_stamp = _read_file(stage)
         if staged != replacement:
             raise WorkspaceConflict("The staged store changed")
-        if (self._path(game_id) != target or _directory_id(target.parent) != directory_id
+        if (self._path(game_id) != target or _directory_id(directory) != directory_id
                 or _read_file(target) != (original, stamp)):
             raise WorkspaceConflict("The studio store changed before publication")
-        if _read_file(stage) != (replacement, stage_stamp):
-            raise WorkspaceConflict("The staged store changed before publication")
+        prepared = dict(format=_RECEIPT_FORMAT, game_id=game_id, state="prepared",
+                        published_sha256=_digest(replacement), current=current,
+                        retired=receipt["current"] if receipt is not None else None, v2=permanent)
+        prepared_stamp = _write_receipt(directory, directory_id, prepared, receipt_stamp)
+        if (self._path(game_id) != target or _directory_id(directory) != directory_id
+                or _read_file(target) != (original, stamp)
+                or _read_file(stage) != (replacement, stage_stamp)
+                or _read_file(directory / _RECEIPT) != prepared_stamp):
+            raise WorkspaceConflict("The studio store changed before publication")
         os.replace(stage, target)
         try:
+            _sync_directory(directory, directory_id)
             published, published_stamp = _read_file(target)
             if published != replacement or published_stamp[:2] != stage_stamp[:2]:
                 raise WorkspaceConflict("The published store could not be verified")
         except (OSError, WorkspaceError):
-            # Restore only a positively identified publication; never replace
-            # an independently changed file. Preserve the backup on failure.
+            # A prepared receipt blocks further writes until recovery is reviewed.
+            # Restore only a positively identified publication.
             try:
-                if self._path(game_id) != target or _directory_id(target.parent) != directory_id:
+                if self._path(game_id) != target or _directory_id(directory) != directory_id:
                     raise WorkspaceConflict("The studio game directory changed")
-                current, current_stamp = _read_file(target)
-                if current != replacement or current_stamp[:2] != stage_stamp[:2]:
+                current_data, current_stamp = _read_file(target)
+                if current_data != replacement or current_stamp[:2] != stage_stamp[:2]:
                     raise WorkspaceConflict("The published store changed")
-                restore = target.parent / (".restore-" + uuid.uuid4().hex + ".spdb")
+                restore = directory / (".restore-" + uuid.uuid4().hex + ".spdb")
                 write_verified_exclusive(restore, original)
-                if _read_file(target) != (current, current_stamp):
+                if _read_file(target) != (current_data, current_stamp):
                     raise WorkspaceConflict("The published store changed")
                 os.replace(restore, target)
+                _sync_directory(directory, directory_id)
                 if _read_file(target)[0] != original:
                     raise WorkspaceConflict("The original could not be restored")
             except (OSError, WorkspaceError):
-                raise WorkspaceConflict("Studio recovery requires the retained backup") from None
+                raise WorkspaceConflict("Studio recovery requires the retained copy") from None
             raise WorkspaceConflict("Publication failed; the original was restored") from None
+        # Do not report an unqualified failure if the new store was published.
+        # A failed receipt commit leaves the prepared evidence for review.
+        try:
+            if (self._path(game_id) != target or _directory_id(directory) != directory_id
+                    or _read_file(target) != (published, published_stamp)
+                    or _read_file(directory / _RECEIPT) != prepared_stamp):
+                raise WorkspaceConflict("The published store changed")
+            committed = dict(prepared, state="committed")
+            _write_receipt(directory, directory_id, committed, prepared_stamp)
+        except (OSError, WorkspaceError):
+            raise WorkspaceConflict("Store published; recovery receipt requires review") from None
 
     def _exchange_path(self, raw: str, *, missing=False) -> Path:
         if type(raw) is not str or not Path(raw).is_absolute() or ".." in Path(raw).parts:
@@ -483,7 +802,8 @@ class StudioRepository:
         path = resolve_in_root(self._root, raw, allow_missing=missing)
         relative = path.relative_to(self._root)
         if any(part.casefold().startswith((".shadowplayer-", ".pending-", ".backup-",
-                                          ".stage-", ".restore-"))
+                                          ".stage-", ".restore-", ".retention-", ".recovery-v1-",
+                                          ".v2-original-", ".retire-v1-"))
                or part.endswith((" ", ".")) or ":" in part for part in relative.parts):
             raise WorkspaceError("Reserved exchange path")
         _reject_internal(relative)

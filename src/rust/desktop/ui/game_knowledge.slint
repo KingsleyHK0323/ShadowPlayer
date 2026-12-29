@@ -1,0 +1,435 @@
+// OpenAI-Codex_KnowledgeUI53
+// Game knowledge is a view of caller-owned data. The caller validates all requests,
+// preserves drafts on navigation, and supplies localized field labels and values.
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export struct KnowledgeGame {
+    id: string,
+    title: string,
+}
+export struct KnowledgeRow {
+    id: string,
+    title: string,
+    detail: string,
+    origin: string,
+    version: string,
+    cost: string,
+    effect: string,
+    trigger: string,
+    profile: string,
+    combination: string,
+    duration: string,
+    device: string,
+    conflict-id: string,
+    conflict-text: string,
+}
+export struct KnowledgeField {
+    id: string,
+    label: string,
+    kind: string,
+    value: string,
+    mandatory: bool,
+    readonly: bool,
+    type-label: string,
+    help: string,
+    error: string,
+    choices: [string],
+}
+
+// Requests use stable IDs, never displayed row positions. The host owns selection,
+// pagination, drafts, validation and all confirmation or transfer effects.
+// section: 0 data, 1 bindings, 2 catalogue, 3 transfers, 4 steps.
+// request operations: game, new-game, section, search, filter, page, select, new, save,
+// discard, review-delete, locate, preview-import, review-export, review-restore,
+// select-step, confirm, cancel-review. Page values are zero-based decimal indices.
+// field-edited carries a schema field ID and its new textual value.
+// Field kinds are text, number, multiline or choice. The host supplies type labels,
+// help, required flags, errors and choice values, including device and duration
+// options for each binding profile. Card IDs and version fields are host-validated.
+// Review lines describe the exact batch, destination and restore effects. The host
+// must echo updated fields and reject stale or invalid requests.
+ // Review controls activate on a matching key release. A held key cannot confirm a new view.
+ component KnowledgeAction inherits FocusScope {
+     in property <string> caption;
+     in property <bool> available: true;
+     in property <bool> primary: false;
+     in property <bool> initial-focus: false;
+     in property <bool> can-dismiss: false;
+     callback invoke();
+     callback dismiss();
+     callback focus-requested();
+     property <string> down-key: "";
+     enabled: root.available;
+     accessible-role: button;
+     accessible-label: root.caption;
+     min-height: max(44px, action-text.preferred-height + 16px);
+     preferred-height: self.min-height;
+     function take-focus() {
+         if (root.initial-focus && root.available) {
+             root.focus();
+             root.focus-requested();
+         }
+     }
+     init => { root.take-focus(); }
+     changed initial-focus => { root.take-focus(); }
+     changed available => {
+         if (!root.available) { root.down-key = ""; }
+         else { root.take-focus(); }
+     }
+     changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+     key-pressed(event) => {
+         if (event.text == Key.Escape && root.can-dismiss) {
+             if (!event.repeat && root.available) { root.dismiss(); }
+             return accept;
+         }
+         if (root.available && root.has-focus && (event.text == Key.Return || event.text == " ")) {
+             if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
+             return accept;
+         }
+         return reject;
+     }
+     key-released(event) => {
+         if (root.down-key != "" && event.text == root.down-key) {
+             root.down-key = "";
+             if (root.available && root.has-focus) { root.invoke(); }
+             return accept;
+         }
+         return reject;
+     }
+     Rectangle {
+         background: !root.available ? #182027 : hit.pressed || root.down-key != "" ? #31515a :
+             hit.has-hover ? #24343d : root.primary ? #8eeaf1 : #141c22;
+         border-width: root.has-focus ? 2px : 1px;
+         border-color: root.has-focus ? #eef5fa : #354650;
+         border-radius: 5px;
+     }
+     action-text := Text {
+         x: 8px;
+         width: parent.width - 16px;
+         height: parent.height;
+         text: root.caption;
+         color: root.primary && root.available && !hit.has-hover && !hit.pressed && root.down-key == "" ? #0c1014 : #eef5fa;
+         font-size: 14px;
+         font-weight: 600;
+         horizontal-alignment: center;
+         vertical-alignment: center;
+         wrap: word-wrap;
+     }
+     hit := TouchArea {
+         enabled: root.available;
+         clicked => { root.down-key = ""; root.focus(); root.invoke(); }
+     }
+ }
+export component GameKnowledge inherits Rectangle {
+    in property <[KnowledgeGame]> games;
+    in property <string> game-id;
+    in property <int> section: 0;
+    // 0 entries, 1 field definitions, 2 binding profiles; supplied by the service.
+    in property <int> view: 0;
+    in property <[KnowledgeRow]> rows;
+    in property <string> selected-id;
+    in property <[KnowledgeField]> fields;
+    in-out property <string> query: "";
+    in-out property <int> filter: 0;
+    in property <int> page: 0;
+    in property <bool> more: false;
+    in property <bool> editing: false;
+    in property <bool> dirty: false;
+    in property <bool> can-save: false;
+    in property <bool> can-delete: false;
+    in property <bool> busy: false;
+    in-out property <string> transfer-path: "";
+    in property <[KnowledgeRow]> steps;
+    in property <string> selected-step;
+    in property <bool> reviewing: false;
+    in property <string> review-id;
+    in property <string> review-title;
+    in property <[string]> review-lines;
+    in property <bool> can-confirm: false;
+    in property <string> notice;
+    callback request(string, string);
+    callback field-edited(string, string);
+    property <bool> locked: root.busy || root.reviewing;
+    property <bool> games-open: false;
+    property <bool> return-pending: false;
+    property <string> submitted-review: "";
+    changed review-id => { root.submitted-review = ""; }
+    changed reviewing => { if (root.reviewing) { root.return-pending = true; root.submitted-review = ""; } }
+    background: #0c1014;
+    if !root.reviewing : ScrollView {
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            width: root.width - 32px;
+            padding: 10px;
+            spacing: 10px;
+            Text {
+                text: Desk.tx("Game knowledge", "Game knowledge", "遊戲資料庫", "遊戲知識庫", "游戏知识库");
+                color: #eef5fa;
+                font-size: 22px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            if !root.reviewing : VerticalLayout {
+                spacing: 10px;
+                KnowledgeAction {
+                    caption: Desk.tx("Choose a game", "Choose a game", "選擇遊戲", "選擇遊戲", "选择游戏") + " · " + root.game-id;
+                    available: !root.locked;
+                    initial-focus: root.return-pending;
+                    focus-requested => { root.return-pending = false; }
+                    invoke => { root.games-open = !root.games-open; }
+                }
+                if root.games-open : VerticalLayout {
+                    spacing: 4px;
+                    DeskButton {
+                        caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
+                        enabled: !root.locked;
+                        activated => { root.request("new-game", ""); root.games-open = false; }
+                    }
+                    for game in root.games : DeskButton {
+                        caption: game.title + " · " + game.id;
+                        selected: game.id == root.game-id;
+                        enabled: !root.locked;
+                        activated => { root.request("game", game.id); root.games-open = false; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    DeskButton { caption: Desk.tx("Data", "Data", "資料", "資料", "数据"); enabled: !root.locked; selected: root.section == 0; activated => { root.request("section", "0"); } }
+                    DeskButton { caption: Desk.tx("Bindings", "Bindings", "按鍵配置", "按鍵配置", "按键配置"); enabled: !root.locked; selected: root.section == 1; activated => { root.request("section", "1"); } }
+                    DeskButton { caption: Desk.tx("Catalogue", "Catalogue", "圖鑑", "圖鑑", "图鉴"); enabled: !root.locked; selected: root.section == 2; activated => { root.request("section", "2"); } }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    DeskButton { caption: Desk.tx("Import / export", "Import / export", "匯入／匯出", "匯入／匯出", "导入／导出"); enabled: !root.locked; selected: root.section == 3; activated => { root.request("section", "3"); } }
+                    DeskButton { caption: Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤"); enabled: !root.locked; selected: root.section == 4; activated => { root.request("section", "4"); } }
+                }
+                if root.section >= 0 && root.section <= 2 : VerticalLayout {
+                    spacing: 8px;
+                    if root.section == 0 || root.section == 2 : DeskButton {
+                        caption: Desk.tx("Manage fields", "Manage fields", "管理欄位", "管理欄位", "管理字段");
+                        selected: root.view == 1;
+                        enabled: !root.locked && root.game-id != "";
+                        activated => { root.request("fields", ""); }
+                    }
+                    if root.section == 1 : DeskButton {
+                        caption: Desk.tx("Manage profiles", "Manage profiles", "管理配置", "管理配置", "管理配置");
+                        selected: root.view == 2;
+                        enabled: !root.locked && root.game-id != "";
+                        activated => { root.request("profiles", ""); }
+                    }
+                    BodyText { value: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏"); }
+                    FieldInput {
+                        label: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏");
+                        value: root.query;
+                        enabled: !root.locked;
+                        edited(value) => { root.query = value; root.request("search", value); }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        DeskButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
+                        DeskButton { caption: Desk.tx("Manual", "Manual", "手動", "手動", "手动"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
+                        DeskButton { caption: Desk.tx("Samples", "Samples", "樣本", "樣本", "样本"); selected: root.filter == 2; enabled: !root.locked; activated => { root.filter = 2; root.request("filter", "2"); } }
+                    }
+                    if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
+                    if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
+                    if root.rows.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
+                    for row in root.rows : VerticalLayout {
+                        spacing: 3px;
+                        DeskButton {
+                            caption: row.title + " · " + row.id;
+                            selected: row.id == root.selected-id;
+                            enabled: !root.locked;
+                            activated => { root.request("select", row.id); }
+                        }
+                        if row.id == root.selected-id : BodyText { value: row.origin + " · " + row.detail; }
+                        if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
+                            value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
+                        }
+                        if row.id == root.selected-id && root.section == 1 && root.view == 0 && row.conflict-id != "" : VerticalLayout {
+                            BodyText { value: row.conflict-text; warning: true; }
+                            DeskButton { caption: Desk.tx("Locate conflict", "Locate conflict", "定位衝突", "定位衝突", "定位冲突"); enabled: !root.locked;  activated => { root.request("locate", row.conflict-id); } }
+                        }
+                        if row.id == root.selected-id && root.section == 2 && root.view == 0 : BodyText {
+                            value: row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DeskButton { caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页"); enabled: !root.locked && root.page > 0;  activated => { root.request("page", "\{root.page - 1}"); } }
+                        DeskButton { caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页"); enabled: !root.locked && root.more;  activated => { root.request("page", "\{root.page + 1}"); } }
+                    }
+                    if root.view == 0 : DeskButton { caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目"); enabled: !root.locked && root.game-id != "";  activated => { root.request("new", ""); } }
+                    if root.view == 1 : DeskButton {
+                        caption: Desk.tx("New field", "New field", "新增欄位", "新增欄位", "新增字段");
+                        enabled: !root.locked && root.game-id != "";
+                        activated => { root.request("new-field", ""); }
+                    }
+                    if root.view == 2 : DeskButton {
+                        caption: Desk.tx("New profile", "New profile", "新增配置", "新增配置", "新增配置");
+                        enabled: !root.locked && root.game-id != "";
+                        activated => { root.request("new-profile", ""); }
+                    }
+                    if root.view == 2 && root.selected-id != "" : VerticalLayout {
+                        spacing: 6px;
+                        DeskButton {
+                            caption: Desk.tx("Edit profile", "Edit profile", "編輯配置", "編輯配置", "编辑配置");
+                            enabled: !root.locked;
+                            activated => { root.request("edit-profile", root.selected-id); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Copy profile", "Copy profile", "複製配置", "複製配置", "复制配置");
+                            enabled: !root.locked;
+                            activated => { root.request("copy-profile", root.selected-id); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Review active profile", "Review active profile", "預覽啟用配置", "預覽啟用配置", "预览启用配置");
+                            enabled: !root.locked;
+                            activated => { root.request("use-profile", root.selected-id); }
+                        }
+                    }
+                    if root.editing : VerticalLayout {
+                        spacing: 8px;
+                        for field in root.fields : VerticalLayout {
+                            spacing: 3px;
+                            BodyText { value: field.label + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
+                            if field.type-label != "" : BodyText { value: field.type-label; }
+                            if field.help != "" : BodyText { value: field.help; }
+                            if field.kind == "choice" : VerticalLayout {
+                                spacing: 3px;
+                                for choice in field.choices : DeskButton {
+                                    caption: choice;
+                                    selected: choice == field.value;
+                                    enabled: !root.locked && !field.readonly;
+                                    activated => { root.field-edited(field.id, choice); }
+                                }
+                            }
+                            if field.kind != "choice" : FieldInput {
+                                label: field.label;
+                                value: field.value;
+                                multiline: field.kind == "multiline";
+                                enabled: !root.locked && !field.readonly;
+                                edited(value) => { root.field-edited(field.id, value); }
+                            }
+                            if field.error != "" : BodyText { value: field.error; warning: true; }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DeskButton { caption: Desk.tx("Save changes", "Save changes", "儲存變更", "儲存變更", "保存更改"); enabled: !root.locked && root.can-save; primary: true; activated => { root.request("save", ""); } }
+                            DeskButton { caption: Desk.tx("Cancel edits", "Cancel edits", "取消編輯", "取消編輯", "取消编辑"); enabled: !root.locked;  activated => { root.request("discard", ""); } }
+                        }
+                    }
+                    if root.view == 0 : DeskButton { caption: Desk.tx("Review deletion", "Review deletion", "預覽刪除", "預覽刪除", "预览删除"); enabled: !root.locked && root.can-delete && root.selected-id != "";  activated => { root.request("review-delete", root.selected-id); } }
+                    if root.view == 1 : DeskButton {
+                        caption: Desk.tx("Review field deletion", "Review field deletion", "預覽刪除欄位", "預覽刪除欄位", "预览删除字段");
+                        enabled: !root.locked && root.can-delete && root.selected-id != "";
+                        activated => { root.request("review-delete-field", root.selected-id); }
+                    }
+                }
+                if root.section == 3 : VerticalLayout {
+                    spacing: 8px;
+                    BodyText { value: Desk.tx("Absolute file path", "Absolute file path", "完整檔案路徑", "完整檔案路徑", "完整文件路径"); }
+                    FieldInput {
+                        label: Desk.tx("Absolute file path", "Absolute file path", "完整檔案路徑", "完整檔案路徑", "完整文件路径");
+                        value: root.transfer-path;
+                        enabled: !root.locked;
+                        edited(value) => { root.transfer-path = value; }
+                    }
+                    DeskButton { caption: Desk.tx("Preview import", "Preview import", "預覽匯入", "預覽匯入", "预览导入"); enabled: !root.locked && root.transfer-path != "";  activated => { root.request("preview-import", root.transfer-path); } }
+                    DeskButton { caption: Desk.tx("Review export", "Review export", "預覽匯出", "預覽匯出", "预览导出"); enabled: !root.locked && root.transfer-path != "";  activated => { root.request("review-export", root.transfer-path); } }
+                    DeskButton {
+                        caption: Desk.tx("Review restore file", "Review restore file", "預覽從檔案還原", "預覽從檔案還原", "预览从文件恢复");
+                        enabled: !root.locked && root.transfer-path != "";
+                        activated => { root.request("preview-restore-file", root.transfer-path); }
+                    }
+                }
+                if root.section == 4 : VerticalLayout {
+                    spacing: 6px;
+                    if root.steps.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
+                    for step in root.steps : DeskButton {
+                        caption: step.title + " · " + step.detail;
+                        selected: root.selected-step == step.id;
+                        enabled: !root.locked;
+                        activated => { root.request("select-step", step.id); }
+                    }
+                    DeskButton { caption: Desk.tx("Review restore", "Review restore", "預覽還原", "預覽還原", "预览还原"); enabled: !root.locked && root.selected-step != "";  activated => { root.request("review-restore", root.selected-step); } }
+                }
+            }
+            if root.notice != "" : BodyText { value: root.notice; }
+        }
+    }
+    // A separate scroll view starts at the review heading and keeps cancellation visible.
+    if root.reviewing : ScrollView {
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            width: root.width - 32px;
+            padding: 10px;
+            spacing: 8px;
+            Text {
+                text: Desk.tx("Review before confirming", "Review before confirming", "確認前請檢查", "確認前請檢查", "确认前请检查");
+                color: #ffce8d;
+                font-size: 18px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            KnowledgeAction {
+                caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                available: !root.busy;
+                initial-focus: true;
+                can-dismiss: true;
+                invoke => { root.request("cancel-review", ""); }
+                dismiss => { root.request("cancel-review", ""); }
+            }
+            BodyText { value: root.review-title; }
+            for line in root.review-lines : BodyText { value: line; }
+            KnowledgeAction {
+                caption: Desk.tx("Confirm", "Confirm", "確認", "確認", "确认");
+                available: !root.busy && root.can-confirm && root.review-id != "" && root.submitted-review != root.review-id;
+                primary: true;
+                can-dismiss: true;
+                invoke => { root.submitted-review = root.review-id; root.request("confirm", root.review-id); }
+                dismiss => { if (!root.busy) { root.request("cancel-review", ""); } }
+            }
+        }
+    }
+}
+
+component BodyText inherits Text {
+    in property <string> value;
+    in property <bool> warning: false;
+    text: root.value;
+    color: root.warning ? #ffce8d : #a8bbc5;
+    font-size: 15px;
+    wrap: word-wrap;
+}
+component FieldInput inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> enabled: true;
+    in property <bool> multiline: false;
+    callback edited(string);
+    min-height: root.multiline ? 100px : 44px;
+    background: #101a21;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? #8eeaf1 : #354650;
+    border-radius: 5px;
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.value;
+        color: #eef5fa;
+        font-size: 15px;
+        single-line: !root.multiline;
+        wrap: word-wrap;
+        read-only: !root.enabled;
+        accessible-label: root.label;
+        edited => { if (root.enabled) { root.edited(self.text); } }
+    }
+}
+// OpenAI-Codex_KnowledgeUI53
+// OpenAI-Codex_StudioIntegration
+// OpenAI-Codex_VS_Designer02

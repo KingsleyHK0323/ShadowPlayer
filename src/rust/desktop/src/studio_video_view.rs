@@ -1,0 +1,198 @@
+//! Strict local video view and Slint projection.
+//! OpenAI-Codex_VideoHost52
+
+use crate::{Desk, DeskWindow, Studio, VideoClip, VideoEntry, VideoStorageItem};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use slint::ComponentHandle;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Edits {
+    pub video_path: String, pub clip_start: String, pub clip_end: String,
+    pub region_left: String, pub region_top: String, pub region_right: String, pub region_bottom: String,
+    pub mask_left: String, pub mask_top: String, pub mask_right: String, pub mask_bottom: String,
+    pub annotation_time: String, pub annotation_label: String, pub annotation_value: String,
+    pub configuration_name: String, pub configuration_value: String, pub catalog_query: String,
+    pub sync_source_clip: String, pub sync_target_clip: String, pub sync_source_time: String,
+    pub sync_target_time: String, pub transfer_path: String,
+}
+
+impl Edits {
+    pub fn read(ui: &DeskWindow) -> Self {
+        let s = ui.global::<Studio>();
+        Self {
+            video_path: s.get_v_video_path().to_string(), clip_start: s.get_v_clip_start().to_string(),
+            clip_end: s.get_v_clip_end().to_string(), region_left: s.get_v_region_left().to_string(),
+            region_top: s.get_v_region_top().to_string(), region_right: s.get_v_region_right().to_string(),
+            region_bottom: s.get_v_region_bottom().to_string(), mask_left: s.get_v_mask_left().to_string(),
+            mask_top: s.get_v_mask_top().to_string(), mask_right: s.get_v_mask_right().to_string(),
+            mask_bottom: s.get_v_mask_bottom().to_string(), annotation_time: s.get_v_annotation_time().to_string(),
+            annotation_label: s.get_v_annotation_label().to_string(), annotation_value: s.get_v_annotation_value().to_string(),
+            configuration_name: s.get_v_configuration_name().to_string(),
+            configuration_value: s.get_v_configuration_value().to_string(), catalog_query: s.get_v_catalog_query().to_string(),
+            sync_source_clip: s.get_v_sync_source_clip().to_string(), sync_target_clip: s.get_v_sync_target_clip().to_string(),
+            sync_source_time: s.get_v_sync_source_time().to_string(), sync_target_time: s.get_v_sync_target_time().to_string(),
+            transfer_path: s.get_v_transfer_path().to_string(),
+        }
+    }
+
+    pub fn clear(ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        s.set_v_video_path("".into()); s.set_v_clip_start("".into()); s.set_v_clip_end("".into());
+        s.set_v_region_left("".into()); s.set_v_region_top("".into()); s.set_v_region_right("".into()); s.set_v_region_bottom("".into());
+        s.set_v_mask_left("".into()); s.set_v_mask_top("".into()); s.set_v_mask_right("".into()); s.set_v_mask_bottom("".into());
+        s.set_v_annotation_time("".into()); s.set_v_annotation_label("".into()); s.set_v_annotation_value("".into());
+        s.set_v_configuration_name("".into()); s.set_v_configuration_value("".into()); s.set_v_catalog_query("".into());
+        s.set_v_sync_source_clip("".into()); s.set_v_sync_target_clip("".into());
+        s.set_v_sync_source_time("".into()); s.set_v_sync_target_time("".into()); s.set_v_transfer_path("".into());
+    }
+}
+
+pub(super) fn language(ui: &DeskWindow) -> &'static str {
+    match ui.global::<Desk>().get_lang() { 1 => "en-GB", 2 => "zh-HK", 3 => "zh-TW", 4 => "zh-CN", _ => "en-US" }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Clip {
+    pub title: String, pub path: String, pub start: String, pub end: String, pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Entry { pub title: String, pub detail: String, pub status: String }
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Storage {
+    pub title: String, pub path: String, pub size: String, pub references: String, pub delete_token: String,
+    pub clip_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StatusCode {
+    Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
+    Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecoveryState { Prepared, Staged }
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Recovery { pub id: String, pub state: RecoveryState }
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopKind { Preview, Analysis }
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StopJob { pub job_id: String, pub kind: StopKind }
+
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct View {
+    pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub configurations: Vec<Entry>,
+    pub catalog: Vec<Entry>, pub sync_maps: Vec<Entry>, pub storage_items: Vec<Storage>,
+    pub clip_index: i32, pub mask_index: i32, pub observation_index: i32, pub configuration_index: i32,
+    pub catalog_index: i32, pub sync_index: i32, pub storage_index: i32,
+    pub position: f32, pub time_label: String, pub region_summary: String, pub region_authorized: bool,
+    pub status: String, pub status_code: StatusCode, pub progress_label: String, pub progress: f32, pub verified: bool, pub busy: bool,
+    pub storage_recoveries: Vec<Recovery>, pub manual_recovery_required: bool, pub stop_jobs: Vec<StopJob>,
+    pub paused: bool, pub can_edit: bool, pub can_analyze: bool, pub can_pause: bool, pub can_resume: bool,
+    pub can_cancel: bool, pub can_review: bool, pub can_configure: bool, pub can_transfer: bool,
+    pub can_relink: bool, pub can_unlink: bool, pub can_clear_cache: bool, pub can_delete_original: bool,
+    #[serde(flatten)] pub extra: BTreeMap<String, Value>,
+}
+
+fn index_ok(index: i32, len: usize) -> bool { index == -1 || (index >= 0 && (index as usize) < len) }
+pub(super) fn storage_known(row: &Storage) -> bool {
+    fn decimal(s: &str) -> Option<u64> {
+        if s.is_empty() || s.len() > 20 || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        s.parse().ok()
+    }
+    hex(&row.clip_sha256, 64) && !row.path.is_empty() && decimal(&row.size).is_some() && decimal(&row.references).is_some_and(|n| n > 0)
+}
+
+fn unknown(ui: &DeskWindow) -> slint::SharedString {
+    crate::messages::tr(ui.global::<Desk>().get_lang(), "Unknown", "Unknown", "未知", "未知", "未知")
+}
+
+pub(super) fn hex(value: &str, size: usize) -> bool {
+    value.len() == size && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+impl View {
+    pub fn parse(value: Value) -> Option<Self> {
+        let v: Self = serde_json::from_value(value).ok()?;
+        if !v.verified || !v.position.is_finite() || !(0.0..=1.0).contains(&v.position)
+            || !v.progress.is_finite() || !(0.0..=1.0).contains(&v.progress)
+            || [v.clips.len(), v.masks.len(), v.observations.len(), v.configurations.len(),
+                v.catalog.len(), v.sync_maps.len(), v.storage_items.len()].iter().any(|n| *n > 4096)
+            || v.clips.len() > 256 || v.masks.len() > 64 || v.storage_items.len() != v.clips.len()
+            || v.storage_recoveries.len() > 4096 || v.stop_jobs.len() > 256
+            || v.storage_recoveries.iter().any(|r| !hex(&r.id, 32))
+            || v.stop_jobs.iter().any(|j| !hex(&j.job_id, 32))
+            || v.storage_recoveries.iter().enumerate().any(|(i, r)| v.storage_recoveries[..i].iter().any(|p| p.id == r.id))
+            || v.stop_jobs.iter().enumerate().any(|(i, j)| v.stop_jobs[..i].iter().any(|p| p.job_id == j.job_id))
+            || !index_ok(v.clip_index, v.clips.len()) || !index_ok(v.mask_index, v.masks.len())
+            || !index_ok(v.observation_index, v.observations.len()) || !index_ok(v.configuration_index, v.configurations.len())
+            || !index_ok(v.catalog_index, v.catalog.len()) || !index_ok(v.sync_index, v.sync_maps.len())
+            || !index_ok(v.storage_index, v.storage_items.len())
+            || v.storage_items.iter().zip(&v.clips).any(|(r, c)| !r.delete_token.is_empty() || !hex(&r.title, 32)
+                || !hex(&r.clip_sha256, 64) || r.path != c.path || r.path.len() > 4096 || r.size.len() > 128 || r.references.len() > 128)
+            || v.storage_items.iter().enumerate().any(|(i, r)| v.storage_items[..i].iter().any(|p| p.title == r.title))
+            || v.extra.keys().any(|k| !matches!(k.as_str(), "job" | "job_control" | "confirmation" | "ingested" | "storage_request"
+                | "analysis_counts" | "preview_job" | "preview_at_ms" | "area_revision" | "catalog_query" | "game_selected" | "selected_configuration_id"
+                | "selected_catalog_id" | "selected_catalog_kind" | "selected_binding_id" | "selected_card_id"
+                | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
+                | "review_detail" | "prediction"))
+        { return None; }
+        Some(v)
+    }
+
+    pub fn selected(&self) -> Option<(&Clip, &Storage)> {
+        let i = usize::try_from(self.clip_index).ok()?;
+        Some((self.clips.get(i)?, self.storage_items.get(i)?))
+    }
+
+    pub fn paint(&self, ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        let model = |rows: &[Entry]| slint::ModelRc::new(slint::VecModel::from(rows.iter().map(|r| VideoEntry {
+            title: r.title.as_str().into(), detail: r.detail.as_str().into(), status: r.status.as_str().into(),
+        }).collect::<Vec<_>>()));
+        s.set_v_clips(slint::ModelRc::new(slint::VecModel::from(self.clips.iter().map(|r| VideoClip {
+            title: r.title.as_str().into(), path: r.path.as_str().into(), start: r.start.as_str().into(),
+            end: r.end.as_str().into(), status: r.status.as_str().into(),
+        }).collect::<Vec<_>>())));
+        s.set_v_masks(model(&self.masks)); s.set_v_observations(model(&self.observations));
+        s.set_v_configurations(model(&self.configurations)); s.set_v_catalog(model(&self.catalog)); s.set_v_sync_maps(model(&self.sync_maps));
+        s.set_v_storage_items(slint::ModelRc::new(slint::VecModel::from(self.storage_items.iter().map(|r| VideoStorageItem {
+            title: r.title.as_str().into(), path: r.path.as_str().into(),
+            size: if r.size.is_empty() { unknown(ui) } else { r.size.as_str().into() },
+            references: if r.references.is_empty() { unknown(ui) } else { r.references.as_str().into() },
+            delete_token: "".into(),
+        }).collect::<Vec<_>>())));
+        s.set_v_clip_index(self.clip_index); s.set_v_mask_index(self.mask_index);
+        s.set_v_observation_index(self.observation_index); s.set_v_configuration_index(self.configuration_index);
+        s.set_v_catalog_index(self.catalog_index); s.set_v_sync_index(self.sync_index); s.set_v_storage_index(self.storage_index);
+        s.set_v_position(self.position); s.set_v_time_label(self.time_label.as_str().into());
+        s.set_v_region_summary(self.region_summary.as_str().into()); s.set_v_region_authorized(self.region_authorized);
+        s.set_v_status(self.status.as_str().into()); s.set_v_progress_label(self.progress_label.as_str().into());
+        s.set_v_progress(self.progress); s.set_v_verified(true);
+        s.set_v_game_selected(true);
+        if let Some(revision) = self.extra.get("area_revision").and_then(Value::as_i64) {
+            s.set_v_area_revision(i32::try_from(revision).unwrap_or(0));
+        }
+        s.set_v_can_edit(self.can_edit); s.set_v_can_analyze(self.can_analyze); s.set_v_can_review(self.can_review);
+        s.set_v_can_compose(false); s.set_v_can_predict(false); s.set_v_prediction_current(false);
+        s.set_v_can_configure(self.can_configure); s.set_v_can_transfer(self.can_transfer); s.set_v_can_relink(self.can_relink);
+        let known = usize::try_from(self.storage_index).ok().and_then(|i| self.storage_items.get(i)).is_some_and(storage_known);
+        s.set_v_can_unlink(known && self.can_unlink); s.set_v_can_clear_cache(known && self.can_clear_cache);
+        s.set_v_can_delete_original(known && self.can_delete_original && !self.manual_recovery_required && self.storage_recoveries.is_empty());
+    }
+}

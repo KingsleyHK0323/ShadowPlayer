@@ -1,0 +1,760 @@
+"""Synthetic repository and authorized feature batches for video review.
+
+OpenAI-Codex_SourceCode02_Registry58
+"""
+import copy
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app.native_video import NativeVideo
+from shadowplayer_worker.workspace.game_bindings import Binding, BindingLibrary, Control, GameBindings, Stroke
+from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+GAME = "1" * 32
+OTHER = "2" * 32
+SHA = "a" * 64
+AREA = {"region_left": "0", "region_top": "0", "region_right": "100", "region_bottom": "100"}
+BINDING, OBJECT, CARD = "3" * 32, "4" * 32, "5" * 32
+LINK = {"binding_id": BINDING, "object_id": OBJECT, "card_id": CARD}
+
+
+def knowledge_document(game):
+    manual, catalogue = GameKnowledge(game), GameKnowledge(game)
+    manual.create_record(OBJECT, {"name": "Object"}, confirmed=True)
+    catalogue.create_record(CARD, {"name": "Card"}, confirmed=True)
+    game_bindings, profile = GameBindings(game).create_profile("Main")
+    binding = Binding(BINDING, "Move", (Stroke((Control("keyboard", "A"),), 100),))
+    game_bindings = game_bindings.edit_profile(profile, bindings=(binding,))
+    return {"schema": "shadowplayer-knowledge-domain/1", "game_id": game,
+            "manual": manual.to_dict(), "catalogue": catalogue.to_dict(),
+            "bindings": json.loads(BindingLibrary((game_bindings,)).to_json()),
+            "steps": [{"number": 1, "action": "save", "section": 0, "subject": OBJECT}]}
+
+
+def batch(job, frames, processed=None):
+    return {**job, "complete": True, "processed_frames": len(frames) if processed is None else processed,
+            "frames": frames}
+
+
+class Repository:
+    def __init__(self):
+        self.rows = {}
+        self.exports = {}
+        self.writes = 0
+        self.knowledge = {game: knowledge_document(game) for game in (GAME, OTHER)}
+
+    def games(self):
+        return [{"id": GAME, "name": "One"}, {"id": OTHER, "name": "Two"}]
+
+    def read(self, game, domain):
+        if domain == "knowledge":
+            return 1, copy.deepcopy(self.knowledge[game])
+        return copy.deepcopy(self.rows.get((game, domain), (0, None)))
+
+    def write(self, game, domain, expected_revision, value, summary):
+        revision, _ = self.read(game, domain)
+        if revision != expected_revision:
+            raise ValueError("revision")
+        self.rows[game, domain] = revision + 1, copy.deepcopy(value)
+        self.writes += 1
+        return revision + 1
+
+    def read_import(self, path):
+        return self.exports[path]
+
+    def write_export(self, path, data):
+        if path in self.exports:
+            raise ValueError("exists")
+        self.exports[path] = data
+
+
+def frame(at, luma=30):
+    return {"at_ms": at, "luma": [luma] * 64, "change_milli": 10, "dx": None, "dy": None}
+
+
+class FakeStorage:
+    """Isolate storage and decoder lifetimes; never touch real media."""
+
+    def __init__(self):
+        self.bound = {}
+        self.attested = []
+        self.results = set()
+        self.tickets = {}
+        self.leases = set()
+        self.completed = []
+        self.counter = 0
+        self.unknown = False
+        self.references = 1
+
+    def revoke(self):
+        self.bound.clear()
+        self.attested.clear()
+        self.results.clear()
+        self.tickets.clear()
+
+    @contextmanager
+    def relink_guard(self, repository, game, clip, path, sha256):
+        self.tickets.clear()
+        key = (game, clip)
+        if key in self.leases:
+            raise ValueError("source_in_use")
+        self.bound.pop(key, None)
+        self.attested = [row for row in self.attested if row[:2] != key]
+        self.results.discard(game)
+        yield
+        self.bound[key] = (path, sha256)
+
+    def bind_source(self, repository, game, clip, path, sha256):
+        self.bound[game, clip] = (path, sha256)
+        return {"status": "ok"}
+
+    def attest_review(self, repository, game, clip, proposal, sequence):
+        if (game, clip) not in self.bound:
+            return {"status": "error"}
+        self.attested.append((game, clip, proposal, sequence))
+        return {"status": "ok"}
+
+    def bind_result(self, repository, game, path):
+        self.results.add(game)
+        return {"status": "ok"}
+
+    @contextmanager
+    def use(self, repository, game, clip):
+        key = (game, clip)
+        if key not in self.bound or key in self.leases:
+            raise ValueError("unbound")
+        self.leases.add(key)
+        try:
+            yield
+        finally:
+            self.leases.remove(key)
+
+    def handle(self, action, *, repository, game_id, clip_id, token=""):
+        key = (game_id, clip_id)
+        bound = self.bound.get(key)
+        if action == "info":
+            return {"status": "ok", "info": {"path": bound[0] if bound else "",
+                    "bytes": 42 if bound else None, "shared_references": None if self.unknown else
+                    (self.references if bound else None), "bound": bound is not None,
+                    "result_ready": game_id in self.results, "recoveries": []}}
+        if action == "cancel-review":
+            self.tickets.pop(token, None)
+            return {"status": "cancelled"}
+        if action == "confirm-review":
+            item = self.tickets.pop(token, None)
+            if item is None or item[0] != key:
+                return {"status": "error"}
+            _, operation, stage, info = item
+            if operation == "review-delete" and stage == 1:
+                return self.challenge(key, operation, 2, info)
+            self.completed.append(operation)
+            return {"status": "ok"}
+        if action not in ("review-delete", "review-unlink", "review-cache", "review-recovery"):
+            return {"status": "error"}
+        if action == "review-delete" and (not bound or game_id not in self.results or key in self.leases):
+            return {"status": "error"}
+        info = {"path": bound[0] if bound else "", "bytes": 42 if bound else None,
+                "references": 1 if bound else None}
+        return self.challenge(key, action, 1, info)
+
+    def challenge(self, key, operation, stage, info):
+        self.counter += 1
+        token = "inner-" + str(self.counter)
+        self.tickets[token] = (key, operation, stage, info)
+        return {"status": "confirm", "token": token, "stage": str(stage), "info": info}
+
+
+class NativeVideoTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repository()
+        self.now = 0.0
+        self.storage = FakeStorage()
+        self.video = NativeVideo(clock=lambda: self.now, storage=self.storage)
+
+    def call(self, action, value="", edits=None, payload=None, game=GAME, language="en-US"):
+        return self.video.handle("workspace_video", {
+            "action": action, "value": value, "edits": edits or {}, "language": language,
+            "game_id": game, "payload": payload or {},
+        }, repository=self.repo)
+
+    def authorize(self):
+        self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        first = self.call("review-area", edits=AREA)
+        token = first["confirmation"]["token"]
+        return self.call("review-area", edits=AREA, payload={"confirm": token})
+
+    def test_authorization_and_complete_batch_are_bound_and_cancelled(self):
+        self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        self.assertNotIn("job", self.call("analyze", edits=AREA))
+        first = self.call("review-area", edits=AREA)
+        changed = {**AREA, "region_right": "90"}
+        self.assertFalse(self.call("review-area", edits=changed,
+                                   payload={"confirm": first["confirmation"]["token"]})["region_authorized"])
+        confirm = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.assertTrue(self.call("review-area", edits=AREA, payload={"confirm": confirm})["region_authorized"])
+        job = self.call("analyze", edits=AREA)["job"]
+        before = self.repo.writes
+        self.call("cancel-job")
+        result = self.call("ingest", payload=batch(job, [frame(100)]))
+        self.assertNotIn("ingested", result)
+        self.assertEqual(self.repo.writes, before)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload={**batch(job, [frame(100)]), "complete": False})
+        self.assertEqual(self.repo.writes, before)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload={**batch(job, [frame(100)]), "clip_sha256": "b" * 64})
+        self.assertEqual(self.repo.writes, before)
+
+    def test_expired_cross_game_and_paused_jobs_cannot_commit(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        before = self.repo.writes
+        self.assertEqual(self.call("pause")["job_control"], {"job_id": job["job_id"], "paused": True})
+        self.call("ingest", payload=batch(job, [frame(100)]))
+        self.assertEqual(self.repo.writes, before)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.now += 1801
+        self.call("ingest", payload=batch(job, [frame(100)]))
+        self.assertEqual(self.repo.writes, before)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("seek", "0.5", game=OTHER)
+        self.call("ingest", payload=batch(job, [frame(100)]))
+        self.assertEqual(self.repo.writes, before)
+        self.assertEqual(self.repo.read(OTHER, "video"), (0, None))
+
+    def test_manual_review_export_reload_and_prediction_without_original(self):
+        view = self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        result = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertEqual(result["ingested"], 2)
+        self.call("save-configuration", edits={"configuration_name": "Move",
+                                               "configuration_value": json.dumps(LINK)})
+        config = self.call("select-configuration", "0")["configurations"][0]["detail"]
+        for at in ("100", "200"):
+            self.call("save-annotation", edits={"annotation_time": at, "annotation_label": config})
+        self.call("export", edits={"transfer_path": "/export/video.json"})
+        data = self.repo.exports["/export/video.json"]
+        self.assertNotIn(b"/private/clip.mp4", data)
+        self.assertNotIn(b"/export/video.json", data)
+        first = self.call("reload", edits={"transfer_path": "/export/video.json"})
+        self.assertIn("confirmation", first)
+        count = self.repo.writes
+        self.call("reload", edits={"transfer_path": "/export/video.json"},
+                  payload={"confirm": first["confirmation"]["token"],
+                           "trusted_sha256": first["confirmation"]["trusted_sha256"]})
+        self.assertEqual(self.repo.writes, count + 1)
+        # A new controller can use persisted numerical evidence without opening a clip.
+        self.video = NativeVideo(clock=lambda: self.now, storage=self.storage)
+        self.call("select-clip", "0")
+        evidence_id = self.repo.read(GAME, "video")[1]["features"][0]["evidence_id"]
+        prediction = self.call("predict", payload={"evidence_id": evidence_id})["prediction"]
+        self.assertEqual(prediction["status"], "predicted")
+        self.assertEqual(prediction["label"], [BINDING, OBJECT, CARD])
+
+    def test_rejection_and_corrupt_or_foreign_import_do_not_write(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100",
+                                           "annotation_value": json.dumps(LINK)})
+        self.call("reject-observation", "0")
+        result = self.call("predict", payload={"clip_id": job["clip_id"], "clip_sha256": SHA,
+                           "scope_id": job["scope_id"], "authorization_id": job["authorization_id"],
+                           "frame": frame(300)})
+        self.assertEqual(result["prediction"]["status"], "insufficient")
+        self.call("export", edits={"transfer_path": "/export/video.json"})
+        before = self.repo.writes
+        self.call("reload", edits={"transfer_path": "/export/video.json"}, game=OTHER)
+        self.repo.exports["bad"] = b'{"body":{},"sha256":"bad"}'
+        self.call("reload", edits={"transfer_path": "bad"})
+        self.assertEqual(self.repo.writes, before)
+        self.call("delete-original", value="anything")
+        self.assertEqual(self.repo.writes, before)
+
+    def test_capacity_budget_and_processed_counts(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.assertEqual(job["review_budget"], 48)
+        frames = [frame(i) for i in range(48)]
+        result = self.call("ingest", payload=batch(job, frames, 1200))
+        self.assertEqual(result["analysis_counts"], {"processed": 1200, "retained": 48})
+        self.assertIn("1200", result["status"])
+        self.assertIn("48", result["status"])
+        before = self.repo.writes
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100)], 1200))
+        self.assertEqual(self.repo.writes, before)
+        # Fill the remaining capacity in bounded, complete batches.
+        for start in (48, 96, 144, 192, 240):
+            job = self.call("analyze", edits=AREA)["job"]
+            self.assertEqual(job["review_budget"], min(48, 256 - start))
+            result = self.call("ingest", payload=batch(job, [frame(i) for i in
+                range(start, min(start + 48, 256))]))
+            self.assertEqual(result["ingested"], min(48, 256 - start))
+        before = self.repo.writes
+        result = self.call("analyze", edits=AREA)
+        self.assertNotIn("job", result)
+        self.assertFalse(result["can_analyze"])
+        self.assertIn("capacity", result["status"])
+        self.assertEqual(self.repo.writes, before)
+
+    def test_session_permit_and_import_trust_do_not_survive_navigation(self):
+        self.authorize()
+        self.video.close()
+        self.call("select-clip", "0")
+        self.assertNotIn("job", self.call("analyze", edits=AREA))
+        self.call("select-storage", "0")
+        self.call("relink", payload={"clip_sha256": SHA, "path": "/private/clip.mp4"})
+        first = self.call("review-area", edits=AREA)
+        self.call("confirm-review", first["confirmation"]["token"], edits=AREA)
+        self.assertIn("job", self.call("analyze", edits=AREA))
+        # Editing the bound region, path or range revokes the active job.
+        for changed in ({**AREA, "region_right": "90"}, {"video_path": "/private/other.mp4"},
+                        {"clip_start": "0", "clip_end": "900"}):
+            self.call("refresh", edits=changed)
+            self.assertNotIn("job", self.call("analyze", edits=AREA))
+            first = self.call("review-area", edits=AREA)
+            view = self.call("confirm-review", first["confirmation"]["token"], edits=AREA)
+            self.assertTrue(view["region_authorized"])
+        self.call("leave")
+        self.assertNotIn("job", self.call("analyze", edits=AREA))
+        self.call("export", edits={"transfer_path": "/export/video.json"})
+        before = self.repo.writes
+        first = self.call("reload", edits={"transfer_path": "/export/video.json"})
+        self.call("confirm-review", first["confirmation"]["token"])
+        self.assertEqual(self.repo.writes, before)
+
+    def test_real_repository_uses_game_scoped_knowledge(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            repository = StudioRepository(directory, registered_roots=(directory,))
+            media = directory / "synthetic.mp4"
+            media.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"synthetic media identity")
+            digest = hashlib.sha256(media.read_bytes()).hexdigest()
+            self.video = NativeVideo(clock=lambda: self.now)
+            game = repository.create_game("Synthetic")
+            knowledge = knowledge_document(game)
+            repository.write(game, "knowledge", 0, knowledge, "knowledge:save")
+
+            def call(action, edits=None, payload=None, value=""):
+                return self.video.handle("workspace_video", {"action": action, "value": value,
+                    "edits": edits or {}, "language": "en-US", "game_id": game,
+                    "payload": payload or {}}, repository=repository)
+
+            call("add-clip", {"video_path": str(media), "clip_start": "0",
+                              "clip_end": "1000"}, {"clip_sha256": digest})
+            first = call("review-area", AREA)
+            call("confirm-review", AREA, value=first["confirmation"]["token"])
+            job = call("analyze", AREA)["job"]
+            self.assertEqual(call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
+            call("save-annotation", {"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+            call("save-annotation", {"annotation_time": "200", "annotation_value": json.dumps(LINK)})
+            evidence_id = repository.read(game, "video")[1]["features"][0]["evidence_id"]
+            prediction = call("predict", payload={"evidence_id": evidence_id})["prediction"]
+            self.assertEqual(prediction["label"], [BINDING, OBJECT, CARD])
+            self.assertEqual(repository.read(game, "knowledge"), (1, knowledge))
+            view = call("select-storage", value="0")
+            self.assertEqual(view["storage_items"][0]["size"], str(media.stat().st_size))
+            self.assertFalse(view["can_delete_original"])
+            archive = directory / "reviewed.spvideo"
+            call("export", {"transfer_path": str(archive)})
+            view = call("refresh")
+            self.assertTrue(view["can_delete_original"])
+            challenge = call("review-delete", value="0")["confirmation"]
+            call("cancel-review", value=challenge["token"])
+            self.assertTrue(media.exists())
+            preview = call("seek", AREA, value="0.5")["preview_job"]
+            call("finish-preview", value=preview["job_id"])
+            self.video.close()
+
+    def test_review_preview_preserves_unicode_and_every_mask_in_all_languages(self):
+        path = "/私人/遊戲 畫面.mp4"
+        self.call("add-clip", edits={"video_path": path, "clip_start": "100", "clip_end": "900"},
+                  payload={"clip_sha256": SHA})
+        for left, top, right, bottom in ((1, 2, 5, 8), (10, 12, 20, 25)):
+            self.call("add-mask", edits={"mask_left": str(left), "mask_top": str(top),
+                                         "mask_right": str(right), "mask_bottom": str(bottom)})
+        words = {"en-US": "Source path", "en-GB": "Source path", "zh-HK": "來源路徑",
+                 "zh-TW": "來源路徑", "zh-CN": "来源路径"}
+        for language, source_label in words.items():
+            with self.subTest(language=language):
+                view = self.call("review-area", edits=AREA, language=language)
+                token = view["confirmation"]["token"]
+                self.assertEqual(view["review_path"], path)
+                detail = view["review_detail"]
+                for text in (source_label, path, SHA, GAME, "100", "900", "(0, 0, 100, 100)",
+                             "(1, 2, 5, 8)", "(10, 12, 20, 25)"):
+                    self.assertIn(text, detail)
+                self.assertNotIn("\\u", detail)
+                self.call("cancel-review", token, language=language)
+                self.assertNotIn("confirmation", self.call("confirm-review", token, edits=AREA,
+                                                            language=language))
+                self.assertFalse(self.call("refresh")["region_authorized"])
+
+    def test_review_tokens_cannot_survive_mask_changes_expiry_or_stale_cancel(self):
+        self.call("add-clip", edits={"video_path": "/私人/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        first = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.call("add-mask", edits={"mask_left": "1", "mask_top": "2",
+                                     "mask_right": "5", "mask_bottom": "8"})
+        self.assertFalse(self.call("confirm-review", first, edits=AREA)["region_authorized"])
+        current = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        view = self.call("cancel-review", first)
+        self.assertEqual(view["review_token"], current)
+        self.now += 120
+        self.assertEqual(self.call("refresh")["review_token"], "")
+        self.assertFalse(self.call("confirm-review", current, edits=AREA)["region_authorized"])
+
+    def test_import_preview_requires_exact_file_trust_and_unchanged_bytes(self):
+        self.authorize()
+        path = "/匯入/審閱.json"
+        self.call("export", edits={"transfer_path": path})
+        words = {"en-US": "reviewer identity", "en-GB": "reviewer identity", "zh-HK": "審閱者身分",
+                 "zh-TW": "檢視者身分", "zh-CN": "审阅者身份"}
+        for language, warning in words.items():
+            with self.subTest(language=language):
+                view = self.call("reload", edits={"transfer_path": path}, language=language)
+                self.assertEqual(view["review_path"], path)
+                self.assertIn(path, view["review_detail"])
+                self.assertIn(warning, view["review_detail"])
+                self.assertIn(view["confirmation"]["trusted_sha256"], view["review_detail"])
+                self.call("cancel-review", view["confirmation"]["token"])
+        view = self.call("reload", edits={"transfer_path": path})["confirmation"]
+        before = self.repo.writes
+        self.call("confirm-review", view["token"])
+        self.assertEqual(self.repo.writes, before)
+        view = self.call("reload", edits={"transfer_path": path})["confirmation"]
+        self.repo.exports[path] += b"\n"
+        self.call("confirm-review", view["token"], edits={"transfer_path": path},
+                  payload={"trusted_sha256": view["trusted_sha256"]})
+        self.assertEqual(self.repo.writes, before)
+        self.call("confirm-review", view["token"], edits={"transfer_path": path},
+                  payload={"trusted_sha256": view["trusted_sha256"]})
+        self.assertEqual(self.repo.writes, before)
+
+    def test_preview_rejects_control_characters_in_paths(self):
+        for bad in ("/clip\nSource path: forged", "/clip\tname", "/clip\u202ename", "/clip\u0085name"):
+            with self.subTest(path=repr(bad)):
+                before = self.repo.writes
+                view = self.call("add-clip", edits={"video_path": bad, "clip_start": "0",
+                                                   "clip_end": "1000"}, payload={"clip_sha256": SHA})
+                self.assertEqual(self.repo.writes, before)
+                self.assertNotIn("confirmation", self.call("review-area", edits=AREA))
+                self.assertEqual(view["clips"], [])
+
+    def test_relink_rejects_control_characters_without_changing_source(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        before = self.repo.writes
+        for path in ("/clip\nforged", "/clip\tname", "/clip\u202ename"):
+            with self.subTest(path=repr(path)):
+                self.call("relink", payload={"clip_sha256": SHA, "path": path})
+                self.assertEqual(self.repo.writes, before)
+                self.assertEqual(self.repo.read(GAME, "video")[1]["clips"][0]["path"], "/private/clip.mp4")
+
+    def test_storage_requests_are_separate_and_confirmation_is_revision_bound(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        first = self.call("review-clear-cache", "0")["confirmation"]
+        self.assertEqual(first["details"]["index"], 0)
+        self.assertFalse(self.call("refresh")["can_delete_original"])
+        self.call("add-mask", edits={"mask_left": "1", "mask_top": "1",
+                                      "mask_right": "2", "mask_bottom": "2"})
+        self.call("confirm-review", first["token"])
+        self.assertEqual(self.storage.completed, [])
+        second = self.call("review-clear-cache", "0")["confirmation"]
+        self.call("confirm-review", second["token"])
+        self.assertEqual(self.storage.completed, ["review-cache"])
+        self.assertFalse(self.call("refresh")["can_delete_original"])
+
+    def test_delete_requires_two_distinct_current_tokens_and_known_references(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.assertNotIn("confirmation", self.call("review-delete", "0"))
+        self.storage.results.add(GAME)
+        self.storage.unknown = True
+        self.assertFalse(self.call("refresh")["can_delete_original"])
+        self.assertNotIn("confirmation", self.call("review-delete", "0"))
+        self.storage.unknown = False
+        first = self.call("review-delete", "0")["confirmation"]
+        self.assertEqual(first["details"]["stage"], 1)
+        second = self.call("confirm-review", first["token"])["confirmation"]
+        self.assertEqual(second["details"]["stage"], 2)
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertEqual(self.storage.completed, [])
+        self.call("cancel-review", first["token"])
+        self.assertEqual(self.call("refresh")["review_token"], second["token"])
+        self.call("confirm-review", second["token"])
+        self.call("confirm-review", second["token"])
+        self.assertEqual(self.storage.completed, ["review-delete"])
+
+    def test_storage_view_has_separate_digest_and_busy_does_not_revoke(self):
+        self.authorize()
+        view = self.call("select-storage", "0")
+        row = view["storage_items"][0]
+        self.assertEqual(row["clip_sha256"], SHA)
+        self.assertEqual(row["references"], "1")
+        self.assertEqual(view["status_code"], "ready")
+        view = self.call("seek", "0.5", edits=AREA)
+        preview = view["preview_job"]
+        self.assertTrue(view["busy"])
+        self.assertFalse(view["paused"])
+        self.assertFalse(view["can_cancel"])
+        rejected = self.call("review-delete", "0")
+        self.assertEqual(rejected["status_code"], "busy")
+        self.assertTrue(rejected["region_authorized"])
+        self.assertTrue(self.storage.leases)
+        self.assertNotIn("confirmation", rejected)
+        self.call("finish-preview", preview["job_id"])
+        self.assertFalse(self.storage.leases)
+        job = self.call("analyze", edits=AREA)["job"]
+        rejected = self.call("review-unlink", "0")
+        self.assertEqual(rejected["status_code"], "busy")
+        self.assertTrue(rejected["busy"])
+        self.call("cancel-job")
+        self.call("cancel-job", job["job_id"])
+
+    def test_shared_or_unknown_source_cancels_delete_ticket_at_each_stage(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.storage.results.add(GAME)
+        first = self.call("review-delete", "0")["confirmation"]
+        self.storage.references = 2
+        self.assertFalse(self.call("refresh")["can_delete_original"])
+        self.assertNotIn("confirmation", self.call("confirm-review", first["token"]))
+        self.assertEqual(self.storage.tickets, {})
+        self.storage.references = 1
+        first = self.call("review-delete", "0")["confirmation"]
+        second = self.call("confirm-review", first["token"])["confirmation"]
+        self.storage.unknown = True
+        self.call("confirm-review", second["token"])
+        self.assertEqual(self.storage.tickets, {})
+        self.assertEqual(self.storage.completed, [])
+        for legacy in ("unlink", "clear-cache", "delete-original"):
+            before = self.repo.writes
+            self.assertNotIn("confirmation", self.call(legacy, "0"))
+            self.assertEqual(self.repo.writes, before)
+        self.assertEqual(self.storage.completed, [])
+
+    def test_close_requests_join_and_keeps_lease_until_acknowledged(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.assertEqual(self.video.close(), [{"job_id": job["job_id"], "kind": "analysis"}])
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("cancel-job", job["job_id"]), {"released": True})
+        self.assertFalse(self.storage.leases)
+        self.assertEqual(self.video.close(), [])
+
+    def test_restart_relinks_two_clips_without_losing_the_first_binding(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            repository = StudioRepository(directory, registered_roots=(directory,))
+            game = repository.create_game("Synthetic")
+            media = []
+            for index in range(2):
+                path = directory / ("clip-" + str(index) + ".mp4")
+                data = b"\x00\x00\x00\x18ftypisom" + bytes([index + 1]) * 16
+                path.write_bytes(data)
+                media.append((path, hashlib.sha256(data).hexdigest()))
+
+            def call(action, value="", edits=None, payload=None):
+                return self.video.handle("workspace_video", {"action": action, "value": value,
+                    "edits": edits or {}, "language": "en-US", "game_id": game,
+                    "payload": payload or {}}, repository=repository)
+
+            self.video = NativeVideo(clock=lambda: self.now)
+            for path, digest in media:
+                view = call("add-clip", edits={"video_path": str(path), "clip_start": "0",
+                                              "clip_end": "1000"}, payload={"clip_sha256": digest})
+                self.assertEqual(view["status_code"], "saved")
+            self.assertEqual(self.video.close(), [])
+            moved = []
+            for path, digest in media:
+                destination = path.with_name("moved-" + path.name)
+                path.rename(destination)
+                moved.append((destination, digest))
+            self.video = NativeVideo(clock=lambda: self.now)
+            for index, (path, digest) in enumerate(moved):
+                call("select-storage", str(index))
+                view = call("relink", payload={"path": str(path), "clip_sha256": digest})
+                self.assertEqual(view["status_code"], "saved")
+            _, state = repository.read(game, "video")
+            for index, clip in enumerate(state["clips"]):
+                view = call("select-storage", str(index))
+                self.assertEqual(view["storage_items"][index]["references"], "1")
+                call("select-clip", str(index))
+                first = call("review-area", edits=AREA)["confirmation"]
+                view = call("confirm-review", first["token"], edits=AREA)
+                self.assertTrue(view["region_authorized"])
+                self.assertEqual(view["storage_items"][index]["clip_sha256"], clip["sha256"])
+            self.assertEqual(self.video.close(), [])
+
+    def test_relink_rejects_invalid_new_source_before_repository_write(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root)
+            repository = StudioRepository(directory, registered_roots=(directory,))
+            game = repository.create_game("Synthetic")
+            source = directory / "source.mp4"
+            data = b"\x00\x00\x00\x18ftypisom" + b"synthetic"
+            source.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            bad = directory / "bad.mp4"
+            bad.write_bytes(b"wrong content")
+
+            def call(action, value="", edits=None, payload=None):
+                return self.video.handle("workspace_video", {"action": action, "value": value,
+                    "edits": edits or {}, "language": "en-US", "game_id": game,
+                    "payload": payload or {}}, repository=repository)
+
+            self.video = NativeVideo(clock=lambda: self.now)
+            call("add-clip", edits={"video_path": str(source), "clip_start": "0",
+                                   "clip_end": "1000"}, payload={"clip_sha256": digest})
+            self.video.close()
+            source.rename(directory / "moved.mp4")
+            self.video = NativeVideo(clock=lambda: self.now)
+            call("select-storage", "0")
+            before = repository.read(game, "video")
+            view = call("relink", payload={"path": str(bad), "clip_sha256": digest})
+            self.assertEqual(view["status_code"], "changed")
+            self.assertEqual(repository.read(game, "video"), before)
+            self.assertFalse(view["region_authorized"])
+            self.assertEqual(self.video.close(), [])
+
+    def test_new_clip_time_bounds_and_ascii_are_checked_before_writes(self):
+        edits = {"video_path": "/private/clip.mp4"}
+        invalid = (("0", "120001"), ("3480000", "3600001"), ("10", "10"),
+                   ("11", "10"), ("-1", "10"), ("+1", "10"), ("１", "10"),
+                   ("0", "0:60:00"), ("0", "0:00:60"), ("0", "0:0:01"),
+                   ("0", "0:00:01.1234"), ("0", " 10"))
+        for start, end in invalid:
+            with self.subTest(start=start, end=end):
+                before = self.repo.writes
+                view = self.call("add-clip", edits={**edits, "clip_start": start, "clip_end": end},
+                                 payload={"clip_sha256": SHA})
+                self.assertEqual(view["status_code"], "invalid")
+                self.assertEqual(self.repo.writes, before)
+                self.assertFalse(self.storage.bound)
+        for start, end, expected in (("0", "120000", (0, 120000)),
+                                     ("3480000", "1:00:00", (3480000, 3600000)),
+                                     ("0:00:00.1", "0:00:01.01", (100, 1010)),
+                                     ("0:00:01.001", "0:00:02", (1001, 2000))):
+            with self.subTest(start=start, end=end):
+                view = self.call("add-clip", edits={**edits, "clip_start": start, "clip_end": end},
+                                 payload={"clip_sha256": SHA})
+                self.assertEqual(view["status_code"], "saved")
+                clip = self.repo.read(GAME, "video")[1]["clips"][-1]
+                self.assertEqual((clip["start"], clip["end"]), expected)
+
+    def test_legacy_long_clip_loads_but_cannot_authorize_or_analyze(self):
+        self.authorize()
+        revision, state = self.repo.read(GAME, "video")
+        clip = state["clips"][0]
+        clip["end"] = 120001
+        state["book"]["scopes"][0]["end_ms"] = 120001
+        self.repo.write(GAME, "video", revision, state, "Synthetic legacy interval")
+        self.call("refresh")
+        view = self.call("select-clip", "0")
+        self.assertEqual(view["clips"][0]["end"], "120001")
+        self.storage.bound[GAME, clip["id"]] = (clip["path"], clip["sha256"])
+        before = self.repo.writes
+        view = self.call("review-area", edits=AREA)
+        self.assertEqual(view["status_code"], "invalid")
+        self.assertNotIn("confirmation", view)
+        # A stale in-memory permit must not launch the decoder either.
+        self.video._permit = self.video._area_key(GAME, clip)
+        view = self.call("analyze", edits=AREA)
+        self.assertEqual(view["status_code"], "invalid")
+        self.assertNotIn("job", view)
+        self.assertEqual(self.repo.writes, before)
+        self.assertFalse(self.storage.leases)
+
+    def test_saved_area_cannot_authorize_an_unbound_source_after_restart(self):
+
+        self.authorize()
+        self.video.close()
+        self.call("select-clip", "0")
+        view = self.call("review-area", edits=AREA)
+        self.assertNotIn("confirmation", view)
+        self.assertFalse(view["region_authorized"])
+        self.assertFalse(view["can_analyze"])
+        self.call("select-storage", "0")
+        self.call("relink", payload={"clip_sha256": SHA, "path": "/private/clip.mp4"})
+        first = self.call("review-area", edits=AREA)["confirmation"]
+        self.assertTrue(self.call("confirm-review", first["token"], edits=AREA)["region_authorized"])
+
+    def test_cancel_expiry_and_page_exit_keep_lease_until_join(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.assertTrue(self.storage.leases)
+        self.call("cancel-job")
+        self.assertTrue(self.storage.leases)
+        self.assertNotIn("job", self.call("analyze", edits=AREA))
+        self.call("cancel-job", job["job_id"])  # Host has joined the decoder.
+        self.assertFalse(self.storage.leases)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.now += 1801
+        view = self.call("refresh")
+        self.assertEqual(view["stop_jobs"], [{"job_id": job["job_id"], "kind": "analysis"}])
+        self.assertTrue(self.storage.leases)
+        self.call("leave")
+        self.assertTrue(self.storage.leases)
+        self.call("cancel-job", job["job_id"])
+        self.assertFalse(self.storage.leases)
+        self.assertNotIn("ingested", self.call("ingest", payload=batch(job, [frame(100)])))
+
+    def test_preview_requires_live_scope_and_releases_only_after_join(self):
+        self.authorize()
+        view = self.call("seek", "0.5", edits=AREA)
+        job = view["preview_job"]
+        self.assertEqual(job["review_budget"], 1)
+        self.assertEqual(view["preview_at_ms"], 500)
+        self.assertTrue(self.storage.leases)
+        self.call("leave")
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("finish-preview", "not-the-job"), {"released": False})
+        self.call("finish-preview", job["job_id"])
+        self.assertFalse(self.storage.leases)
+        self.assertNotIn("preview_job", self.call("seek", "0.5", edits=AREA))
+
+    def test_export_is_game_wide_and_uncertain_write_never_binds_or_retries(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.call("select-clip", "0")
+        self.assertEqual(self.call("refresh")["storage_index"], 0)
+        self.video._selected["storage"] = -1
+        self.call("export", edits={"transfer_path": "/export/all.spvideo"})
+        self.assertIn(GAME, self.storage.results)
+        self.storage.results.clear()
+        read_import = self.repo.read_import
+        self.repo.read_import = lambda path: b"unverified"
+        view = self.call("export", edits={"transfer_path": "/export/uncertain.spvideo"})
+        self.assertEqual(view["status"], "The export could not be verified. Check the destination before trying again.")
+        self.assertNotIn(GAME, self.storage.results)
+        self.assertEqual(len(self.repo.exports), 2)
+        self.repo.read_import = read_import
+
+    def test_only_local_review_attests_and_import_does_not(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        self.assertEqual(len(self.storage.attested), 1)
+        self.call("export", edits={"transfer_path": "/export/video.spvideo"})
+        first = self.call("reload", edits={"transfer_path": "/export/video.spvideo"})["confirmation"]
+        self.call("confirm-review", first["token"], edits={"transfer_path": "/export/video.spvideo"},
+                  payload={"trusted_sha256": first["trusted_sha256"]})
+        self.assertEqual(self.storage.attested, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

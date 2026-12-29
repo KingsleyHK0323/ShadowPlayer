@@ -1,0 +1,317 @@
+//! Hosted-only acceptance for the production video decoder.
+//! OpenAI-Codex_video_decoder_acceptance
+//!
+//! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
+//! Frames are provisional until Finished. No source pixels or paths are logged.
+
+#[path = "../src/video_features.rs"]
+mod video_features;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
+
+use std::env;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
+use video_decoder::{fingerprint_source, DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder};
+use video_features::{FeatureExtractor, FeatureFrame, FrameFeature, Rect, PREVIEW_EDGE};
+
+type QaResult<T> = Result<T, &'static str>;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const CROP: Rect = Rect { x: 8, y: 8, w: 48, h: 32 };
+const MASK: Rect = Rect { x: 8, y: 8, w: 12, h: 32 };
+
+#[derive(Clone, Copy)]
+struct Hashes {
+    ffmpeg: [u8; 32],
+    ffprobe: [u8; 32],
+}
+
+fn parse_hash(text: &str) -> QaResult<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err("environment");
+    }
+    let mut hash = [0; 32];
+    for (i, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair).map_err(|_| "environment")?;
+        hash[i] = u8::from_str_radix(pair, 16).map_err(|_| "environment")?;
+    }
+    Ok(hash)
+}
+
+fn hosted_inputs() -> QaResult<(PathBuf, PathBuf, Hashes)> {
+    if !cfg!(all(target_arch = "x86_64", any(windows, target_os = "linux")))
+        || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        || env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        || env::var("GITHUB_REPOSITORY").as_deref() != Ok("KingsleyHK0323/ShadowPlayer")
+    {
+        return Err("environment");
+    }
+    let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("environment")?);
+    let tools = PathBuf::from(env::var_os("SHADOWPLAYER_VIDEO_TOOLS").ok_or("environment")?);
+    if !temp.is_absolute() || tools != temp.join("shadowplayer-video-tools") {
+        return Err("environment");
+    }
+    // Bind the binary built by Cargo to the same tool hashes at execution.
+    let ffmpeg = env::var("SHADOWPLAYER_FFMPEG_SHA256").map_err(|_| "environment")?;
+    let ffprobe = env::var("SHADOWPLAYER_FFPROBE_SHA256").map_err(|_| "environment")?;
+    if option_env!("SHADOWPLAYER_FFMPEG_SHA256") != Some(ffmpeg.as_str())
+        || option_env!("SHADOWPLAYER_FFPROBE_SHA256") != Some(ffprobe.as_str())
+    {
+        return Err("environment");
+    }
+    Ok((temp.join("shadowplayer-video-build"), tools, Hashes {
+        ffmpeg: parse_hash(&ffmpeg)?,
+        ffprobe: parse_hash(&ffprobe)?,
+    }))
+}
+
+fn tools(root: &Path, hashes: Hashes) -> VerifiedTools {
+    VerifiedTools {
+        install_root: root.to_path_buf(),
+        ffmpeg_sha256: hashes.ffmpeg,
+        ffprobe_sha256: hashes.ffprobe,
+    }
+}
+
+fn request(file: &Path, hash: [u8; 32], start: u64, end: u64, previews: bool,
+    masks: Vec<Rect>) -> DecodeRequest
+{
+    DecodeRequest {
+        file: file.to_path_buf(), expected_sha256: hash, start_ms: start, end_ms: end,
+        rect: CROP, masks, previews, timeout: TIMEOUT,
+    }
+}
+
+enum Outcome {
+    Complete(Vec<FeatureFrame>),
+    Failed(&'static str, usize),
+}
+
+// Nothing is committed on failure. A small bound also catches unexpected frames.
+fn collect(mut decoder: VideoDecoder, cancel: bool) -> QaResult<Outcome> {
+    let started = Instant::now();
+    let mut provisional = Vec::new();
+    if cancel { decoder.cancel(); }
+    loop {
+        if started.elapsed() > Duration::from_secs(35) {
+            decoder.cancel();
+            return Err("lifetime");
+        }
+        match decoder.poll() {
+            Some(DecoderEvent::Frame(frame)) => {
+                if provisional.len() >= 4 {
+                    decoder.cancel();
+                    return Err("frame_limit");
+                }
+                provisional.push(frame);
+            }
+            Some(DecoderEvent::Finished) => {
+                if decoder.poll().is_some() { return Err("terminal"); }
+                drop(decoder);
+                if started.elapsed() > Duration::from_secs(40) { return Err("lifetime"); }
+                return Ok(Outcome::Complete(provisional));
+            }
+            Some(DecoderEvent::Failed(code)) => {
+                let count = provisional.len();
+                provisional.clear();
+                if decoder.poll().is_some() { return Err("terminal"); }
+                drop(decoder);
+                if started.elapsed() > Duration::from_secs(40) { return Err("lifetime"); }
+                return Ok(Outcome::Failed(code, count));
+            }
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn run(root: &Path, hashes: Hashes, request: DecodeRequest, cancel: bool) -> QaResult<Outcome> {
+    let decoder = VideoDecoder::start(tools(root, hashes), request).map_err(|_| "start")?;
+    collect(decoder, cancel)
+}
+
+fn completed(outcome: Outcome) -> QaResult<Vec<FeatureFrame>> {
+    match outcome {
+        Outcome::Complete(frames) => Ok(frames),
+        Outcome::Failed(_, _) => Err("decode"),
+    }
+}
+
+fn expect_failure(outcome: Outcome, expected: &str) -> QaResult<()> {
+    match outcome {
+        Outcome::Failed(code, 0) if code == expected => Ok(()),
+        _ => Err("failure_boundary"),
+    }
+}
+
+// The generated MOV/MP4 must exercise seeking to a trailing moov atom.
+fn trailing_moov(path: &Path) -> QaResult<()> {
+    let file = File::open(path).map_err(|_| "container")?;
+    let mut data = Vec::new();
+    file.take(1_048_577).read_to_end(&mut data).map_err(|_| "container")?;
+    if data.is_empty() || data.len() > 1_048_576 { return Err("container"); }
+    let mut offset = 0usize;
+    let mut mdat = None;
+    let mut moov = None;
+    while offset < data.len() {
+        let header = data.get(offset..offset + 8).ok_or("container")?;
+        let size = u32::from_be_bytes(header[..4].try_into().map_err(|_| "container")?) as usize;
+        if size < 8 || size > data.len() - offset { return Err("container"); }
+        match &header[4..8] {
+            b"mdat" => { if mdat.replace(offset).is_some() { return Err("container"); } }
+            b"moov" => { if moov.replace(offset).is_some() { return Err("container"); } }
+            _ => {}
+        }
+        offset += size;
+    }
+    if !matches!((mdat, moov), (Some(a), Some(b)) if a < b) { return Err("container"); }
+    Ok(())
+}
+
+fn check_feature(feature: &FrameFeature, expected_ms: u64) -> QaResult<()> {
+    if !feature.valid() || feature.at_ms != expected_ms || feature.change_milli > 1000
+        || feature.dx.is_some_and(|x| x.unsigned_abs() > CROP.w / 8)
+        || feature.dy.is_some_and(|y| y.unsigned_abs() > CROP.h / 8)
+    {
+        return Err("feature");
+    }
+    let value = serde_json::to_value(feature).map_err(|_| "feature")?;
+    let object = value.as_object().ok_or("feature")?;
+    if object.len() != 5 || !["at_ms", "luma", "change_milli", "dx", "dy"].iter().all(|k| object.contains_key(*k))
+        || value["luma"].as_array().is_none_or(|a| a.len() != 64 || a.iter().any(|v| v.as_u64().is_none_or(|n| n > 255)))
+    {
+        return Err("serialization");
+    }
+    let restored: FrameFeature = serde_json::from_value(value).map_err(|_| "serialization")?;
+    if &restored != feature { return Err("serialization"); }
+    Ok(())
+}
+
+// Compare actual decoded previews with and without the mask. Replacing every
+// masked input pixel with a sentinel must produce exactly the same descriptor.
+fn check_masked(plain: &[FeatureFrame], masked: &[FeatureFrame]) -> QaResult<()> {
+    if plain.len() != 2 || masked.len() != 2 { return Err("frames"); }
+    let mut extractor = FeatureExtractor::default();
+    let mut saw_visible_input = false;
+    for (index, (original, protected)) in plain.iter().zip(masked).enumerate() {
+        let at_ms = (index as u64) * 500;
+        check_feature(&original.feature, at_ms)?;
+        check_feature(&protected.feature, at_ms)?;
+        let a = original.preview.as_ref().ok_or("preview")?;
+        let b = protected.preview.as_ref().ok_or("preview")?;
+        if a.width != CROP.w || a.height != CROP.h || b.width != a.width || b.height != a.height
+            || a.width > PREVIEW_EDGE || a.height > PREVIEW_EDGE
+            || a.rgb.len() != (a.width * a.height * 3) as usize || b.rgb.len() != a.rgb.len()
+        {
+            return Err("preview");
+        }
+        let mut sentinel = a.rgb.clone();
+        for y in 0..a.height {
+            for x in 0..a.width {
+                let i = ((y * a.width + x) * 3) as usize;
+                let inside = CROP.x + x >= MASK.x && CROP.x + x < MASK.x + MASK.w
+                    && CROP.y + y >= MASK.y && CROP.y + y < MASK.y + MASK.h;
+                if inside {
+                    saw_visible_input |= a.rgb[i..i + 3].iter().any(|v| *v != 0);
+                    if b.rgb[i..i + 3] != [0, 0, 0] { return Err("mask"); }
+                    sentinel[i..i + 3].copy_from_slice(&[231, 17, 193]);
+                } else if a.rgb[i..i + 3] != b.rgb[i..i + 3] {
+                    return Err("crop");
+                }
+            }
+        }
+        let expected = extractor.push(at_ms, sentinel, (64, 48), CROP, &[MASK], false)
+            .map_err(|_| "feature")?;
+        if expected.feature != protected.feature || protected.preview.is_none() {
+            return Err("mask");
+        }
+    }
+    if !saw_visible_input { return Err("fixture"); }
+    Ok(())
+}
+
+fn check_crop(full: &[FeatureFrame], cropped: &[FeatureFrame]) -> QaResult<()> {
+    if full.len() != 2 || cropped.len() != 2 { return Err("crop"); }
+    for (source, crop) in full.iter().zip(cropped) {
+        let a = source.preview.as_ref().ok_or("crop")?;
+        let b = crop.preview.as_ref().ok_or("crop")?;
+        if a.width != 64 || a.height != 48 || b.width != CROP.w || b.height != CROP.h
+            || a.rgb.len() != 64 * 48 * 3 || b.rgb.len() != (CROP.w * CROP.h * 3) as usize
+        {
+            return Err("crop");
+        }
+        for y in 0..CROP.h {
+            for x in 0..CROP.w {
+                let src = (((y + CROP.y) * a.width + x + CROP.x) * 3) as usize;
+                let dst = ((y * b.width + x) * 3) as usize;
+                if a.rgb[src..src + 3] != b.rgb[dst..dst + 3] { return Err("crop"); }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<()> {
+    let hash = fingerprint_source(file, TIMEOUT).map_err(|_| "fingerprint")?;
+    if mov { trailing_moov(file)?; }
+    let plain = completed(run(root, hashes, request(file, hash, 0, 1000, true, vec![]), false)?)?;
+    let masked = completed(run(root, hashes, request(file, hash, 0, 1000, true, vec![MASK]), false)?)?;
+    let mut full_request = request(file, hash, 0, 1000, true, vec![]);
+    full_request.rect = Rect { x: 0, y: 0, w: 64, h: 48 };
+    let full = completed(run(root, hashes, full_request, false)?)?;
+    check_crop(&full, &plain)?;
+    check_masked(&plain, &masked)?;
+    let clip = completed(run(root, hashes, request(file, hash, 500, 1000, false, vec![MASK]), false)?)?;
+    if clip.len() != 1 || clip[0].preview.is_some() { return Err("clip"); }
+    check_feature(&clip[0].feature, 500)?;
+    // The clip starts a new feature sequence, so its first change is unknown.
+    if clip[0].feature.luma != masked[1].feature.luma
+        || clip[0].feature.change_milli != 0 || clip[0].feature.dx.is_some()
+        || clip[0].feature.dy.is_some()
+    {
+        return Err("clip");
+    }
+    let mut bad_hash = hash;
+    bad_hash[0] ^= 1;
+    expect_failure(run(root, hashes, request(file, bad_hash, 0, 1000, false, vec![]), false)?, "source_changed")?;
+    let mut bad_probe = hashes;
+    bad_probe.ffprobe[0] ^= 1;
+    expect_failure(run(root, bad_probe, request(file, hash, 0, 1000, false, vec![]), false)?, "tool_hash")?;
+    let mut bad_ffmpeg = hashes;
+    bad_ffmpeg.ffmpeg[0] ^= 1;
+    expect_failure(run(root, bad_ffmpeg, request(file, hash, 0, 1000, false, vec![]), false)?, "tool_hash")?;
+    let mut invalid = request(file, hash, 0, 1000, false, vec![]);
+    invalid.rect = Rect { x: 60, y: 0, w: 8, h: 8 };
+    expect_failure(run(root, hashes, invalid, false)?, "invalid_region")?;
+    expect_failure(run(root, hashes, request(file, hash, 0, 1000, false, vec![]), true)?, "cancelled")?;
+    Ok(())
+}
+
+fn acceptance() -> QaResult<()> {
+    let (fixtures, root, hashes) = hosted_inputs()?;
+    println!("VIDEO_DECODE_QA_ENV_OK");
+    for (index, extension) in ["mp4", "mov", "mkv", "avi", "webm"].iter().enumerate() {
+        let file = fixtures.join(format!("synthetic.{extension}"));
+        println!("VIDEO_DECODE_QA_CASE_BEGIN case={}", index + 1);
+        verify_case(&file, &root, hashes, index < 2)?;
+        println!("VIDEO_DECODE_QA_CASE_OK case={} frames=2 clip_frames=1", index + 1);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match acceptance() {
+        Ok(()) => {
+            println!("VIDEO_DECODE_QA_OK cases=5 frames=10 clip_frames=5");
+            ExitCode::SUCCESS
+        }
+        Err(stage) => {
+            // Only fixed internal stage codes are printed.
+            eprintln!("VIDEO_DECODE_QA_FAILED stage={stage}");
+            ExitCode::FAILURE
+        }
+    }
+}

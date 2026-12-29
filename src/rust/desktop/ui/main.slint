@@ -3,10 +3,13 @@ import { Desk } from "state.slint";
 import { HomePage, DeskButton } from "home.slint";
 import { MonitorPage } from "monitor.slint";
 import { PracticePage } from "practice.slint";
-import { WorkspacePage } from "workspace.slint";
+import { Studio, StudioPanel } from "studio_panel.slint";
 import { SettingsPage } from "settings.slint";
 import { ConsentPage } from "consent.slint";
 export { Desk }
+export { Studio }
+export { KnowledgeGame, KnowledgeRow, KnowledgeField } from "game_knowledge.slint";
+export { VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
 // OpenAI-Codex_FocusRestore
 
 component PageLinks inherits Rectangle {
@@ -201,7 +204,7 @@ component DeskContent inherits Rectangle {
         }
         Rectangle { vertical-stretch: 1; background: transparent; }
     }
-    WorkspacePage { width: parent.width; height: parent.height; visible: Desk.page == 5; }
+    StudioPanel { width: parent.width; height: parent.height; visible: Desk.page == 5; }
     if Desk.page == 6: SettingsPage { }
     if Desk.page == 7: AboutPage { }
 }
@@ -441,13 +444,13 @@ export component DeskWindow inherits Window {
                     padding: 4px;
                     spacing: 4px;
                     Row {
-                    DeskButton { caption: Desk.tx("English (US)", "English (US)", "English (US)", "English (US)", "English (US)"); enabled: !root.language-save-wait; selected: Desk.lang == 0; activated => { root.choose_language(0); } }
-                    DeskButton { caption: Desk.tx("English (UK)", "English (UK)", "English (UK)", "English (UK)", "English (UK)"); enabled: !root.language-save-wait; selected: Desk.lang == 1; activated => { root.choose_language(1); } }
-                    DeskButton { caption: Desk.tx("Chinese (Hong Kong)", "Chinese (Hong Kong)", "繁體中文（香港）", "繁體中文（香港）", "繁體中文（香港）"); enabled: !root.language-save-wait; selected: Desk.lang == 2; activated => { root.choose_language(2); } }
+                    DeskButton { caption: "English (US)"; enabled: !root.language-save-wait; selected: Desk.lang == 0; activated => { root.choose_language(0); } }
+                    DeskButton { caption: "English (UK)"; enabled: !root.language-save-wait; selected: Desk.lang == 1; activated => { root.choose_language(1); } }
+                    DeskButton { caption: "繁體中文（香港）"; enabled: !root.language-save-wait; selected: Desk.lang == 2; activated => { root.choose_language(2); } }
                     }
                     Row {
-                    DeskButton { caption: Desk.tx("Chinese (Taiwan)", "Chinese (Taiwan)", "繁體中文（台灣）", "繁體中文（台灣）", "繁體中文（台灣）"); enabled: !root.language-save-wait; selected: Desk.lang == 3; activated => { root.choose_language(3); } }
-                    DeskButton { caption: Desk.tx("Chinese (Simplified)", "Chinese (Simplified)", "簡體中文", "簡體中文", "简体中文"); enabled: !root.language-save-wait; selected: Desk.lang == 4; activated => { root.choose_language(4); } }
+                    DeskButton { caption: "繁體中文（台灣）"; enabled: !root.language-save-wait; selected: Desk.lang == 3; activated => { root.choose_language(3); } }
+                    DeskButton { caption: "简体中文"; enabled: !root.language-save-wait; selected: Desk.lang == 4; activated => { root.choose_language(4); } }
                     }
                 }
             }
@@ -548,7 +551,7 @@ export component DeskWindow inherits Window {
                         }
                         key-pressed(event) => {
                             if (event.text == Key.Return || event.text == " ") {
-                                if (status_toggle.down-key == "") { status_toggle.down-key = event.text; }
+                                if (!event.repeat && status_toggle.down-key == "") { status_toggle.down-key = event.text; }
                                 return accept;
                             }
                             return reject;
@@ -587,3 +590,5 @@ export component DeskWindow inherits Window {
 }
 // OpenAI-Codex_StatusDetail
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_Focus49P
+// OpenAI-Codex_StudioIntegration

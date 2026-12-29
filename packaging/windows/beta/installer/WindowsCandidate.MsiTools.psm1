@@ -1,6 +1,7 @@
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_SourceCode02_VideoPackWindows
 Set-StrictMode -Version Latest
 
 function Assert-GitHubHostedWindows {
@@ -280,6 +281,54 @@ function Assert-PayloadMatchesManifest {
     return $physical
 }
 
+# OpenAI-Codex_VideoPackWindows: require the complete pinned tool payload in both MSI checks.
+function Assert-VideoToolsPayloadRecords {
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Entries,
+        [string]$BuildInfoPath
+    )
+    $required = @(
+        'VideoTools/ffmpeg.exe', 'VideoTools/ffprobe.exe', 'VideoTools/build-info.json',
+        'VideoTools/source/ffmpeg-8.0.4.tar.xz', 'VideoTools/source/ffmpeg-8.0.4.tar.xz.asc',
+        'VideoTools/source/release-key.asc', 'VideoTools/source/COPYING.LGPLv2.1',
+        'VideoTools/source/LICENSE.md', 'VideoTools/source/CREDITS'
+    )
+    $records = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $Entries) {
+        $path = [string]$entry.Path
+        if (-not $path.StartsWith('VideoTools/', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($required -cnotcontains $path -or $records.ContainsKey($path) -or
+            [string]$entry.Sha256 -cnotmatch '^[0-9a-f]{64}$' -or [long]$entry.Size -le 0) {
+            throw 'The video tools payload contains an unexpected or invalid record.'
+        }
+        $records.Add($path, $entry)
+    }
+    if ($records.Count -ne $required.Count -or
+        [string]$records['VideoTools/source/ffmpeg-8.0.4.tar.xz'].Sha256 -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a') {
+        throw 'The pinned video tools payload is incomplete or has an invalid source archive.'
+    }
+    if ([string]::IsNullOrEmpty($BuildInfoPath)) { return }
+    Assert-NoReparseAncestors -Path $BuildInfoPath
+    $infoFile = Get-Item -LiteralPath $BuildInfoPath
+    if ($infoFile.Length -le 0 -or $infoFile.Length -gt 1MB -or
+        (Get-Sha256Hex -Path $BuildInfoPath) -cne [string]$records['VideoTools/build-info.json'].Sha256) {
+        throw 'The video tools build information does not match the payload.'
+    }
+    $info = Get-Content -LiteralPath $BuildInfoPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    if ($info.schema -ne 1 -or $info.version -cne '8.0.4' -or $info.source_modified -isnot [bool] -or
+        $info.source_modified -or $info.source_sha256 -cne '4ac09a40b68b0d5328c195b264ed92021d821bfc26dfba80c3be25c47aec2e3a' -or
+        $info.source_url -cne 'https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.xz' -or
+        $info.signing_fingerprint -cne 'FCF986EA15E6E293A5644F10B4322F04D67658D8' -or
+        $info.license -cne 'LGPL-2.1-or-later' -or $info.build.platform -cne 'win32') {
+        throw 'The video tools build identity is invalid.'
+    }
+    foreach ($name in @('ffmpeg', 'ffprobe')) {
+        if ([string]$info.binary_sha256[$name] -cne [string]$records["VideoTools/$name.exe"].Sha256) {
+            throw 'The video tools binary identity does not match the payload.'
+        }
+    }
+}
+
 function New-DeterministicGuid {
     param([Parameter(Mandatory = $true)][string]$Seed)
     $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Seed))
@@ -503,5 +552,5 @@ function Export-MsiStream {
     }
 }
 
-Export-ModuleMember -Function Assert-GitHubHostedWindows,Get-Sha256Hex,Get-Sha256TextHex,Get-CanonicalPath,Test-PathWithin,Assert-NoReparseAncestors,Get-ShadowPlayerRecoveryMsiPins,Read-ShadowPlayerManifest,Assert-SafeRelativePayloadPath,Get-PhysicalPayloadFiles,Assert-PayloadMatchesManifest,New-DeterministicGuid,New-MsiPayloadPlan,New-WindowsInstallerCom,Release-ComReference,Add-MsiTable,Add-MsiRow,Add-MsiStream,Read-MsiRows,Export-MsiStream
+Export-ModuleMember -Function Assert-VideoToolsPayloadRecords,Assert-GitHubHostedWindows,Get-Sha256Hex,Get-Sha256TextHex,Get-CanonicalPath,Test-PathWithin,Assert-NoReparseAncestors,Get-ShadowPlayerRecoveryMsiPins,Read-ShadowPlayerManifest,Assert-SafeRelativePayloadPath,Get-PhysicalPayloadFiles,Assert-PayloadMatchesManifest,New-DeterministicGuid,New-MsiPayloadPlan,New-WindowsInstallerCom,Release-ComReference,Add-MsiTable,Add-MsiRow,Add-MsiStream,Read-MsiRows,Export-MsiStream
 # OpenAI-Codex_SourceCode01

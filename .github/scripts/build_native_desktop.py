@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -507,6 +508,77 @@ def journey_handoff(temp: Path, platform: str) -> tuple[Path, str]:
     return destination, digest
 
 
+# OpenAI-Codex_BuildVideoNative
+CHILD_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "SYSTEMDRIVE",
+    "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "TMPDIR", "OS", "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "LOCALAPPDATA",
+    "APPDATA", "RUSTUP_HOME", "VCTOOLSINSTALLDIR", "VSINSTALLDIR", "VCINSTALLDIR",
+    "WINDOWSSDKDIR", "WINDOWSSDKVERSION", "UNIVERSALCRTSDKDIR", "UCRTVERSION",
+    "INCLUDE", "LIB", "LIBPATH", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_ARCH", "RUNNER_TEMP", "IMAGEOS",
+    "GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_SHA",
+    "SHADOWPLAYER_VIDEO_TOOLS", "SHADOWPLAYER_VIDEO_SOURCE_SHA256",
+    "SHADOWPLAYER_FFMPEG_SHA256", "SHADOWPLAYER_FFPROBE_SHA256",
+})
+VIDEO_QA_STAGES = frozenset({
+    "clip", "container", "crop", "decode", "environment", "failure_boundary", "feature",
+    "fingerprint", "fixture", "frame_limit", "frames", "lifetime", "mask", "preview",
+    "serialization", "start", "terminal",
+})
+VIDEO_QA_OK = "VIDEO_DECODE_QA_OK cases=5 frames=10 clip_frames=5"
+
+
+def child_environment(environ: dict[str, str]) -> dict[str, str]:
+    """Pass only the hosted toolchain and explicit public build inputs to children."""
+    return {key: value for key, value in environ.items() if key.upper() in CHILD_ENV_KEYS}
+
+
+def video_inputs(root: Path, temp: Path, platform: str) -> dict[str, str]:
+    """Verify the hosted FFmpeg bundle with the same contract used by packaging."""
+    require(platform in ("win32", "linux"), "Unsupported video platform")
+    tools = temp / "shadowplayer-video-tools"
+    require(os.environ.get("SHADOWPLAYER_VIDEO_TOOLS") == str(tools),
+            "Unexpected video tools directory")
+    expected = {"ffmpeg": os.environ.get("SHADOWPLAYER_FFMPEG_SHA256", ""),
+                "ffprobe": os.environ.get("SHADOWPLAYER_FFPROBE_SHA256", "")}
+    require(all(re.fullmatch(r"[0-9a-f]{64}", value) for value in expected.values()),
+            "Invalid video binary hashes")
+    module_path = contained(regular(root / "packaging/shared/video_tools.py"), root)
+    probe_stat(module_path)
+    # run_path does not write bytecode into the checkout.
+    module = runpy.run_path(str(module_path))
+    require(os.environ.get("SHADOWPLAYER_VIDEO_SOURCE_SHA256") == module["SOURCE_SHA256"],
+            "Unexpected video source hash")
+    scratch = temp / "shadowplayer-video-verified"
+    scratch.mkdir(mode=0o700)
+    module["stage_video_tools"](scratch, temp, platform=platform)
+    actual = module["verify_video_tools"](scratch, platform=platform, expected=expected)
+    require(actual == expected, "Video tool verification failed")
+    return expected
+
+
+def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
+    """Run the hosted-only example and expose only fixed diagnostic stage codes."""
+    probe_stat(binary)
+    try:
+        result = subprocess.run([str(binary)], cwd=cwd, env=env, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                timeout=480, check=False, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise ContractError("Video decode QA failed (stage=lifetime)") from None
+    except OSError:
+        raise ContractError("Video decode QA failed (stage=start)") from None
+    lines = result.stdout.splitlines()
+    if result.returncode != 0:
+        match = re.fullmatch(r"VIDEO_DECODE_QA_FAILED stage=([a-z_]+)",
+                             result.stderr.splitlines()[-1] if result.stderr.splitlines() else "")
+        stage = match.group(1) if match and match.group(1) in VIDEO_QA_STAGES else "terminal"
+        raise ContractError(f"Video decode QA failed (stage={stage})")
+    require(bool(lines) and lines[-1] == VIDEO_QA_OK, "Video decode QA failed (stage=terminal)")
+    print(VIDEO_QA_OK)
+
+
 def main() -> None:
     require(sys.platform in ("win32", "linux"), "Unsupported platform")
     expected_job = "build" if sys.platform == "win32" else "linux-exchange-package"
@@ -539,8 +611,7 @@ def main() -> None:
     require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "Invalid source SHA")
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     require(temp.is_dir() and "\n" not in str(temp) and "\r" not in str(temp), "Invalid runner temp")
-    env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("CARGO_", "RUSTFLAGS", "RUSTC", "RUSTDOC"))}
+    env = child_environment(dict(os.environ))
     env.update(CARGO_HOME=str(temp / "shadowplayer-package-cargo"),
                CARGO_TARGET_DIR=str(temp / "shadowplayer-package-target"),
                CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse",
@@ -554,9 +625,13 @@ def main() -> None:
     run(["git", "ls-files", "--error-unmatch", "--", "src/rust/desktop/Cargo.toml",
          "src/rust/desktop/Cargo.lock", "src/rust/desktop/build.rs",
          "src/rust/desktop/examples/first_journey.rs",
-         ".github/desktop/Cargo.toml", ".github/desktop/upstream-notices.json"], root, env)
+         "src/rust/desktop/examples/video_decode_qa.rs",
+         "src/rust/desktop/src/video_decoder.rs", "src/rust/desktop/src/video_features.rs",
+         "packaging/shared/video_tools.py", ".github/desktop/Cargo.toml",
+         ".github/desktop/upstream-notices.json"], root, env)
     paths = run(["git", "ls-files", "--stage", "--", "src/rust/desktop",
-                 ".github/desktop", ".github/scripts/build_native_desktop.py"], root, env)
+                 ".github/desktop", ".github/scripts/build_native_desktop.py",
+                 "packaging/shared/video_tools.py"], root, env)
     require(bool(paths), "Tracked native sources are required")
     for entry in paths.splitlines():
         header, relative = entry.split("\t", 1)
@@ -589,8 +664,19 @@ def main() -> None:
     evidence = load_notice_evidence(root, packages, locked)
     registry = temp / "shadowplayer-package-cargo/registry/src"
     notice = notices(reachable, locked, registry, desktop, evidence)
+    # OpenAI-Codex_BuildVideoNative: embed only verified public binary hashes.
+    video_hashes = video_inputs(root, temp, sys.platform)
+    env.update(SHADOWPLAYER_VIDEO_TOOLS=str(temp / "shadowplayer-video-tools"),
+               SHADOWPLAYER_VIDEO_SOURCE_SHA256=os.environ["SHADOWPLAYER_VIDEO_SOURCE_SHA256"],
+               SHADOWPLAYER_FFMPEG_SHA256=video_hashes["ffmpeg"],
+               SHADOWPLAYER_FFPROBE_SHA256=video_hashes["ffprobe"])
     run(["cargo", "build", "--release", "--locked", "--offline"], desktop, env)
     run(["cargo", "build", "--offline", "--release", "--locked", "--example", "first_journey"], desktop, env)
+    run(["cargo", "build", "--release", "--locked", "--offline", "--example", "video_decode_qa"], desktop, env)
+    qa = temp / "shadowplayer-package-target/release/examples" / (
+        "video_decode_qa.exe" if sys.platform == "win32" else "video_decode_qa")
+    contained(regular(qa), temp / "shadowplayer-package-target")
+    run_video_qa(qa, desktop, env)
     journey, journey_digest = journey_handoff(temp, sys.platform)
     binary = temp / "shadowplayer-package-target/release" / (
         "shadowplayer-desktop.exe" if sys.platform == "win32" else "shadowplayer-desktop")

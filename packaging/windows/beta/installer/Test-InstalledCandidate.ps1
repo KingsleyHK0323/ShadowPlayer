@@ -9,6 +9,7 @@
 # OpenAI-Codex_SourceCode03: verify ownership of newly created synthetic fixtures.
 # Verify the installed main window in a separate synthetic profile on fresh installs.
 # OpenAI-Codex_InstalledFlow: verify the installed journey only in the fresh hosted job.
+# OpenAI-Codex_SourceCode02_VideoPackWindows
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ArtifactDirectory,
@@ -1150,6 +1151,9 @@ function Test-InstalledNativeJourney {
     $startInfo.Environment['SystemRoot'] = $windowsDirectory
     $startInfo.Environment['WINDIR'] = $windowsDirectory
     $startInfo.Environment['RUNNER_TEMP'] = $runnerTemp
+    $startInfo.Environment['GITHUB_WORKSPACE'] = $workspace
+    $startInfo.Environment['RUNNER_TOOL_CACHE'] = $toolCache
+    $startInfo.Environment['SHADOWPLAYER_NATIVE_TEST_PYTHON'] = $pythonPath
     $startInfo.Environment['TEMP'] = $runnerTemp
     $startInfo.Environment['TMP'] = $runnerTemp
     $startInfo.Environment['LOCALAPPDATA'] = $localAppData
@@ -1311,11 +1315,22 @@ function Test-InstalledUnknownProfileRefusal {
                 $reply.ok -isnot [bool]) { throw 'The installed profile verifier returned an invalid reply.' }
             if ($KnownReceipt -and $request.op -eq 'profile_check') {
                 $view = $reply.result
+                # OpenAI-Codex_SourceCode02_ProfileStamp
                 if ($reply.Count -ne 3 -or -not $reply.ok -or $view -isnot [System.Collections.IDictionary] -or
-                    $view.Count -ne 5 -or $view.reset -isnot [bool] -or $view.reset -or
+                    $view.Count -ne 6) {
+                    throw 'The isolated read-only profile did not report the expected state.'
+                }
+                foreach ($key in @('reset', 'accepted', 'updates', 'lang', 'remember', 'stamp')) {
+                    if (@($view.Keys) -cnotcontains $key) {
+                        throw 'The isolated read-only profile did not report the expected state.'
+                    }
+                }
+                if ($view.reset -isnot [bool] -or $view.reset -or
                     $view.accepted -isnot [bool] -or -not $view.accepted -or
                     $view.updates -isnot [bool] -or $view.updates -or
-                    $view.remember -isnot [bool] -or $view.remember -or $view.lang -ne 0) {
+                    $view.remember -isnot [bool] -or $view.remember -or
+                    ($view.lang -isnot [long] -and $view.lang -isnot [int]) -or $view.lang -ne 0 -or
+                    $view.stamp -isnot [string] -or $view.stamp -cnotmatch '\A[0-9a-f]{64}\z') {
                     throw 'The isolated read-only profile did not report the expected state.'
                 }
             }
@@ -4137,6 +4152,8 @@ try {
     $currentStep = 'MSI payload extraction'
     $payloadMap = @(Get-InstalledPayloadMapFromMsi -MsiPath $msiPath -TemporaryRoot $runnerTemp)
     Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $payloadMap
+    # OpenAI-Codex_VideoPackWindows: verify installed tool identities without executing them.
+    Assert-VideoToolsPayloadRecords -Entries $payloadMap -BuildInfoPath (Join-Path $installRoot 'VideoTools\build-info.json')
     # OpenAI-Codex_SourceCode03: use only the successfully verified MSI file map.
     $artifactBytes = 'unavailable'
     $payloadFiles = 'unavailable'

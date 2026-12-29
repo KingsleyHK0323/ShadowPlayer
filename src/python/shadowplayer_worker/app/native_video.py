@@ -1,0 +1,1272 @@
+"""Local video review controller. Capture and storage are supplied by the host.
+
+OpenAI-Codex_SourceCode02_Registry58
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import unicodedata
+from time import monotonic
+from uuid import uuid4
+
+from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
+from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame, VideoModel
+from shadowplayer_worker.workspace.video_registry import VideoUseLeases
+from shadowplayer_worker.workspace.game_bindings import BindingLibrary
+from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+from shadowplayer_worker.workspace.video_evidence import (
+    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+)
+
+_GAME = re.compile(r"[0-9a-f]{32}\Z")
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}\Z")
+_TIME = re.compile(r"(?:(\d{1,6}):([0-5]\d):([0-5]\d)(?:\.(\d{1,3}))?|(\d{1,12}))\Z", re.ASCII)
+_LIMIT = 8 * 1024 * 1024
+_EDITS = frozenset(("video_path", "clip_start", "clip_end", "region_left", "region_top",
+                    "region_right", "region_bottom", "mask_left", "mask_top", "mask_right",
+                    "mask_bottom", "annotation_time", "annotation_label", "annotation_value",
+                    "configuration_name", "configuration_value", "catalog_query", "sync_source_clip",
+                    "sync_target_clip", "sync_source_time", "sync_target_time", "transfer_path"))
+_LANG = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+_REVIEW_WORDS = {
+    "trust": ("Trust the human reviews in this exact file only after checking its SHA-256. A checksum does not establish reviewer identity.",
+              "Trust the human reviews in this exact file only after checking its SHA-256. A checksum does not establish reviewer identity.",
+              "核對 SHA-256 後才明確信任此檔的人工審閱。校驗值無法證明審閱者身分。",
+              "核對 SHA-256 後才明確信任此檔案的人工檢視。校驗值無法證明檢視者身分。",
+              "核对 SHA-256 后才明确信任此文件的人工审阅。校验值无法证明审阅者身份。"),
+    "game": ("Game", "Game", "遊戲", "遊戲", "游戏"),
+    "clip": ("Clip", "Clip", "片段", "片段", "片段"),
+    "source": ("Source path", "Source path", "來源路徑", "來源路徑", "来源路径"),
+    "file": ("File path", "File path", "檔案路徑", "檔案路徑", "文件路径"),
+    "start": ("Start (ms)", "Start (ms)", "開始（毫秒）", "開始（毫秒）", "开始（毫秒）"),
+    "end": ("End (ms)", "End (ms)", "結束（毫秒）", "結束（毫秒）", "结束（毫秒）"),
+    "region": ("Region (left, top, right, bottom)", "Region (left, top, right, bottom)",
+               "區域（左、上、右、下）", "區域（左、上、右、下）", "区域（左、上、右、下）"),
+    "masks": ("Masks (left, top, right, bottom)", "Masks (left, top, right, bottom)",
+              "遮罩（左、上、右、下）", "遮罩（左、上、右、下）", "遮罩（左、上、右、下）"),
+    "none": ("None", "None", "無", "無", "无"),
+    "operation": ("Operation", "Operation", "操作", "操作", "操作"),
+    "unlink": ("Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"),
+    "clear-cache": ("Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"),
+}
+_WORDS = {
+    "clip": ("Clip", "Clip", "片段", "片段", "片段"),
+    "mask": ("Mask", "Mask", "遮罩", "遮罩", "遮罩"),
+    "authorized": ("Authorized", "Authorised", "已授權", "已授權", "已授权"),
+    "not_authorized": ("Not authorized", "Not authorised", "尚未授權", "尚未授權", "尚未授权"),
+    "pending": ("Pending review", "Pending review", "待審閱", "待檢視", "待审阅"),
+    "confirm": ("Confirmed", "Confirmed", "已確認", "已確認", "已确认"),
+    "correct": ("Corrected", "Corrected", "已修正", "已修正", "已修正"),
+    "reject": ("Rejected", "Rejected", "已拒絕", "已拒絕", "已拒绝"),
+}
+_MESSAGES = {
+    "ready": ("Review local video evidence.", "Review local video evidence.", "檢視本機影片證據。", "檢視本機影片證據。", "查看本地视频证据。"),
+    "invalid": ("The request or evidence could not be verified.", "The request or evidence could not be verified.", "無法核實要求或證據。", "無法核實要求或證據。", "无法核实请求或证据。"),
+    "confirm": ("Confirm the displayed operation before continuing.", "Confirm the displayed operation before continuing.", "繼續前請確認所顯示的操作。", "繼續前請確認顯示的操作。", "继续前请确认所显示的操作。"),
+    "saved": ("Changes saved.", "Changes saved.", "已儲存變更。", "已儲存變更。", "已保存更改。"),
+    "cancelled": ("Analysis cancelled. No partial samples were saved.", "Analysis cancelled. No partial samples were saved.", "已取消分析，未儲存部分樣本。", "已取消分析，未儲存部分樣本。", "已取消分析，未保存部分样本。"),
+    "running": ("Analysis is in progress.", "Analysis is in progress.", "正在分析。", "正在分析。", "正在分析。"),
+    "paused": ("Analysis is paused.", "Analysis is paused.", "分析已暫停。", "分析已暫停。", "分析已暂停。"),
+    "expired": ("Analysis expired. Start a new authorized analysis.", "Analysis expired. Start a new authorised analysis.", "分析已逾時，請重新授權分析。", "分析已逾時，請重新授權分析。", "分析已超时，请重新授权分析。"),
+    "changed": ("The workspace changed. Review the operation again.", "The workspace changed. Review the operation again.", "工作區已變更，請重新檢視操作。", "工作區已變更，請重新檢視操作。", "工作区已更改，请重新查看操作。"),
+    "capacity": ("Video review capacity is full (256 features). Existing reviews were kept.", "Video review capacity is full (256 features). Existing reviews were kept.", "影片審閱容量已滿（256 項特徵），現有審閱已保留。", "影片檢視容量已滿（256 項特徵），現有檢視已保留。", "视频审阅容量已满（256 项特征），现有审阅已保留。"),
+    "analyzed": ("Processed {processed} frames; retained {retained} representative frames.", "Processed {processed} frames; retained {retained} representative frames.", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已处理 {processed} 帧，保留 {retained} 个代表帧。"),
+    "storage": ("Storage management requires separate confirmation.", "Storage management requires separate confirmation.", "儲存管理需要另行確認。", "儲存管理需要另行確認。", "存储管理需要另行确认。"),
+}
+
+# OpenAI-Codex_SourceCode02_Registry58: labels for the exact storage challenge.
+_STORAGE_WORDS = {
+    "delete_source": ("Delete original", "Delete original", "刪除原片", "刪除原始影片", "删除原始视频"),
+    "unlink_reference": ("Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"),
+    "clear_cache": ("Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"),
+    "recovery": ("Restore pending operation", "Restore pending operation", "還原未完成操作", "還原未完成操作", "恢复未完成操作"),
+    "bytes": ("Bytes", "Bytes", "位元組", "位元組", "字节"),
+    "references": ("References", "References", "參照數", "參照數", "引用数"),
+    "unknown": ("Unknown", "Unknown", "未知", "未知", "未知"),
+    "stage": ("Confirmation stage", "Confirmation stage", "確認階段", "確認階段", "确认阶段"),
+    "staging": ("Staging path", "Staging path", "暫存路徑", "暫存路徑", "暂存路径"),
+}
+_MESSAGES["export_uncertain"] = (
+    "The export could not be verified. Check the destination before trying again.",
+    "The export could not be verified. Check the destination before trying again.",
+    "無法核實匯出結果。再次嘗試前請先檢查目的檔。",
+    "無法核實匯出結果。再次嘗試前請先檢查目的檔案。",
+    "无法核实导出结果。再次尝试前请先检查目标文件。",
+)
+_MESSAGES["busy"] = ("The decoder is still using this source. Wait for it to stop.",
+                     "The decoder is still using this source. Wait for it to stop.",
+                     "解碼器仍在使用此來源，請等候停止。", "解碼器仍在使用此來源，請等候停止。",
+                     "解码器仍在使用此来源，请等待停止。")
+_MESSAGES["source_required"] = (
+    "Relink the verified source before authorizing a region.",
+    "Relink the verified source before authorising a region.",
+    "授權區域前請先重新連結並核實來源。",
+    "授權範圍前請先重新連結並核實來源。",
+    "授权区域前请先重新关联并核实来源。",
+)
+_MESSAGES["stopping"] = ("Waiting for the decoder to stop.", "Waiting for the decoder to stop.",
+                         "正在等候解碼器停止。", "正在等候解碼器停止。", "正在等待解码器停止。")
+_MESSAGES["export_unbound"] = (
+    "Export saved. Independent storage could not be verified; review the source and export a .spvideo file.",
+    "Export saved. Independent storage could not be verified; review the source and export a .spvideo file.",
+    "已匯出，但無法核實獨立儲存。請審閱來源並匯出 .spvideo 檔。",
+    "已匯出，但無法核實獨立儲存。請檢視來源並匯出 .spvideo 檔案。",
+    "已导出，但无法核实独立存储。请审阅来源并导出 .spvideo 文件。",
+)
+_MESSAGES["unbound"] = (
+    "Changes were saved, but storage could not be verified. Relink the source before managing it.",
+    "Changes were saved, but storage could not be verified. Relink the source before managing it.",
+    "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。",
+    "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。",
+    "更改已保存，但无法核实存储来源。管理前请重新关联来源。",
+)
+
+
+def _need(condition, code="invalid"):
+    if not condition:
+        raise ValueError(code)
+
+
+def _id(value):
+    _need(type(value) is str and _ID.fullmatch(value))
+    return value
+
+
+def _game(value):
+    _need(type(value) is str and _GAME.fullmatch(value))
+    return value
+
+
+def _sha(value):
+    _need(type(value) is str and _SHA.fullmatch(value))
+    return value
+
+
+def _number(value, maximum=(1 << 63) - 1):
+    _need(type(value) is int and 0 <= value <= maximum)
+    return value
+
+
+def _text(value, limit=4096):
+    _need(type(value) is str and len(value) <= limit and "\x00" not in value)
+    value.encode("utf-8", "strict")
+    return value
+
+
+def _display_path(value):
+    # Keep paths verbatim while rejecting characters that can forge preview lines.
+    _text(value)
+    _need(not any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in value))
+    return value
+
+
+def _fields(value, fields):
+    _need(type(value) is dict and set(value) == set(fields.split()))
+    return value
+
+
+def _rect(value):
+    _need(type(value) in (list, tuple) and len(value) == 4)
+    x, y, w, h = (_number(v, 65535) for v in value)
+    _need(w > 0 and h > 0 and x + w <= 65535 and y + h <= 65535)
+    return [x, y, w, h]
+
+
+def _edges(edits, prefix):
+    values = []
+    for side in ("left", "top", "right", "bottom"):
+        value = edits.get(prefix + "_" + side, "")
+        _need(type(value) is str and value.isascii() and value.isdecimal() and len(value) <= 5)
+        values.append(int(value))
+    x, y, right, bottom = values
+    return _rect((x, y, right - x, bottom - y))
+
+
+def _time(value):
+    match = _TIME.fullmatch(_text(value, 32))
+    _need(match is not None)
+    h, m, s, fraction, ms = match.groups()
+    return _number(int(ms) if ms is not None else
+                   ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int((fraction or "").ljust(3, "0")))
+
+
+def _media_range(start, end):
+    # Open only the same bounded intervals accepted by the native decoder.
+    _number(start, 3_600_000)
+    _number(end, 3_600_000)
+    _need(start < end and end - start <= 120_000)
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                      allow_nan=False).encode("ascii")
+
+
+def _digest(value):
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        _need(key not in result)
+        result[key] = value
+    return result
+
+
+def _constant(_value):
+    raise ValueError("invalid")
+
+
+def _json(data):
+    _need(type(data) is bytes and len(data) <= _LIMIT)
+    return json.loads(data.decode("utf-8", "strict"), object_pairs_hook=_pairs, parse_constant=_constant)
+
+
+def _new_id():
+    return uuid4().hex
+
+
+def _empty():
+    return {"version": 1, "clips": [], "book": json.loads(EvidenceBook().to_json()),
+            "features": [], "configurations": [], "sync": []}
+
+
+def _feature_data(f):
+    return {"evidence_id": f.evidence_id, "clip_id": f.clip_id, "clip_sha256": f.clip_sha256,
+            "scope_id": f.scope_id, "masks": [list(r) for r in f.masks], "frame": f.frame.to_dict()}
+
+
+def _feature(raw):
+    f = _fields(raw, "evidence_id clip_id clip_sha256 scope_id masks frame")
+    _need(type(f["masks"]) is list and len(f["masks"]) <= 64)
+    return FeatureEvidence(f["evidence_id"], f["clip_id"], f["clip_sha256"], f["scope_id"],
+                           tuple(tuple(_rect(r)) for r in f["masks"]), Frame.from_dict(f["frame"]))
+
+
+def _model(state):
+    book = EvidenceBook.from_json(_canonical(state["book"]).decode("ascii"))
+    _need(type(state["features"]) is list and len(state["features"]) <= 256)
+    features = tuple(_feature(f) for f in state["features"])
+    return book, features, VideoModel(book, features)
+
+
+def _state(raw):
+    _need(len(_canonical(raw)) <= _LIMIT)
+    s = _fields(raw, "version clips book features configurations sync")
+    _need(type(s["version"]) is int and s["version"] == 1)
+    _need(type(s["clips"]) is list and len(s["clips"]) <= 256)
+    clips = {}
+    for c in s["clips"]:
+        _fields(c, "id sha256 path start end masks area")
+        cid = _id(c["id"])
+        _need(cid not in clips and _number(c["start"]) < _number(c["end"]))
+        _sha(c["sha256"])
+        _display_path(c["path"])
+        _need(type(c["masks"]) is list and len(c["masks"]) <= 64)
+        masks = [_rect(r) for r in c["masks"]]
+        _need(len({tuple(r) for r in masks}) == len(masks))
+        if c["area"] is not None:
+            area = _fields(c["area"], "scope_id authorization_id rect")
+            _id(area["scope_id"])
+            _id(area["authorization_id"])
+            _rect(area["rect"])
+        clips[cid] = c
+    book, features, _ = _model(s)
+    for scope in s["book"]["scopes"]:
+        _need(scope["clip_id"] in clips)
+        clip = clips[scope["clip_id"]]
+        _need(scope["start_ms"] == clip["start"] and scope["end_ms"] == clip["end"])
+    for f in features:
+        _need(f.clip_id in clips and clips[f.clip_id]["sha256"] == f.clip_sha256)
+    for c in clips.values():
+        area = c["area"]
+        if area:
+            scope = book.get_scope(area["scope_id"])
+            _need(scope is not None and scope.clip_id == c["id"] and
+                  scope.authorization_id == area["authorization_id"] and
+                  list(scope.rect) == area["rect"] and scope.start_ms == c["start"] and
+                  scope.end_ms == c["end"])
+    for group in ("configurations", "sync"):
+        _need(type(s[group]) is list and len(s[group]) <= 256)
+    for c in s["configurations"]:
+        _fields(c, "id name binding_id object_id card_id")
+        _id(c["id"])
+        _text(c["name"], 80)
+        InputLink(c["binding_id"], c["object_id"], 0, c["card_id"])
+    for row in s["sync"]:
+        _fields(row, "id source target source_ms target_ms")
+        _id(row["id"])
+        _need(row["source"] in clips and row["target"] in clips and row["source"] != row["target"])
+        _number(row["source_ms"])
+        _number(row["target_ms"])
+    return s
+
+
+def _portable(state):
+    # Local paths and live authorization never cross the export boundary.
+    result = json.loads(_canonical(state))
+    for clip in result["clips"]:
+        clip["path"] = ""
+        clip["area"] = None
+    return result
+
+
+class NativeVideo:
+    """One host session. Repository methods are the only storage boundary.
+
+    The host verifies clip hashes and mask application before ingest. A job
+    descriptor is not permission to read a different clip or region.
+    """
+    def __init__(self, *, clock=monotonic, storage=None):
+        # Injection is for isolated tests. Production always uses verified storage.
+        self._storage = storage if storage is not None else NativeVideoStorage(use_leases=VideoUseLeases())
+        self._storage_pending = None
+        self._uses = {}
+        self._clock = clock
+        self._game_id = None
+        self._revision = None
+        self._selected = {k: -1 for k in ("clip", "mask", "observation", "configuration", "catalog", "sync", "storage")}
+        self._job = None
+        self._pending = None
+        self._permit = None
+        self._area_revision = 0
+        self._catalog_query = ""
+        self._review_path = ""
+        self._position = 0.0
+        self._status = "ready"
+        self._analysis_counts = None
+
+    def _cancel_storage(self):
+        pending, self._storage_pending = self._storage_pending, None
+        if pending:
+            self._storage.handle("cancel-review", repository=pending["repository"],
+                                 game_id=pending["game"], clip_id=pending["clip"],
+                                 token=pending["inner"])
+
+    def _acquire(self, repository, game, clip, job_id, kind):
+        # Only a host acknowledgement after decoder join may release this lease.
+        _need(not self._uses, "changed")
+        lease = self._storage.use(repository, game, clip)
+        lease.__enter__()
+        self._uses[job_id] = {"lease": lease, "game": game, "kind": kind, "cancelled": False}
+
+    def _finish_use(self, game, job_id, kind):
+        use = self._uses.get(job_id)
+        if not use or use["game"] != game or use["kind"] != kind:
+            return False
+        use["lease"].__exit__(None, None, None)
+        del self._uses[job_id]
+        return True
+
+    def _attest(self, repository, game, clip_id, review):
+        if review is not None:
+            reply = self._storage.attest_review(repository, game, clip_id,
+                                                review.proposal_id, review.sequence)
+            if reply["status"] != "ok":
+                self._status = "unbound"
+
+    def _storage_detail(self, pending, language):
+        def word(key):
+            return _STORAGE_WORDS[key][_LANG.index(language)]
+        info = pending["info"]
+        path = _display_path(pending["details"]["path"]) or _REVIEW_WORDS["none"][_LANG.index(language)]
+        lines = [word(pending["kind"]), f'{word("stage")}: {pending["stage"]}',
+                 f'{_REVIEW_WORDS["source"][_LANG.index(language)]}: {path}',
+                 f'SHA-256: {pending["sha256"]}']
+        for key in ("bytes", "references"):
+            value = info.get(key)
+            lines.append(f'{word(key)}: {value if type(value) is int else word("unknown")}')
+        if info.get("staging_path"):
+            lines.append(f'{word("staging")}: {_display_path(info["staging_path"])}')
+        return "\n".join(lines)
+
+    def _storage_challenge(self, reply, repository, game, clip, index, revision, kind, stage, previous_token=""):
+        _need(reply.get("status") == "confirm" and type(reply.get("token")) is str
+              and reply["token"], "changed")
+        inner = reply["token"]
+        try:
+            info = reply["info"]
+            _need(type(info) is dict and _display_path(clip["path"]) == clip["path"])
+            if kind in ("delete_source", "unlink_reference", "recovery"):
+                _need(info.get("path") == clip["path"], "changed")
+            for key in ("bytes", "references"):
+                _need(info.get(key) is None or type(info[key]) is int and info[key] >= 0)
+            if info.get("staging_path"):
+                _display_path(info["staging_path"])
+            details = {"game_id": game, "clip_id": clip["id"], "path": clip["path"],
+                       "index": index, "stage": stage}
+            token = _new_id()
+            _need(token != previous_token, "changed")
+            self._storage_pending = {"token": token, "inner": inner, "kind": kind, "stage": stage,
+                                     "details": details, "info": dict(info), "revision": revision,
+                                     "fingerprint": _digest(clip), "sha256": clip["sha256"], "repository": repository,
+                                     "game": game, "clip": clip["id"], "deadline": self._clock() + 120}
+            self._status = "confirm"
+            return {"kind": {"delete_source": "review-delete", "unlink_reference": "review-unlink",
+                             "clear_cache": "review-clear-cache", "recovery": "review-recovery"}[kind],
+                    "token": token, "details": details}
+        except (ValueError, TypeError, KeyError):
+            self._storage.handle("cancel-review", repository=repository, game_id=game,
+                                 clip_id=clip["id"], token=inner)
+            raise
+
+    @staticmethod
+    def _delete_ready(info, clip):
+        return (type(info) is dict and info.get("bound") is True and info.get("result_ready") is True
+                and info.get("path") == clip["path"] and type(info.get("bytes")) is int
+                and info["bytes"] > 0 and type(info.get("shared_references")) is int
+                and info["shared_references"] == 1)
+
+    def _storage_action(self, action, value, payload, repository, game, state, revision):
+        _need(not payload and not self._uses, "changed")
+        index = self._selected["storage"]
+        _need(0 <= index < len(state["clips"]), "changed")
+        clip = state["clips"][index]
+        if action in ("confirm-review", "cancel-review"):
+            pending = self._storage_pending
+            if action == "cancel-review":
+                if pending and value == pending["token"]:
+                    self._cancel_storage()
+                return {}
+            _need(pending is not None and value == pending["token"], "changed")
+            if (pending["repository"] is not repository or pending["game"] != game
+                    or pending["clip"] != clip["id"] or pending["revision"] != revision
+                    or pending["details"]["index"] != index or pending["fingerprint"] != _digest(clip)
+                    or self._clock() >= pending["deadline"]):
+                self._cancel_storage()
+                raise ValueError("changed")
+            if pending["kind"] == "delete_source":
+                checked = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
+                if checked.get("status") != "ok" or not self._delete_ready(checked.get("info"), clip):
+                    self._cancel_storage()
+                    raise ValueError("changed")
+            self._storage_pending = None
+            reply = self._storage.handle("confirm-review", repository=repository, game_id=game,
+                                         clip_id=clip["id"], token=pending["inner"])
+            if reply["status"] == "confirm":
+                _need(pending["kind"] == "delete_source" and pending["stage"] == 1, "changed")
+                _need(reply["token"] != pending["inner"], "changed")
+                return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
+                                revision, pending["kind"], 2, pending["token"])}
+            _need(reply["status"] == "ok" and pending["stage"] == (
+                2 if pending["kind"] == "delete_source" else 1), "changed")
+            self._status = "saved"
+            return {}
+        mapping = {"review-delete": ("review-delete", "delete_source"),
+                   "review-unlink": ("review-unlink", "unlink_reference"),
+                   "review-clear-cache": ("review-cache", "clear_cache"),
+                   "review-recovery": ("review-recovery", "recovery")}
+        method, kind = mapping[action]
+        info = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
+        _need(info["status"] == "ok", "changed")
+        info = info["info"]
+        if action == "review-recovery":
+            _need(any(r["id"] == value for r in info.get("recoveries", [])), "changed")
+            inner_token = value
+        else:
+            _need(value.isascii() and value.isdecimal() and len(value) <= 4
+                  and int(value) == index, "changed")
+            inner_token = ""
+        if action == "review-delete":
+            _need(self._delete_ready(info, clip), "changed")
+        self._cancel_storage()
+        reply = self._storage.handle(method, repository=repository, game_id=game,
+                                     clip_id=clip["id"], token=inner_token)
+        if reply.get("status") == "confirm" and type(reply.get("info")) is dict:
+            reply["info"] = {**reply["info"], "bytes": info.get("bytes"),
+                             "references": info.get("shared_references")}
+        return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
+                                                         revision, kind, 1)}
+
+    def _storage_view(self, repository, game, state, language, view):
+        unknown = _STORAGE_WORDS["unknown"][_LANG.index(language)]
+        selected = self._selected["storage"]
+        info = {}
+        if 0 <= selected < len(state["clips"]):
+            clip = state["clips"][selected]
+            reply = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
+            if reply["status"] == "ok":
+                info = reply["info"]
+        rows = []
+        for index, clip in enumerate(state["clips"]):
+            current = info if index == selected else {}
+            size, refs = current.get("bytes"), current.get("shared_references")
+            rows.append({"title": clip["id"], "path": clip["path"],
+                         "size": str(size) if type(size) is int else unknown,
+                         "references": str(refs) if type(refs) is int else unknown,
+                         "delete_token": "", "clip_sha256": clip["sha256"]})
+        view["storage_items"] = rows
+        view["storage_recoveries"] = info.get("recoveries", [])
+        view["manual_recovery_required"] = info.get("manual_recovery_required", False)
+        enabled = bool(info) and not self._uses and self._job is None
+        view["can_unlink"] = enabled
+        view["can_clear_cache"] = enabled
+        view["can_delete_original"] = (enabled and self._delete_ready(info, state["clips"][selected]))
+        pending = self._storage_pending
+        if pending:
+            view.update(review_stage=pending["stage"], review_kind=pending["kind"],
+                        review_token=pending["token"], review_path=pending["details"]["path"],
+                        review_detail=self._storage_detail(pending, language))
+        view["stop_jobs"] = [{"job_id": key, "kind": use["kind"]} for key, use in self._uses.items()
+                             if use["cancelled"]]
+        return view
+
+    def _revoke(self):
+        self._cancel_storage()
+        for use in self._uses.values():
+            use["cancelled"] = True
+        self._job = None
+        self._pending = None
+        self._permit = None
+        self._review_path = ""
+        self._analysis_counts = None
+        self._area_revision = (self._area_revision + 1) % 2147483647
+
+    def close(self):
+        # The host must join each returned decoder, acknowledge it, then close again.
+        # Revocation never releases a lease while its decoder may still be reading.
+        self._revoke()
+        self._storage.revoke()
+        self._game_id = None
+        self._revision = None
+        self._catalog_query = ""
+        return [{"job_id": key, "kind": use["kind"]} for key, use in self._uses.items()]
+
+    @staticmethod
+    def _area_key(game, clip):
+        if not clip or not clip["area"] or not clip["path"]:
+            return None
+        area = clip["area"]
+        return (game, clip["id"], clip["sha256"], clip["path"], clip["start"], clip["end"],
+                area["scope_id"], area["authorization_id"], tuple(area["rect"]),
+                tuple(tuple(r) for r in clip["masks"]))
+
+    def _live(self, game, clip):
+        key = self._area_key(game, clip)
+        return key is not None and key == self._permit
+
+    def _switch(self, game):
+        if self._game_id != game:
+            self.close()
+            self._game_id = game
+            self._selected = {k: -1 for k in self._selected}
+            self._position = 0.0
+            self._status = "ready"
+
+    def _current(self, state):
+        index = self._selected["clip"]
+        return state["clips"][index] if 0 <= index < len(state["clips"]) else None
+
+    @staticmethod
+    def _knowledge(repository, game):
+        revision, value = repository.read(game, "knowledge")
+        result = {"binding_id": {}, "object_id": {}, "card_id": {}}
+        if revision == 0:
+            _need(value is None)
+            return result
+        _need(type(revision) is int and revision > 0)
+        _fields(value, "schema game_id manual catalogue bindings steps")
+        _need(value["schema"] == "shadowplayer-knowledge-domain/1" and value["game_id"] == game
+              and type(value["steps"]) is list and len(value["steps"]) == revision)
+        manual = GameKnowledge.from_dict(value["manual"])
+        catalogue = GameKnowledge.from_dict(value["catalogue"])
+        bindings = BindingLibrary.from_json(_canonical(value["bindings"]).decode("ascii"))
+        _need(manual.game_id == catalogue.game_id == game and len(bindings.games) == 1
+              and bindings.games[0].game_id == game)
+        for field, records in (("object_id", manual.search()), ("card_id", catalogue.search())):
+            for record in records:
+                result[field][_id(record.id)] = _text(record.values["name"], 128)
+        for profile in bindings.games[0].profiles:
+            for binding in profile.bindings:
+                _need(binding.id not in result["binding_id"])
+                result["binding_id"][_id(binding.id)] = _text(binding.action, 128)
+        return result
+
+    @staticmethod
+    def _link(values, at, knowledge):
+        _fields(values, "binding_id object_id card_id")
+        for key, value in values.items():
+            if value is not None:
+                _need(_id(value) in knowledge[key])
+        return InputLink(values["binding_id"], values["object_id"], at, values["card_id"])
+
+    def _expire(self):
+        now = self._clock()
+        if self._storage_pending and now >= self._storage_pending["deadline"]:
+            self._cancel_storage()
+        if self._pending and now >= self._pending[4]:
+            self._pending = None
+            self._review_path = ""
+        if self._job and now >= self._job["deadline"]:
+            use = self._uses.get(self._job["job_id"])
+            if use:
+                use["cancelled"] = True
+            self._job = None
+            self._status = "expired"
+
+    def _confirm(self, kind, detail, revision, payload, apply):
+        # Validate the exact preview before issuing or consuming a ticket.
+        self._review_detail(detail, kind, "en-US")
+        if not payload:
+            token = _new_id()
+            self._pending = (token, kind, _digest(detail), revision, self._clock() + 120, detail)
+            self._review_path = detail["path"]
+            self._status = "confirm"
+            return {"token": token, "kind": kind, "details": detail}, False
+        _fields(payload, "confirm")
+        pending = self._pending
+        self._pending = None
+        _need(pending is not None and payload["confirm"] == pending[0] and kind == pending[1]
+              and _digest(detail) == pending[2] and revision == pending[3] and self._clock() < pending[4],
+              "changed")
+        apply()
+        return None, True
+
+    @staticmethod
+    def _review_detail(detail, kind, language):
+        # Hash the structured data internally. Show every field as readable text.
+        def word(key):
+            return _REVIEW_WORDS[key][_LANG.index(language)]
+
+        def bounds(value):
+            x, y, w, h = _rect(value)
+            return f"({x}, {y}, {x + w}, {y + h})"
+
+        def line(key, value):
+            return f"{word(key)}: {value}"
+
+        if kind == "review-area":
+            _fields(detail, "game_id clip_id clip_sha256 path start_ms end_ms rect masks")
+            game, clip = _game(detail["game_id"]), _id(detail["clip_id"])
+            sha, path = _sha(detail["clip_sha256"]), _display_path(detail["path"])
+            start, end = _number(detail["start_ms"]), _number(detail["end_ms"])
+            masks = detail["masks"]
+            _need(path and start < end and type(masks) is list and len(masks) <= 64)
+            rect = _rect(detail["rect"])
+            x, y, w, h = rect
+            checked = [_rect(mask) for mask in masks]
+            _need(len({tuple(mask) for mask in checked}) == len(checked))
+            _need(all(x <= a and y <= b and a + c <= x + w and b + d <= y + h
+                      for a, b, c, d in checked))
+            lines = [line("game", game), line("clip", clip), line("source", path),
+                     f"SHA-256: {sha}", line("start", start), line("end", end),
+                     line("region", bounds(rect)), line("masks", len(checked))]
+            lines.extend(f"{i + 1}. {bounds(mask)}" for i, mask in enumerate(checked))
+            if not checked:
+                lines.append(word("none"))
+        elif kind in ("reload", "merge"):
+            _fields(detail, "game_id sha256 path")
+            lines = [word("trust"), line("game", _game(detail["game_id"])),
+                     line("file", _display_path(detail["path"])), f'SHA-256: {_sha(detail["sha256"])}']
+        else:
+            raise ValueError("invalid")
+        return "\n".join(lines)
+
+    def _view(self, state, knowledge, language, extra=None):
+        def word(key):
+            return _WORDS[key][_LANG.index(language)]
+
+        book, _, _ = _model(state)
+        truths = {t.proposal_id: t for t in book.confirmed_truths()}
+        observations = []
+        for raw in state["book"]["proposals"]:
+            p = book.get_proposal(raw["id"])
+            e = book.get_evidence(p.evidence_id)
+            status = book.review_status(p.id)
+            link = truths[p.id].link if p.id in truths else p.link
+            observations.append({"title": p.id, "detail": f"{link.input_ms} ms · {link.binding_id or link.object_id or link.card_id}",
+                                 "status": word(status)})
+        clips = [{"title": f"{word('clip')} {i + 1}", "path": c["path"], "start": str(c["start"]),
+                  "end": str(c["end"]), "status": word("authorized" if c["area"] else "not_authorized")}
+                 for i, c in enumerate(state["clips"])]
+        clip = self._current(state)
+        masks = [{"title": f"{word('mask')} {i + 1}", "detail": ", ".join(map(str, r)), "status": ""}
+                 for i, r in enumerate(clip["masks"] if clip else [])]
+        catalog = [{"title": name, "detail": key, "status": kind}
+                   for kind, table in knowledge.items() for key, name in table.items()]
+        job_busy = self._job is not None
+        busy = job_busy or bool(self._uses)
+        capacity = 256 - len(state["features"])
+        area = clip["area"] if clip else None
+        live = self._live(self._game_id, clip)
+        pending = self._pending
+        query = self._catalog_query.casefold()
+        catalog = [r for r in catalog if not query or query in (r["title"] + " " + r["detail"]).casefold()]
+        selected_catalog = catalog[self._selected["catalog"]] if 0 <= self._selected["catalog"] < len(catalog) else None
+        selected_config = (state["configurations"][self._selected["configuration"]]
+                           if 0 <= self._selected["configuration"] < len(state["configurations"]) else None)
+        view = {"clips": clips, "masks": masks, "observations": observations,
+                "configurations": [{"title": c["name"], "detail": c["id"], "status": ""}
+                                   for c in state["configurations"]],
+                "catalog": catalog, "sync_maps": [{"title": r["id"], "detail": f'{r["source"]} → {r["target"]}',
+                                                   "status": ""} for r in state["sync"]],
+                "storage_items": [],  # Populated from verified storage information below.
+                "clip_index": self._selected["clip"], "mask_index": self._selected["mask"],
+                "observation_index": self._selected["observation"],
+                "configuration_index": self._selected["configuration"], "catalog_index": self._selected["catalog"],
+                "sync_index": self._selected["sync"], "storage_index": self._selected["storage"],
+                "position": self._position, "time_label": str(int(self._position * (clip["end"] - clip["start"])
+                                       + clip["start"])) + " ms" if clip else "",
+                "region_summary": ", ".join(map(str, area["rect"])) if area else "",
+                "region_authorized": live, "area_revision": self._area_revision,
+                "catalog_query": self._catalog_query, "game_selected": True,
+                "selected_configuration_id": selected_config["id"] if selected_config else "",
+                "selected_catalog_id": selected_catalog["detail"] if selected_catalog else "",
+                "selected_catalog_kind": selected_catalog["status"] if selected_catalog else "",
+                "selected_binding_id": (selected_catalog["detail"] if selected_catalog and
+                                        selected_catalog["status"] == "binding_id" else
+                                        selected_config["binding_id"] if selected_config else "") or "",
+                "selected_card_id": (selected_catalog["detail"] if selected_catalog and
+                                     selected_catalog["status"] == "card_id" else
+                                     selected_config["card_id"] if selected_config else "") or "",
+                "selected_object_id": (selected_catalog["detail"] if selected_catalog and
+                                       selected_catalog["status"] == "object_id" else
+                                       selected_config["object_id"] if selected_config else "") or "",
+                "review_stage": 1 if pending else 0,
+                "review_kind": ({"review-area": "area", "reload": "reload", "merge": "merge",
+                                 }.get(pending[1], "")
+                                if pending else ""),
+                "review_token": pending[0] if pending else "",
+                "review_path": self._review_path if pending else "",
+                "review_detail": self._review_detail(pending[5], pending[1], language) if pending else "",
+                "status_code": self._status,
+                "status": (_MESSAGES["analyzed"][_LANG.index(language)].format(**self._analysis_counts)
+                           if self._status == "analyzed" and self._analysis_counts else
+                           _MESSAGES[self._status][_LANG.index(language)]),
+                "analysis_counts": self._analysis_counts,
+                "progress_label": (_MESSAGES["stopping" if any(u["cancelled"] for u in self._uses.values())
+                    else "paused" if job_busy and self._job["paused"] else "running"][_LANG.index(language)]
+                                   if busy else ""),
+                "progress": 0.0, "verified": True, "busy": busy, "paused": job_busy and self._job["paused"],
+                "can_edit": not busy, "can_analyze": bool(live and not busy and capacity > 0),
+                "can_pause": job_busy and not self._job["paused"], "can_resume": job_busy and self._job["paused"],
+                "can_cancel": job_busy, "can_review": bool(observations and not busy),
+                "can_configure": not busy, "can_transfer": not busy, "can_relink": not busy,
+                "can_unlink": not busy, "can_clear_cache": not busy, "can_delete_original": False}
+        if extra:
+            view.update(extra)
+        return view
+
+    def handle(self, op: str, params: dict, *, repository) -> dict:
+        """Return a snake_case view. Extra job/confirmation fields are host intents.
+
+        The host routes job descriptors to its authorized decoder, returns a
+        complete batch through ingest, and cancels on navigation or revocation.
+        """
+        _need(op == "workspace_video")
+        _fields(params, "action value edits language game_id payload")
+        action = _text(params["action"], 64)
+        value = _text(params["value"], 128)
+        edits, language, game, payload = (params[k] for k in ("edits", "language", "game_id", "payload"))
+        _game(game)
+        _need(language in _LANG and type(edits) is dict and set(edits) <= _EDITS)
+        for v in edits.values():
+            _text(v)
+        _need(type(payload) is dict and len(_canonical(payload)) <= _LIMIT)
+        _need(any(type(g) is dict and g.get("id") == game for g in repository.games()))
+        # These acknowledgements are sent only after the host has joined the decoder.
+        # A late acknowledgement must not switch the active game or release another job.
+        if action == "ingest" and self._game_id != game:
+            job_id = payload.get("job_id")
+            released = type(job_id) is str and self._finish_use(game, job_id, "analysis")
+            return {"released": released, "discarded": True}
+        if action in ("finish-preview", "cancel-job") and value:
+            if payload or not self._finish_use(game, value, "preview" if action == "finish-preview" else "analysis"):
+                return {"released": False}
+            if self._game_id != game:
+                return {"released": True}
+            if self._job and self._job["job_id"] == value:
+                self._job = None
+            action, value = "refresh", ""
+        self._switch(game)
+        self._expire()
+        if self._storage_pending and action not in ("refresh", "confirm-review", "cancel-review"):
+            self._cancel_storage()
+        # The UI confirms a host-issued ticket; a token alone never trusts imports.
+        keep_pending = False
+        if self._storage_pending and action in ("confirm-review", "cancel-review"):
+            pass  # The storage boundary consumes its own independently bound ticket.
+        elif action == "cancel-review":
+            if self._pending and value == self._pending[0]:
+                self._pending = None
+                self._review_path = ""
+            else:
+                keep_pending = True
+            action, value, payload = "refresh", "", {}
+        elif action == "confirm-review":
+            pending = self._pending
+            trusted = (pending is not None and (pending[1] not in ("reload", "merge") and not payload
+                       or pending[1] in ("reload", "merge") and type(payload) is dict
+                       and set(payload) == {"trusted_sha256"} and payload["trusted_sha256"] == pending[5]["sha256"]))
+            if not pending or value != pending[0] or not trusted:
+                self._pending = None
+                action, value, payload = "invalid-review", "", {}
+            else:
+                kind = pending[1]
+                action, value, payload = kind, "", {"confirm": value}
+                if kind in ("reload", "merge"):
+                    payload["trusted_sha256"] = pending[5]["sha256"]
+        if self._pending and self._pending[1] != action and not keep_pending:
+            self._pending = None
+        if (action in ("leave", "select-clip", "add-clip", "add-mask", "remove-mask", "relink")
+                or action in ("reload", "merge") and not payload):
+            self._revoke()
+        query = _text(edits.get("catalog_query", self._catalog_query), 128)
+        if query != self._catalog_query:
+            self._selected["catalog"] = -1
+        self._catalog_query = query
+        revision, raw = repository.read(game, "video")
+        _number(revision)
+        if self._revision is not None and revision != self._revision:
+            self._revoke()
+            self._storage.revoke()
+            self._selected = {k: -1 for k in self._selected}
+            self._position = 0.0
+        self._revision = revision
+        state = _state(json.loads(_canonical(raw)) if raw is not None else _empty())
+        clip = self._current(state)
+        if self._permit and clip:
+            try:
+                same_area = (not any(k.startswith("region_") for k in edits)
+                             or _edges(edits, "region") == clip["area"]["rect"])
+                same_time = (not any(k in edits for k in ("clip_start", "clip_end"))
+                             or (_time(edits.get("clip_start", "")) == clip["start"]
+                                 and _time(edits.get("clip_end", "")) == clip["end"]))
+                same_path = "video_path" not in edits or edits["video_path"] == clip["path"]
+                if not same_area or not same_time or not same_path or not self._live(game, clip):
+                    self._revoke()
+            except (ValueError, TypeError, KeyError):
+                self._revoke()
+        knowledge = self._knowledge(repository, game)
+        extra = {}
+        self._status = "confirm" if self._pending or self._storage_pending else "ready"
+
+        def save():
+            nonlocal revision
+            _state(state)
+            revision = repository.write(game, "video", revision, state, "Video review")
+            _number(revision)
+            self._revision = revision
+            self._status = "saved"
+
+        def current():
+            clip = self._current(state)
+            _need(clip is not None)
+            return clip
+
+        def index(text, size):
+            _need(text.isascii() and text.isdecimal() and len(text) <= 4)
+            i = int(text)
+            _need(i < size)
+            return i
+
+        def no_payload():
+            _need(not payload)
+
+        try:
+            if action in ("refresh", "leave"):
+                no_payload()
+                if action == "leave":
+                    self._storage.revoke()
+            elif action in ("review-delete", "review-unlink", "review-clear-cache", "review-recovery") or (
+                    self._storage_pending and action in ("confirm-review", "cancel-review")):
+                if self._uses or self._job is not None:
+                    self._status = "busy"  # Keep the decoder lease and accept its completion acknowledgement.
+                else:
+                    extra.update(self._storage_action(action, value, payload, repository, game, state, revision))
+                    if action == "confirm-review" and self._storage_pending is None:
+                        latest, committed = repository.read(game, "video")
+                        if latest != revision:
+                            self._revoke()
+                            revision = latest
+                            self._revision = latest
+                            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+                            self._selected = {k: -1 for k in self._selected}
+            elif action == "cancel-job":
+                no_payload()
+                if self._job:
+                    job_id = self._job["job_id"]
+                    self._uses[job_id]["cancelled"] = True
+                    extra["job_control"] = {"job_id": job_id, "cancelled": True}
+                    self._job = None
+                self._status = "cancelled"
+            elif action in ("pause", "resume"):
+                no_payload()
+                _need(self._job is not None and revision == self._job["revision"]
+                      and self._live(game, self._current(state)), "changed")
+                self._job["paused"] = action == "pause"
+                self._status = "paused" if self._job["paused"] else "running"
+                extra["job_control"] = {"job_id": self._job["job_id"], "paused": self._job["paused"]}
+            elif action == "ingest":
+                job = self._job
+                _need(type(payload.get("job_id")) is str and
+                      self._finish_use(game, payload["job_id"], "analysis"), "changed")
+                if job is not None and job["job_id"] == payload["job_id"]:
+                    self._job = None
+                _need(job is not None and job["job_id"] == payload["job_id"] and not job["paused"] and revision == job["revision"]
+                      and self._live(game, self._current(state)), "changed")
+                p = _fields(payload, "job_id game_id clip_id clip_sha256 scope_id authorization_id rect masks review_budget complete processed_frames frames")
+                _need(p["complete"] is True and all(p[k] == job[k] for k in
+                      ("job_id", "game_id", "clip_id", "clip_sha256", "scope_id",
+                       "authorization_id", "rect", "masks", "review_budget")))
+                clip = current()
+                _need(clip["id"] == job["clip_id"] and clip["sha256"] == job["clip_sha256"]
+                      and clip["area"] is not None and clip["area"]["scope_id"] == job["scope_id"])
+                frames = p["frames"]
+                processed = _number(p["processed_frames"], (1 << 53) - 1)
+                _need(processed > 0 and type(frames) is list and
+                      len(frames) == min(processed, job["review_budget"]))
+                parsed = tuple(Frame.from_dict(f) for f in frames)
+                _need(all(clip["start"] <= f.at_ms < clip["end"] for f in parsed))
+                _need(all(a.at_ms < b.at_ms for a, b in zip(parsed, parsed[1:])))
+                book, features, model = _model(state)
+                existing = {(f.clip_id, f.frame.at_ms, f.scope_id): f for f in features}
+                added = 0
+                for frame in parsed:
+                    key = (clip["id"], frame.at_ms, job["scope_id"])
+                    if key in existing:
+                        _need(existing[key].frame == frame and
+                              [list(r) for r in existing[key].masks] == job["masks"])
+                        continue
+                    _need(len(state["features"]) < 256)
+                    evidence_id = _new_id()
+                    book.add_evidence(Evidence(evidence_id, job["scope_id"], frame.at_ms, frame.at_ms + 1))
+                    f = FeatureEvidence(evidence_id, clip["id"], clip["sha256"], job["scope_id"],
+                                        tuple(tuple(r) for r in job["masks"]), frame)
+                    state["features"].append(_feature_data(f))
+                    existing[key] = f
+                    scope = book.get_scope(job["scope_id"])
+                    prediction = model.predict(frame, scope, f.masks)
+                    if prediction.status == "predicted":
+                        link_values = dict(zip(("binding_id", "object_id", "card_id"), prediction.label))
+                        try:
+                            link = self._link(link_values, frame.at_ms, knowledge)
+                        except ValueError:
+                            link = None
+                        if link is not None:
+                            book.add_proposal(Proposal(_new_id(), evidence_id, "local_model", link))
+                    added += 1
+                state["book"] = json.loads(book.to_json())
+                save()
+                self._analysis_counts = {"processed": processed, "retained": len(parsed)}
+                self._status = "analyzed"
+                extra["ingested"] = added
+            else:
+                _need(self._job is None and (not self._uses or action == "select-clip"
+                      or action == "predict" and all(u["kind"] == "preview" and not u["cancelled"]
+                                                    for u in self._uses.values())), "busy")
+                if action.startswith("select-"):
+                    no_payload()
+                    group = action[7:]
+                    query = self._catalog_query.casefold()
+                    catalog_size = sum(1 for table in knowledge.values() for key, name in table.items()
+                                       if not query or query in (name + " " + key).casefold())
+                    sizes = {"clip": len(state["clips"]), "configuration": len(state["configurations"]),
+                             "catalog": catalog_size, "sync": len(state["sync"]),
+                             "storage": len(state["clips"]), "mask": len(current()["masks"]) if group == "mask" else 0,
+                             "observation": len(state["book"]["proposals"])}
+                    _need(group in sizes)
+                    self._selected[group] = index(value, sizes[group])
+                    if group == "clip":
+                        self._selected["mask"] = -1
+                        self._selected["observation"] = -1
+                        self._position = 0.0
+                elif action == "seek":
+                    no_payload()
+                    position = float(value)
+                    _need(math.isfinite(position) and 0 <= position <= 1)
+                    self._position = position
+                    clip = self._current(state)
+                    if (self._live(game, clip) and all("region_" + edge in edits for edge in
+                            ("left", "top", "right", "bottom"))
+                            and _edges(edits, "region") == clip["area"]["rect"]):
+                        area = clip["area"]
+                        descriptor = {"job_id": _new_id(), "game_id": game, "clip_id": clip["id"],
+                                      "clip_sha256": clip["sha256"], "scope_id": area["scope_id"],
+                                      "authorization_id": area["authorization_id"], "rect": area["rect"],
+                                      "masks": clip["masks"], "review_budget": 1}
+                        self._acquire(repository, game, clip["id"], descriptor["job_id"], "preview")
+                        extra["preview_job"] = json.loads(_canonical(descriptor))
+                        extra["preview_at_ms"] = min(clip["end"] - 1, clip["start"]
+                            + int(position * (clip["end"] - clip["start"])))
+                elif action == "add-clip":
+                    p = _fields(payload, "clip_sha256")
+                    path = _display_path(edits.get("video_path", ""))
+                    _need(path and len(state["clips"]) < 256)
+                    start, end = _time(edits.get("clip_start", "")), _time(edits.get("clip_end", ""))
+                    _media_range(start, end)
+                    state["clips"].append({"id": _new_id(), "sha256": _sha(p["clip_sha256"]), "path": path,
+                                           "start": start, "end": end, "masks": [], "area": None})
+                    save()
+                    self._selected["clip"] = len(state["clips"]) - 1
+                    clip = current()
+                    bound = self._storage.bind_source(repository, game, clip["id"], clip["path"], clip["sha256"])
+                    if bound["status"] != "ok":
+                        self._status = "unbound"
+                elif action == "review-area":
+                    clip = current()
+                    _media_range(clip["start"], clip["end"])
+                    if not payload:
+                        self._revoke()
+                    _need(clip["path"])
+                    binding = self._storage.handle("info", repository=repository, game_id=game,
+                                                   clip_id=clip["id"])
+                    info = binding.get("info", {})
+                    _need(binding.get("status") == "ok" and info.get("bound") is True
+                          and info.get("path") == clip["path"] and type(info.get("bytes")) is int
+                          and info["bytes"] > 0, "source_required")
+                    if "video_path" in edits:
+                        _need(edits["video_path"] == clip["path"])
+                    if "clip_start" in edits or "clip_end" in edits:
+                        _need(_time(edits.get("clip_start", "")) == clip["start"] and
+                              _time(edits.get("clip_end", "")) == clip["end"])
+                    rect = _edges(edits, "region")
+                    x, y, w, h = rect
+                    _need(all(x <= a and y <= b and a + c <= x + w and b + d <= y + h
+                              for a, b, c, d in clip["masks"]))
+                    detail = {"game_id": game, "clip_id": clip["id"], "clip_sha256": clip["sha256"],
+                              "path": clip["path"], "start_ms": clip["start"], "end_ms": clip["end"],
+                              "rect": rect, "masks": clip["masks"]}
+                    def authorize():
+                        book, _, _ = _model(state)
+                        scope = AuthorizedScope(_new_id(), clip["id"], _new_id(), clip["start"], clip["end"], tuple(rect))
+                        book.add_scope(scope)
+                        clip["area"] = {"scope_id": scope.id, "authorization_id": scope.authorization_id, "rect": rect}
+                        state["book"] = json.loads(book.to_json())
+                        save()
+                        self._permit = self._area_key(game, clip)
+                        self._area_revision = (self._area_revision + 1) % 2147483647
+                    confirmation, _ = self._confirm(action, detail, revision, payload, authorize)
+                    if confirmation:
+                        extra["confirmation"] = confirmation
+                elif action in ("add-mask", "remove-mask"):
+                    no_payload()
+                    clip = current()
+                    masks = clip["masks"]
+                    if action == "add-mask":
+                        rect = _edges(edits, "mask")
+                        _need(len(masks) < 64 and rect not in masks)
+                        masks.append(rect)
+                    else:
+                        masks.pop(index(value, len(masks)))
+                    clip["area"] = None
+                    self._selected["mask"] = -1
+                    save()
+                elif action == "analyze":
+                    no_payload()
+                    clip = current()
+                    _media_range(clip["start"], clip["end"])
+                    area = clip["area"]
+                    _need(self._live(game, clip) and _edges(edits, "region") == area["rect"])
+                    _need(len(state["features"]) < 256, "capacity")
+                    self._analysis_counts = None
+                    descriptor = {"job_id": _new_id(), "game_id": game, "clip_id": clip["id"],
+                                  "clip_sha256": clip["sha256"], "scope_id": area["scope_id"],
+                                  "authorization_id": area["authorization_id"], "rect": area["rect"],
+                                  "masks": clip["masks"],
+                                  "review_budget": min(48, 256 - len(state["features"]))}
+                    self._acquire(repository, game, clip["id"], descriptor["job_id"], "analysis")
+                    self._job = {**json.loads(_canonical(descriptor)), "revision": revision,
+                                 "deadline": self._clock() + 1800, "paused": False}
+                    self._status = "running"
+                    extra["job"] = descriptor
+                elif action == "predict":
+                    clip = current()
+                    book, features, model = _model(state)
+                    if set(payload) == {"evidence_id"}:
+                        feature = next((f for f in features if f.evidence_id == payload["evidence_id"]
+                                        and f.clip_id == clip["id"] and f.clip_sha256 == clip["sha256"]), None)
+                        _need(feature is not None)
+                        frame, scope, masks = feature.frame, book.get_scope(feature.scope_id), feature.masks
+                    else:
+                        p = _fields(payload, "clip_id clip_sha256 scope_id authorization_id frame")
+                        area = clip["area"]
+                        _need(self._live(game, clip) and p["clip_id"] == clip["id"] and
+                              p["clip_sha256"] == clip["sha256"] and p["scope_id"] == area["scope_id"]
+                              and p["authorization_id"] == area["authorization_id"])
+                        frame, scope = Frame.from_dict(p["frame"]), book.get_scope(area["scope_id"])
+                        masks = tuple(tuple(r) for r in clip["masks"])
+                    prediction = model.predict(frame, scope, masks)
+                    label = prediction.label
+                    if label is not None:
+                        self._link(dict(zip(("binding_id", "object_id", "card_id"), label)),
+                                   frame.at_ms, knowledge)
+                    extra["prediction"] = {"status": prediction.status, "label": list(label) if label else None,
+                                           "support": prediction.support}
+                elif action == "save-annotation":
+                    no_payload()
+                    clip = current()
+                    area = clip["area"]
+                    _need(area is not None)
+                    at = _time(edits.get("annotation_time", ""))
+                    book, features, _ = _model(state)
+                    feature = next((f for f in features if f.clip_id == clip["id"]
+                                    and f.scope_id == area["scope_id"] and f.frame.at_ms == at), None)
+                    _need(feature is not None)
+                    label = edits.get("annotation_label", "")
+                    correction = edits.get("annotation_value", "")
+                    if correction:
+                        values = _json(correction.encode("utf-8"))
+                    else:
+                        if not label and 0 <= self._selected["configuration"] < len(state["configurations"]):
+                            label = state["configurations"][self._selected["configuration"]]["id"]
+                        config = next((c for c in state["configurations"] if c["id"] == label), None)
+                        _need(config is not None)
+                        values = {k: config[k] for k in ("binding_id", "object_id", "card_id")}
+                    link = self._link(values, at, knowledge)
+                    selected = self._selected["observation"]
+                    proposals = state["book"]["proposals"]
+                    previous = None
+                    if 0 <= selected < len(proposals):
+                        candidate = book.get_proposal(proposals[selected]["id"])
+                        if candidate.evidence_id == feature.evidence_id:
+                            previous = candidate
+                    if previous is None:
+                        proposal = Proposal(_new_id(), feature.evidence_id, "manual", link)
+                        book.add_proposal(proposal)
+                        review = book.review(proposal.id, "local_user", "confirm", at)
+                    else:
+                        review = book.review(previous.id, "local_user", "correct", at, link)
+                    state["book"] = json.loads(book.to_json())
+                    save()
+                    self._attest(repository, game, clip["id"], review)
+                elif action in ("confirm-observation", "reject-observation"):
+                    no_payload()
+                    book, features, _ = _model(state)
+                    proposals = state["book"]["proposals"]
+                    p = book.get_proposal(proposals[index(value, len(proposals))]["id"])
+                    truths = {t.proposal_id: t for t in book.confirmed_truths()}
+                    link = truths[p.id].link if p.id in truths else p.link
+                    if action == "confirm-observation":
+                        self._link(dict(zip(("binding_id", "object_id", "card_id"),
+                                            (link.binding_id, link.object_id, link.card_id))), link.input_ms, knowledge)
+                    decision = "reject" if action == "reject-observation" else (
+                        "correct" if link != p.link else "confirm")
+                    feature = next((f for f in features if f.evidence_id == p.evidence_id), None)
+                    _need(decision == "reject" or feature is not None)
+                    review = book.review(p.id, "local_user", decision, link.input_ms,
+                                         link if decision == "correct" else None)
+                    state["book"] = json.loads(book.to_json())
+                    save()
+                    if decision != "reject":
+                        self._attest(repository, game, feature.clip_id, review)
+                elif action == "save-configuration":
+                    no_payload()
+                    name = _text(edits.get("configuration_name", ""), 80)
+                    _need(name.strip() and len(state["configurations"]) < 256)
+                    values = _json(edits.get("configuration_value", "").encode("utf-8"))
+                    self._link(values, 0, knowledge)
+                    state["configurations"].append({"id": _new_id(), "name": name, **values})
+                    save()
+                elif action == "save-sync":
+                    no_payload()
+                    source, target = (edits.get("sync_" + k + "_clip", "") for k in ("source", "target"))
+                    clips = {c["id"]: c for c in state["clips"]}
+                    _need(source in clips and target in clips and source != target and len(state["sync"]) < 256)
+                    a, b = (_time(edits.get("sync_" + k + "_time", "")) for k in ("source", "target"))
+                    _need(clips[source]["start"] <= a < clips[source]["end"] and
+                          clips[target]["start"] <= b < clips[target]["end"])
+                    state["sync"].append({"id": _new_id(), "source": source, "target": target,
+                                          "source_ms": a, "target_ms": b})
+                    save()
+                elif action == "relink":
+                    clip = state["clips"][self._selected["storage"]] if self._selected["storage"] >= 0 else None
+                    p = _fields(payload, "clip_sha256 path")
+                    _need(clip is not None and p["clip_sha256"] == clip["sha256"] and _display_path(p["path"]))
+                    with self._storage.relink_guard(repository, game, clip["id"], p["path"], p["clip_sha256"]):
+                        clip["path"] = p["path"]
+                        clip["area"] = None
+                        save()
+                elif action in ("export", "reload", "merge"):
+                    path = _display_path(edits.get("transfer_path", ""))
+                    _need(path)
+                    if action == "export":
+                        no_payload()
+                        _need(value == "")
+                        portable = _portable(state)
+                        _, _, model = _model(portable)
+                        body = {"format": "shadowplayer-video-v1", "game_id": game, "state": portable,
+                                "model_sha256": hashlib.sha256(model.to_bytes()).hexdigest()}
+                        data = _canonical({"body": body, "sha256": _digest(body)})
+                        _need(len(data) <= _LIMIT)
+                        # Export is game-wide and exclusive. An uncertain write is never retried.
+                        try:
+                            repository.write_export(path, data)
+                            written = repository.read_import(path)
+                            _need(type(written) is bytes and written == data)
+                        except Exception:
+                            self._status = "export_uncertain"
+                        else:
+                            bound = self._storage.bind_result(repository, game, path)
+                            self._status = "saved" if bound["status"] == "ok" else "export_unbound"
+                    else:
+                        data = repository.read_import(path)
+                        outer = _fields(_json(data), "body sha256")
+                        body = _fields(outer["body"], "format game_id state model_sha256")
+                        _need(outer["sha256"] == _digest(body) and body["format"] == "shadowplayer-video-v1"
+                              and body["game_id"] == game)
+                        imported = _state(body["state"])
+                        _need(all(c["path"] == "" and c["area"] is None for c in imported["clips"]))
+                        incoming_book, _, incoming = _model(imported)
+                        for truth in incoming_book.confirmed_truths():
+                            link = truth.link
+                            self._link({"binding_id": link.binding_id, "object_id": link.object_id,
+                                        "card_id": link.card_id}, link.input_ms, knowledge)
+                        _need(hashlib.sha256(incoming.to_bytes()).hexdigest() == body["model_sha256"])
+                        detail = {"game_id": game, "sha256": hashlib.sha256(data).hexdigest(), "path": path}
+                        def merge():
+                            _, _, existing_model = _model(state)
+                            combined = existing_model.merge(incoming)
+                            packed = json.loads(combined.to_bytes())["body"]
+                            state["book"] = packed["book"]
+                            state["features"] = [{k: v for k, v in f.items() if k != "sha256"}
+                                                 for f in packed["features"]]
+                            for group in ("clips", "configurations", "sync"):
+                                by_id = {row["id"]: row for row in state[group]}
+                                for row in imported[group]:
+                                    old = by_id.get(row["id"])
+                                    if old is not None:
+                                        if group == "clips":
+                                            _need(all(old[k] == row[k] for k in ("sha256", "start", "end")))
+                                        else:
+                                            _need(old == row)
+                                    else:
+                                        state[group].append(row)
+                                        by_id[row["id"]] = row
+                            save()
+                            self._storage.revoke()
+                            self._selected = {k: -1 for k in self._selected}
+                        self._review_path = path
+                        if payload and "trusted_sha256" in payload:
+                            _fields(payload, "confirm trusted_sha256")
+                            _need(payload["trusted_sha256"] == detail["sha256"], "changed")
+                            payload = {"confirm": payload["confirm"]}
+                        elif payload:
+                            raise ValueError("untrusted_reviews")
+                        confirmation, _ = self._confirm(action, detail, revision, payload, merge)
+                        if confirmation:
+                            confirmation["requires_trust_reviews"] = True
+                            confirmation["trusted_sha256"] = detail["sha256"]
+                            extra["confirmation"] = confirmation
+                else:
+                    raise ValueError("invalid")
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError, UnicodeError, RecursionError) as exc:
+            self._status = str(exc) if str(exc) in ("changed", "capacity", "source_required", "busy") else "invalid"
+            self._pending = None
+            # Read the committed revision again; failed edits must not leak into the view.
+            _, committed = repository.read(game, "video")
+            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+            extra = {}
+        except Exception:
+            self._status = "changed"
+            self._pending = None
+            _, committed = repository.read(game, "video")
+            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+            extra = {}
+        view = self._view(state, knowledge, language, extra)
+        return self._storage_view(repository, game, state, language, view)

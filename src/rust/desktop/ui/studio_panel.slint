@@ -1,0 +1,692 @@
+// OpenAI-Codex_VS_Designer01
+// The host owns tab selection and all review decisions. Editable values live in Studio.
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { WorkspacePage } from "workspace.slint";
+import { GameKnowledge, KnowledgeGame, KnowledgeRow, KnowledgeField } from "game_knowledge.slint";
+import { VideoLearning, VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
+
+export global Studio {
+    in-out property <int> tab: 0;
+    in-out property <[KnowledgeGame]> k-games : [];
+    in-out property <string> k-game-id : "";
+    in-out property <int> k-section : 0;
+    in-out property <int> k-view: 0;
+    in-out property <[KnowledgeRow]> k-rows : [];
+    in-out property <string> k-selected-id : "";
+    in-out property <[KnowledgeField]> k-fields : [];
+    in-out property <string> k-query : "";
+    in-out property <int> k-filter : 0;
+    in-out property <int> k-page : 0;
+    in-out property <bool> k-more : false;
+    in-out property <bool> k-editing : false;
+    in-out property <bool> k-dirty : false;
+    in-out property <bool> k-can-save : false;
+    in-out property <bool> k-can-delete : false;
+    in-out property <bool> k-busy : false;
+    in-out property <string> k-transfer-path : "";
+    in-out property <[KnowledgeRow]> k-steps : [];
+    in-out property <string> k-selected-step : "";
+    in-out property <bool> k-reviewing : false;
+    in-out property <string> k-review-id : "";
+    in-out property <string> k-review-title : "";
+    in-out property <[string]> k-review-lines : [];
+    in-out property <bool> k-can-confirm : false;
+    in-out property <string> k-notice : "";
+    in-out property <[VideoClip]> v-clips : [];
+    in-out property <[VideoEntry]> v-masks : [];
+    in-out property <[VideoEntry]> v-observations : [];
+    in-out property <[VideoEntry]> v-configurations : [];
+    in-out property <[VideoEntry]> v-catalog : [];
+    in-out property <[VideoEntry]> v-sync-maps : [];
+    in-out property <[VideoStorageItem]> v-storage-items : [];
+    in-out property <int> v-clip-index : -1;
+    in-out property <int> v-mask-index : -1;
+    in-out property <int> v-observation-index : -1;
+    in-out property <int> v-configuration-index : -1;
+    in-out property <int> v-catalog-index : -1;
+    in-out property <int> v-sync-index : -1;
+    in-out property <int> v-storage-index : -1;
+    in-out property <image> v-preview;
+    in-out property <bool> v-has-preview : false;
+    in-out property <float> v-position : 0;
+    in-out property <string> v-time-label : "";
+    in-out property <string> v-region-summary : "";
+    in-out property <bool> v-region-authorized : false;
+    in-out property <int> v-area-revision : 0;
+    in-out property <string> v-progress-label : "";
+    in-out property <float> v-progress : 0;
+    in-out property <string> v-status : "";
+    in-out property <bool> v-verified : false;
+    in-out property <bool> v-busy : false;
+    in-out property <bool> v-paused : false;
+    in-out property <bool> v-can-edit : false;
+    in-out property <bool> v-can-analyze : false;
+    in-out property <bool> v-can-pause : false;
+    in-out property <bool> v-can-resume : false;
+    in-out property <bool> v-can-cancel : false;
+    in-out property <bool> v-can-review : false;
+    in-out property <bool> v-can-configure : false;
+    in-out property <bool> v-can-transfer : false;
+    in-out property <bool> v-can-relink : false;
+    in-out property <bool> v-can-unlink : false;
+    in-out property <bool> v-can-clear-cache : false;
+    in-out property <bool> v-can-delete-original : false;
+    in-out property <string> v-video-path : "";
+    in-out property <string> v-clip-start : "";
+    in-out property <string> v-clip-end : "";
+    in-out property <string> v-region-left : "";
+    in-out property <string> v-region-top : "";
+    in-out property <string> v-region-right : "";
+    in-out property <string> v-region-bottom : "";
+    in-out property <string> v-mask-left : "";
+    in-out property <string> v-mask-top : "";
+    in-out property <string> v-mask-right : "";
+    in-out property <string> v-mask-bottom : "";
+    in-out property <string> v-annotation-time : "";
+    in-out property <string> v-annotation-label : "";
+    in-out property <string> v-annotation-value : "";
+    in-out property <string> v-configuration-name : "";
+    in-out property <string> v-configuration-value : "";
+    in-out property <string> v-catalog-query : "";
+    in-out property <string> v-sync-source-clip : "";
+    in-out property <string> v-sync-target-clip : "";
+    in-out property <string> v-sync-source-time : "";
+    in-out property <string> v-sync-target-time : "";
+    in-out property <string> v-transfer-path : "";
+    in-out property <int> v-review-stage : 0;
+    in-out property <int> v-review-response: 0;
+    in-out property <string> v-review-kind : "";
+    in-out property <string> v-review-token : "";
+    in-out property <string> v-review-path : "";
+    in-out property <string> v-review-detail : "";
+    in-out property <bool> v-game-selected : false;
+    in-out property <string> v-draft-owner: "";
+    in-out property <bool> v-can-discard-draft: false;
+    in-out property <bool> v-trust-import: false;
+    in-out property <int> v-binding-index: -1;
+    in-out property <int> v-object-index: -1;
+    in-out property <int> v-card-index: -1;
+    in-out property <string> v-binding-label: "";
+    in-out property <string> v-object-label: "";
+    in-out property <string> v-card-label: "";
+    in-out property <bool> v-can-compose: false;
+    in-out property <bool> v-can-predict: false;
+    in-out property <bool> v-prediction-current: false;
+    in-out property <string> v-prediction-status: "";
+    in-out property <string> v-prediction-label: "";
+    in-out property <string> v-prediction-support: "";
+    in-out property <string> m-source: "";
+    in-out property <string> m-backup: "";
+    in-out property <string> m-destination: "";
+    in-out property <string> m-token: "";
+    in-out property <string> m-detail: "";
+    in-out property <bool> m-busy: false;
+    in-out property <bool> m-reviewing: false;
+    in-out property <string> r-source: "";
+    in-out property <string> r-destination: "";
+    in-out property <string> r-token: "";
+    in-out property <string> r-detail: "";
+    in-out property <bool> r-busy: false;
+    in-out property <bool> r-reviewing: false;
+}
+
+// Cancel receives focus when a migration review is presented.
+component MigrationCancel inherits FocusScope {
+    in property <bool> available: false;
+    callback invoke();
+    property <string> down-key: "";
+    min-height: 44px;
+    enabled: root.available;
+    accessible-role: button;
+    accessible-label: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+    init => { if (root.available) { self.focus(); } }
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed available => {
+        if (!root.available) { root.down-key = ""; }
+        if (root.available) { self.focus(); }
+    }
+    key-pressed(event) => {
+        if (root.available && root.has-focus && (event.text == Key.Return || event.text == " ")) {
+            if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = "";
+            if (root.available && root.has-focus) { root.invoke(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: !root.available ? #182027 : hit.pressed || root.down-key != "" ? #31515a : #1a3038;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #eef5fa : #8eeaf1;
+        border-radius: 5px;
+    }
+    Text {
+        text: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+        color: #eef5fa;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.down-key = ""; root.invoke(); }
+    }
+}
+
+export component StudioPanel inherits Rectangle {
+    background: #0c1014;
+    property <bool> can-switch: !Desk.busy && !Desk.confirming
+        && !Studio.k-busy && !Studio.k-reviewing && !Studio.v-busy && Studio.v-review-stage == 0
+        && !Studio.m-busy && !Studio.m-reviewing && !Studio.r-busy && !root.records-review-active;
+    property <bool> has-root: Desk.roots.length > 0;
+    property <bool> has-game: Studio.k-game-id != "";
+    property <bool> has-knowledge-context: root.has-game || Studio.k-editing || Studio.k-reviewing;
+    // Keep each specialist view mounted after its first authorized visit.
+    property <bool> knowledge-opened: false;
+    property <bool> video-opened: false;
+    property <bool> knowledge-eligible: Studio.tab == 1 && root.has-root && root.has-knowledge-context && !Studio.m-reviewing;
+    property <bool> video-eligible: Studio.tab == 2 && root.has-root && root.has-game && Studio.v-game-selected && !Studio.m-reviewing;
+    init => {
+        if (root.knowledge-eligible) { root.knowledge-opened = true; }
+        if (root.video-eligible) { root.video-opened = true; }
+    }
+    changed knowledge-eligible => { if (root.knowledge-eligible) { root.knowledge-opened = true; } }
+    changed video-eligible => { if (root.video-eligible) { root.video-opened = true; } }
+    property <bool> migration-open: false;
+    property <string> submitted-migration-token: "";
+    property <bool> can-migrate: root.has-root && !Desk.busy && !Desk.confirming &&
+        !Desk.dirty && !Desk.record-dirty && !Studio.m-busy && !Studio.m-reviewing && !Studio.r-busy && !root.records-review-active &&
+        !Studio.k-busy && !Studio.k-reviewing && !Studio.v-busy && Studio.v-review-stage == 0;
+
+    // Records previews and tickets are owned by the host. Only explicit actions request a write.
+    property <bool> records-review-active: Studio.r-reviewing || Studio.r-token != "";
+    property <bool> records-open: false;
+    property <bool> records-detail-visible: false;
+    property <string> submitted-records-token: "";
+    property <string> records-ticket: Studio.r-token;
+    property <string> records-root: Desk.workspace-path;
+    property <int> records-tab: Studio.tab;
+    property <int> records-page: Desk.page;
+    property <int> records-root-index: Desk.root-index;
+    property <int> records-file-index: Desk.file-index;
+    property <string> records-game: Studio.k-game-id;
+    property <string> records-source: Studio.r-source;
+    property <string> records-destination: Studio.r-destination;
+    changed records-ticket => { root.submitted-records-token = ""; }
+    changed records-root => { root.invalidate-records-review(); root.records-open = false; }
+    changed records-root-index => { root.invalidate-records-review(); root.records-open = false; }
+    changed records-file-index => { root.invalidate-records-review(); }
+    changed records-game => { root.invalidate-records-review(); root.records-open = false; }
+    changed records-tab => { root.invalidate-records-review(); root.records-open = false; }
+    changed records-page => { root.invalidate-records-review(); root.records-open = false; }
+    changed records-source => { root.invalidate-records-review(); }
+    changed records-destination => { root.invalidate-records-review(); }
+    function invalidate-records-review() {
+        root.records-detail-visible = false;
+        if (Studio.r-token != "" && root.submitted-records-token != Studio.r-token) {
+            // A submitted save cannot be recalled. Cancel only an unconsumed ticket.
+            root.submitted-records-token = Studio.r-token;
+            Desk.action("studio-records-cancel", Studio.r-token);
+        } else if (Studio.r-token == "") {
+            Studio.r-reviewing = false;
+        }
+    }
+    function cancel-records-review() {
+        if (Studio.r-token == "") {
+            Studio.r-reviewing = false;
+            root.records-detail-visible = false;
+        } else if (!Studio.r-busy && root.submitted-records-token != Studio.r-token) {
+            root.submitted-records-token = Studio.r-token;
+            root.records-detail-visible = false;
+            Desk.action("studio-records-cancel", Studio.r-token);
+        }
+    }
+
+    function select-tab(index: int) {
+        if (!root.can-switch || Studio.tab == index) { return; }
+        if (index == 0) { Desk.action("studio-tab", "0"); }
+        if (index == 1) { Desk.action("studio-tab", "1"); }
+        if (index == 2) { Desk.action("studio-tab", "2"); }
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        padding: 8px;
+        if !root.records-review-active : HorizontalLayout {
+            spacing: 6px;
+            DeskButton {
+                horizontal-stretch: 1;
+                caption: Desk.tx("Files", "Files", "檔案", "檔案", "文件");
+                selected: Studio.tab == 0;
+                enabled: root.can-switch;
+                activated => { root.select-tab(0); }
+            }
+            DeskButton {
+                horizontal-stretch: 1;
+                caption: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据");
+                selected: Studio.tab == 1;
+                enabled: root.can-switch;
+                activated => { root.select-tab(1); }
+            }
+            DeskButton {
+                horizontal-stretch: 1;
+                caption: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习");
+                selected: Studio.tab == 2;
+                enabled: root.can-switch;
+                activated => { root.select-tab(2); }
+            }
+        }
+        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
+            caption: root.migration-open
+                ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
+                : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
+            enabled: root.can-migrate;
+            activated => {
+                root.migration-open = !root.migration-open;
+                if (root.migration-open) { root.records-open = false; root.records-detail-visible = false; }
+            }
+        }
+        if Studio.tab == 0 && root.has-root && root.migration-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
+            height: min(220px, root.height * 0.4);
+            VerticalLayout {
+                width: root.width - 40px;
+                height: self.preferred-height;
+                spacing: 8px;
+                Text {
+                    text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
+                    color: #a8bbc5;
+                    wrap: word-wrap;
+                }
+                Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
+                LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); }
+                Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
+                LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); }
+                Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
+                LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); }
+                if Studio.m-detail != "" : Text {
+                    text: Studio.m-detail;
+                    color: #a8bbc5;
+                    wrap: char-wrap;
+                }
+                DeskButton {
+                    caption: Desk.tx("Preview migration", "Preview migration", "預覽遷移", "預覽移轉", "预览迁移");
+                    enabled: root.can-migrate && Studio.m-source != "" && Studio.m-backup != "" && Studio.m-destination != "";
+                    activated => { Desk.action("studio-migration-preview", ""); }
+                }
+            }
+        }
+        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
+            caption: root.records-open
+                ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
+                : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
+            enabled: root.can-migrate;
+            activated => {
+                root.records-open = !root.records-open;
+                root.records-detail-visible = false;
+                if (root.records-open) { root.migration-open = false; }
+            }
+        }
+        if Studio.tab == 0 && root.has-root && root.records-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
+            height: min(220px, root.height * 0.4);
+            VerticalLayout {
+                width: root.width - 40px;
+                height: self.preferred-height;
+                spacing: 8px;
+                Text {
+                    text: Desk.tx("Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "输入此工作区内 v2 或 v3 数据库的绝对路径。目标路径留空可只读查看，或输入同一工作区内全新的 .jsonl 路径。副本仅含记录，不含完整历史或训练授权，不会自动登记。可在文件页打开编辑。");
+                    color: #a8bbc5;
+                    wrap: word-wrap;
+                }
+                Text { text: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径"); color: #eef5fa; wrap: word-wrap; }
+                LineEdit {
+                    text <=> Studio.r-source;
+                    enabled: root.can-migrate;
+                    accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
+                    edited => { root.records-detail-visible = false; }
+                }
+                Text { text: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）"); color: #eef5fa; wrap: word-wrap; }
+                LineEdit {
+                    text <=> Studio.r-destination;
+                    enabled: root.can-migrate;
+                    accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
+                    edited => { root.records-detail-visible = false; }
+                }
+                DeskButton {
+                    caption: Desk.tx("Preview records", "Preview records", "預覽記錄", "預覽記錄", "预览记录");
+                    enabled: root.can-migrate && Studio.r-source != "";
+                    activated => {
+                        root.records-detail-visible = true;
+                        Studio.r-detail = "";
+                        Desk.action("studio-records-preview", "");
+                    }
+                }
+                if root.records-detail-visible && Studio.r-detail != "" : Text {
+                    text: Studio.r-detail;
+                    color: #a8bbc5;
+                    wrap: char-wrap;
+                }
+                if root.records-detail-visible : DeskButton {
+                    caption: Desk.tx("Close preview", "Close preview", "關閉預覽", "關閉預覽", "关闭预览");
+                    enabled: root.can-migrate;
+                    activated => { root.records-detail-visible = false; }
+                }
+            }
+        }
+        if Studio.r-busy && !root.records-review-active : Text {
+            text: Desk.tx("Working on records…", "Working on records…", "正在處理記錄…", "正在處理記錄…", "正在处理记录…");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        if Studio.m-busy : Text {
+            text: Desk.tx("Migration in progress…", "Migration in progress…", "正在遷移…", "正在移轉…", "正在迁移…");
+            color: #a8bbc5;
+            wrap: word-wrap;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            // Keep the original file workspace mounted so its local drafts survive tab changes.
+            WorkspacePage {
+                width: parent.width;
+                height: parent.height;
+                visible: Studio.tab == 0 && !Studio.m-reviewing && !Studio.m-busy && !root.records-review-active;
+            }
+            if root.knowledge-opened: GameKnowledge {
+                width: parent.width;
+                height: parent.height;
+                visible: Studio.tab == 1 && root.has-root && root.has-knowledge-context && !Studio.m-reviewing && !root.records-review-active;
+                games : Studio.k-games;
+                game-id : Studio.k-game-id;
+                section : Studio.k-section;
+                view: Studio.tab == 1 && root.has-root && root.has-game && !Studio.m-reviewing ? Studio.k-view : 0;
+                rows : Studio.k-rows;
+                selected-id : Studio.k-selected-id;
+                fields : Studio.k-fields;
+                query <=> Studio.k-query;
+                filter <=> Studio.k-filter;
+                page : Studio.k-page;
+                more : Studio.k-more;
+                editing : Studio.k-editing;
+                dirty : Studio.k-dirty;
+                can-save : Studio.k-can-save;
+                can-delete : Studio.k-can-delete;
+                busy : Studio.k-busy;
+                transfer-path <=> Studio.k-transfer-path;
+                steps : Studio.k-steps;
+                selected-step : Studio.k-selected-step;
+                reviewing : Studio.k-reviewing;
+                review-id : Studio.k-review-id;
+                review-title : Studio.k-review-title;
+                review-lines : Studio.k-review-lines;
+                can-confirm : Studio.k-can-confirm;
+                notice : Studio.k-notice;
+                request(name, value) => { Desk.action("knowledge-\{name}", value); }
+                field-edited(id, value) => { Desk.action("field-\{id}", value); }
+            }
+            if root.video-opened: VideoLearning {
+                width: parent.width;
+                height: parent.height;
+                visible: Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
+                clips : Studio.v-clips;
+                masks : Studio.v-masks;
+                observations : Studio.v-observations;
+                configurations : Studio.v-configurations;
+                catalog : Studio.v-catalog;
+                sync-maps : Studio.v-sync-maps;
+                storage-items : Studio.v-storage-items;
+                clip-index : Studio.v-clip-index;
+                mask-index : Studio.v-mask-index;
+                observation-index : Studio.v-observation-index;
+                configuration-index : Studio.v-configuration-index;
+                catalog-index : Studio.v-catalog-index;
+                sync-index : Studio.v-sync-index;
+                storage-index : Studio.v-storage-index;
+                preview : Studio.v-preview;
+                has-preview : Studio.v-has-preview;
+                position : Studio.v-position;
+                time-label : Studio.v-time-label;
+                region-summary : Studio.v-region-summary;
+                region-authorized : Studio.v-region-authorized;
+                area-revision : Studio.v-area-revision;
+                progress-label : Studio.v-progress-label;
+                progress : Studio.v-progress;
+                status : Studio.v-status;
+                verified : Studio.v-verified;
+                busy : Studio.v-busy;
+                paused : Studio.v-paused;
+                can-edit : Studio.v-can-edit;
+                can-analyze : Studio.v-can-analyze;
+                can-pause : Studio.v-can-pause;
+                can-resume : Studio.v-can-resume;
+                can-cancel : Studio.v-can-cancel;
+                can-review : Studio.v-can-review;
+                can-configure : Studio.v-can-configure;
+                can-transfer : Studio.v-can-transfer;
+                can-relink : Studio.v-can-relink;
+                can-unlink : Studio.v-can-unlink;
+                can-clear-cache : Studio.v-can-clear-cache;
+                can-delete-original : Studio.v-can-delete-original;
+                video-path <=> Studio.v-video-path;
+                clip-start <=> Studio.v-clip-start;
+                clip-end <=> Studio.v-clip-end;
+                region-left <=> Studio.v-region-left;
+                region-top <=> Studio.v-region-top;
+                region-right <=> Studio.v-region-right;
+                region-bottom <=> Studio.v-region-bottom;
+                mask-left <=> Studio.v-mask-left;
+                mask-top <=> Studio.v-mask-top;
+                mask-right <=> Studio.v-mask-right;
+                mask-bottom <=> Studio.v-mask-bottom;
+                annotation-time <=> Studio.v-annotation-time;
+                annotation-label <=> Studio.v-annotation-label;
+                annotation-value <=> Studio.v-annotation-value;
+                configuration-name <=> Studio.v-configuration-name;
+                configuration-value <=> Studio.v-configuration-value;
+                catalog-query <=> Studio.v-catalog-query;
+                sync-source-clip <=> Studio.v-sync-source-clip;
+                sync-target-clip <=> Studio.v-sync-target-clip;
+                sync-source-time <=> Studio.v-sync-source-time;
+                sync-target-time <=> Studio.v-sync-target-time;
+                transfer-path <=> Studio.v-transfer-path;
+                review-stage : Studio.v-review-stage;
+                review-response: Studio.v-review-response;
+                review-kind : Studio.v-review-kind;
+                review-token : Studio.v-review-token;
+                review-path : Studio.v-review-path;
+                review-detail : Studio.v-review-detail;
+                game-selected : Studio.v-game-selected;
+                game-id: Studio.k-game-id;
+                draft-owner: Studio.v-draft-owner;
+                can-discard-draft: Studio.v-can-discard-draft;
+                trust-import <=> Studio.v-trust-import;
+                binding-index: Studio.v-binding-index;
+                object-index: Studio.v-object-index;
+                card-index: Studio.v-card-index;
+                binding-label: Studio.v-binding-label;
+                object-label: Studio.v-object-label;
+                card-label: Studio.v-card-label;
+                can-compose: Studio.v-can-compose;
+                can-predict: Studio.v-can-predict;
+                prediction-current: Studio.v-prediction-current;
+                prediction-status: Studio.v-prediction-status;
+                prediction-label: Studio.v-prediction-label;
+                prediction-support: Studio.v-prediction-support;
+                request(name, value) => { Desk.action("video-\{name}", value); }
+            }
+            if root.records-review-active : FocusScope {
+                width: parent.width;
+                height: parent.height;
+                property <string> ticket: Studio.r-token;
+                changed ticket => { records-cancel.focus(); }
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        if (!event.repeat) { root.cancel-records-review(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    VerticalLayout {
+                        width: root.width - 40px;
+                        height: self.preferred-height;
+                        padding: 12px;
+                        spacing: 10px;
+                        Text {
+                            text: Desk.tx("Review records copy", "Review records copy", "檢視記錄副本", "檢視記錄副本", "查看记录副本");
+                            color: #eef5fa;
+                            font-size: 20px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Source", "Source", "來源", "來源", "来源") + ": " + Studio.r-source;
+                            color: #a8bbc5;
+                            wrap: char-wrap;
+                        }
+                        if Studio.r-destination != "" : Text {
+                            text: Desk.tx("New JSONL", "New JSONL", "新 JSONL", "新 JSONL", "新 JSONL") + ": " + Studio.r-destination;
+                            color: #a8bbc5;
+                            wrap: char-wrap;
+                        }
+                        Text { text: Studio.r-detail; color: #eef5fa; wrap: char-wrap; }
+                        if Studio.r-token == "" : Text {
+                            text: Desk.tx("Read-only preview. No file will be written.", "Read-only preview. No file will be written.", "唯讀預覽，不會寫入檔案。", "唯讀預覽，不會寫入檔案。", "只读预览，不会写入文件。");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        if Studio.r-busy : Text {
+                            text: Desk.tx("Working on records…", "Working on records…", "正在處理記錄…", "正在處理記錄…", "正在处理记录…");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        records-cancel := MigrationCancel {
+                            available: Studio.r-token == "" || (!Studio.r-busy && root.submitted-records-token != Studio.r-token);
+                            invoke => { root.cancel-records-review(); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Save new JSONL", "Save new JSONL", "儲存新 JSONL", "儲存新 JSONL", "保存新 JSONL");
+                            enabled: root.has-root && !Studio.r-busy && !Desk.busy && !Desk.confirming &&
+                                !Desk.dirty && !Desk.record-dirty && Studio.r-token != "" &&
+                                Studio.r-destination != "" && root.submitted-records-token != Studio.r-token;
+                            activated => {
+                                root.submitted-records-token = Studio.r-token;
+                                Desk.action("studio-records-save", Studio.r-token);
+                            }
+                        }
+                    }
+                }
+            }
+            if Studio.m-reviewing && !root.records-review-active : FocusScope {
+                width: parent.width;
+                height: parent.height;
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        if (!event.repeat && !Studio.m-busy && Studio.m-token != "" && root.submitted-migration-token != Studio.m-token) {
+                            Desk.action("studio-migration-cancel", Studio.m-token);
+                        }
+                        return accept;
+                    }
+                    return reject;
+                }
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    VerticalLayout {
+                        width: root.width - 40px;
+                        height: self.preferred-height;
+                        padding: 12px;
+                        spacing: 10px;
+                        Text {
+                            text: Desk.tx("Review database migration", "Review database migration", "檢視資料庫遷移", "檢視資料庫移轉", "查看数据库迁移");
+                            color: #eef5fa;
+                            font-size: 20px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        Text { text: Studio.m-detail; color: #eef5fa; wrap: char-wrap; }
+                        Text { text: Desk.tx("Source", "Source", "來源", "來源", "来源") + ": " + Studio.m-source; color: #a8bbc5; wrap: char-wrap; }
+                        Text { text: Desk.tx("New backup", "New backup", "新備份", "新備份", "新备份") + ": " + Studio.m-backup; color: #a8bbc5; wrap: char-wrap; }
+                        Text { text: Desk.tx("New v3 database", "New v3 database", "新 v3 資料庫", "新 v3 資料庫", "新 v3 数据库") + ": " + Studio.m-destination; color: #a8bbc5; wrap: char-wrap; }
+                        Text {
+                            text: Desk.tx("The source stays in place. The backup and v3 copy are separate files. No game registration, media access or control permission is granted.", "The source stays in place. The backup and v3 copy are separate files. No game registration, media access or control permission is granted.", "原件會保留。備份與 v3 副本為獨立檔案，不會登記遊戲或授予媒體存取及控制權限。", "原件會保留。備份與 v3 副本為獨立檔案，不會登記遊戲或授予媒體存取及控制權限。", "原件会保留。备份和 v3 副本为独立文件，不会登记游戏或授予媒体访问及控制权限。");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        MigrationCancel {
+                            available: !Studio.m-busy && Studio.m-token != "" && root.submitted-migration-token != Studio.m-token;
+                            invoke => { Desk.action("studio-migration-cancel", Studio.m-token); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Create separate v3", "Create separate v3", "建立獨立 v3", "建立獨立 v3", "创建独立 v3");
+                            enabled: root.has-root && !Studio.m-busy && !Desk.busy && !Desk.confirming &&
+                                !Desk.dirty && !Desk.record-dirty && Studio.m-token != "" &&
+                                root.submitted-migration-token != Studio.m-token;
+                            activated => {
+                                root.submitted-migration-token = Studio.m-token;
+                                Desk.action("studio-migration-apply", Studio.m-token);
+                            }
+                        }
+                    }
+                }
+            }
+            if Studio.tab == 1 && root.has-root && !root.has-knowledge-context && !Studio.m-reviewing && !root.records-review-active : ScrollView {
+                width: parent.width;
+                height: parent.height;
+                VerticalLayout {
+                    width: root.width - 40px;
+                    height: self.preferred-height;
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: Desk.tx("Choose or create a game in this workspace to view its data.", "Choose or create a game in this workspace to view its data.", "請在此工作區選擇或新增遊戲以查看資料。", "請在此工作區選擇或新增遊戲以查看資料。", "请在此工作区选择或新增游戏以查看数据。");
+                        color: #eef5fa;
+                        wrap: word-wrap;
+                    }
+                    DeskButton {
+                        caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
+                        enabled: root.can-switch;
+                        activated => { Desk.action("knowledge-new-game", ""); }
+                    }
+                    for game in Studio.k-games : DeskButton {
+                        caption: game.title + " · " + game.id;
+                        enabled: root.can-switch;
+                        activated => { Desk.action("knowledge-game", game.id); }
+                    }
+                }
+            }
+            if !Studio.m-reviewing && !root.records-review-active && ((Studio.tab == 1 && !root.has-root)
+                || (Studio.tab == 2 && (!root.has-root || !root.has-game || !Studio.v-game-selected))): Rectangle {
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 10px;
+                    Text {
+                        text: !root.has-root
+                            ? Desk.tx("Open a workspace folder in Files first.", "Open a workspace folder in Files first.", "請先在檔案頁開啟工作區資料夾。", "請先在檔案頁開啟工作區資料夾。", "请先在文件页打开工作区文件夹。")
+                            : !root.has-game && root.has-knowledge-context
+                                ? Desk.tx("Finish the game editor in Game data first.", "Finish the game editor in Game data first.", "請先在遊戲資料完成遊戲編輯。", "請先在遊戲資料完成遊戲編輯。", "请先在游戏数据完成游戏编辑。")
+                                : !root.has-game
+                                    ? Desk.tx("Choose a game in Game data first.", "Choose a game in Game data first.", "請先在遊戲資料選擇遊戲。", "請先在遊戲資料選擇遊戲。", "请先在游戏数据选择游戏。")
+                                    : Desk.tx("Check the selected game in Game data before opening video learning.", "Check the selected game in Game data before opening video learning.", "請在遊戲資料核對所選遊戲後再開啟影片學習。", "請在遊戲資料核對所選遊戲後再開啟影片學習。", "请在游戏数据核对所选游戏后再打开视频学习。");
+                        color: #eef5fa;
+                        wrap: word-wrap;
+                    }
+                    DeskButton {
+                        caption: !root.has-root ? Desk.tx("Go to Files", "Go to Files", "前往檔案", "前往檔案", "前往文件")
+                            : Desk.tx("Go to Game data", "Go to Game data", "前往遊戲資料", "前往遊戲資料", "前往游戏数据");
+                        enabled: root.can-switch;
+                        activated => { root.select-tab(root.has-root ? 1 : 0); }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+        }
+    }
+}

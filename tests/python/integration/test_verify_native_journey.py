@@ -1,5 +1,6 @@
 """Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
 # OpenAI-Codex_windows_journey_audit
+# OpenAI-Codex_studio_journey_qa
 
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
@@ -429,5 +430,160 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 journey.tree_manifest(source, time.monotonic() + 30, destination)
             self.assertFalse((destination / "data").exists())
 
+    def test_windows_profile_preflight_is_scoped_and_propagates_failure(self):
+        env, home, deadline = {"HOME": "synthetic"}, Path("synthetic-home"), 123.0
+        with patch.object(journey, "verify_windows_profile") as probe:
+            journey.verify_hosted_windows_profile("linux", env, home, deadline)
+            probe.assert_not_called()
+            journey.verify_hosted_windows_profile("win32", env, home, deadline)
+            probe.assert_called_once_with(env, home, deadline)
+        with patch.object(journey, "verify_windows_profile", side_effect=journey.qa.Failure("windows_profile_test")):
+            with self.assertRaises(journey.qa.Failure) as error:
+                journey.verify_hosted_windows_profile("win32", env, home, deadline)
+            self.assertEqual(error.exception.code, "windows_profile_test")
+
+    def test_windows_profile_folders_are_owned_and_exclusive(self):
+        home = PureWindowsPath(r"C:\synthetic-home")
+        created = []
+
+        def create(path, system):
+            self.assertEqual(system, "win32")
+            if path in created:
+                raise journey.qa.Failure("sandbox_owner")
+            created.append(path)
+
+        with patch.object(journey, "owned_directory", side_effect=create):
+            child = journey.child_environment({"SystemRoot": r"C:\Windows"}, home, "win32")
+            self.assertEqual(child["LOCALAPPDATA"], str(home / "localappdata"))
+            self.assertEqual(child["APPDATA"], str(home / "appdata"))
+            self.assertIn(home / "appdata" / "Local", created)
+            self.assertIn(home / "appdata" / "Roaming", created)
+            with self.assertRaises(journey.qa.Failure):
+                journey.child_environment({"SystemRoot": r"C:\Windows"}, home, "win32")
+
+    def test_linux_profile_folders_are_unchanged(self):
+        home = Path("synthetic-home")
+        with patch.object(journey, "owned_directory") as create:
+            child = journey.child_environment({"DISPLAY": ":99"}, home, "linux")
+        self.assertEqual(child["LOCALAPPDATA"], str(home / "localappdata"))
+        self.assertEqual([call.args[0] for call in create.call_args_list],
+                         [home, *(home / name for name in
+                                  ("tmp", "appdata", "localappdata", "config", "cache", "data", "state", "runtime"))])
+
+    def test_owned_directory_refuses_existing_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory).resolve() / "synthetic"
+            journey.owned_directory(target, "linux")
+            with self.assertRaises(FileExistsError):
+                journey.owned_directory(target, "linux")
+
+    def test_studio_phase_requires_exact_evidence_and_exit_without_retry(self):
+        expected = b"SHADOWPLAYER_JOURNEY_STUDIO_OK"
+        self.assertEqual(journey.EVIDENCE["studio"], expected)
+        for lines, exit_ok, stderr_seen, success in (
+            ([expected + b"\n", b""], True, False, True),
+            ([expected + b"\r\n", b""], True, False, True),
+            ([b""], True, False, False),
+            ([b"SHADOWPLAYER_JOURNEY_REPLAY_OK\n"], True, False, False),
+            ([expected + b"\n", b"extra\n"], True, False, False),
+            ([expected + b"\n", b""], False, False, False),
+            ([expected + b"\n", b""], True, True, False),
+        ):
+            child = FakeChild(lines, exit_ok=exit_ok)
+            child.stderr_seen = stderr_seen
+            calls = []
+
+            def factory(*args):
+                calls.append(args)
+                return child
+
+            with self.subTest(lines=lines, exit_ok=exit_ok, stderr_seen=stderr_seen):
+                if success:
+                    journey.run_phase(None, "studio", {}, "linux", time.monotonic() + 30, factory)
+                    self.assertTrue(child.finished)
+                else:
+                    with self.assertRaises(journey.qa.Failure):
+                        journey.run_phase(None, "studio", {}, "linux", time.monotonic() + 30, factory)
+                self.assertTrue(child.closed)
+                self.assertEqual(len(calls), 1)
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "studio", {}, "linux", time.monotonic() - 1,
+                              lambda *_: self.fail("expired probe must not start"))
+        timed_out = FakeChild([])
+
+        def timeout():
+            raise journey.qa.Failure("process_timeout_or_output")
+
+        timed_out.line = timeout
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "studio", {}, "linux", time.monotonic() + 30, lambda *_: timed_out)
+        self.assertTrue(timed_out.closed)
+        self.assertFalse(timed_out.finished)
+
+    def test_studio_environment_is_scoped_to_the_probe(self):
+        original = {"HOME": "synthetic", "SHADOWPLAYER_JOURNEY": "1"}
+        for system, os_name in (("win32", "Windows"), ("linux", "Linux")):
+            child = journey.studio_environment(original, system)
+            self.assertEqual(child, dict(original, GITHUB_ACTIONS="true",
+                                         RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS=os_name))
+            self.assertNotIn("GITHUB_ACTIONS", original)
+            self.assertNotIn("GITHUB_TOKEN", child)
+        with self.assertRaises(journey.qa.Failure):
+            journey.studio_environment(original, "other")
+
+    def test_studio_persisted_manual_data_and_rejects_extra_files(self):
+        source = str(Path(journey.__file__).resolve().parents[3] / "src" / "python")
+        with patch.object(sys, "path", [source, *sys.path]):
+            from shadowplayer_worker.workspace.game_bindings import BindingLibrary, GameBindings
+            from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+            from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+            with tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                root = home / "studio"
+                deadline = time.monotonic() + 60
+                with self.assertRaises((FileNotFoundError, journey.qa.Failure)):
+                    journey.verify_studio(home, deadline)
+                self.assertFalse(root.exists())
+                root.mkdir()
+                repository = StudioRepository(root, registered_roots=(root,))
+                game_id = repository.create_game("Journey synthetic game")
+                manual = GameKnowledge(game_id)
+                empty = {
+                    "schema": "shadowplayer-knowledge-domain/1", "game_id": game_id,
+                    "manual": manual.to_dict(), "catalogue": GameKnowledge(game_id).to_dict(),
+                    "bindings": json.loads(BindingLibrary((GameBindings(game_id),)).to_json()),
+                    "steps": [{"number": 1, "action": "create-game", "section": 0, "subject": game_id}],
+                }
+                self.assertEqual(repository.write(game_id, "knowledge", 0, empty, "knowledge:create-game"), 1)
+                record_id = "b" * 32
+                self.assertTrue(manual.create_record(record_id, {"name": "Journey manual entry"}, confirmed=True))
+                full = dict(empty, manual=manual.to_dict(), steps=empty["steps"] + [
+                    {"number": 2, "action": "save", "section": 0, "subject": record_id},
+                ])
+                self.assertEqual(repository.write(game_id, "knowledge", 1, full, "knowledge:save"), 2)
+                before = journey.tree_manifest(root, deadline)
+                journey.verify_studio(home, deadline)
+                self.assertEqual(journey.tree_manifest(root, deadline), before)
+                for revision, changed in (
+                    (True, full),
+                    (1, full),
+                    (2, dict(full, game_id="a" * 32)),
+                    (2, dict(full, steps=[full["steps"][0]])),
+                    (2, dict(full, steps=[dict(full["steps"][0], number=True), full["steps"][1]])),
+                    (2, empty),
+                ):
+                    with self.subTest(revision=revision, changed=changed), self.assertRaises(journey.qa.Failure):
+                        journey.validate_studio_domain(game_id, revision, changed, GameKnowledge)
+                self.assertEqual(repository.write(game_id, "video", 0, {"synthetic": True}, "video:test"), 1)
+                with self.assertRaises(journey.qa.Failure) as error:
+                    journey.verify_studio(home, deadline)
+                self.assertEqual(error.exception.code, "studio_authority")
+                unexpected = root / "clip.mp4"
+                unexpected.write_bytes(b"synthetic")
+                with self.assertRaises(journey.qa.Failure) as error:
+                    journey.verify_studio(home, deadline)
+                self.assertEqual(error.exception.code, "studio_tree")
+                self.assertEqual(unexpected.read_bytes(), b"synthetic")
 if __name__ == "__main__":
     unittest.main()

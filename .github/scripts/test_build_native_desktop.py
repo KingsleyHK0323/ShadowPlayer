@@ -508,5 +508,99 @@ class NativeNoticeReceiverTests(unittest.TestCase):
                 build.canonical_notice_text(text)
 
 
+# OpenAI-Codex_BuildVideoNative
+class VideoContractTests(unittest.TestCase):
+    def test_child_environment_excludes_unrelated_credentials(self):
+        env = build.child_environment({
+            "PATH": "toolchain", "GITHUB_SHA": "a" * 40,
+            "GITHUB_TOKEN": "synthetic", "UNRELATED_SECRET": "synthetic",
+            "SHADOWPLAYER_FFMPEG_SHA256": "b" * 64,
+        })
+        self.assertEqual(set(env), {"PATH", "GITHUB_SHA", "SHADOWPLAYER_FFMPEG_SHA256"})
+
+    def test_video_inputs_require_exact_path_and_lowercase_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            env = {"SHADOWPLAYER_VIDEO_TOOLS": str(temp / "shadowplayer-video-tools"),
+                   "SHADOWPLAYER_FFMPEG_SHA256": "a" * 64,
+                   "SHADOWPLAYER_FFPROBE_SHA256": "b" * 64,
+                   "SHADOWPLAYER_VIDEO_SOURCE_SHA256": "c" * 64}
+            for change in ({"SHADOWPLAYER_VIDEO_TOOLS": str(temp / "other")},
+                           {"SHADOWPLAYER_FFMPEG_SHA256": "A" * 64},
+                           {"SHADOWPLAYER_FFPROBE_SHA256": ""}):
+                with self.subTest(change=change), patch.dict(os.environ, env | change, clear=True):
+                    with self.assertRaises(ValueError):
+                        build.video_inputs(temp, temp, "linux")
+
+    def test_video_inputs_verify_source_and_both_binary_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            temp = root / "runner"
+            temp.mkdir()
+            module = root / "packaging/shared/video_tools.py"
+            module.parent.mkdir(parents=True)
+            module.write_bytes(b"# synthetic module fixture\n")
+            expected = {"ffmpeg": "a" * 64, "ffprobe": "b" * 64}
+            env = {"SHADOWPLAYER_VIDEO_TOOLS": str(temp / "shadowplayer-video-tools"),
+                   "SHADOWPLAYER_FFMPEG_SHA256": expected["ffmpeg"],
+                   "SHADOWPLAYER_FFPROBE_SHA256": expected["ffprobe"],
+                   "SHADOWPLAYER_VIDEO_SOURCE_SHA256": "c" * 64}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(build.runpy, "run_path") as load:
+                api = {"SOURCE_SHA256": "c" * 64}
+                api["stage_video_tools"] = unittest.mock.Mock()
+                api["verify_video_tools"] = unittest.mock.Mock(return_value=expected)
+                load.return_value = api
+                self.assertEqual(build.video_inputs(root, temp, "linux"), expected)
+                scratch = temp / "shadowplayer-video-verified"
+                api["stage_video_tools"].assert_called_once_with(scratch, temp, platform="linux")
+                api["verify_video_tools"].assert_called_once_with(scratch, platform="linux", expected=expected)
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(build.runpy, "run_path", return_value={"SOURCE_SHA256": "d" * 64}):
+                with self.assertRaises(ValueError):
+                    build.video_inputs(root, temp, "linux")
+
+    def test_video_inputs_reject_mismatched_verified_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            temp = root / "runner"
+            temp.mkdir()
+            module = root / "packaging/shared/video_tools.py"
+            module.parent.mkdir(parents=True)
+            module.write_bytes(b"# synthetic module fixture\n")
+            env = {"SHADOWPLAYER_VIDEO_TOOLS": str(temp / "shadowplayer-video-tools"),
+                   "SHADOWPLAYER_FFMPEG_SHA256": "a" * 64,
+                   "SHADOWPLAYER_FFPROBE_SHA256": "b" * 64,
+                   "SHADOWPLAYER_VIDEO_SOURCE_SHA256": "c" * 64}
+            api = {"SOURCE_SHA256": "c" * 64, "stage_video_tools": unittest.mock.Mock(),
+                   "verify_video_tools": unittest.mock.Mock(return_value={"ffmpeg": "d" * 64})}
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(build.runpy, "run_path", return_value=api):
+                with self.assertRaises(ValueError):
+                    build.video_inputs(root, temp, "win32")
+
+    def test_video_qa_checks_exit_and_fixed_final_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binary = root / "example"
+            binary.write_bytes(b"synthetic executable")
+            cases = (
+                (0, "progress\n" + build.VIDEO_QA_OK + "\n", "", None),
+                (0, build.VIDEO_QA_OK + "\nextra\n", "", "terminal"),
+                (1, "", "VIDEO_DECODE_QA_FAILED stage=mask\n", "mask"),
+                (1, "", "untrusted diagnostic\n", "terminal"),
+            )
+            for code, stdout, stderr, failure in cases:
+                result = SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
+                with self.subTest(code=code, failure=failure), \
+                        patch.object(build.subprocess, "run", return_value=result) as run:
+                    if failure:
+                        with self.assertRaisesRegex(ValueError, "stage=" + failure):
+                            build.run_video_qa(binary, root, {})
+                    else:
+                        build.run_video_qa(binary, root, {})
+                    self.assertEqual(run.call_args.kwargs["timeout"], 480)
+
+
 if __name__ == "__main__":
     unittest.main()

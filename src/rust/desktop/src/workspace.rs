@@ -14,6 +14,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+// OpenAI-Codex_StudioRust56
+#[path = "studio.rs"]
+mod studio;
+
 // OpenAI-Codex_WorkspaceBridge
 #[path = "workspace_transfer.rs"]
 mod transfer;
@@ -96,7 +100,7 @@ struct ReviewProof {
 #[derive(Default)]
 pub struct Workspace {
     worker: Worker,
-    zip_worker: Worker,
+    studio: studio::Studio,
     transfer: transfer::Transfers,
     pending: Option<Pending>,
     prompt: Option<(String, String)>,
@@ -742,8 +746,13 @@ impl Workspace {
         self.snapshot.as_ref().is_some_and(|s| !same_editor_text(&s.file_name, &self.draft, &s.document))
     }
 
-    /// Refresh only the visible Steps after the display language changes.
-    pub fn refresh_language(&self, ui: &DeskWindow) {
+    /// Refresh localized workspace and studio presentation after a language change.
+    pub fn refresh_language(&mut self, ui: &DeskWindow) {
+        self.publish_language(ui);
+        self.studio.language_changed(ui);
+    }
+
+    fn publish_language(&self, ui: &DeskWindow) {
         if let Some(plan) = self.transfer.plan.as_ref() {
             let desk = ui.global::<Desk>();
             desk.set_transfer_review(plan.review(desk.get_lang()).into());
@@ -767,13 +776,13 @@ impl Workspace {
         desk.set_file_name(s.file_name.as_str().into());
         desk.set_file_kind(document_kind(s));
         desk.set_document(self.draft.as_str().into());
-        self.refresh_language(ui);
+        self.publish_language(ui);
         desk.set_records(string_model(&s.records));
         desk.set_record_index(s.record_index);
         desk.set_record_page(s.record_page);
         desk.set_more_records(s.more_records);
         desk.set_workspace_path(s.workspace_path.as_str().into());
-        desk.set_dirty(self.dirty() || self.recovery_active);
+        desk.set_dirty(self.dirty() || self.recovery_active || self.studio.has_draft());
         desk.set_record_dirty(self.record_editing() && (self.record_draft_active || desk.get_record_dirty()));
         desk.set_recovery_active(self.recovery_active);
         desk.set_recovery_document(if self.recovery_active { s.document.as_str().into() } else { "".into() });
@@ -804,7 +813,7 @@ impl Workspace {
             self.record_draft_active = true;
         }
         desk.set_can_save(false);
-        desk.set_dirty(self.dirty());
+        desk.set_dirty(self.dirty() || self.studio.has_draft());
         desk.set_record_dirty(self.record_editing() && self.record_draft_active);
         desk.set_recovery_active(false);
         desk.set_recovery_document("".into());
@@ -824,12 +833,21 @@ impl Workspace {
     /// Shell calls this before leaving a page. An already submitted copy still
     /// belongs to the worker and must be polled through its final reply.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        self.studio.stop(ui, &mut self.worker);
+        self.sync_studio_state(ui);
         if self.prompt.as_ref().is_some_and(|(op, _)| organization_op(op)) {
             self.prompt = None;
             self.organization_proof = None;
             ui.global::<Desk>().set_confirming(false);
         }
         self.clear_transfer(ui);
+    }
+
+    /// OpenAI-Codex_SourceCode03
+    /// Invalidate Studio reviews without stopping other workspace activity.
+    pub fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.studio.focus_lost(ui, &mut self.worker);
+        self.sync_studio_state(ui);
     }
 
     /// Cancel only a local, unsubmitted transfer confirmation.
@@ -843,7 +861,7 @@ impl Workspace {
 
     /// True only after a storage-changing request has been submitted.
     pub fn write_pending(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| storage_write(&p.op))
+        self.studio.write_pending() || self.pending.as_ref().is_some_and(|p| storage_write(&p.op))
     }
 
     /// Shell must defer final shutdown while a submitted copy is in flight.
@@ -968,8 +986,39 @@ impl Workspace {
         }
     }
 
+    fn sync_studio_state(&mut self, ui: &DeskWindow) {
+        if self.studio.take_lost_session() { self.invalidate(ui); }
+        ui.global::<Desk>().set_dirty(self.dirty() || self.recovery_active || self.studio.has_draft());
+    }
+
     /// Handle a workspace action. The caller repeats the exact action after confirmation.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if studio::Studio::accepts(op) {
+            if self.pending.is_some() || (self.worker.busy() && !self.studio.busy())
+                || self.dirty() || self.record_draft_active || self.recovery_active
+                || ui.global::<Desk>().get_record_dirty() || self.prompt.is_some()
+            {
+                refused(ui);
+                return true;
+            }
+            let scope = self.snapshot.as_ref().filter(|s|
+                self.session_valid && s.root_index >= 0
+            ).map(|s| (s.workspace_path.as_str(), s.root_token.as_str()));
+            self.studio.handle(ui, &mut self.worker, scope, op, value, confirmed);
+            self.sync_studio_state(ui);
+            return true;
+        }
+        // The shell uses the same explicit discard confirmation on exit or
+        // page navigation. Never discard while a submitted write is pending.
+        if op == "discard" && confirmed && value.is_empty() && self.studio.has_draft() {
+            if !self.studio.discard_local(ui) { return true; }
+            self.sync_studio_state(ui);
+        } else if self.studio.blocks_file_change() && (operation(op) || matches!(op, "edit" | "discard"
+            | "transfer-item" | "import-plan" | "export-plan" | "transfer-apply" | "transfer-cancel"))
+        {
+            refused(ui);
+            return true;
+        }
         if matches!(op, "transfer-item" | "import-plan" | "export-plan" | "transfer-apply" | "transfer-cancel") {
             self.transfer_action(ui, op, value, confirmed);
             return true;
@@ -995,7 +1044,7 @@ impl Workspace {
                     return true;
                 }
                 desk.set_document(self.draft.as_str().into());
-                desk.set_dirty(self.dirty() || self.recovery_active);
+                desk.set_dirty(self.dirty() || self.recovery_active || self.studio.has_draft());
                 desk.set_record_dirty(self.record_editing() && self.record_draft_active);
                 desk.set_can_save(self.can_save());
                 if self.draft.len() > MAX_DOCUMENT {
@@ -1225,8 +1274,7 @@ impl Workspace {
             _ => (format!("workspace_{}", op.replace('-', "_")),
                 json!({ "value": value, "confirmed": confirmed })),
         };
-        let worker = if matches!(op, "load" | "export") { &mut self.zip_worker } else { &mut self.worker };
-        match worker.submit(&remote_op, params) {
+        match self.worker.submit(&remote_op, params) {
             Ok(_) => {
                 if op == "load" {
                     self.loaded = None;
@@ -1257,12 +1305,17 @@ impl Workspace {
 
     /// Poll without performing pipe IO on the UI thread.
     pub fn tick(&mut self, ui: &DeskWindow) {
+        let studio_scope = self.snapshot.as_ref().filter(|s| self.session_valid && s.root_index >= 0)
+            .map(|s| (s.workspace_path.as_str(), s.root_token.as_str()));
+        if self.studio.tick(ui, &mut self.worker, studio_scope) {
+            self.sync_studio_state(ui);
+            return;
+        }
         let zip = self.pending.as_ref().is_some_and(|p| matches!(p.op.as_str(), "load" | "export"));
-        let reply = if zip { self.zip_worker.poll() } else { self.worker.poll() };
+        let reply = self.worker.poll();
         let Some(reply) = reply else { return };
         let Some(pending) = self.pending.take() else {
             self.worker.cancel();
-            self.zip_worker.cancel();
             self.invalidate(ui);
             self.failed(ui);
             return;
@@ -1323,7 +1376,8 @@ impl Workspace {
                 let has_base = self.loaded.is_some();
                 set_status(ui, false, |lang| zip_status(lang, has_base, loaded.extra, loaded.version, loaded.bytes, &loaded.sha256));
             } else {
-                self.zip_worker.cancel();
+                self.worker.cancel();
+                self.invalidate(ui);
                 self.zip_failed(ui);
             }
             return;
@@ -1336,7 +1390,8 @@ impl Workspace {
                 set_status(ui, false, |lang| tr(lang, "Local ZIP exported.", "Local ZIP exported.",
                     "本機 ZIP 已匯出。", "本機 ZIP 已匯出。", "本地 ZIP 已导出。"));
             } else {
-                self.zip_worker.cancel();
+                self.worker.cancel();
+                self.invalidate(ui);
                 self.zip_failed(ui);
             }
             return;
@@ -1592,6 +1647,8 @@ impl Workspace {
 
     /// Cancel only in-flight work. An interrupted workspace cannot reuse its old indices.
     pub fn stop(&mut self, ui: &DeskWindow) {
+        self.studio.stop(ui, &mut self.worker);
+        self.sync_studio_state(ui);
         self.clear_transfer(ui);
         // Submitted writes must drain their reply before shutdown.
         if self.write_pending() { return; }
@@ -1613,12 +1670,8 @@ impl Workspace {
         ui.global::<Desk>().set_confirming(false);
         if let Some(pending) = pending {
             let zip = matches!(pending.op.as_str(), "load" | "export");
-            if zip {
-                self.zip_worker.cancel();
-            } else {
-                self.worker.cancel();
-                self.invalidate(ui);
-            }
+            self.worker.cancel();
+            self.invalidate(ui);
             set_status(ui, true, |lang| if zip {
                 tr(lang, "ZIP operation stopped. Check the destination before retrying an export.",
                     "ZIP operation stopped. Check the destination before retrying an export.",
@@ -1644,7 +1697,7 @@ impl Workspace {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.worker.busy() || self.zip_worker.busy()
+        self.pending.is_some() || self.worker.busy() || self.studio.busy()
     }
 
     /// Supply a validated model without claiming known demonstration sources.

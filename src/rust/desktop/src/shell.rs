@@ -599,6 +599,8 @@ impl Shell {
             return;
         }
         if op == "blur" {
+            // OpenAI-Codex_SourceCode03
+            if !self.smoke { self.workspace.focus_lost(ui); }
             let desk = ui.global::<Desk>();
             if !self.smoke && desk.get_page() == 6 {
                 self.profile.page_changed(ui);

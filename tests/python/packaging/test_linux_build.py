@@ -1388,6 +1388,55 @@ class NativeLinuxPackagingTests(unittest.TestCase):
                     self.assertEqual(payload.getmember("ShadowPlayer/" + name).mode, 0o755)
 
 
+class VideoToolsPayloadTests(unittest.TestCase):
+    """Keep video tools mandatory in both Linux package formats."""
+
+    def test_staging_rejects_missing_or_invalid_tools(self):
+        with (patch.object(linux_build.video_tools, "stage_video_tools",
+                           side_effect=linux_build.video_tools.VideoToolsError("invalid_video_tools")) as stage,
+              self.assertRaises(linux_build.LinuxBuildError)):
+            linux_build._stage_video_tools(Path("payload"), Path("runner"))
+        stage.assert_called_once_with(Path("payload"), Path("runner"), platform="linux")
+
+    @unittest.skipIf(os.name != "posix", "POSIX payload modes are required")
+    def test_payload_verifies_video_tools_before_packaging(self):
+        with tempfile.TemporaryDirectory() as raw:
+            app = Path(raw) / "payload"
+            app.mkdir()
+            commit = "a" * 40
+            for name in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice", "LICENSE",
+                         "ThirdPartyNotices/README.txt", "ThirdPartyNotices/shadowplayer-native-notices.txt",
+                         "_internal/shadowplayer_worker/assets/shadowplayer-app-icon.png",
+                         "_internal/shadowplayer_worker/assets/build-commit.txt",
+                         "_internal/Xlib/__init__.py", "_internal/libpython3.14.so",
+                         "VideoTools/ffmpeg", "VideoTools/ffprobe"):
+                path = app / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((commit + "\n").encode() if name.endswith("build-commit.txt") else b"fixture")
+                path.chmod(0o755 if name in ("ShadowPlayer", "ShadowPlayerEngine", "ShadowPlayerPractice") else 0o644)
+            with (patch.object(linux_build.video_tools, "verify_video_tools",
+                               side_effect=linux_build.video_tools.VideoToolsError("invalid_video_tools")) as verify,
+                  self.assertRaises(linux_build.LinuxBuildError)):
+                linux_build._validate_payload(app, commit)
+            verify.assert_called_once_with(app, platform="linux")
+
+    def test_tar_preserves_video_executable_modes(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            app = root / "payload"
+            tools = app / "VideoTools"
+            tools.mkdir(parents=True)
+            for name in ("ffmpeg", "ffprobe", "build-info.json"):
+                (tools / name).write_bytes(b"fixture")
+            archive = root / "payload.tar.gz"
+            linux_build._write_tarball(app, archive)
+            with tarfile.open(archive, "r:gz") as payload:
+                for name in ("ffmpeg", "ffprobe"):
+                    self.assertEqual(payload.getmember("ShadowPlayer/VideoTools/" + name).mode, 0o755)
+                self.assertEqual(payload.getmember("ShadowPlayer/VideoTools/build-info.json").mode, 0o644)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1398,3 +1447,4 @@ if __name__ == "__main__":
 # Signature: OpenAI-Codex_SourceCode04_Snap110Linux01
 
 # Signature: OpenAI-Codex_LinuxPack
+# OpenAI-Codex_VideoPackLinux

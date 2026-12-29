@@ -1,0 +1,309 @@
+"""Exercise studio services through the native JSONL protocol with synthetic data.
+
+OpenAI-Codex_studio_exchange_qa
+"""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app.native_engine import run_engine
+from shadowplayer_worker.workspace.video_storage_io import StorageError
+from shadowplayer_worker.workspace.video_registry import VideoUseLeases, inspect_source
+
+
+AREA = {"region_left": "0", "region_top": "0", "region_right": "100", "region_bottom": "100"}
+STROKES = [{"duration_ms": 100, "controls": [{"source": "keyboard", "code": "A", "slot": None}]}]
+
+
+class _Wire:
+    """Drive one in-process JSONL session without a subprocess or GUI."""
+
+    def __init__(self, scenario):
+        self.scenario = scenario
+        self.output = bytearray()
+        self.started = False
+        self.identifier = 0
+
+    def readline(self, _limit):
+        try:
+            if not self.started:
+                self.started = True
+                request = next(self.scenario)
+            else:
+                response = json.loads(bytes(self.output))
+                self.output.clear()
+                request = self.scenario.send(response)
+        except StopIteration:
+            return b""
+        self.identifier += 1
+        return (json.dumps({"id": self.identifier, **request}, allow_nan=False) + "\n").encode("utf-8")
+
+    def write(self, data):
+        self.output.extend(data)
+        return len(data)
+
+    def flush(self):
+        pass
+
+
+class StudioServiceRoundtripTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="shadowplayer-studio-services-", dir=os.environ.get("RUNNER_TEMP") or None)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.game = self.other = self.object_id = self.card_id = self.binding_id = None
+        self.steps = None
+        self.clip_bytes = b"\x00\x00\x00\x18ftypisom" + b"synthetic studio fixture"
+        self.clip_hash = sha256(self.clip_bytes).hexdigest()
+        self.clip = self.root / "合成原片.mp4"
+        self.relinked = self.root / "合成重連.mp4"
+        for path in (self.clip, self.relinked):
+            with path.open("xb") as stream:
+                self.assertEqual(stream.write(self.clip_bytes), len(self.clip_bytes))
+
+    def call(self, op, params, *, rejected=False, allow_rejected=False):
+        response = yield {"op": op, "params": params}
+        if rejected:
+            self.assertFalse(response["ok"], response)
+            self.assertEqual(response["error"], "delegate_error")
+            return None
+        if allow_rejected and not response["ok"]:
+            self.assertEqual(response["error"], "delegate_error", response)
+            return None
+        self.assertTrue(response["ok"], response)
+        return response["result"]
+
+    def studio(self, action, value="", confirmed=False):
+        return (yield from self.call("workspace_studio", dict(action=action, value=value, confirmed=confirmed)))
+
+    def knowledge(self, action, value="", edits=None, language="en-US"):
+        return (yield from self.call("workspace_knowledge", dict(
+            action=action, value=value, edits=edits or {}, query="", filter=0, language=language)))
+
+    def video(self, action, value="", edits=None, payload=None, *, game=None, rejected=False, allow_rejected=False):
+        return (yield from self.call("workspace_video", dict(
+            action=action, value=value, edits=edits or {}, payload=payload or {},
+            language="en-US", game_id=game or self.game), rejected=rejected, allow_rejected=allow_rejected))
+
+    def confirm_knowledge(self, review):
+        self.assertTrue(review["reviewing"] and review["can_confirm"], review)
+        result = yield from self.knowledge("confirm", review["review_id"])
+        self.assertFalse(result["reviewing"], result)
+        return result
+
+    def create_game(self, name):
+        yield from self.knowledge("new-game")
+        review = yield from self.knowledge("save", edits={"game-name": name})
+        return (yield from self.confirm_knowledge(review))["game_id"]
+
+    def create_record(self, name):
+        yield from self.knowledge("new")
+        review = yield from self.knowledge("save", edits={"name": name})
+        result = yield from self.confirm_knowledge(review)
+        return next(row["id"] for row in result["rows"] if row["title"] == name)
+
+    def assert_inactive(self, view):
+        if view is not None:
+            self.assertFalse(view["region_authorized"], view)
+            self.assertNotIn("job", view)
+            self.assertNotIn("preview_job", view)
+
+    def assert_originals_unchanged(self):
+        for path in (self.clip, self.relinked):
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), self.clip_hash)
+
+    def assert_lease_held(self, path):
+        source = inspect_source(str(path), self.clip_hash)
+        with self.assertRaises(StorageError) as error:
+            with VideoUseLeases().hold(source):
+                self.fail("The active host job did not hold the source lease")
+        self.assertEqual(error.exception.code, "source_in_use")
+
+    def assert_lease_free(self, path):
+        source = inspect_source(str(path), self.clip_hash)
+        with VideoUseLeases().hold(source):
+            pass
+
+    def authorize(self):
+        review = yield from self.video("review-area", edits=AREA)
+        token = review["confirmation"]["token"]
+        cancelled = yield from self.video("cancel-review", token)
+        self.assertFalse(cancelled["region_authorized"], cancelled)
+        self.assertNotIn("confirmation", cancelled)
+        review = yield from self.video("review-area", edits=AREA)
+        token = review["confirmation"]["token"]
+        result = yield from self.video("confirm-review", token, edits=AREA)
+        self.assertTrue(result["region_authorized"], result)
+
+    def initial_session(self):
+        yield from self.call("workspace_root_open", {"value": str(self.root), "confirmed": False})
+        self.assertEqual((yield from self.studio("games"))["games"], [])
+        yield from self.knowledge("new-game")
+        review = yield from self.knowledge("save", edits={"game-name": "Synthetic A"})
+        self.assertTrue(review["can_confirm"])
+        yield from self.knowledge("cancel-review")
+        yield from self.knowledge("discard")
+        self.assertEqual((yield from self.studio("games"))["games"], [])
+        self.game = yield from self.create_game("Synthetic A")
+        self.assertRegex(self.game, r"^[0-9a-f]{32}$")
+        yield from self.knowledge("new-field")
+        review = yield from self.knowledge("save", edits={
+            "field-key": "rarity", "field-label": "Rarity", "field-kind": "text", "required": "false"})
+        yield from self.confirm_knowledge(review)
+        self.object_id = yield from self.create_record("Synthetic object")
+        yield from self.knowledge("section", "2")
+        self.card_id = yield from self.create_record("Synthetic card")
+        yield from self.knowledge("section", "1")
+        yield from self.knowledge("new-profile")
+        review = yield from self.knowledge("save", edits={"profile-name": "Synthetic profile"})
+        yield from self.confirm_knowledge(review)
+        yield from self.knowledge("new")
+        review = yield from self.knowledge("save", edits={
+            "binding-action": "Move", "strokes": json.dumps(STROKES)})
+        result = yield from self.confirm_knowledge(review)
+        self.binding_id = next(row["id"] for row in result["rows"] if row["title"] == "Move")
+        history = yield from self.knowledge("section", "4")
+        self.steps = history["steps"]
+        self.assertGreaterEqual(len(self.steps), 5)
+        self.assertEqual([int(row["id"]) for row in self.steps], list(range(len(self.steps), 0, -1)))
+
+        added = yield from self.video("add-clip", edits={
+            "video_path": str(self.clip), "clip_start": "0", "clip_end": "1000"},
+            payload={"clip_sha256": self.clip_hash})
+        self.assertEqual(added["clip_index"], 0)
+        self.assertFalse(added["region_authorized"])
+        yield from self.authorize()
+        cancelled_job = (yield from self.video("analyze", edits=AREA))["job"]
+        self.assert_lease_held(self.clip)
+        cancelled = yield from self.video("cancel-job")
+        self.assertFalse(cancelled["busy"], cancelled_job)
+        self.assert_lease_free(self.clip)
+        job = (yield from self.video("analyze", edits=AREA))["job"]
+        self.assert_lease_held(self.clip)
+        frames = [{"at_ms": at, "luma": [30] * 64, "change_milli": 10, "dx": None, "dy": None}
+                  for at in (100, 200)]
+        batch = {**job, "complete": True, "processed_frames": 2, "frames": frames}
+        self.assertEqual((yield from self.video("ingest", payload=batch))["ingested"], 2)
+        self.assert_lease_free(self.clip)
+        link = {"binding_id": self.binding_id, "object_id": self.object_id, "card_id": self.card_id}
+        for at in ("100", "200"):
+            yield from self.video("save-annotation", edits={"annotation_time": at,
+                                                           "annotation_value": json.dumps(link)})
+        yield from self.video("select-storage", "0")
+        storage_review = yield from self.video("review-unlink", "0")
+        confirmation = storage_review["confirmation"]
+        self.assertEqual(confirmation["kind"], "review-unlink")
+        self.assertEqual(confirmation["details"]["game_id"], self.game)
+        self.assertEqual(confirmation["details"]["path"], str(self.clip))
+        cancelled = yield from self.video("cancel-review", confirmation["token"])
+        self.assertNotIn("confirmation", cancelled)
+        self.assert_originals_unchanged()
+
+        pending = yield from self.video("review-area", edits=AREA)
+        stale_token = pending["confirmation"]["token"]
+        self.assertEqual((yield from self.studio("revoke"))["status"], "revoked")
+        yield from self.video("refresh", rejected=True)
+        yield from self.studio("select", self.game)
+        yield from self.video("select-clip", "0")
+        stale = yield from self.video("confirm-review", stale_token, edits=AREA, allow_rejected=True)
+        self.assert_inactive(stale)
+        yield from self.studio("select", self.game)
+        yield from self.video("select-clip", "0")
+        yield from self.video("select-storage", "0")
+        relinked = yield from self.video("relink", payload={
+            "clip_sha256": self.clip_hash, "path": str(self.relinked)})
+        self.assertFalse(relinked["region_authorized"])
+        yield from self.video("select-clip", "0")
+        yield from self.authorize()
+        revoked_job = (yield from self.video("analyze", edits=AREA))["job"]
+        self.assert_lease_held(self.relinked)
+        self.assertEqual((yield from self.studio("revoke"))["status"], "revoked")
+        self.assert_lease_free(self.relinked)
+        yield from self.studio("select", self.game)
+        yield from self.video("select-clip", "0")
+        stale_batch = {**revoked_job, "complete": True, "processed_frames": 1,
+                       "frames": [{"at_ms": 300, "luma": [30] * 64, "change_milli": 10, "dx": None, "dy": None}]}
+        stale = yield from self.video("ingest", payload=stale_batch, allow_rejected=True)
+        if stale is not None:
+            self.assertNotIn("ingested", stale)
+            self.assert_inactive(stale)
+        self.assert_originals_unchanged()
+
+        self.other = yield from self.create_game("Synthetic B")
+        self.assertNotEqual(self.game, self.other)
+        other_video = yield from self.video("refresh", game=self.other)
+        self.assertEqual(other_video["clips"], [])
+        self.assertEqual(other_video["observations"], [])
+        self.assert_inactive(other_video)
+        yield from self.video("refresh", game=self.game, rejected=True)
+        other_view = yield from self.knowledge("refresh")
+        self.assertEqual(other_view["game_id"], self.other)
+        self.assertEqual(other_view["rows"], [])
+        yield from self.studio("select", self.game)
+        self.assertFalse((yield from self.video("refresh"))["region_authorized"])
+        self.assert_originals_unchanged()
+
+    def reopened_session(self):
+        yield from self.call("workspace_root_open", {"value": str(self.root), "confirmed": False})
+        games = (yield from self.studio("games"))["games"]
+        self.assertEqual({g["id"] for g in games}, {self.game, self.other})
+        yield from self.studio("select", self.game)
+        for language in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            result = yield from self.knowledge("refresh", language=language)
+            self.assertEqual(result["game_id"], self.game)
+            self.assertEqual([row["id"] for row in result["steps"]], [row["id"] for row in self.steps])
+        result = yield from self.knowledge("section", "0")
+        self.assertEqual(result["rows"][0]["id"], self.object_id)
+        result = yield from self.knowledge("section", "2")
+        self.assertEqual(result["rows"][0]["id"], self.card_id)
+        result = yield from self.knowledge("section", "1")
+        self.assertEqual(result["rows"][0]["id"], self.binding_id)
+        view = yield from self.video("select-clip", "0")
+        self.assertFalse(view["region_authorized"])
+        self.assertEqual(len(view["observations"]), 2)
+        self.assertNotIn("job", (yield from self.video("analyze", edits=AREA)))
+        yield from self.studio("select", self.game)
+        self.assert_originals_unchanged()
+
+        # A stored path alone does not grant a fresh source lease.
+        yield from self.video("select-storage", "0")
+        yield from self.video("relink", payload={"clip_sha256": self.clip_hash, "path": str(self.relinked)})
+        yield from self.video("select-clip", "0")
+        yield from self.authorize()
+
+        missing = self.root / "不存在的原片.mp4"
+        self.assertFalse(missing.exists())
+        failed = yield from self.video("add-clip", edits={
+            "video_path": str(missing), "clip_start": "0", "clip_end": "1000"},
+            payload={"clip_sha256": self.clip_hash}, allow_rejected=True)
+        self.assert_inactive(failed)
+        yield from self.studio("select", self.game)
+        result = yield from self.video("analyze", edits=AREA, allow_rejected=True)
+        self.assert_inactive(result)
+        self.assertFalse(missing.exists())
+        yield from self.studio("select", self.game)
+        yield from self.video("select-storage", "0")
+        wrong_hash = yield from self.video("relink", payload={
+            "clip_sha256": "0" * 64, "path": str(self.clip)}, allow_rejected=True)
+        self.assert_inactive(wrong_hash)
+        self.assert_originals_unchanged()
+
+    def test_native_jsonl_studio_roundtrip(self):
+        for scenario in (self.initial_session(), self.reopened_session()):
+            wire = _Wire(scenario)
+            self.assertEqual(run_engine(wire, wire), 0)
+
+
+# OpenAI-Codex_studio_exchange_qa
+# OpenAI-Codex_studio_service_e2e
+if __name__ == "__main__":
+    unittest.main()

@@ -4,12 +4,23 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import re
 import stat
 import struct
 import sys
+
+
+# OpenAI-Codex_VideoPackWindows: use only the repository's shared verifier.
+_video_spec = importlib.util.spec_from_file_location(
+    "shadowplayer_shared_video_tools", Path(__file__).resolve().parents[2] / "shared" / "video_tools.py",
+)
+if _video_spec is None or _video_spec.loader is None:
+    raise ImportError("The shared video tools verifier is unavailable.")
+video_tools = importlib.util.module_from_spec(_video_spec)
+_video_spec.loader.exec_module(video_tools)
 
 
 # OpenAI-Codex_SourceCode02
@@ -203,6 +214,11 @@ def stage_payload(source_root: Path, runner_temp: Path, *, native_desktop, nativ
     notice_target = payload / "ThirdPartyNotices"
     if notice_target.exists() or notice_target.is_symlink():
         raise BundleStageError("The payload already contains third-party notices.")
+    # The shared stage requires the fixed hosted handoff and verifies every input.
+    try:
+        video_tools.stage_video_tools(payload, runner_temp, platform="win32")
+    except (video_tools.VideoToolsError, OSError):
+        raise BundleStageError("The required video tools could not be staged.") from None
     try:
         notice_target.mkdir()
         for source in sorted(notices_source.iterdir(), key=lambda item: item.name):
@@ -248,3 +264,4 @@ if __name__ == "__main__":
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_snapshot111_identity
+# OpenAI-Codex_SourceCode02_VideoPackWindows

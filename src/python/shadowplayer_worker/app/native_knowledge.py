@@ -1,0 +1,1207 @@
+"""Controller for the manual game knowledge workspace. Storage is supplied by the host.
+
+OpenAI-Codex_KnowledgeService53
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import math
+import re
+from uuid import uuid4
+
+from shadowplayer_worker.workspace.game_bindings import (
+    Binding, BindingLibrary, Control, GameBindings, Profile, Stroke,
+)
+from shadowplayer_worker.workspace.game_knowledge import (
+    FieldSpec, GameKnowledge, KnowledgeLibrary, MAX_BATCH,
+)
+
+
+LANGUAGES = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+SCHEMA = "shadowplayer-knowledge-domain/1"
+MAX_BYTES = 12 * 1024 * 1024
+MAX_ROWS = 100
+MAX_STEPS = 20_000
+_UUID = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
+_KEY = re.compile(r"[a-z][a-z0-9_]{0,47}", re.ASCII)
+_ACTIONS = frozenset(("create-game", "save", "delete", "create-field", "edit-field",
+                      "delete-field", "new-profile", "copy-profile", "edit-profile",
+                      "use-profile", "import", "restore"))
+_REQUESTS = frozenset(("refresh", "edit", "field-edited", "game", "new-game", "section", "search", "filter",
+                       "page", "select", "new", "save", "discard", "review-delete", "locate",
+                       "preview-import", "review-export", "select-step", "review-restore",
+                       "confirm", "cancel-review", "fields", "new-field", "review-delete-field",
+                       "profiles", "new-profile", "copy-profile", "edit-profile", "use-profile",
+                       "preview-restore-file"))
+
+
+class KnowledgeServiceError(ValueError):
+    """Only fixed codes cross the controller boundary."""
+
+
+def _require(condition, code="invalid"):
+    if not condition:
+        raise KnowledgeServiceError(code)
+
+
+def _string(value, limit, *, nonempty=False):
+    _require(type(value) is str and len(value) <= limit, "invalid")
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeError:
+        raise KnowledgeServiceError("invalid") from None
+    _require("\0" not in value and (not nonempty or bool(value.strip())), "invalid")
+    return value
+
+
+def _game_id(value):
+    _require(type(value) is str and _UUID.fullmatch(value), "invalid")
+    return value
+
+
+def _binding_id(value):
+    # Profiles and bindings use the UUID format enforced by game_bindings.
+    _require(type(value) is str and _UUID.fullmatch(value), "invalid")
+    return value
+
+
+def _record_id(value):
+    # Match GameKnowledge and the desktop's portable item identifier contract.
+    _require(type(value) is str and _ITEM_ID.fullmatch(value), "invalid")
+    return value
+
+
+def _step_subject(action, section, subject):
+    if type(subject) is not str:
+        return False
+    if action in ("import", "restore"):
+        return subject == ""
+    if action == "create-game":
+        return section == 0 and _UUID.fullmatch(subject) is not None
+    if action in ("create-field", "edit-field", "delete-field"):
+        return section in (0, 2) and _KEY.fullmatch(subject) is not None
+    if action in ("new-profile", "copy-profile", "edit-profile", "use-profile"):
+        return section == 1 and _UUID.fullmatch(subject) is not None
+    if action in ("save", "delete"):
+        pattern = _UUID if section == 1 else _ITEM_ID if section in (0, 2) else None
+        return pattern is not None and pattern.fullmatch(subject) is not None
+    return False
+
+
+def _keys(value, keys):
+    _require(type(value) is dict and set(value) == set(keys), "invalid")
+
+
+def _json(value):
+    try:
+        result = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                            sort_keys=True, separators=(",", ":"))
+        _require(len(result.encode("utf-8", "strict")) <= MAX_BYTES, "invalid")
+        return result
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        raise KnowledgeServiceError("invalid") from None
+
+
+def _parse(text):
+    _string(text, MAX_BYTES)
+    _require(len(text.encode("utf-8")) <= MAX_BYTES)
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            _require(key not in result)
+            result[key] = value
+        return result
+
+    def constant(_value):
+        raise KnowledgeServiceError("invalid")
+
+    try:
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+        _json(value)
+        return value
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise KnowledgeServiceError("invalid") from None
+
+
+def _hash(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _words(en, hk, tw, cn, gb=None):
+    return (en, gb or en, hk, tw, cn)
+
+
+_TEXT = {
+    "ready": _words("Ready", "準備就緒", "已就緒", "已就绪"),
+    "choose": _words("Choose a game first.", "請先選擇遊戲。", "請先選擇遊戲。", "请先选择游戏。"),
+    "invalid": _words("Check the entered values.", "請核對輸入值。", "請核對輸入值。", "请核对输入值。"),
+    "unknown": _words("Unknown item", "未知項目", "未知項目", "未知项"),
+    "dirty": _words("Save or discard the current draft first.", "請先儲存或捨棄目前草稿。", "請先儲存或捨棄目前草稿。", "请先保存或放弃当前草稿。"),
+    "stale": _words("The data changed. Refresh and review it again.", "資料已變更。請重新整理並再次核對。", "資料已變更。請重新整理並再次核對。", "数据已更改。请刷新并重新核对。"),
+    "failed": _words("The operation could not be completed.", "無法完成操作。", "無法完成操作。", "无法完成操作。"),
+    "uncertain": _words("The write result is unknown. Refresh and check before continuing.", "寫入結果不明。繼續前請重新整理並核對。", "寫入結果不明。繼續前請重新整理並核對。", "写入结果不明。继续前请刷新并核对。"),
+    "created_partial": _words("The game was created but knowledge initialization was not confirmed. Refresh and check.", "遊戲已建立，但無法確認資料初始化。請重新整理並核對。", "遊戲已建立，但無法確認資料初始化。請重新整理並核對。", "游戏已创建，但无法确认数据初始化。请刷新并核对。"),
+    "saved": _words("Knowledge updated.", "資料庫已更新。", "知識庫已更新。", "知识库已更新。"),
+    "cancelled": _words("Review cancelled.", "已取消預覽。", "已取消檢閱。", "已取消预览。"),
+    "unchanged": _words("No change was made.", "未作變更。", "未作變更。", "未作更改。"),
+    "review": _words("Review the proposed change", "預覽建議變更", "檢閱建議變更", "预览拟议更改"),
+    "export": _words("Export to a new file", "匯出至新檔案", "匯出至新檔案", "导出至新文件"),
+    "import": _words("Review import", "預覽匯入", "檢閱匯入", "预览导入"),
+    "restore": _words("Review restoration", "預覽還原", "檢閱還原", "预览恢复"),
+    "new": _words("New", "新增", "新增", "新增"),
+    "update": _words("Update", "更新", "更新", "更新"),
+    "duplicate": _words("Duplicate", "重複", "重複", "重复"),
+    "error": _words("Invalid", "無效", "無效", "无效"),
+    "skipped": _words("Deleted entry skipped", "已略過刪除項目", "已略過刪除項目", "已跳过删除项"),
+    "conflict": _words("Conflicting binding", "配置衝突", "配置衝突", "配置冲突"),
+    "samples": _words("Training samples are not part of manual knowledge.", "訓練樣本不屬於手動資料庫。", "訓練樣本不屬於手動知識庫。", "训练样本不属于手动知识库。"),
+    "name": _words("Name", "名稱", "名稱", "名称"),
+    "cost": _words("Cost", "費用", "費用", "费用"),
+    "value": _words("Value", "數值", "數值", "数值"),
+    "effect": _words("Effect", "效果", "效果", "效果"),
+    "trigger": _words("Trigger condition", "觸發條件", "觸發條件", "触发条件"),
+    "game-name": _words("Game name", "遊戲名稱", "遊戲名稱", "游戏名称"),
+    "field-key": _words("Field key", "欄位識別碼", "欄位識別碼", "字段标识"),
+    "field-label": _words("Field label", "欄位名稱", "欄位名稱", "字段名称"),
+    "field-kind": _words("Field type", "欄位型別", "欄位類型", "字段类型"),
+    "required": _words("Required", "必填", "必填", "必填"),
+    "profile-name": _words("Profile name", "配置名稱", "配置名稱", "配置名称"),
+    "binding-action": _words("Action", "動作", "動作", "动作"),
+    "strokes": _words("Strokes (JSON)", "按鍵序列（JSON）", "按鍵序列（JSON）", "按键序列（JSON）"),
+    "strokes-help": _words("Enter ordered strokes with duration_ms and controls (source, code, slot).",
+                           "輸入依序排列的按鍵及 duration_ms、controls（source、code、slot）。",
+                           "輸入依序排列的按鍵及 duration_ms、controls（source、code、slot）。",
+                           "输入按顺序排列的按键及 duration_ms、controls（source、code、slot）。"),
+    "text": _words("Text", "文字", "文字", "文本"),
+    "integer": _words("Integer", "整數", "整數", "整数"),
+    "number": _words("Number", "數字", "數字", "数字"),
+    "boolean": _words("Boolean", "布林值", "布林值", "布尔值"),
+    "yes": _words("Yes", "是", "是", "是"),
+    "no": _words("No", "否", "否", "否"),
+    "manual": _words("Manual", "手動", "手動", "手动"),
+    "delete": _words("Delete", "刪除", "刪除", "删除"),
+    "save": _words("Save", "儲存", "儲存", "保存"),
+    "create-game": _words("Create game", "建立遊戲", "建立遊戲", "创建游戏"),
+    "create-field": _words("Create field", "建立欄位", "建立欄位", "创建字段"),
+    "edit-field": _words("Edit field", "編輯欄位", "編輯欄位", "编辑字段"),
+    "delete-field": _words("Delete field", "刪除欄位", "刪除欄位", "删除字段"),
+    "new-profile": _words("Create profile", "建立配置", "建立配置", "创建配置"),
+    "copy-profile": _words("Copy profile", "複製配置", "複製配置", "复制配置"),
+    "edit-profile": _words("Edit profile", "編輯配置", "編輯配置", "编辑配置"),
+    "use-profile": _words("Select active profile", "選用配置", "選用配置", "选用配置"),
+}
+
+
+def _t(language, key):
+    # Unknown internal keys must never be shown as user-provided text.
+    return _TEXT.get(key, _TEXT["unknown"])[LANGUAGES.index(language)]
+
+
+def _new_id():
+    return uuid4().hex
+
+
+def _empty(game_id):
+    return Domain(game_id, GameKnowledge(game_id), GameKnowledge(game_id),
+                  BindingLibrary((GameBindings(game_id),)), [])
+
+
+@dataclass
+class Domain:
+    game_id: str
+    manual: GameKnowledge
+    catalogue: GameKnowledge
+    bindings: BindingLibrary
+    steps: list
+
+    def data(self):
+        return {"schema": SCHEMA, "game_id": self.game_id, "manual": self.manual.to_dict(),
+                "catalogue": self.catalogue.to_dict(), "bindings": _parse(self.bindings.to_json()),
+                "steps": list(self.steps)}
+
+    def clone(self):
+        return _domain(self.game_id, self.data())
+
+    def add_step(self, action, section, subject):
+        _require(action in _ACTIONS and type(section) is int and 0 <= section <= 4
+                 and len(self.steps) < MAX_STEPS)
+        _require(_step_subject(action, section, subject))
+        self.steps.append({"number": len(self.steps) + 1, "action": action,
+                           "section": section, "subject": subject})
+        _json(self.data())
+
+
+def _domain(game_id, data):
+    _game_id(game_id)
+    _keys(data, ("schema", "game_id", "manual", "catalogue", "bindings", "steps"))
+    _require(data["schema"] == SCHEMA and data["game_id"] == game_id)
+    manual = GameKnowledge.from_dict(data["manual"])
+    catalogue = GameKnowledge.from_dict(data["catalogue"])
+    bindings = BindingLibrary.from_json(_json(data["bindings"]))
+    _require(manual.game_id == catalogue.game_id == game_id and len(bindings.games) == 1
+             and bindings.games[0].game_id == game_id)
+    steps = data["steps"]
+    _require(type(steps) is list and len(steps) <= MAX_STEPS)
+    for index, step in enumerate(steps, 1):
+        _keys(step, ("number", "action", "section", "subject"))
+        _require(type(step["number"]) is int and step["number"] == index
+                 and type(step["action"]) is str and step["action"] in _ACTIONS
+                 and type(step["section"]) is int and 0 <= step["section"] <= 4
+                 and _step_subject(step["action"], step["section"], step["subject"]))
+    return Domain(game_id, manual, catalogue, bindings, [dict(step) for step in steps])
+
+
+def _games(repository):
+    rows = repository.games()
+    _require(type(rows) is list and len(rows) <= 256)
+    result = {}
+    for row in rows:
+        _keys(row, ("id", "name"))
+        key = _game_id(row["id"])
+        name = _string(row["name"], 80, nonempty=True)
+        _require(key not in result)
+        result[key] = name
+    return result
+
+
+
+def _read_domain(repository, game_id):
+    revision, value = repository.read(_game_id(game_id), "knowledge")
+    _require(type(revision) is int and 0 <= revision <= MAX_STEPS)
+    if revision == 0:
+        _require(value is None)
+        return revision, _empty(game_id)
+    domain = _domain(game_id, value)
+    _require(len(domain.steps) == revision)
+    return revision, domain
+
+
+def _row(**values):
+    row = dict.fromkeys(("id", "title", "detail", "origin", "version", "cost", "effect",
+                         "trigger", "profile", "combination", "duration", "device",
+                         "conflict_id", "conflict_text"), "")
+    row.update(values)
+    return row
+
+
+def _field_row(key, label, kind, value, required=False, *, readonly=False, help_text="", choices=()):
+    return {"id": key, "label": label, "kind": kind, "value": value, "mandatory": required,
+            "readonly": readonly, "type_label": "", "help": help_text, "error": "",
+            "choices": list(choices)}
+
+
+def _format(value):
+    if value is None:
+        return ""
+    if type(value) is str:
+        return value
+    return _json(value)
+
+
+def _value(field, text):
+    _string(text, 65536)
+    if not text and not field.required:
+        return None
+    if field.kind == "text":
+        return _string(text, 200 if field.key == "name" else 4096, nonempty=field.required)
+    if field.kind == "boolean":
+        _require(text in ("true", "false"))
+        return text == "true"
+    value = _parse(text)
+    _require(type(value) is int if field.kind == "integer" else type(value) in (int, float))
+    _require(abs(value) <= 1_000_000_000_000 and math.isfinite(value))
+    return value
+
+
+def _strokes(text):
+    data = _parse(_string(text, 65536, nonempty=True))
+    _require(type(data) is list and 1 <= len(data) <= 32)
+    result = []
+    for stroke in data:
+        _keys(stroke, ("duration_ms", "controls"))
+        _require(type(stroke["controls"]) is list and 1 <= len(stroke["controls"]) <= 8)
+        controls = []
+        for control in stroke["controls"]:
+            _keys(control, ("source", "code", "slot"))
+            controls.append(Control(control["source"], control["code"], control["slot"]))
+        result.append(Stroke(tuple(controls), stroke["duration_ms"]))
+    return tuple(result)
+
+
+def _stroke_text(strokes):
+    return _json([{"duration_ms": stroke.duration_ms,
+                   "controls": [{"source": c.source, "code": c.code, "slot": c.slot}
+                                for c in stroke.controls]} for stroke in strokes])
+
+
+@dataclass(frozen=True)
+class _Review:
+    token: str
+    kind: str
+    game_id: str
+    revision: int
+    base_hash: str
+    candidate_json: str
+    source_path: str = ""
+    source_hash: str = ""
+    target_path: str = ""
+    subject: str = ""
+    lines: tuple = ()
+    valid: bool = True
+    draft_hash: str = ""
+    history_revision: int = 0
+    history_hash: str = ""
+
+def _path(value):
+    _string(value, 4096, nonempty=True)
+    _require(not any(ord(c) < 32 for c in value) and not value.startswith(("//", "\\\\"))
+             and (value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", value))
+             and ".." not in re.split(r"[\\/]", value))
+    return value
+
+
+def _transfer_bytes(repository, path):
+    data = repository.read_import(_path(path))
+    _require(type(data) is bytes and 0 < len(data) <= MAX_BYTES)
+    try:
+        return data.decode("utf-8", "strict")
+    except UnicodeError:
+        raise KnowledgeServiceError("invalid") from None
+
+
+def _game_bindings(domain):
+    return domain.bindings.games[0]
+
+
+def _set_bindings(domain, game):
+    _require(game.game_id == domain.game_id)
+    domain.bindings = BindingLibrary((game,))
+
+
+def _restore_data(current, incoming):
+    # Keep the local audit trails; restoration is one outer repository change.
+    for name in ("manual", "catalogue"):
+        old, new = getattr(current, name), getattr(incoming, name)
+        library = KnowledgeLibrary()
+        library.restore(library.preview_restore(old.to_dict()), confirmed=True)
+        library.restore(library.preview_restore(new.to_dict()), confirmed=True)
+        setattr(current, name, library.select(current.game_id))
+    current.bindings = incoming.bindings
+
+
+def _same_data(left, right):
+    a, b = left.data(), right.data()
+    a.pop("steps")
+    b.pop("steps")
+    # Nested audit trails are intentionally part of the data being compared.
+    return _json(a) == _json(b)
+
+
+def _merge_import(target, source):
+    lines = []
+    valid = True
+    count = 0
+    for section in ("manual", "catalogue"):
+        old, incoming = getattr(target, section), getattr(source, section)
+        records = incoming.search(include_deleted=True)
+        count += len(records)
+        if count > MAX_BATCH:
+            return ["error"], False
+        if old.fields != incoming.fields:
+            if not old.fields and not old.search(include_deleted=True):
+                old.set_fields(incoming.fields, confirmed=True)
+            else:
+                lines.append("error")
+                valid = False
+                continue
+        rows = []
+        for record in records:
+            if record.deleted:
+                lines.append("skipped")
+            else:
+                rows.append({"id": record.id, "values": record.values})
+        plan = old.preview_import(rows)
+        for item in plan.items:
+            lines.append(item.status + ":" + (item.id or ""))
+        if not plan.valid:
+            valid = False
+        else:
+            old.apply_import(plan, confirmed=True)
+    old, new = _game_bindings(target), _game_bindings(source)
+    profiles = list(old.profiles)
+    for profile in new.profiles:
+        index = next((i for i, p in enumerate(profiles) if p.id == profile.id), None)
+        status = "new" if index is None else "duplicate" if profiles[index] == profile else "update"
+        lines.append(status + ":" + profile.id)
+        if index is None:
+            profiles.append(profile)
+        else:
+            profiles[index] = profile
+    if len(profiles) > 32:
+        lines.append("error")
+        valid = False
+    if valid:
+        conflicts = 0
+        for profile in profiles:
+            for conflict in profile.conflicts():
+                lines.append("conflict:" + conflict.first_id + " / " + conflict.second_id)
+                conflicts += 1
+                if conflicts >= MAX_ROWS:
+                    break
+            if conflicts >= MAX_ROWS:
+                break
+        active = old.active_profile_id or new.active_profile_id
+        _set_bindings(target, replace(old, profiles=tuple(profiles), active_profile_id=active))
+    return lines, valid
+
+
+def _record_values(game, editor):
+    old = game.get(editor["id"]) if editor["mode"] == "record" else None
+    original = old.values if old is not None else {}
+    values = dict(original)
+    for field in game.all_fields:
+        raw = editor["values"][field.key]
+        if raw == _format(original.get(field.key)):
+            continue
+        if raw == "" and not field.required:
+            values.pop(field.key, None)
+        else:
+            values[field.key] = _value(field, raw)
+    return old, values
+
+
+class NativeKnowledge:
+    """One UI session. The repository must be bound to one authorized root."""
+
+    def __init__(self):
+        self._repository = None
+        self._game = ""
+        self._revision = 0
+        self._domain = None
+        self._section = 0
+        self._view = "entries"
+        self._profile = ""
+        self._selected = ""
+        self._step = ""
+        self._editor = None
+        self._review = None
+        self._query = ""
+        self._filter = 0
+        self._page = 0
+        self._transfer_path = ""
+        self._language = "en-US"
+        self._notice = "ready"
+        self._uncertain = False
+
+    def _reset_view(self):
+        self._view = "entries"
+        self._profile = self._domain and _game_bindings(self._domain).active_profile_id or ""
+        self._selected = self._step = ""
+        self._editor = self._review = None
+        self._query = ""
+        self._filter = self._page = 0
+        self._transfer_path = ""
+
+    def _select_game(self, repository, game_id, games):
+        _require(game_id in games)
+        revision, domain = _read_domain(repository, game_id)
+        self._game, self._revision, self._domain = game_id, revision, domain
+        self._uncertain = False
+        self._reset_view()
+
+    def _dirty(self):
+        return self._editor is not None and self._editor["values"] != self._editor["base"]
+
+    def _guard_navigation(self):
+        _require(not self._dirty(), "dirty")
+        _require(self._review is None, "dirty")
+
+    def _editor_start(self, mode, subject, values, **extra):
+        self._editor = {"mode": mode, "id": subject, "base": dict(values),
+                        "values": dict(values), **extra}
+        self._selected = subject if mode not in ("game", "new-field", "new-profile", "copy-profile") else ""
+
+    def _sync_edits(self, edits):
+        _require(type(edits) is dict and len(edits) <= 100)
+        for key, value in edits.items():
+            _string(key, 80, nonempty=True)
+            _string(value, 65536)
+        if self._editor is None:
+            _require(not edits)
+            return
+        values = dict(self._editor["values"])
+        for key, value in edits.items():
+            _require(key in values)
+            if key == "field-kind":
+                labels = {_t(lang, k): k for lang in LANGUAGES
+                          for k in ("text", "integer", "number", "boolean")}
+                value = labels.get(value, value)
+            if (key == "required" and self._editor["mode"] in ("field", "new-field")) or (self._editor["mode"] in ("record", "new-record")
+                    and any(f.key == key and f.kind == "boolean" for f in
+                            (self._domain.manual if self._section == 0 else self._domain.catalogue).all_fields)):
+                labels = {_t(lang, k): v for lang in LANGUAGES
+                          for k, v in (("yes", "true"), ("no", "false"))}
+                value = labels.get(value, value)
+            if self._editor["mode"] == "field" and key == "field-key":
+                _require(value == self._editor["base"][key])
+            values[key] = value
+        self._editor["values"] = values
+
+    def _record_editor(self, subject, new=False):
+        game = self._domain.manual if self._section == 0 else self._domain.catalogue
+        record = None if new else game.get(subject)
+        _require(new or record is not None)
+        values = {} if record is None else record.values
+        self._editor_start("new-record" if new else "record", subject,
+                           {field.key: _format(values.get(field.key)) for field in game.all_fields},
+                           version=0 if new else record.version)
+
+    def _field_editor(self, key, new=False):
+        game = self._domain.manual if self._section == 0 else self._domain.catalogue
+        field = None if new else next((f for f in game.fields if f.key == key), None)
+        _require(new or field is not None)
+        self._editor_start("new-field" if new else "field", key, {
+            "field-key": "" if new else field.key,
+            "field-label": "" if new else field.label,
+            "field-kind": "text" if new else field.kind,
+            "required": "false" if new else _format(field.required),
+        })
+
+    def _profile_editor(self, mode, subject=""):
+        game = _game_bindings(self._domain)
+        profile = game.profile(subject) if subject else None
+        self._editor_start(mode, subject, {"profile-name": "" if profile is None else profile.name})
+
+    def _binding_editor(self, subject, new=False):
+        profile = _game_bindings(self._domain).profile(self._profile)
+        binding = None if new else next((b for b in profile.bindings if b.id == subject), None)
+        _require(new or binding is not None)
+        self._editor_start("new-binding" if new else "binding", subject,
+                           {"binding-action": "" if new else binding.action,
+                            "strokes": "" if new else _stroke_text(binding.strokes)},
+                           profile=profile.id)
+
+    def _prepare_save(self, candidate):
+        editor = self._editor
+        _require(editor is not None)
+        mode, subject, values = editor["mode"], editor["id"], editor["values"]
+        if mode == "game":
+            return "create-game", _string(values["game-name"], 80, nonempty=True), None
+        if mode in ("record", "new-record"):
+            game = candidate.manual if self._section == 0 else candidate.catalogue
+            old, parsed = _record_values(game, editor)
+            if mode == "new-record":
+                changed = game.create_record(subject, parsed, confirmed=True)
+            else:
+                changed = game.edit_record(subject, parsed, expected_version=editor["version"], confirmed=True)
+            return "save", subject, changed
+        if mode in ("field", "new-field"):
+            game = candidate.manual if self._section == 0 else candidate.catalogue
+            key = values["field-key"]
+            _require(_KEY.fullmatch(key) and values["field-kind"] in ("text", "integer", "number", "boolean")
+                     and values["required"] in ("true", "false"))
+            field = FieldSpec(key, values["field-kind"], values["required"] == "true",
+                              _string(values["field-label"], 80, nonempty=True))
+            fields = list(game.fields)
+            if mode == "new-field":
+                fields.append(field)
+            else:
+                _require(key == subject)
+                fields = [field if f.key == key else f for f in fields]
+            changed = game.set_fields(fields, confirmed=True)
+            return "create-field" if mode == "new-field" else "edit-field", key, changed
+        if mode in ("new-profile", "copy-profile", "edit-profile"):
+            game = _game_bindings(candidate)
+            name = _string(values["profile-name"], 80, nonempty=True)
+            if mode == "new-profile":
+                game, new_id = game.create_profile(name)
+                action = "new-profile"
+            elif mode == "copy-profile":
+                game, new_id = game.copy_profile(subject, name)
+                action = "copy-profile"
+            else:
+                updated = game.edit_profile(subject, name=name)
+                _set_bindings(candidate, updated)
+                return "edit-profile", subject, updated != game
+            _set_bindings(candidate, game)
+            return action, new_id, True
+        if mode in ("binding", "new-binding"):
+            game = _game_bindings(candidate)
+            profile = game.profile(editor["profile"])
+            binding = Binding(subject, _string(values["binding-action"], 128, nonempty=True),
+                              _strokes(values["strokes"]))
+            items = list(profile.bindings)
+            if mode == "new-binding":
+                items.append(binding)
+            else:
+                _require(any(b.id == subject for b in items))
+                items = [binding if b.id == subject else b for b in items]
+            updated = game.edit_profile(profile.id, bindings=tuple(items))
+            _set_bindings(candidate, updated)
+            return "save", subject, updated != game
+        raise KnowledgeServiceError("invalid")
+
+    def _valid_editor(self):
+        if self._editor is None or not self._dirty():
+            return False
+        try:
+            e = self._editor
+            mode, values = e["mode"], e["values"]
+            if mode == "game":
+                _string(values["game-name"], 80, nonempty=True)
+            elif mode in ("record", "new-record"):
+                game = self._domain.manual if self._section == 0 else self._domain.catalogue
+                for field in game.all_fields:
+                    if field.required:
+                        _string(values[field.key], 65536, nonempty=True)
+                    _value(field, values[field.key])
+            elif mode in ("field", "new-field"):
+                _require(_KEY.fullmatch(values["field-key"]) and
+                         values["field-kind"] in ("text", "integer", "number", "boolean")
+                         and values["required"] in ("true", "false"))
+                _string(values["field-label"], 80, nonempty=True)
+            elif mode in ("new-profile", "copy-profile", "edit-profile"):
+                _string(values["profile-name"], 80, nonempty=True)
+            else:
+                _string(values["binding-action"], 128, nonempty=True)
+                _strokes(values["strokes"])
+            return True
+        except (ValueError, TypeError, KeyError):
+            return False
+
+    def _base_hash(self):
+        return _hash(_json(self._domain.data())) if self._domain is not None else ""
+
+    def _draft_hash(self):
+        return _hash(_json(self._editor["values"])) if self._editor is not None else ""
+
+    def _queue(self, action, candidate=None, *, source_path="", source_hash="",
+               target_path="", subject="", lines=(), valid=True,
+               history_revision=0, history_hash=""):
+        _require(self._review is None, "dirty")
+        payload = _json(candidate) if candidate is not None else ""
+        self._review = _Review(_new_id(), action, self._game, self._revision, self._base_hash(),
+                               payload, source_path, source_hash, target_path, subject,
+                               tuple(lines), valid, self._draft_hash(), history_revision, history_hash)
+
+    def _queue_domain(self, action, candidate, subject="", **kwargs):
+        candidate.add_step(action, self._section, subject)
+        # Validate the exact bytes that will be submitted, including nested audit trails.
+        data = candidate.data()
+        _domain(self._game, data)
+        self._queue(action, data, subject=subject, **kwargs)
+
+    def _save_review(self):
+        _require(self._valid_editor())
+        if self._editor["mode"] == "game":
+            _, name, _ = self._prepare_save(None)
+            self._queue("create-game", {"name": name}, lines=(("game-name", name),))
+            return
+        candidate = self._domain.clone()
+        action, subject, changed = self._prepare_save(candidate)
+        if not changed:
+            self._notice = "unchanged"
+            return
+        self._queue_domain(action, candidate, subject, lines=((action, subject),))
+
+    def _delete_review(self, field=False):
+        _require(self._domain is not None and not self._dirty(), "dirty")
+        candidate = self._domain.clone()
+        subject = self._selected
+        if field:
+            _require(self._view == "fields" and self._section in (0, 2))
+            game = candidate.manual if self._section == 0 else candidate.catalogue
+            _require(any(f.key == subject for f in game.fields))
+            game.set_fields([f for f in game.fields if f.key != subject], confirmed=True)
+            action = "delete-field"
+        elif self._section in (0, 2) and self._view == "entries":
+            game = candidate.manual if self._section == 0 else candidate.catalogue
+            record = game.get(subject)
+            _require(record is not None)
+            game.delete_record(subject, expected_version=record.version, confirmed=True)
+            action = "delete"
+        elif self._section == 1 and self._view == "entries":
+            game = _game_bindings(candidate)
+            profile = game.profile(self._profile)
+            _require(any(b.id == subject for b in profile.bindings))
+            updated = game.edit_profile(profile.id, bindings=tuple(b for b in profile.bindings if b.id != subject))
+            _set_bindings(candidate, updated)
+            action = "delete"
+        else:
+            raise KnowledgeServiceError("invalid")
+        self._queue_domain(action, candidate, subject, lines=((action, subject),))
+
+    def _history_domain(self, repository, revision):
+        _require(type(revision) is int and 1 <= revision <= self._revision)
+        rows = repository.history(self._game, "knowledge")
+        _require(type(rows) is list and len(rows) <= MAX_STEPS)
+        found = []
+        for row in rows:
+            _keys(row, ("revision", "summary", "value"))
+            _require(type(row["revision"]) is int and 1 <= row["revision"] <= self._revision)
+            if row["revision"] == revision:
+                found.append(row)
+        _require(len(found) == 1)
+        domain = _domain(self._game, found[0]["value"])
+        _require(len(domain.steps) == revision)
+        return domain
+
+    def _transfer_review(self, repository, action, value):
+        _require(self._domain is not None and not self._dirty(), "dirty")
+        candidate = self._domain.clone()
+        if action in ("review-export", "preview-import", "preview-restore-file"):
+            self._transfer_path = _path(value)
+        if action == "review-export":
+            self._queue("export", target_path=_path(value), lines=(("export", value),))
+            return
+        source_path = source_hash = ""
+        if action == "review-restore":
+            _require(value == self._step and re.fullmatch(r"[1-9][0-9]{0,4}", value))
+            incoming = self._history_domain(repository, int(value))
+            subject = value
+        else:
+            source_path = _path(value)
+            raw = _transfer_bytes(repository, source_path)
+            source_hash = _hash(raw)
+            incoming = _domain(self._game, _parse(raw))
+            subject = ""
+        if action == "preview-import":
+            lines, valid = _merge_import(candidate, incoming)
+            display = []
+            for line in lines:
+                key, _, detail = line.partition(":")
+                display.append((key, detail))
+            if not valid or _same_data(candidate, self._domain):
+                self._queue("import", source_path=source_path, source_hash=source_hash,
+                            lines=display or (("unchanged", ""),), valid=False)
+                return
+            self._queue_domain("import", candidate, lines=display, source_path=source_path,
+                               source_hash=source_hash)
+        else:
+            _restore_data(candidate, incoming)
+            if _same_data(candidate, self._domain):
+                self._notice = "unchanged"
+                return
+            self._queue_domain("restore", candidate, subject="", source_path=source_path,
+                               source_hash=source_hash, lines=(("restore", subject or source_path),),
+                               history_revision=int(subject) if subject else 0,
+                               history_hash=_hash(_json(incoming.data())) if subject else "")
+
+    def _confirm(self, repository, games, token):
+        review, self._review = self._review, None
+        _require(type(token) is str and _UUID.fullmatch(token) and review is not None
+                 and token == review.token and review.valid, "stale")
+        _require(not self._uncertain and review.game_id == self._game
+                 and review.revision == self._revision and review.base_hash == self._base_hash()
+                 and review.draft_hash == self._draft_hash(), "stale")
+        if self._game:
+            _require(self._game in games, "stale")
+            revision, current = _read_domain(repository, self._game)
+            _require(revision == self._revision and _hash(_json(current.data())) == review.base_hash, "stale")
+        if review.source_path:
+            _require(_hash(_transfer_bytes(repository, review.source_path)) == review.source_hash, "stale")
+        if review.history_revision:
+            historical = self._history_domain(repository, review.history_revision)
+            _require(_hash(_json(historical.data())) == review.history_hash, "stale")
+        if review.kind == "create-game":
+            name = _string(_parse(review.candidate_json)["name"], 80, nonempty=True)
+            _require(not any(n.casefold() == name.casefold() for n in games.values()))
+            try:
+                game_id = _game_id(repository.create_game(name))
+                _require(game_id not in games)
+            except Exception:
+                self._uncertain = True
+                self._notice = "uncertain"
+                return
+            candidate = _empty(game_id)
+            candidate.add_step("create-game", 0, game_id)
+            self._game, self._revision, self._domain = game_id, 0, _empty(game_id)
+            try:
+                revision = repository.write(game_id, "knowledge", 0, candidate.data(), "knowledge:create-game")
+                _require(type(revision) is int and revision == 1)
+            except Exception:
+                self._uncertain = True
+                self._editor = None
+                self._notice = "created_partial"
+                return
+            self._revision, self._domain = revision, candidate
+            self._reset_view()
+        elif review.kind == "export":
+            data = _json(self._domain.data()).encode("utf-8")
+            try:
+                repository.write_export(review.target_path, data)
+            except Exception:
+                self._uncertain = True
+                self._notice = "uncertain"
+                return
+            self._notice = "saved"
+            return
+        else:
+            candidate = _domain(self._game, _parse(review.candidate_json))
+            _require(len(candidate.steps) == self._revision + 1, "stale")
+            try:
+                revision = repository.write(self._game, "knowledge", self._revision,
+                                            candidate.data(), "knowledge:" + review.kind)
+                _require(type(revision) is int and revision == self._revision + 1)
+            except Exception:
+                self._uncertain = True
+                self._notice = "uncertain"
+                return
+            self._revision, self._domain = revision, candidate
+        self._editor = None
+        self._selected = self._step = ""
+        self._view = "entries"
+        self._profile = _game_bindings(self._domain).active_profile_id or ""
+        self._notice = "saved"
+
+    def _refresh(self, repository, games):
+        if not self._game:
+            self._uncertain = False
+            return
+        _require(self._game in games, "stale")
+        revision, domain = _read_domain(repository, self._game)
+        if self._dirty() and (revision != self._revision or _hash(_json(domain.data())) != self._base_hash()):
+            self._uncertain = True
+            self._review = None
+            raise KnowledgeServiceError("stale")
+        if revision != self._revision or _hash(_json(domain.data())) != self._base_hash():
+            self._domain, self._revision = domain, revision
+            self._reset_view()
+        self._uncertain = False
+
+    def _dispatch(self, action, value, repository, games):
+        if action == "refresh":
+            self._refresh(repository, games)
+            return
+        if action == "cancel-review":
+            _require(value == "")
+            self._review = None
+            self._notice = "cancelled"
+            return
+        if action == "confirm":
+            self._confirm(repository, games, value)
+            return
+        _require(self._review is None, "dirty")
+        if action in ("edit", "field-edited"):
+            _require(value == "" if action == "edit" else self._editor is not None
+                     and value in self._editor["values"])
+            return
+        if action == "discard":
+            _require(value == "")
+            self._editor = None
+            self._selected = ""
+            self._notice = "cancelled"
+            return
+        _require(not self._uncertain, "stale")
+        if action == "game":
+            self._guard_navigation()
+            self._select_game(repository, _game_id(value), games)
+            return
+        if action == "new-game":
+            self._guard_navigation()
+            _require(value == "")
+            self._section = 0
+            self._view = "entries"
+            self._editor_start("game", "", {"game-name": ""})
+            return
+        if action in ("search", "filter", "page"):
+            if action == "search":
+                self._query = _string(value, 200)
+                self._page = 0
+            elif action == "filter":
+                _require(value in ("0", "1", "2"))
+                self._filter, self._page = int(value), 0
+            else:
+                _require(re.fullmatch(r"0|[1-9][0-9]{0,4}", value))
+                self._page = int(value)
+            return
+        if action == "section":
+            self._guard_navigation()
+            _require(value in ("0", "1", "2", "3", "4"))
+            self._section = int(value)
+            self._editor = None
+            self._reset_view()
+            return
+        if action == "save":
+            _require(value == "" and self._editor is not None)
+            self._save_review()
+            return
+        _require(self._domain is not None, "choose")
+        if action in ("fields", "profiles"):
+            self._guard_navigation()
+            _require(value == "" and (self._section in (0, 2) if action == "fields" else self._section == 1))
+            self._view = "entries" if self._view == action else action
+            self._editor = None
+            self._selected = ""
+            self._query, self._filter, self._page = "", 0, 0
+        elif action == "new":
+            self._guard_navigation()
+            _require(value == "")
+            if self._view == "fields":
+                self._field_editor("", new=True)
+            elif self._view == "profiles":
+                self._profile_editor("new-profile")
+            elif self._section in (0, 2):
+                self._record_editor(_new_id(), new=True)
+            elif self._section == 1:
+                self._binding_editor(_new_id(), new=True)
+            else:
+                raise KnowledgeServiceError("invalid")
+        elif action in ("select", "locate"):
+            self._guard_navigation()
+            subject = _string(value, 80, nonempty=True)
+            if self._view == "fields":
+                _require(_KEY.fullmatch(subject))
+                self._field_editor(subject)
+            elif self._view == "profiles":
+                _game_bindings(self._domain).profile(_binding_id(subject))
+                self._profile, self._selected, self._editor = subject, subject, None
+            elif self._section in (0, 2):
+                self._record_editor(_record_id(subject))
+            elif self._section == 1:
+                self._binding_editor(_binding_id(subject))
+            else:
+                raise KnowledgeServiceError("invalid")
+        elif action in ("new-field", "new-profile", "copy-profile", "edit-profile"):
+            self._guard_navigation()
+            if action == "new-field":
+                _require(self._section in (0, 2) and value == "")
+                self._view = "fields"
+                self._field_editor("", new=True)
+            else:
+                _require(self._section == 1)
+                self._view = "profiles"
+                mode = {"new-profile": "new-profile", "copy-profile": "copy-profile",
+                        "edit-profile": "edit-profile"}[action]
+                self._profile_editor(mode, "" if action == "new-profile" else _binding_id(value))
+        elif action == "use-profile":
+            self._guard_navigation()
+            _require(self._section == 1)
+            candidate = self._domain.clone()
+            game = _game_bindings(candidate)
+            updated = game.select_profile(_binding_id(value))
+            if updated == game:
+                self._notice = "unchanged"
+                return
+            _set_bindings(candidate, updated)
+            self._queue_domain("use-profile", candidate, value, lines=(("use-profile", value),))
+        elif action in ("review-delete", "review-delete-field"):
+            self._guard_navigation()
+            _require(value == self._selected)
+            self._delete_review(field=action == "review-delete-field" or self._view == "fields")
+        elif action == "select-step":
+            _require(self._section == 4 and re.fullmatch(r"[1-9][0-9]{0,4}", value)
+                     and int(value) <= self._revision)
+            self._step = value
+        elif action in ("preview-import", "review-export", "review-restore", "preview-restore-file"):
+            self._guard_navigation()
+            self._transfer_review(repository, action, value)
+        else:
+            raise KnowledgeServiceError("invalid")
+
+    def _ui_fields(self):
+        if self._editor is None:
+            return []
+        editor = self._editor
+        mode, values = editor["mode"], editor["values"]
+        t = lambda key: _t(self._language, key)
+        if mode in ("record", "new-record"):
+            game = self._domain.manual if self._section == 0 else self._domain.catalogue
+            result = []
+            for field in game.all_fields:
+                label = t(field.key) if field.key in ("name", "cost", "value", "effect", "trigger") else (field.label or field.key)
+                kind = ("choice" if field.kind == "boolean" else
+                        "number" if field.kind in ("integer", "number") else
+                        "multiline" if field.key in ("effect", "trigger") else "text")
+                choices = ()
+                shown = values[field.key]
+                if kind == "choice":
+                    choices = (() if field.required else ("",)) + (t("yes"), t("no"))
+                    shown = {"true": t("yes"), "false": t("no")}.get(shown, shown)
+                result.append(_field_row(field.key, label, kind, shown,
+                                         field.required, choices=choices))
+            return result
+        labels = {"game-name": "game-name", "field-key": "field-key", "field-label": "field-label",
+                  "field-kind": "field-kind", "required": "required", "profile-name": "profile-name",
+                  "binding-action": "binding-action", "strokes": "strokes"}
+        result = []
+        for key, raw in values.items():
+            kind, choices, shown = "text", (), raw
+            if key == "field-kind":
+                kind = "choice"
+                choices = tuple(t(k) for k in ("text", "integer", "number", "boolean"))
+                shown = t(raw)
+            elif key == "required":
+                kind, choices = "choice", (t("yes"), t("no"))
+                shown = t("yes" if raw == "true" else "no")
+            elif key == "strokes":
+                kind = "multiline"
+            result.append(_field_row(key, t(labels[key]), kind, shown, key != "required",
+                                     readonly=mode == "field" and key == "field-key",
+                                     help_text=t("strokes-help") if key == "strokes" else "",
+                                     choices=choices))
+        return result
+
+    def _rows(self):
+        if self._domain is None or self._filter == 2:
+            return []
+        t = lambda key: _t(self._language, key)
+        rows = []
+        if self._view == "fields" and self._section in (0, 2):
+            game = self._domain.manual if self._section == 0 else self._domain.catalogue
+            rows = [_row(id=f.key, title=f.label or f.key, detail=t(f.kind), origin=t("manual"))
+                    for f in game.fields]
+        elif self._view == "profiles" and self._section == 1:
+            game = _game_bindings(self._domain)
+            rows = [_row(id=p.id, title=p.name, origin=t("manual"),
+                         detail=t("use-profile") if p.id == game.active_profile_id else "")
+                    for p in game.profiles]
+        elif self._section in (0, 2):
+            game = self._domain.manual if self._section == 0 else self._domain.catalogue
+            for record in game.search():
+                values = record.values
+                query = self._query.casefold()
+                if query and query not in record.id.casefold() and not any(
+                    query in value.casefold() for value in values.values() if type(value) is str):
+                    continue
+                rows.append(_row(id=record.id, title=values["name"], origin=t("manual"),
+                                 version=str(record.version), cost=_format(values.get("cost")),
+                                 effect=_format(values.get("effect")), trigger=_format(values.get("trigger")),
+                                 detail=" · ".join(_format(values[k]) for k in ("cost", "value", "effect", "trigger")
+                                                   if values.get(k) is not None)))
+        elif self._section == 1:
+            game = _game_bindings(self._domain)
+            if self._profile:
+                profile = game.profile(self._profile)
+                conflicts = {}
+                for conflict in profile.conflicts():
+                    conflicts.setdefault(conflict.first_id, conflict.second_id)
+                    conflicts.setdefault(conflict.second_id, conflict.first_id)
+                for binding in profile.bindings:
+                    other = conflicts.get(binding.id, "")
+                    rows.append(_row(id=binding.id, title=binding.action, origin=t("manual"),
+                                     detail=_stroke_text(binding.strokes), profile=profile.name,
+                                     combination=_stroke_text(binding.strokes),
+                                     conflict_id=other, conflict_text=t("conflict") if other else ""))
+        elif self._section == 4:
+            return []
+        if self._query and not (self._view == "entries" and self._section in (0, 2)):
+            query = self._query.casefold()
+            rows = [row for row in rows if any(query in row[k].casefold()
+                    for k in ("id", "title", "detail", "profile"))]
+        return rows
+
+    def _snapshot(self, games, *, hide=False):
+        t = lambda key: _t(self._language, key)
+        domain = None if hide else self._domain
+        rows = [] if hide or self._section in (3, 4) else self._rows()
+        total = len(domain.steps) if domain is not None and self._section == 4 else len(rows)
+        page = 0 if hide else min(self._page, max(0, (total - 1) // MAX_ROWS))
+        if not hide:
+            self._page = page
+        visible = rows[page * MAX_ROWS:(page + 1) * MAX_ROWS]
+        steps = [] if domain is None else [
+            _row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
+                 version=str(s["number"])) for s in
+            list(reversed(domain.steps))[page * MAX_ROWS:(page + 1) * MAX_ROWS]]
+        review = None if hide else self._review
+        lines = []
+        if review is not None:
+            for key, detail in review.lines:
+                lines.append(t(key) + (" · " + detail if detail else ""))
+        editor = None if hide else self._editor
+        mode = editor["mode"] if editor else ""
+        can_delete = bool(domain and self._selected and not self._dirty() and not self._uncertain
+                          and (mode in ("record", "binding", "field")
+                               or self._view == "fields"))
+        notice = "dirty" if hide else self._notice
+        if not hide and self._filter == 2 and notice == "ready":
+            notice = "samples"
+        return {
+            "games": [{"id": key, "title": name} for key, name in sorted(games.items())],
+            "game_id": "" if hide else self._game, "section": 0 if hide else self._section,
+            "view": 0 if hide else {"entries": 0, "fields": 1, "profiles": 2}[self._view],
+            "rows": visible, "selected_id": "" if hide else self._selected,
+            "fields": [] if hide else self._ui_fields(),
+            "query": "" if hide else self._query, "filter": 0 if hide else self._filter,
+            "page": page, "more": (page + 1) * MAX_ROWS < total,
+            "editing": editor is not None, "dirty": False if hide else self._dirty(),
+            "can_save": not hide and not self._uncertain and review is None and self._valid_editor(),
+            "can_delete": can_delete and review is None, "busy": False,
+            "transfer_path": "" if hide else self._transfer_path, "steps": steps,
+            "selected_step": "" if hide else self._step,
+            "reviewing": review is not None, "review_id": review.token if review else "",
+            "review_title": t(review.kind) if review else "", "review_lines": lines,
+            "can_confirm": bool(review and review.valid and not self._uncertain),
+            "notice": t(notice),
+        }
+
+    def handle(self, op, params, *, repository):
+        """Handle one local request. Route field-edited through edit or refresh with edits."""
+        _require(op == "workspace_knowledge")
+        _keys(params, ("action", "value", "edits", "query", "filter", "language"))
+        action = params["action"]
+        _require(type(action) is str and action in _REQUESTS)
+        value = _string(params["value"], 4096)
+        query = _string(params["query"], 200)
+        filter_index = params["filter"]
+        _require(type(filter_index) is int and 0 <= filter_index <= 2)
+        language = params["language"]
+        _require(type(language) is str and language in LANGUAGES)
+        edits = params["edits"]
+        _require(type(edits) is dict and len(edits) <= 100)
+        if action == "field-edited":
+            _require(value in edits and len(edits) == 1)
+        self._language = language
+        if self._repository is not repository:
+            if self._dirty() or self._review is not None:
+                return self._snapshot({}, hide=True)
+            self.__init__()
+            self._language = language
+            self._repository = repository
+        try:
+            games = _games(repository)
+        except Exception:
+            self._notice = "failed"
+            return self._snapshot({}, hide=True)
+        if self._game and self._game not in games and action not in ("game", "discard"):
+            self._review = None
+            self._notice = "stale"
+            return self._snapshot(games, hide=True)
+        self._notice = "ready"
+        try:
+            prior = self._draft_hash()
+            self._sync_edits(edits)
+            if self._review is not None and prior != self._draft_hash():
+                self._review = None
+                raise KnowledgeServiceError("stale")
+            if self._review is None:
+                if query != self._query or filter_index != self._filter:
+                    self._page = 0
+                self._query, self._filter = query, filter_index
+            if action in ("preview-import", "review-export", "preview-restore-file"):
+                _path(value)
+            self._dispatch(action, value, repository, games)
+            if action == "discard" and self._game and self._game not in games:
+                self._game, self._domain, self._revision = "", None, 0
+                self._reset_view()
+            if action == "discard" and self._uncertain:
+                self._refresh(repository, games)
+            if action == "confirm" and self._game and self._game not in games:
+                games = _games(repository)
+        except KnowledgeServiceError as error:
+            self._notice = str(error) if str(error) in _TEXT else "invalid"
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            self._notice = "invalid"
+        except Exception:
+            self._notice = "failed"
+        return self._snapshot(games)
+
+
+# OpenAI-Codex_KnowledgeService53
+# OpenAI-Codex_SourceCode03

@@ -27,10 +27,11 @@ export component DeskButton inherits Rectangle {
         enabled: root.enabled;
         accessible-role: button;
         accessible-label: root.caption;
+        accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
         changed has-focus => { if (!focus_scope.has-focus) { root.down-key = ""; } }
         key-pressed(event) => {
             if (root.enabled && focus_scope.has-focus && (event.text == Key.Return || event.text == " ")) {
-                if (root.down-key == "") { root.down-key = event.text; }
+                if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
                 return accept;
             }
             return reject;
@@ -227,3 +228,4 @@ export component HomePage inherits Rectangle {
     }
 }
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_Focus49P

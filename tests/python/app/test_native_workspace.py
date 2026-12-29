@@ -33,6 +33,19 @@ class NativeWorkspaceTests(unittest.TestCase):
         listing = self.action("files")
         return self.action("file_open", str(listing["files"].index(name)))
 
+    # OpenAI-Codex_LegacyRecordsHost: Even rejected workspace operations revoke previews.
+    def test_virtual_and_invalid_operations_revoke_record_preview(self):
+        self.action("root_open", str(self.first))
+        studio = self.session._studio_session()
+        with patch.object(studio, "revoke_records", wraps=studio.revoke_records) as revoke:
+            with self.assertRaises(ValueError):
+                self.session.handle("workspace_virtual", {"value": "", "confirmed": False})
+            revoke.assert_called_once_with()
+            revoke.reset_mock()
+            with self.assertRaises(ValueError):
+                self.session.handle(None, {})
+            revoke.assert_called_once_with()
+
     # OpenAI-Codex_StepMetrics: Project only the selected game's safe Step values.
     def test_step_changes_include_same_length_jsonl_without_private_values(self):
         file = self.first / "private-file.jsonl"
@@ -873,3 +886,6 @@ class NativeWorkspaceTests(unittest.TestCase):
 # OpenAI-Codex_WorkspaceData
 # OpenAI-Codex_WorkspaceFix
 # OpenAI-Codex_RootSession
+
+# OpenAI-Codex_StudioHost56
+# OpenAI-Codex_LegacyRecordsHost

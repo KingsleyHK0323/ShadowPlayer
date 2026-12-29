@@ -139,16 +139,88 @@ class NativeDesktopVerifierTests(unittest.TestCase):
         with patch.object(qa, "expected_root_token", return_value="a" * 64):
             state = qa.workspace_state(root, file_index=0, file_name="data.json",
                                        document='{"count":', steps=["1: edit_draft | data.json | draft"],
+                                       step_changes=[{"number": 1, "kind": "json_text",
+                                                      "before": [True, 1, 13, 1],
+                                                      "after": [True, 1, 13, 1],
+                                                      "fields": [["$.count", 1, 2]], "limited": False}],
                                        dirty=True, warning="invalid_document")
         self.assertEqual(state, {
             "roots": [str(root)], "root_index": 0,
             "files": ["data.json", "lines.jsonl", "records.sqlite3"],
             "file_index": 0, "file_name": "data.json", "document": '{"count":',
-            "steps": ["1: edit_draft | data.json | draft"], "records": [], "record_index": -1,
+            "steps": ["1: edit_draft | data.json | draft"], "folders": [],
+          "step_changes": [{"number": 1, "kind": "json_text", "before": [True, 1, 13, 1],
+                            "after": [True, 1, 13, 1], "fields": [["$.count", 1, 2]],
+                            "limited": False}], "records": [], "record_index": -1,
             "record_page": 0, "more_records": False, "can_save": True, "dirty": True,
             "workspace_path": str(root), "root_token": "a" * 64,
             "changed": False, "warning": "invalid_document",
         })
+
+    # OpenAI-Codex_NativeContractQ3: Compare real synthetic workspace responses with independent fixtures.
+    def test_real_workspace_snapshot_matches_full_contract(self):
+        source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+        with patch.object(sys, "path", [source, *sys.path]):
+            from shadowplayer_worker.app.native_workspace import NativeWorkspace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "workspace"
+            root.mkdir()
+            document = root / "data.json"
+            initial, edited = b'{"count": 1}\n', b'{"count": 2}\n'
+            document.write_bytes(initial)
+            workspace = NativeWorkspace()
+            try:
+                def call(action, value="", confirmed=False):
+                    return workspace.handle("workspace_" + action, {"value": value, "confirmed": confirmed})
+
+                def expected(**kwargs):
+                    return qa.workspace_state(root, files=["data.json"], **kwargs)
+
+                qa.require_same(call("root_open", str(root)), expected(changed=True), "root")
+                qa.require_same(call("file_open", "0"),
+                                expected(file_index=0, file_name="data.json",
+                                         document=initial.decode(), changed=True), "open")
+                steps = ["1: edit_draft | data.json | draft"]
+                changes = [qa.fixture_text_change(1, "json_text", initial, edited)]
+                actual = call("edit", edited.decode())
+                expected_edit = expected(file_index=0, file_name="data.json", document=edited.decode(),
+                                         steps=steps, step_changes=changes, dirty=True, changed=True)
+                qa.require_same(actual, expected_edit, "edit")
+                self.assertEqual(document.read_bytes(), initial)
+                for key in ("folders", "step_changes", "root_token"):
+                    broken = dict(actual)
+                    del broken[key]
+                    with self.subTest(missing=key), self.assertRaises(qa.Failure):
+                        qa.require_same(broken, expected_edit, "missing")
+                with self.assertRaises(qa.Failure):
+                    qa.require_same(dict(actual, extra=False), expected_edit, "extra")
+                for key, value in (("limited", 0), ("number", True), ("fields", [])):
+                    broken = dict(actual, step_changes=[dict(actual["step_changes"][0], **{key: value})])
+                    with self.subTest(field=key), self.assertRaises(qa.Failure):
+                        qa.require_same(broken, expected_edit, "nested")
+                qa.require_same(call("discard", confirmed=True),
+                                expected(file_index=0, file_name="data.json", document=initial.decode(),
+                                         steps=steps, step_changes=changes, changed=True), "discard")
+                self.assertEqual(document.read_bytes(), initial)
+                trashed = call("trash", confirmed=True)
+                trash_steps = steps + ["2: move_to_recovery | data.json | saved"]
+                trash_changes = changes + [{"number": 2, "kind": "paths", "before": [True, 1, None, None],
+                                            "after": [False, 0, None, None], "fields": [], "limited": True}]
+                trash_expected = qa.workspace_state(root, files=[], steps=trash_steps,
+                                                    step_changes=trash_changes, changed=True)
+                trash_expected["restore_target"] = "data.json"
+                qa.require_same(trashed, trash_expected, "trash")
+                self.assertFalse(document.exists())
+                restore_steps = trash_steps + ["3: restore_recovery_item | data.json | saved"]
+                restore_changes = trash_changes + [
+                    {"number": 3, "kind": "paths", "before": [False, 0, None, None],
+                     "after": [True, 1, None, None], "fields": [], "limited": True}]
+                qa.require_same(call("restore", confirmed=True),
+                                expected(steps=restore_steps, step_changes=restore_changes, changed=True), "restore")
+                self.assertEqual(document.read_bytes(), initial)
+            finally:
+                workspace.close()
 
     def test_root_token_uses_directory_identity_and_rejects_unidentified_roots(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -203,3 +275,4 @@ class NativeDesktopVerifierTests(unittest.TestCase):
 
 # OpenAI-Codex_native111_packcheck, OpenAI-Codex_native111_packed_sync
 # OpenAI-Codex_RootSession
+# OpenAI-Codex_NativeContractQ3
