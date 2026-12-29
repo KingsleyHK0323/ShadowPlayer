@@ -66,7 +66,7 @@ pub(super) fn language(ui: &DeskWindow) -> &'static str {
     match ui.global::<Desk>().get_lang() { 1 => "en-GB", 2 => "zh-HK", 3 => "zh-TW", 4 => "zh-CN", _ => "en-US" }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Clip {
     pub title: String, pub path: String, pub start: String, pub end: String, pub status: String,
@@ -303,7 +303,7 @@ mod selected_evidence_tests {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Storage {
     pub title: String, pub path: String, pub size: String, pub references: String, pub delete_token: String,
@@ -324,12 +324,16 @@ pub(super) const MAPPING_READ_ONLY_WORDS: [&str; 5] = [
 pub(super) enum StatusCode {
     Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
     Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy, SaveUncertain,
-    CommittedStageRetained, RecoveryRequired, MappingReadOnly,
+    CommittedStageRetained, RecoveryRequired, MappingReadOnly, SyncExpired,
 }
 
 impl StatusCode {
     pub(super) fn uncertain_save_for(self, action: &str) -> bool {
-        self == Self::SaveUncertain && matches!(action, "add-clip" | "add-clips")
+        self == Self::SaveUncertain && matches!(action,
+            "add-clip" | "add-clips" | "review-area" | "add-mask" | "remove-mask" |
+            "ingest" | "save-annotation" | "confirm-observation" | "reject-observation" |
+            "correct-observation" | "save-configuration" | "save-sync" | "correct-sync" |
+            "relink" | "reload" | "merge" | "confirm-review")
     }
 }
 
@@ -342,6 +346,11 @@ mod batch_status_tests {
         let code: StatusCode = serde_json::from_str("\"save_uncertain\"").unwrap();
         assert!(code.uncertain_save_for("add-clip"));
         assert!(code.uncertain_save_for("add-clips"));
+        for action in ["review-area", "add-mask", "remove-mask", "ingest", "save-annotation",
+            "confirm-observation", "reject-observation", "correct-observation", "save-configuration",
+            "save-sync", "correct-sync", "relink", "reload", "merge", "confirm-review"] {
+            assert!(code.uncertain_save_for(action));
+        }
         assert!(!code.uncertain_save_for("refresh"));
         assert!(!code.uncertain_save_for("export"));
         assert!(!StatusCode::Saved.uncertain_save_for("add-clips"));
@@ -363,7 +372,7 @@ impl RecoveryState {
 #[serde(deny_unknown_fields)]
 pub(super) struct Recovery { pub id: String, pub state: RecoveryState }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SizeJob {
     pub job_id: String, pub game_id: String, pub clip_id: String, pub clip_sha256: String,
@@ -380,11 +389,11 @@ impl SizeJob {
 #[serde(rename_all = "snake_case")]
 pub(super) enum StopKind { Preview, Analysis }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StopJob { pub job_id: String, pub kind: StopKind }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(super) struct View {
     pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub moments: Vec<Moment>, pub configurations: Vec<Entry>,
     pub reference_pending: i32, pub reference_suggestion: String,
@@ -462,6 +471,15 @@ fn numbered_label(value: &str, words: [&str; 5], index: usize, lang: i32) -> Str
 fn status_label(value: &str, words: &[[&str; 5]], lang: i32) -> String {
     words.iter().find(|row| row.contains(&value))
         .map_or_else(|| value.to_owned(), |row| locale_word(*row, lang).to_owned())
+}
+
+// OpenAI-Codex_SyncReplyAM: Preserve only the service's exact bounded count shape.
+pub(super) fn valid_sync_counts(value: &Value) -> bool {
+    if value.is_null() { return true; }
+    let Some(obj) = value.as_object() else { return false; };
+    if obj.len() != 2 { return false; }
+    matches!((obj.get("processed").and_then(Value::as_u64), obj.get("retained").and_then(Value::as_u64)),
+        (Some(n), Some(r)) if n > 0 && n <= 18000 && r > 0 && r <= 48 && r <= n)
 }
 
 impl View {
@@ -623,6 +641,32 @@ impl View {
             a.id == b.id && a.source == b.source && a.target == b.target && a.kind == b.kind
                 && a.anchors == b.anchors && a.interval == b.interval && b.frame.is_none())
     }
+    // OpenAI-Codex_SyncReplyAM: Only the selection and outcome may change.
+    pub(super) fn sync_expired_same(&self, fresh: &Self) -> bool {
+        if fresh.status_code != StatusCode::SyncExpired || fresh.sync_index != -1
+            || self.mapping_read_only() || fresh.mapping_read_only()
+            || !self.verified || !fresh.verified || !self.can_configure || !fresh.can_configure
+            || self.busy || fresh.busy || self.paused || fresh.paused
+            || !self.stop_jobs.is_empty() || !fresh.stop_jobs.is_empty()
+            || self.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || fresh.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || ["confirmation", "job", "job_control", "preview_job", "size_job", "storage_request",
+                "ingested", "review_only", "verified_proposals"]
+                .iter().any(|key| fresh.extra.contains_key(*key))
+            || ["review_token", "review_kind", "review_path", "review_detail"].iter()
+                .any(|key| fresh.extra.get(*key).and_then(Value::as_str) != Some(""))
+            || !self.extra.get("analysis_counts").is_some_and(valid_sync_counts)
+            || !fresh.extra.get("analysis_counts").is_some_and(valid_sync_counts)
+            || self.extra.get("can_recheck").is_some_and(|v| v.as_bool() != Some(true))
+            || self.sync_index < 0 || !self.sync_projection_valid() || !fresh.sync_projection_valid()
+        { return false; }
+        let mut expected = self.clone();
+        expected.status.clone_from(&fresh.status);
+        expected.status_code = fresh.status_code;
+        expected.sync_index = -1;
+        expected == *fresh
+    }
+
     pub(super) fn same_sync_content(&self, fresh: &Self) -> bool {
         match (&self.sync_projection, &fresh.sync_projection) {
             (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x,y)|

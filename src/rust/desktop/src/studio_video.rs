@@ -87,6 +87,7 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "m_ready" => ["Review local video evidence.", "Review local video evidence.", "檢視本機影片證據。", "檢視本機影片證據。", "查看本地视频证据。"],
         "m_mapping_read_only" => view::MAPPING_READ_ONLY_WORDS,
         "m_invalid" => ["The request or evidence could not be verified.", "The request or evidence could not be verified.", "無法核實要求或證據。", "無法核實要求或證據。", "无法核实请求或证据。"],
+        "m_sync_expired" => ["The time mapping selection expired. No changes were saved. Select the mapping again and review it.", "The time mapping selection expired. No changes were saved. Select the mapping again and review it.", "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。", "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。", "时间映射的选择已超时，未保存更改。请重新选择并检查。"],
         "m_confirm" => ["Confirm the displayed operation before continuing.", "Confirm the displayed operation before continuing.", "繼續前請確認所顯示的操作。", "繼續前請確認顯示的操作。", "继续前请确认所显示的操作。"],
         "m_saved" => ["Changes saved.", "Changes saved.", "已儲存變更。", "已儲存變更。", "已保存更改。"],
         "m_cancelled" => ["Analysis cancelled. No partial samples were saved.", "Analysis cancelled. No partial samples were saved.", "已取消分析，未儲存部分樣本。", "已取消分析，未儲存部分樣本。", "已取消分析，未保存部分样本。"],
@@ -157,6 +158,8 @@ impl StatusDisplay {
             Ready => "m_ready", Invalid => "m_invalid", Confirm => "m_confirm", Saved => "m_saved",
             Cancelled => "m_cancelled", Running => "m_running", Paused => "m_paused",
             Expired => "m_expired", Changed => "m_changed", Capacity => "m_capacity",
+            SyncExpired if action == "correct-sync" => "m_sync_expired",
+            SyncExpired => return None,
             Analyzed => "m_analyzed", Unbound => "m_unbound", SourceRequired => "m_source_required",
             ExportUncertain => "m_export_uncertain", ExportUnbound => "m_export_unbound",
             Busy => "m_busy", SaveUncertain => "m_save_uncertain",
@@ -505,7 +508,7 @@ fn mapping_leave_ack(v: &View, release: bool, write: bool, action: &str, value: 
 fn revoked_status(code: view::StatusCode) -> bool {
     matches!(code, view::StatusCode::Invalid | view::StatusCode::Changed | view::StatusCode::Expired
         | view::StatusCode::Unbound | view::StatusCode::SourceRequired
-        | view::StatusCode::ExportUncertain | view::StatusCode::ExportUnbound)
+        | view::StatusCode::ExportUncertain | view::StatusCode::ExportUnbound | view::StatusCode::SyncExpired)
 }
 
 // A portable export and a bound export both have verified saved text.
@@ -562,26 +565,73 @@ fn sync_correct_target<'a>(v: &'a View, base: &Edits, edits: &Edits, id: &str) -
     (src.0 <= a && a < src.1 && dst.0 <= b && b < dst.1 && (a, b) != (old_a, old_b)).then_some(row)
 }
 
-fn sync_correction_ack(p: &Pending, v: &View) -> bool {
-    if v.status_code != view::StatusCode::Saved || !v.verified || v.busy || v.paused || !v.stop_jobs.is_empty()
-        || v.extra.contains_key("confirmation") || v.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
-        || !StatusDisplay::from_view(v, p.lang, "correct-sync").is_some_and(|d| d.key == "m_saved")
-    { return false; }
+// OpenAI-Codex_SyncReplyAM: A verified pre-write expiry is not a save acknowledgement.
+fn sync_expired_reply(p: &Pending, old: &View, fresh: &View, baseline: &Edits,
+    current: &Edits, lang: i32) -> bool {
+    p.write && p.action == "correct-sync" && !p.release && p.job.is_none()
+        && p.recheck.is_none() && p.batch.is_none() && p.observation.is_none()
+        && p.storage_review.is_none() && p.ingest_wire.is_none() && p.visual_focus.is_none()
+        && p.confirmation.is_none() && p.fingerprint.is_none() && p.lang == lang
+        && p.edits == *current && p.sync_before.as_ref() == old.sync_projection.as_ref()
+        && p.sync_before.is_some()
+        && sync_correct_target(old, baseline, &p.edits, &p.value).is_some()
+        && old.sync_expired_same(fresh)
+        && StatusDisplay::from_view(fresh, lang, "correct-sync")
+            .is_some_and(|display| display.key == "m_sync_expired")
+}
+
+// OpenAI-Codex_SyncReplyAM: Sync acknowledgements carry no other operation or review.
+fn sync_reply_quiet(v: &View, lang: i32, action: &str, code: view::StatusCode, key: &str) -> bool {
+    let counts = v.extra.get("analysis_counts").is_some_and(view::valid_sync_counts);
+    (action == "select-sync" || (v.observation_index == -1 && v.selected_evidence.is_none()
+        && v.sync_projection.as_ref().is_some_and(|rows| rows.iter().all(|r| r.frame.is_none()))))
+        && v.status_code == code && v.verified && v.can_configure && !v.busy && !v.paused && v.stop_jobs.is_empty()
+        && counts && v.extra.get("review_stage").and_then(Value::as_u64) == Some(0)
+        && ["review_kind", "review_token", "review_path", "review_detail"].iter()
+            .all(|k| v.extra.get(*k).and_then(Value::as_str) == Some(""))
+        && ["confirmation", "job", "job_control", "preview_job", "preview_at_ms", "size_job",
+            "storage_request", "ingested", "prediction", "review_only", "verified_proposals"].iter()
+            .all(|k| !v.extra.contains_key(*k))
+        && v.extra.get("can_recheck").is_none_or(|x| action == "select-sync" && x.as_bool() == Some(true))
+        && StatusDisplay::from_view(v, lang, action).is_some_and(|d| d.key == key)
+}
+
+fn sync_add_ack(p: &Pending, v: &View) -> bool {
+    if !sync_reply_quiet(v, p.lang, "save-sync", view::StatusCode::Saved, "m_saved") { return false; }
     let (Some(old), Some(new)) = (&p.sync_before, &v.sync_projection) else { return false; };
-    let Some(i) = usize::try_from(v.sync_index).ok() else { return false; };
-    let (Some(before), Some(after)) = (old.get(i), new.get(i)) else { return false; };
-    let times = annotation_ms(&p.edits.sync_source_time).zip(annotation_ms(&p.edits.sync_target_time));
-    if old.len() != new.len() || before.id != p.value || after.id != p.value
-        || before.source != p.edits.sync_source_clip || before.target != p.edits.sync_target_clip
-        || times.map(|(a,b)| [a,b]) != after.anchors || before.anchors == after.anchors
+    if new.len() != old.len() + 1 || !old.iter().zip(new).all(|(a,b)|
+        a.id == b.id && a.source == b.source && a.target == b.target && a.anchors == b.anchors)
     { return false; }
-    old.iter().zip(new).enumerate().all(|(j, (a,b))| {
-        a.id == b.id && a.source == b.source && a.target == b.target
-            && (j == i || (a.anchors == b.anchors
-                && ((a.source == before.source && a.target == before.target)
-                    || (a.source == before.target && a.target == before.source)
-                    || (a.kind == b.kind && a.interval == b.interval))))
-    })
+    let Some(row) = new.last() else { return false; };
+    view::hex(&row.id, 32) && new.iter().filter(|r| r.id == row.id).count() == 1
+        && row.source == p.edits.sync_source_clip && row.target == p.edits.sync_target_clip
+        && row.anchors == annotation_ms(&p.edits.sync_source_time).zip(annotation_ms(&p.edits.sync_target_time))
+            .map(|(a,b)| [a,b])
+        && row.anchors.is_some() && row.source != row.target && v.sync_projection_valid()
+}
+
+
+fn sync_correction_ack(p: &Pending, v: &View) -> bool {
+    if !sync_reply_quiet(v, p.lang, "correct-sync", view::StatusCode::Saved, "m_saved") { return false; }
+   if v.status_code != view::StatusCode::Saved || !v.verified || v.busy || v.paused || !v.stop_jobs.is_empty()
+       || v.extra.contains_key("confirmation") || v.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+       || !StatusDisplay::from_view(v, p.lang, "correct-sync").is_some_and(|d| d.key == "m_saved")
+   { return false; }
+   let (Some(old), Some(new)) = (&p.sync_before, &v.sync_projection) else { return false; };
+   let Some(i) = usize::try_from(v.sync_index).ok() else { return false; };
+   let (Some(before), Some(after)) = (old.get(i), new.get(i)) else { return false; };
+   let times = annotation_ms(&p.edits.sync_source_time).zip(annotation_ms(&p.edits.sync_target_time));
+   if old.len() != new.len() || before.id != p.value || after.id != p.value
+       || before.source != p.edits.sync_source_clip || before.target != p.edits.sync_target_clip
+       || times.map(|(a,b)| [a,b]) != after.anchors || before.anchors == after.anchors
+   { return false; }
+   old.iter().zip(new).enumerate().all(|(j, (a,b))| {
+       a.id == b.id && a.source == b.source && a.target == b.target
+           && (j == i || (a.anchors == b.anchors
+               && ((a.source == before.source && a.target == before.target)
+                   || (a.source == before.target && a.target == before.source)
+                   || (a.kind == b.kind && a.interval == b.interval))))
+   })
 }
 
 fn same_export_draft(base: &Edits, current: &Edits) -> bool {
@@ -1501,6 +1551,9 @@ impl VideoHost {
 
     fn sync_selection_matches(&self, ui: &DeskWindow, p: &Pending, fresh: &View) -> bool {
         let Some(old) = self.view.as_ref() else { return false; };
+        let selected = p.value.parse::<i32>().ok().filter(|i| *i >= 0 && i.to_string() == p.value);
+        if !fresh.mapping_read_only() && (!sync_reply_quiet(fresh, p.lang, "select-sync", view::StatusCode::Ready, "m_ready")
+            || selected != Some(fresh.sync_index) || fresh.sync_projection.as_ref().and_then(|r| r.get(fresh.sync_index as usize)).is_none()) { return false; }
         if old.same_sync_content(fresh) { return true; }
         // Only an expired, locally bound receipt may disappear on a read-only selection.
         p.action == "select-sync" && p.edits == Edits::read(ui)
@@ -2257,6 +2310,7 @@ impl VideoHost {
 
     fn write_ack(p: &Pending, v: &View) -> bool {
         if p.action == "correct-sync" { return sync_correction_ack(p, v); }
+        if p.action == "save-sync" { return sync_add_ack(p, v); }
         if matches!(p.action.as_str(), "confirm-observation" | "reject-observation" | "correct-observation") {
             return observation_reply(p, v);
         }
@@ -2602,7 +2656,7 @@ impl VideoHost {
         }
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
             value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
-            sync_before: if action == "correct-sync" { self.view.as_ref().and_then(|v| v.sync_projection.clone()) } else { None } });
+            sync_before: if action == "save-sync" { self.view.as_ref().and_then(|v| v.sync_projection.clone().or_else(|| v.sync_maps.is_empty().then(Vec::new))) } else if action == "correct-sync" { self.view.as_ref().and_then(|v| v.sync_projection.clone()) } else { None } });
         // Capture focus at submission, never at reply time.
         if matches!(action, "analyze" | "seek" | "select-clip")
             && self.visual_current(ui, Some(self.recheck_serial)) {
@@ -3640,10 +3694,12 @@ impl VideoHost {
                         }
                     }
                 } else if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
-                    // This status is meaningful only for the two add operations.
-                    // Even a malformed placement must never be treated as a success.
-                    if v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) && p.write {
+                    // An unexpected write reply is also unsafe to retry.
+                    if p.write {
                         self.uncertain_write(ui, &p);
+                        if p.action != "export" && !v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) {
+                            self.status_display = Some(StatusDisplay::local(ui, "local_write_unknown"));
+                        }
                     } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                     self.revoke_needed = true;
                 } else if let Some(code) = v.as_ref().map(|v| v.status_code).filter(|code|
@@ -3661,6 +3717,19 @@ impl VideoHost {
                             StatusDisplay::local(ui, "m_export_unbound")
                         } else { recovery_notice(ui, code) });
                     } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                } else if valid && !self.revoke_needed && !invalid_review && !invalid_prediction
+                    && !availability_reply && v.as_ref().is_some_and(|fresh| {
+                        self.view.as_ref().zip(self.baseline.as_ref()).is_some_and(|(old, base)|
+                            sync_expired_reply(&p, old, fresh, base, &Edits::read(ui), ui.global::<Desk>().get_lang()))
+                    })
+                {
+                    // OpenAI-Codex_SyncReplyAM: Preserve the draft and consume local selection only.
+                    let fresh = v.as_ref().unwrap();
+                    ui.global::<Studio>().set_v_sync_index(-1);
+                    Self::clear_sync_selection(ui);
+                    ui.global::<Studio>().set_v_status(fresh.status.as_str().into());
+                    self.status_display = StatusDisplay::from_view(fresh, p.lang, &p.action);
+                    self.view = Some(fresh.clone());
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
                 } else if v.as_ref().is_some_and(|v| (v.extra.contains_key("size_job") && p.action != "read-size")
@@ -5001,6 +5070,127 @@ mod tests {
         assert!(!first.same_sync_content(&conflict));
     }
 
+    // OpenAI-Codex_SyncReplyAM: Expiry is accepted only for the exact pending correction.
+    #[test]
+    fn expired_sync_requires_unchanged_view_and_draft() {
+        let mut old = sync_fixture(0, true);
+        old.extra.insert("analysis_counts".into(), Value::Null);
+        fresh.extra.insert("analysis_counts".into(), Value::Null);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            old.extra.insert(key.into(), json!(""));
+        }
+        old.sync_index = 1;
+        let row = old.sync_projection.as_ref().unwrap()[1].clone();
+        let mut base = Edits::default();
+        base.sync_source_clip = row.source.clone(); base.sync_target_clip = row.target.clone();
+        base.sync_source_time = "550".into(); base.sync_target_time = "400".into();
+        let mut edits = base.clone();
+        edits.sync_source_time = "600".into(); edits.sync_target_time = "500".into();
+        let mut p = pending_review("correct-sync", true);
+        p.value = row.id; p.edits = edits.clone(); p.lang = 0;
+        p.sync_before = old.sync_projection.clone();
+        let mut fresh = old.clone();
+        fresh.sync_index = -1; fresh.status_code = view::StatusCode::SyncExpired;
+        fresh.status = video_word(0, "m_sync_expired").unwrap().into();
+        assert!(sync_expired_reply(&p, &old, &fresh, &base, &edits, 0));
+        for counts in [json!({"processed":12,"retained":3}), json!({"processed":18000,"retained":48})] {
+            let mut a = old.clone(); a.extra.insert("analysis_counts".into(), counts.clone());
+            let mut b = fresh.clone(); b.extra.insert("analysis_counts".into(), counts);
+            assert!(sync_expired_reply(&p, &a, &b, &base, &edits, 0));
+            b.extra.insert("analysis_counts".into(), json!({"processed":13,"retained":3}));
+            assert!(!sync_expired_reply(&p, &a, &b, &base, &edits, 0));
+        }
+        for bad in [json!(true), json!({}), json!({"processed":1,"retained":2}), json!({"processed":18001,"retained":1})] {
+            let mut a = old.clone(); a.extra.insert("analysis_counts".into(), bad.clone());
+            let mut b = fresh.clone(); b.extra.insert("analysis_counts".into(), bad);
+            assert!(!sync_expired_reply(&p, &a, &b, &base, &edits, 0));
+        }
+        assert!(!sync_expired_reply(&p, &old, &fresh, &base, &edits, 4));
+        let mut changed = edits.clone(); changed.annotation_label = "draft".into();
+        assert!(!sync_expired_reply(&p, &old, &fresh, &base, &changed, 0));
+        for code in [view::StatusCode::Changed, view::StatusCode::Invalid, view::StatusCode::SaveUncertain] {
+            let mut bad = fresh.clone(); bad.status_code = code;
+            assert!(!sync_expired_reply(&p, &old, &bad, &base, &edits, 0));
+        }
+        let mut bad = fresh.clone(); bad.sync_projection.as_mut().unwrap().reverse();
+        assert!(!sync_expired_reply(&p, &old, &bad, &base, &edits, 0));
+        bad = fresh.clone(); bad.extra.insert("confirmation".into(), json!("unexpected"));
+        assert!(!sync_expired_reply(&p, &old, &bad, &base, &edits, 0));
+        bad = fresh.clone(); bad.status = "unexpected".into();
+        assert!(!sync_expired_reply(&p, &old, &bad, &base, &edits, 0));
+        p.action = "save-sync".into();
+        assert!(!sync_expired_reply(&p, &old, &fresh, &base, &edits, 0));
+    }
+
+
+
+    // OpenAI-Codex_SyncReplyAM: A saved status must acknowledge exactly one appended row.
+    #[test]
+    fn sync_add_requires_exact_append_and_no_other_operation() {
+        let mut old = sync_fixture(0, false);
+        old.extra.insert("analysis_counts".into(), Value::Null);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            old.extra.insert(key.into(), json!(""));
+        }
+        let row = old.sync_projection.as_ref().unwrap()[0].clone();
+        let mut p = pending_review("save-sync", true);
+        p.sync_before = old.sync_projection.clone();
+        p.edits.sync_source_clip = row.source.clone(); p.edits.sync_target_clip = row.target.clone();
+        p.edits.sync_source_time = "300".into(); p.edits.sync_target_time = "400".into();
+        let mut saved = old.clone();
+        saved.status_code = view::StatusCode::Saved; saved.status = video_word(0, "m_saved").unwrap().into();
+        assert!(!sync_add_ack(&p, &saved));
+        let mut added = row.clone(); added.id = "a".repeat(32); added.anchors = Some([300, 400]);
+        saved.sync_projection.as_mut().unwrap().push(added);
+        saved.sync_maps = saved.sync_rows(0, true);
+        assert!(sync_add_ack(&p, &saved));
+        // Open an empty mapping list before saving the first mapping.
+        let mut first = saved.clone();
+        first.sync_projection.as_mut().unwrap().remove(0);
+        first.sync_maps = first.sync_rows(0, true);
+        let mut first_request = pending_review("save-sync", true);
+        let mut empty = old.clone();
+        empty.sync_projection = None;
+        empty.sync_maps.clear();
+        first_request.sync_before = empty.sync_projection.clone()
+            .or_else(|| empty.sync_maps.is_empty().then(Vec::new));
+        first_request.edits = p.edits.clone();
+        assert!(sync_add_ack(&first_request, &first));
+        let mut selected = old.clone();
+        selected.status_code = view::StatusCode::Ready;
+        selected.status = video_word(0, "m_ready").unwrap().into();
+        selected.extra.insert("can_recheck".into(), json!(true));
+        assert!(sync_reply_quiet(&selected, 0, "select-sync", view::StatusCode::Ready, "m_ready"));
+        let mut recheck_on_write = saved.clone();
+        recheck_on_write.extra.insert("can_recheck".into(), json!(true));
+        for action in ["save-sync", "correct-sync"] {
+            assert!(!sync_reply_quiet(&recheck_on_write, 0, action, view::StatusCode::Saved, "m_saved"));
+        }
+        for counts in [json!(null), json!({"processed": 12, "retained": 4})] {
+            let mut counted = saved.clone();
+            counted.extra.insert("analysis_counts".into(), counts);
+            assert!(sync_add_ack(&p, &counted));
+        }
+        for counts in [json!({}), json!({"processed": 1, "retained": 2}), json!(false)] {
+            let mut counted = saved.clone();
+            counted.extra.insert("analysis_counts".into(), counts);
+            assert!(!sync_add_ack(&p, &counted));
+        }
+        for field in ["job", "preview_job", "prediction", "ingested", "confirmation"] {
+            let mut bad = saved.clone(); bad.extra.insert(field.into(), Value::Null);
+            assert!(!sync_add_ack(&p, &bad));
+        }
+        let mut bad = saved.clone(); bad.observation_index = 0;
+        assert!(!sync_add_ack(&p, &bad));
+        bad = saved.clone(); bad.sync_projection.as_mut().unwrap()[1].anchors = Some([301, 401]);
+        assert!(!sync_add_ack(&p, &bad));
+        bad = saved.clone(); bad.sync_projection.as_mut().unwrap()[1].source = row.target;
+        assert!(!sync_add_ack(&p, &bad));
+        bad = saved; bad.sync_projection.as_mut().unwrap().push(row);
+        assert!(!sync_add_ack(&p, &bad));
+    }
+
+
     #[test]
     fn correction_requires_the_selected_direction_and_exact_acknowledgement() {
         let mut before = sync_fixture(0, true);
@@ -5332,7 +5522,7 @@ mod tests {
         let mut v = View::parse(observation_fixture(0)).unwrap();
         v.region_authorized = true; v.extra.insert("area_revision".into(), json!(7));
         let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
-        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:"/local/clip.mp4".into() };
+        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:fixture_clip_path().into() };
         let proof = ReviewEvidence { context:ctx.clone(), proposal:"c".repeat(32), clip:grant.clip.clone(),
             digest:grant.digest.clone(), path:grant.path.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![],
             scope_id:"d".repeat(32), authorization_id:"f".repeat(32), area_revision:7, at_ms:100 };
@@ -5354,7 +5544,7 @@ mod tests {
     #[test]
     fn review_evidence_requires_matching_source_scope_and_live_authority() {
         let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
-        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:"/local/clip.mp4".into() };
+        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:fixture_clip_path().into() };
         let evidence = ReviewEvidence { context:ctx, proposal:"c".repeat(32), clip:grant.clip.clone(),
             digest:grant.digest.clone(), path:grant.path.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![],
             scope_id:"d".repeat(32), authorization_id:"f".repeat(32), area_revision:7, at_ms:100 };

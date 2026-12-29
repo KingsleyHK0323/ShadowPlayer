@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Compact Files, input sources and video corrections
+
+- Keep migration and records tools reachable in short Files layouts. Scroll focused controls into view and clarify the shared mouse/touchpad pointer and system-identified pen.
+- Preserve time correction drafts on verified expiry and require a fresh mapping selection. Inspect the workspace and original or staging files after an uncertain write; do not retry directly.
+- Add synthetic multi-source merge and fresh-reader coverage for independent video exports. Cross-process reading and human acceptance remain pending. <!-- OpenAI-Codex_doc_app_am -->
+
 ## Unreleased — Video mapping, draft steps and Knowledge review
 
 - Describe explicit clip selection, bidirectional unverified time estimates and read-only historical mappings. Preserve the workspace, original and temporary files when recovery is uncertain.

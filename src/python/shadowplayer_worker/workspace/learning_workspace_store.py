@@ -33,6 +33,10 @@ from shadowplayer_worker.workspace.learning_workspace_drop import ensure_local_d
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
 
 
+# OpenAI-Codex_LeaseGameAM
+class WorkspaceBusy(WorkspaceConflict):
+    """A cooperating non-blocking workspace lock is already held."""
+
 DB_SUFFIXES = frozenset({".sqlite3"})
 MAX_DATABASE_BYTES = 4 * 1024 * 1024
 MAX_DATABASE_ROWS = 50_000
@@ -690,7 +694,7 @@ def _same_stage(path: Path, identity: tuple[int, int]) -> bool:
 def _exclusive_database_write(path: Path):
     """Acquire a non-blocking app-writer lock without creating sidecars."""
     if not _DATABASE_WRITE_LOCK.acquire(blocking=False):
-        raise WorkspaceConflict("Another database update is already in progress")
+        raise WorkspaceBusy("Another database update is already in progress")
     try:
         if os.name == "nt":
             import ctypes
@@ -719,7 +723,7 @@ def _exclusive_database_write(path: Path):
             try:
                 result = kernel32.WaitForSingleObject(handle, 0)
                 if result == 0x00000102:
-                    raise WorkspaceConflict("Another process is updating this database")
+                    raise WorkspaceBusy("Another process is updating this database")
                 if result not in (0x00000000, 0x00000080):
                     raise ctypes.WinError(ctypes.get_last_error())
                 acquired = True
@@ -738,7 +742,7 @@ def _exclusive_database_write(path: Path):
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise WorkspaceConflict("Another process is updating this database") from error
+                raise WorkspaceBusy("Another process is updating this database") from error
             try:
                 yield
             finally:

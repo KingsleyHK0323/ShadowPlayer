@@ -379,6 +379,14 @@ Local motion-block cues are bounded estimates from successive masked frames. A c
 
 The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. In a short window, choose **Pages** to open the collapsible navigation and **Close pages** to return to the current page. Use **Language** to choose English (US/UK), Traditional Chinese (Hong Kong/Taiwan) or Simplified Chinese. Draft values remain unchanged when switching language. If a draft is suspended, copy it before discarding and reopening Game data. A language change does not confirm a pending review. These changes are for the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_al -->
 
+For short Files layouts, open **Create v3 from v1/v2** for migration or **Inspect records / Save JSONL** for a records copy. The active tool has its own scroll area. Use Tab or Shift+Tab to reach fields and actions below the fold. Migration requires two new paths for the backup and v3 copy. The source remains in place and the copies are not registered automatically.
+
+In Teach, select the source that actually sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it. With Keyboard selected, use the arrow keys or hold Space or Enter on a focused left or right button.
+
+When a time correction expires before saving, keep the draft values, select the mapping again and review the source and target times before submitting. If a write or export cannot be verified, inspect the workspace and any original or staging files before taking further action. Do not retry an uncertain write directly.
+
+The unpublished candidate includes a synthetic multi-source merge and fresh-reader check for independent video exports. Acceptance should also check that another process can read the retained results without restoring source or deletion permissions. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_doc_app_am -->
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

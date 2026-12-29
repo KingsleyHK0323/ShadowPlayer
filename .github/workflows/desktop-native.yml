@@ -453,7 +453,18 @@ jobs:
                    "cold-entry-changed", "unexpected-restore-focus", "restore-entry-target",
                    "language-focus", "unexpected-review-action", "review-not-open",
                    "review-language-unchanged", "control-focus", "annotation-focus",
-                   "form-language-unchanged"}
+                   "form-language-unchanged",
+                   # OpenAI-Codex_ShortCodesAM
+                   "short-area", "short-draft-resize", "short-files-action",
+                   "short-files-backup", "short-files-close", "short-files-destination",
+                   "short-files-entry", "short-files-focus", "short-files-source",
+                   "short-header-focus", "short-hidden-input", "short-migration-back-focus",
+                   "short-migration-focus", "short-path-restore", "short-path-visible",
+                   "short-records-entry", "short-records-focus", "short-records-source",
+                   "short-review-context", "short-review-key", "short-scale",
+                   "short-scroll-action", "short-scroll-restore", "short-size",
+                   "short-snapshot", "short-state", "short-tail-restore",
+                   "short-tail-visible", "short-unexpected-action", "short-window"}
           languages = {"en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"}
           views = {"no-game", "game-editor", "knowledge-review", "video-delete-review",
                    "video-delete-final", "migration-form", "migration-review", "knowledge-confirm",
@@ -546,7 +557,18 @@ jobs:
                    "cold-entry-changed", "unexpected-restore-focus", "restore-entry-target",
                    "language-focus", "unexpected-review-action", "review-not-open",
                    "review-language-unchanged", "control-focus", "annotation-focus",
-                   "form-language-unchanged"}
+                   "form-language-unchanged",
+                   # OpenAI-Codex_ShortCodesAM
+                   "short-area", "short-draft-resize", "short-files-action",
+                   "short-files-backup", "short-files-close", "short-files-destination",
+                   "short-files-entry", "short-files-focus", "short-files-source",
+                   "short-header-focus", "short-hidden-input", "short-migration-back-focus",
+                   "short-migration-focus", "short-path-restore", "short-path-visible",
+                   "short-records-entry", "short-records-focus", "short-records-source",
+                   "short-review-context", "short-review-key", "short-scale",
+                   "short-scroll-action", "short-scroll-restore", "short-size",
+                   "short-snapshot", "short-state", "short-tail-restore",
+                   "short-tail-visible", "short-unexpected-action", "short-window"}
           languages = {"en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"}
           views = {"no-game", "game-editor", "knowledge-review", "video-delete-review",
                    "video-delete-final", "migration-form", "migration-review", "knowledge-confirm",

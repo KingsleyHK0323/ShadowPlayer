@@ -91,6 +91,13 @@ _MESSAGES = {
     "running": ("Analysis is in progress.", "Analysis is in progress.", "正在分析。", "正在分析。", "正在分析。"),
     "paused": ("Analysis is paused.", "Analysis is paused.", "分析已暫停。", "分析已暫停。", "分析已暂停。"),
     "expired": ("Analysis expired. Start a new authorized analysis.", "Analysis expired. Start a new authorised analysis.", "分析已逾時，請重新授權分析。", "分析已逾時，請重新授權分析。", "分析已超时，请重新授权分析。"),
+    # OpenAI-Codex_SyncPreflightAM: This message requires a verified pre-write expiry.
+    "sync_expired": (
+        "The time mapping selection expired. No changes were saved. Select the mapping again and review it.",
+        "The time mapping selection expired. No changes were saved. Select the mapping again and review it.",
+        "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。",
+        "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。",
+        "时间映射的选择已超时，未保存更改。请重新选择并检查。"),
     "changed": ("The workspace changed. Review the operation again.", "The workspace changed. Review the operation again.", "工作區已變更，請重新檢視操作。", "工作區已變更，請重新檢視操作。", "工作区已更改，请重新查看操作。"),
     "capacity": ("Video review capacity is full (256 features). Existing reviews were kept.", "Video review capacity is full (256 features). Existing reviews were kept.", "影片審閱容量已滿（256 項特徵），現有審閱已保留。", "影片檢視容量已滿（256 項特徵），現有檢視已保留。", "视频审阅容量已满（256 项特征），现有审阅已保留。"),
     "analyzed": ("Processed {processed} frames; retained {retained} representative frames.", "Processed {processed} frames; retained {retained} representative frames.", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已處理 {processed} 幀，保留 {retained} 個代表幀。", "已处理 {processed} 帧，保留 {retained} 个代表帧。"),
@@ -1329,6 +1336,9 @@ class NativeVideo:
             self._clear_reference_checks()
             raise ValueError("changed")
         self._switch(game)
+        # This call alone may classify an expired selection. It grants no authority.
+        sync_attempt = (self._sync_selection, self._selected["sync"], self._area_revision,
+                        self._evidence_selection, self._selected["observation"]) if requested_action == "correct-sync" else None
         sync_expired = self._expire()
         if self._recheck and self._recheck["repository"] is not repository:
             self._recheck = None
@@ -1420,8 +1430,9 @@ class NativeVideo:
         write_started = False
         write_verified = False
         mapping_ok = False
+        sync_expiry_evidence_view = None
 
-        def save():
+        def save(*, sync_deadline=None):
             nonlocal revision, raw, write_started, write_verified
             _state(state)
             key = "analyze" if action == "ingest" else action
@@ -1432,6 +1443,9 @@ class NativeVideo:
             _need(key in ("add-clip", "add-clips", "review-area", "add-mask", "remove-mask",
                           "analyze", "save-annotation", "confirm-observation", "reject-observation",
                           "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
+            # Check after full state validation and immediately before the write boundary.
+            if sync_deadline is not None and self._clock() >= sync_deadline:
+                return False
             before = revision
             write_verified = False
             self._recheck = None
@@ -1447,6 +1461,7 @@ class NativeVideo:
             self._revision = revision
             self._clear_observation()
             self._status = "saved"
+            return True
 
         def current():
             clip = self._current(state)
@@ -1661,6 +1676,10 @@ class NativeVideo:
                 elif action.startswith("select-"):
                     no_payload()
                     group = action[7:]
+                    # OpenAI-Codex_SyncPreflightAM: A blocked selection cannot issue a receipt.
+                    if group == "sync" and sync_blocked:
+                        self._selected["sync"] = -1
+                        raise ValueError("changed")
                     query = self._catalog_query.casefold()
                     catalog_size = sum(1 for table in knowledge.values() for key, name in table.items()
                                        if not query or query in (name + " " + key).casefold())
@@ -1675,7 +1694,7 @@ class NativeVideo:
                     if group == "sync" and not sync_blocked and not _invalid_sync(state):
                         row = state["sync"][selected_index]
                         # OpenAI-Codex_SyncDataAL: Selection expires without renewing on refresh.
-                        self._sync_selection = (repository, game, revision, row["id"], _digest(row), self._clock() + 120)
+                        self._sync_selection = (repository, game, revision, row["id"], _digest(row), self._clock() + 120, language)
                     if group == "clip":
                         self._selected["mask"] = -1
                         self._selected["observation"] = -1
@@ -1937,11 +1956,16 @@ class NativeVideo:
                           and self._job is None and not self._uses and self._size_job is None, "changed")
                     _id(value)
                     i = self._selected["sync"]
-                    _need(0 <= i < len(state["sync"]) and self._sync_selection is not None, "changed")
+                    _need(sync_attempt is not None and 0 <= i < len(state["sync"]), "changed")
+                    selection, selected_index, epoch, evidence, observation_index = sync_attempt
+                    _need(selection is not None and i == selected_index and self._area_revision == epoch
+                          and (self._sync_selection is selection or
+                               sync_expired and self._sync_selection is None), "changed")
                     row = state["sync"][i]
-                    owner, selected_game, selected_revision, selected_id, selected_digest, deadline = self._sync_selection
-                    _need(self._clock() < deadline and owner is repository and selected_game == game and selected_revision == revision
-                          and selected_id == value == row["id"] and selected_digest == _digest(row)
+                    owner, selected_game, selected_revision, selected_id, selected_digest, deadline, selected_language = selection
+                    _need(owner is repository and selected_game == game and selected_revision == revision
+                          and selected_language == language and selected_id == value == row["id"]
+                          and selected_digest == _digest(row)
                           and sum(r["id"] == value for r in state["sync"]) == 1, "changed")
                     source, target = (edits.get("sync_" + k + "_clip", "") for k in ("source", "target"))
                     _need((source, target) == (row["source"], row["target"]), "changed")
@@ -1950,13 +1974,27 @@ class NativeVideo:
                     updated = {**row, "source_ms": a, "target_ms": b}
                     _need(_sync_times(updated, clips) is not None)
                     _need((a, b) != (row["source_ms"], row["target_ms"]))
-                    _need(self._clock() < deadline, "changed")
                     self._sync_selection = None
                     state["sync"][i] = updated
-                    save()
-                    # A verified write may retain the selection only until its original deadline.
-                    if self._clock() < deadline:
-                        self._sync_selection = (repository, game, revision, value, _digest(updated), deadline)
+                    if save(sync_deadline=deadline):
+                        # A verified write may retain the selection only until its original deadline.
+                        if self._clock() < deadline:
+                            self._sync_selection = (repository, game, revision, value, _digest(updated), deadline, language)
+                    else:
+                        # No write was entered. Revalidate the original snapshot before describing expiry.
+                        state["sync"][i] = row
+                        _need(not write_started and self._area_revision == epoch
+                              and self._selected["sync"] == selected_index
+                              and self._evidence_selection is evidence
+                              and self._selected["observation"] == observation_index, "changed")
+                        latest, committed = repository.read(game, "video")
+                        _number(latest)
+                        _need(latest == revision and _canonical(committed) == _canonical(raw), "changed")
+                        if evidence is not None:
+                            _need(evidence["repository"] is repository, "changed")
+                            sync_expiry_evidence_view = self._selected_projection(state, knowledge, language, revision)[4]
+                        self._selected["sync"] = -1
+                        self._status = "sync_expired"
                 elif action == "save-sync":
                     no_payload()
                     source, target = (edits.get("sync_" + k + "_clip", "") for k in ("source", "target"))
@@ -2108,6 +2146,14 @@ class NativeVideo:
         view = self._view(state, knowledge, language, extra)
         read_only = _invalid_sync(state)
         view = self._storage_view(repository, game, state, language, view, read_only=read_only)
+        # Projection may revoke evidence. Do not describe that case as a clean expiry.
+        if self._status == "sync_expired" and (
+                self._evidence_selection is not evidence or self._area_revision != epoch
+                or _canonical(view["selected_evidence"]) != _canonical(sync_expiry_evidence_view)
+                or view["status_code"] != "sync_expired"):
+            self._status = "changed"
+            view["status_code"] = "changed"
+            view["status"] = _MESSAGES["changed"][_LANG.index(language)]
         if read_only:
             # Apply after storage projection so it cannot re-enable management actions.
             for key in ("can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",

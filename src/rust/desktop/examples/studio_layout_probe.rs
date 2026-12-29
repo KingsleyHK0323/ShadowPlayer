@@ -10,6 +10,7 @@
 //! OpenAI-Codex_KnowledgeLocaleAI
 //! OpenAI-Codex_StudioFontAJ
 //! OpenAI-Codex_EmptyLabelsProbeAK
+//! OpenAI-Codex_StudioShortProofAM
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -407,7 +408,413 @@ fn cold_entry_unchanged(ui: &DeskWindow) -> bool {
         && !studio.get_k_editing() && !studio.get_k_reviewing()
 }
 
+// OpenAI-Codex_StudioShortProofAM: Hosted-only short-window interaction evidence.
+// The callback is intercepted locally. No host operation or filesystem path is used.
+#[derive(Clone, Copy)]
+struct ShortCase { wide: bool, minimum: bool, lang: usize, scenario: u8 }
+
+impl ShortCase {
+    fn size(self) -> (u32, u32) {
+        (if self.minimum { 624 } else if self.wide { 1200 } else { 640 }, 320)
+    }
+    fn base(self) -> Case {
+        Case { wide: self.wide, lang: self.lang,
+            view: match self.scenario { 2 => 4, 3 => 5, _ => 3 } }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShortPhase {
+    Open, ReviewStart, PathNarrow, PathWide, PathRestore, ScrollDown,
+    TailChanged, TailRestore, ScrollUp, ReviewKey, ReviewConfirm, ReviewResult,
+    FilesLocate(u8), FilesOpened, FilesSource, FilesFocusBackup, FilesBackup, FilesFocusDestination, FilesDestination,
+    FilesSeekPreview(u8), FilesPreviewResult, FilesSeekMigrationBack(u8), FilesClose, FilesRecords,
+    FilesSeekRecords(u8), FilesRecordSource,
+    FilesResize, FilesResizeBack, FilesResized,
+}
+
+struct ShortProbe {
+    cases: VecDeque<ShortCase>,
+    current: Option<ShortCase>,
+    phase: ShortPhase,
+    origin: Option<PathPixels>,
+    narrow: Option<PathPixels>,
+    tail: Option<PathPixels>,
+}
+
+impl ShortProbe {
+    fn new() -> Self {
+        let mut cases = VecDeque::new();
+        for wide in [false, true] {
+            for lang in 0..LANGUAGES.len() {
+                for scenario in 0..4 { cases.push_back(ShortCase { wide, minimum: false, lang, scenario }); }
+            }
+        }
+        // The minimum window adds only the Files path. Other short scenarios remain unchanged.
+        for lang in 0..LANGUAGES.len() {
+            cases.push_back(ShortCase { wide: false, minimum: true, lang, scenario: 3 });
+        }
+
+        Self { cases, current: None, phase: ShortPhase::Open, origin: None, narrow: None, tail: None }
+    }
+
+    fn finish_case(&mut self) {
+        self.current = None;
+        self.phase = ShortPhase::Open;
+        self.origin = None;
+        self.narrow = None;
+        self.tail = None;
+    }
+}
+
+fn short_pixels(ui: &DeskWindow, case: ShortCase) -> Result<PathPixels, &'static str> {
+    let window = ui.window();
+    let scale = window.scale_factor();
+    if !scale.is_finite() || (scale - 2.0).abs() > 0.02 { return Err("short-scale"); }
+    let size = window.size();
+    let (w, h) = case.size();
+    if (size.width as f32 / scale - w as f32).abs() > 2.0
+        || (size.height as f32 / scale - h as f32).abs() > 2.0 { return Err("short-size"); }
+    let image = window.take_snapshot().map_err(|_| "short-snapshot")?;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let pixels = image.as_slice();
+    if width.abs_diff(size.width as usize) > 2 || height.abs_diff(size.height as usize) > 2
+        || width.checked_mul(height) != Some(pixels.len()) { return Err("short-size"); }
+    // Exclude the shared header and footer. Compare only controlled changes in this window.
+    let y0 = (48.0 * scale).ceil() as usize;
+    let y1 = height.saturating_sub((36.0 * scale).ceil() as usize);
+    if y0 >= y1 || width == 0 { return Err("short-area"); }
+    let mut content = Vec::with_capacity(width * (y1 - y0));
+    for p in &pixels[y0 * width..y1 * width] { content.push([p.r, p.g, p.b, p.a]); }
+    Ok(PathPixels { width, height: y1 - y0, scale, pixels: content })
+}
+
+fn short_text_changed(a: &PathPixels, b: &PathPixels) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() { return false; }
+    let mut rows = vec![false; a.height];
+    let mut cols = vec![false; a.width];
+    let mut count = 0usize;
+    let ink = |p: [u8; 4]| p[3] > 0 && p[0] >= 100 && p[1] >= 120 && p[2] >= 130;
+    for (i, (&left, &right)) in a.pixels.iter().zip(&b.pixels).enumerate() {
+        if pixel_delta(left, right) < 28 || !(ink(left) || ink(right)) { continue; }
+        rows[i / a.width] = true;
+        cols[i % a.width] = true;
+        count += 1;
+    }
+    count >= (18.0 * a.scale * a.scale).ceil() as usize
+        && rows.iter().filter(|&&v| v).count() >= (5.0 * a.scale).ceil() as usize
+        && cols.iter().filter(|&&v| v).count() >= (16.0 * a.scale).ceil() as usize
+}
+
+fn short_detail(tail: bool) -> String {
+    let mut detail = String::new();
+    for n in 0..32 { detail.push_str(&format!("Synthetic review line {n:02} · {n:04} ms\n")); }
+    detail.push_str(if tail { "XXXXXXXXXXXXXXXX" } else { "HHHHHHHHHHHHHHHH" });
+    detail
+}
+
+fn short_type(ui: &DeskWindow, value: &str) {
+    for ch in value.chars() { key(ui, &ch.to_string()); }
+}
+
+fn short_back_tab(ui: &DeskWindow) {
+    // Slint represents Backtab as U+0019. This is a window event, not an OS input.
+    key(ui, "\u{0019}");
+}
+
+fn short_step(active: &Rc<RefCell<DeskWindow>>, actions: &Rc<RefCell<Vec<String>>>,
+    probe: &mut ShortProbe) -> Result<bool, (&'static str, Case)>
+{
+    if matches!(probe.phase, ShortPhase::Open) {
+        if !actions.borrow().is_empty() {
+            return Err(("short-unexpected-action", Case { wide: false, lang: 0, view: 5 }));
+        }
+        let Some(case) = probe.cases.pop_front() else { return Ok(true); };
+        let base = case.base();
+        let next = DeskWindow::new().map_err(|_| ("short-window", base))?;
+        next.set_windows_typography(cfg!(target_os = "windows"));
+        let received = actions.clone();
+        next.global::<Desk>().on_action(move |op, value| {
+            let event = if matches!(op.as_str(), "video-cancel-review" | "video-confirm-review") {
+                format!("{op}:{value}")
+            } else { op.to_string() };
+            received.borrow_mut().push(event);
+        });
+        configure(&next, base);
+        let studio = next.global::<Studio>();
+        if case.scenario == 3 {
+            studio.set_m_source("".into());
+            studio.set_m_backup("".into());
+            studio.set_m_destination("".into());
+            studio.set_r_source("".into());
+        } else {
+            studio.set_v_review_detail(short_detail(false).into());
+        }
+        let (w, h) = case.size();
+        next.window().set_size(LogicalSize::new(w as f32, h as f32));
+        next.show().map_err(|_| ("short-window", base))?;
+        active.borrow().hide().map_err(|_| ("short-window", base))?;
+        *active.borrow_mut() = next;
+        probe.current = Some(case);
+        probe.phase = if case.scenario == 3 { ShortPhase::FilesLocate(0) } else { ShortPhase::ReviewStart };
+        return Ok(false);
+    }
+    let case = probe.current.ok_or(("short-state", Case { wide: false, lang: 0, view: 5 }))?;
+    let base = case.base();
+    let ui = active.borrow();
+    let studio = ui.global::<Studio>();
+    let empty = || actions.borrow().is_empty();
+    let review = |path: &str| path_context(&ui, base, path);
+    let err = |code| (code, base);
+    let pixels = || short_pixels(&ui, case).map_err(err);
+    match probe.phase {
+        ShortPhase::Open => return Err(err("short-state")),
+        ShortPhase::ReviewStart => {
+            if !empty() || !review(REVIEW_ORIGINAL) { return Err(err("short-review-context")); }
+            probe.origin = Some(pixels()?);
+            studio.set_v_review_path(REVIEW_NARROW.into());
+            probe.phase = ShortPhase::PathNarrow;
+        }
+        ShortPhase::PathNarrow => {
+            if !empty() || !review(REVIEW_NARROW) { return Err(err("short-review-context")); }
+            probe.narrow = Some(pixels()?);
+            studio.set_v_review_path(REVIEW_WIDE.into());
+            probe.phase = ShortPhase::PathWide;
+        }
+        ShortPhase::PathWide => {
+            if !empty() || !review(REVIEW_WIDE) { return Err(err("short-review-context")); }
+            if !path_difference(probe.narrow.as_ref().ok_or(err("short-state"))?, &pixels()?) {
+                return Err(err("short-path-visible"));
+            }
+            studio.set_v_review_path(REVIEW_ORIGINAL.into());
+            probe.phase = ShortPhase::PathRestore;
+        }
+        ShortPhase::PathRestore => {
+            if !empty() || !review(REVIEW_ORIGINAL)
+                || !path_restored(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-path-restore")); }
+            // Arrow keys stay in the review scroll area and must never invoke a button.
+            for _ in 0..100 { key(&ui, "\u{f701}"); }
+            probe.phase = ShortPhase::ScrollDown;
+        }
+        ShortPhase::ScrollDown => {
+            if !empty() || !review(REVIEW_ORIGINAL) { return Err(err("short-scroll-action")); }
+            probe.tail = Some(pixels()?);
+            studio.set_v_review_detail(short_detail(true).into());
+            probe.phase = ShortPhase::TailChanged;
+        }
+        ShortPhase::TailChanged => {
+            if !empty() || !review(REVIEW_ORIGINAL)
+                || !short_text_changed(probe.tail.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-tail-visible")); }
+            studio.set_v_review_detail(short_detail(false).into());
+            probe.phase = ShortPhase::TailRestore;
+        }
+        ShortPhase::TailRestore => {
+            if !empty() || !review(REVIEW_ORIGINAL)
+                || !path_restored(probe.tail.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-tail-restore")); }
+            for _ in 0..100 { key(&ui, "\u{f700}"); }
+            probe.phase = ShortPhase::ScrollUp;
+        }
+        ShortPhase::ScrollUp => {
+            if !empty() || !review(REVIEW_ORIGINAL)
+                || !path_restored(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-scroll-restore")); }
+            probe.phase = ShortPhase::ReviewKey;
+        }
+        ShortPhase::ReviewKey => {
+            if !empty() || !review(REVIEW_ORIGINAL) { return Err(err("short-review-context")); }
+            // Stage two only cancels. Never activate the final deletion control.
+            if case.scenario == 1 {
+                key(&ui, "\t");
+                probe.phase = ShortPhase::ReviewConfirm;
+            } else {
+                key(&ui, "\n");
+                probe.phase = ShortPhase::ReviewResult;
+            }
+        }
+        ShortPhase::ReviewConfirm => {
+            if !empty() { return Err(err("short-unexpected-action")); }
+            key(&ui, "\n");
+            probe.phase = ShortPhase::ReviewResult;
+        }
+        ShortPhase::ReviewResult => {
+            let events = std::mem::take(&mut *actions.borrow_mut());
+            let expected = if case.scenario == 1 { "video-confirm-review" } else { "video-cancel-review" };
+            if events.len() != 1 || events[0] != format!("{expected}:{TOKEN}") {
+                return Err(err("short-review-key"));
+            }
+            probe.finish_case();
+        }
+        ShortPhase::FilesLocate(n) => {
+            if !empty() || studio.get_tab() != 0 { return Err(err("short-files-action")); }
+            // Pages and Language are the first two actual focus targets.
+            if (n == 1 && !ui.get_navigation_trigger_focused())
+                || (n == 2 && !ui.get_language_trigger_focused()) { return Err(err("short-header-focus")); }
+            if n >= 2 && studio.get_m_trigger_focused() {
+                if studio.get_r_trigger_focused() { return Err(err("short-files-focus")); }
+                probe.origin = Some(pixels()?);
+                key(&ui, "\n");
+                probe.phase = ShortPhase::FilesOpened;
+            } else if n >= 40 {
+                return Err(err("short-migration-focus"));
+            } else {
+                key(&ui, "\t");
+                probe.phase = ShortPhase::FilesLocate(n + 1);
+            }
+        }
+        ShortPhase::FilesOpened => {
+            if !empty() || studio.get_tab() != 0 || studio.get_m_trigger_focused()
+                || studio.get_r_trigger_focused()
+                || !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-files-entry")); }
+            // Opening the compact form focuses its source field.
+            probe.origin = Some(pixels()?);
+            short_type(&ui, "sourcesourcesource");
+            probe.phase = ShortPhase::FilesSource;
+        }
+        ShortPhase::FilesSource => {
+            if !empty() || studio.get_m_source().as_str() != "sourcesourcesource"
+                || !studio.get_m_backup().is_empty() || !studio.get_m_destination().is_empty()
+                || !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-files-source")); }
+            key(&ui, "\t");
+            probe.phase = ShortPhase::FilesFocusBackup;
+        }
+        ShortPhase::FilesFocusBackup => {
+            if !empty() { return Err(err("short-files-action")); }
+            probe.origin = Some(pixels()?);
+            short_type(&ui, "backupbackupbackup");
+            probe.phase = ShortPhase::FilesBackup;
+        }
+        ShortPhase::FilesBackup => {
+            if !empty() || studio.get_m_source().as_str() != "sourcesourcesource"
+                || studio.get_m_backup().as_str() != "backupbackupbackup" || !studio.get_m_destination().is_empty()
+                || !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-files-backup")); }
+            key(&ui, "\t");
+            probe.phase = ShortPhase::FilesFocusDestination;
+        }
+        ShortPhase::FilesFocusDestination => {
+            if !empty() { return Err(err("short-files-action")); }
+            probe.origin = Some(pixels()?);
+            short_type(&ui, "destinationdestination");
+            probe.phase = ShortPhase::FilesDestination;
+        }
+        ShortPhase::FilesDestination => {
+            if !empty() || studio.get_tab() != 0 || studio.get_m_source().as_str() != "sourcesourcesource"
+                || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination"
+                || !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+            { return Err(err("short-files-destination")); }
+            probe.phase = ShortPhase::FilesSeekPreview(0);
+        }
+        ShortPhase::FilesSeekPreview(n) => {
+            if !empty() || studio.get_tab() != 0 { return Err(err("short-files-action")); }
+            if studio.get_m_preview_focused() {
+                key(&ui, "\n");
+                probe.phase = ShortPhase::FilesPreviewResult;
+            } else if n >= 4 {
+                return Err(err("short-files-entry"));
+            } else {
+                key(&ui, "\t");
+                probe.phase = ShortPhase::FilesSeekPreview(n + 1);
+            }
+        }
+        ShortPhase::FilesPreviewResult => {
+            let events = std::mem::take(&mut *actions.borrow_mut());
+            if events.len() != 1 || events[0] != "studio-migration-preview" || studio.get_tab() != 0
+                || studio.get_m_reviewing() || studio.get_m_source().as_str() != "sourcesourcesource"
+                || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination"
+            { return Err(err("short-files-entry")); }
+            // The synthetic callback intercepts the preview. Return through real focus.
+            probe.phase = ShortPhase::FilesSeekMigrationBack(0);
+        }
+        ShortPhase::FilesSeekMigrationBack(n) => {
+            if !empty() || studio.get_tab() != 0
+                || studio.get_m_source().as_str() != "sourcesourcesource"
+                || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination"
+            { return Err(err("short-files-close")); }
+            if studio.get_m_trigger_focused() {
+                if studio.get_r_trigger_focused() { return Err(err("short-files-focus")); }
+                key(&ui, "\n");
+                probe.phase = ShortPhase::FilesClose;
+            } else if n >= 40 {
+                return Err(err("short-migration-back-focus"));
+            } else {
+                short_back_tab(&ui);
+                probe.phase = ShortPhase::FilesSeekMigrationBack(n + 1);
+            }
+        }
+        ShortPhase::FilesClose => {
+            if !empty() || studio.get_tab() != 0 { return Err(err("short-files-close")); }
+            // A hidden field must not receive this key after the entry regains focus.
+            key(&ui, "q");
+            probe.phase = ShortPhase::FilesRecords;
+        }
+        ShortPhase::FilesRecords => {
+            if !empty() || studio.get_tab() != 0 || studio.get_m_source().as_str() != "sourcesourcesource"
+                || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination"
+                || !studio.get_r_source().is_empty()
+            { return Err(err("short-hidden-input")); }
+            probe.phase = ShortPhase::FilesSeekRecords(0);
+        }
+        ShortPhase::FilesSeekRecords(n) => {
+            if !empty() || studio.get_tab() != 0 { return Err(err("short-records-entry")); }
+            if studio.get_r_trigger_focused() {
+                if studio.get_m_trigger_focused() { return Err(err("short-files-focus")); }
+                key(&ui, "\n");
+                probe.phase = ShortPhase::FilesRecordSource;
+            } else if n >= 40 {
+                return Err(err("short-records-focus"));
+            } else {
+                key(&ui, "\t");
+                probe.phase = ShortPhase::FilesSeekRecords(n + 1);
+            }
+        }
+        ShortPhase::FilesRecordSource => {
+            if !empty() || studio.get_tab() != 0 || studio.get_m_trigger_focused()
+                || studio.get_r_trigger_focused() || !studio.get_r_source().is_empty()
+            { return Err(err("short-records-entry")); }
+            // The records panel already focuses its source; do not Tab past it.
+            probe.origin = Some(pixels()?);
+            short_type(&ui, "recordsrecordsrecords");
+            probe.phase = ShortPhase::FilesResize;
+        }
+        ShortPhase::FilesResize => {
+            if !empty() || studio.get_r_source().as_str() != "recordsrecordsrecords"
+                || !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
+                || studio.get_m_source().as_str() != "sourcesourcesource" { return Err(err("short-records-source")); }
+            ui.window().set_size(LogicalSize::new(720.0, 480.0));
+            probe.phase = ShortPhase::FilesResizeBack;
+        }
+        ShortPhase::FilesResizeBack => {
+            if !empty() || studio.get_m_source().as_str() != "sourcesourcesource" || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination" { return Err(err("short-draft-resize")); }
+            let (w, h) = case.size();
+            ui.window().set_size(LogicalSize::new(w as f32, h as f32));
+            // Check the final size and draft on the next tick.
+            probe.phase = ShortPhase::FilesResized;
+        }
+        ShortPhase::FilesResized => {
+            if !empty() || studio.get_m_source().as_str() != "sourcesourcesource" || studio.get_m_backup().as_str() != "backupbackupbackup"
+                || studio.get_m_destination().as_str() != "destinationdestination" || studio.get_r_source().as_str() != "recordsrecordsrecords"
+            { return Err(err("short-draft-resize")); }
+            let _ = pixels()?;
+            probe.finish_case();
+        }
+    }
+    Ok(false)
+}
+
 struct Probe {
+    short: Option<ShortProbe>,
+    short_done: bool,
     zip_checked: bool,
     cases: VecDeque<Case>,
     phase: Phase,
@@ -515,7 +922,7 @@ fn main() {
         std::process::exit(1);
     }
     let state = Rc::new(RefCell::new(Probe {
-        zip_checked: false, cases: cases(), phase: Phase::Configure, english: HashMap::new(),
+        short: None, short_done: false, zip_checked: false, cases: cases(), phase: Phase::Configure, english: HashMap::new(),
         previous: HashMap::new(), count: 0, evidence_count: 0, path_probe: None, settle_until: None,
         result: None, started: Instant::now(),
     }));
@@ -529,6 +936,25 @@ fn main() {
         if let Some(until) = s.settle_until {
             if Instant::now() < until { return; }
             s.settle_until = None;
+        }
+        let short_timed_out = s.started.elapsed() > Duration::from_secs(600);
+        if let Some(short) = s.short.as_mut() {
+            if short_timed_out {
+                let case = short.current.map(ShortCase::base).unwrap_or(Case { wide: false, lang: 0, view: 5 });
+                s.result = Some(Err(("timeout", case)));
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            let outcome = short_step(&active, &actions, short);
+            match outcome {
+                Ok(true) => { s.short = None; s.short_done = true; }
+                Ok(false) => { s.settle_until = Some(Instant::now() + Duration::from_millis(150)); }
+                Err((code, case)) => {
+                    s.result = Some(Err((code, case)));
+                    let _ = slint::quit_event_loop();
+                }
+            }
+            return;
         }
         let phase = s.phase;
         let case = match phase {
@@ -556,6 +982,9 @@ fn main() {
                     studio.set_k_review_id("".into());
                     studio.set_m_reviewing(false);
                     s.phase = Phase::Prepare(case);
+                } else if scale == 2.0 && !s.short_done {
+                    s.short = Some(ShortProbe::new());
+                    return;
                 } else {
                     s.result = Some(if evidence.is_some() && s.evidence_count != 66 {
                         Err(("evidence-count", Case { wide: false, lang: 0, view: 0 }))
@@ -773,14 +1202,20 @@ fn main() {
                     else { s.count += 1; s.phase = Phase::Configure; None }
                 }
                 Phase::TabToEntry(_, n) => {
-                    // The cold game panel exposes New game directly. Files exposes the migration form.
+                    // Files exposes the migration entry through its actual keyboard focus.
                     if !actions.borrow().is_empty() || ui.get_language_panel_open() || ui.get_status_panel_open() {
                         Some("unexpected-key-action")
-                    } else if n == 13 {
+                    } else if case.view == 5 && ui.global::<Studio>().get_tab() != 0 {
+                        Some("unexpected-entry-action")
+                    } else if (case.view == 0 && n == 13)
+                        || (case.view == 5 && ui.global::<Studio>().get_m_trigger_focused())
+                    {
                         if case.view == 0 {
                             key(&ui, "\n");
                             s.phase = Phase::CheckEntryTarget(case);
                             None
+                        } else if ui.global::<Studio>().get_r_trigger_focused() {
+                            Some("unexpected-entry-action")
                         } else {
                             match inspect(&ui, case, scale) {
                                 Err(code) => Some(code),
@@ -791,6 +1226,8 @@ fn main() {
                                 }
                             }
                         }
+                    } else if n >= 40 {
+                        Some("unexpected-entry-action")
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToEntry(case, n + 1);
@@ -798,26 +1235,34 @@ fn main() {
                     }
                 }
                 Phase::CheckMigrationOpen(_, before) => {
-                    if !actions.borrow().is_empty() || ui.get_language_panel_open() || ui.get_status_panel_open() {
+                    if !actions.borrow().is_empty() || ui.get_language_panel_open() || ui.get_status_panel_open()
+                        || ui.global::<Studio>().get_tab() != 0
+                    {
                         Some("unexpected-entry-action")
                     } else {
                         match inspect(&ui, case, scale) {
                             Err(code) => Some(code),
                             Ok(hash) if hash == before => Some("migration-not-open"),
                             Ok(_) => {
-                                key(&ui, "\t");
-                                s.phase = Phase::TabToMigrationPreview(case, 1);
+                                // A compact form may already have focused its source.
+                                s.phase = Phase::TabToMigrationPreview(case, 0);
                                 None
                             }
                         }
                     }
                 }
                 Phase::TabToMigrationPreview(_, n) => {
-                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else if n == 4 {
+                    let studio = ui.global::<Studio>();
+                    if !actions.borrow().is_empty() || studio.get_tab() != 0
+                        || ui.get_language_panel_open() || ui.get_status_panel_open()
+                    {
+                        Some("unexpected-key-action")
+                    } else if studio.get_m_preview_focused() {
                         key(&ui, "\n");
                         s.phase = Phase::CheckEntryTarget(case);
                         None
+                    } else if n >= 4 {
+                        Some("unexpected-entry-action")
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToMigrationPreview(case, n + 1);

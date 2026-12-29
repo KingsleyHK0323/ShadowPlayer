@@ -166,6 +166,10 @@ export global Studio {
     in-out property <string> r-detail: "";
     in-out property <bool> r-busy: false;
     in-out property <bool> r-reviewing: false;
+    // Read-only focus observations for the host; never authorize an action.
+    in-out property <bool> m-trigger-focused: false;
+    in-out property <bool> m-preview-focused: false;
+    in-out property <bool> r-trigger-focused: false;
 }
 
 // Cancel receives focus when a migration review is presented.
@@ -235,6 +239,10 @@ export component StudioPanel inherits Rectangle {
     }
     changed knowledge-eligible => { if (root.knowledge-eligible) { root.knowledge-opened = true; } }
     changed video-eligible => { if (root.video-eligible) { root.video-opened = true; } }
+    // OpenAI-Codex_ShortStudioAM: Layout changes never replace the workspace.
+    property <bool> short-files: root.height < 300px;
+    property <bool> tools-visible: Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active;
+    property <bool> compact-tool: root.short-files && root.tools-visible && (root.migration-open || root.records-open);
     property <bool> migration-open: false;
     property <string> submitted-migration-token: "";
     property <bool> can-migrate: root.has-root && !Desk.busy && !Desk.confirming &&
@@ -295,144 +303,277 @@ export component StudioPanel inherits Rectangle {
     VerticalLayout {
         spacing: 8px;
         padding: 8px;
-        if !root.records-review-active : HorizontalLayout {
-            height: 48px;
-            vertical-stretch: 0;
-            spacing: 6px;
-            DeskButton {
-                horizontal-stretch: 1;
-                caption: Desk.tx("Files", "Files", "檔案", "檔案", "文件");
-                selected: Studio.tab == 0;
-                enabled: root.can-switch;
-                activated => { root.select-tab(0); }
-            }
-            DeskButton {
-                horizontal-stretch: 1;
-                caption: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据");
-                selected: Studio.tab == 1;
-                enabled: root.can-switch;
-                activated => { root.select-tab(1); }
-            }
-            DeskButton {
-                horizontal-stretch: 1;
-                caption: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习");
-                selected: Studio.tab == 2;
-                enabled: root.can-switch;
-                activated => { root.select-tab(2); }
-            }
-        }
-        // Keep the original focus tree order when migration opens.
-        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : Rectangle {
-            property <bool> side-by-side: self.width >= 560px && !root.migration-open;
-            height: records-trigger.y + 48px + (root.records-open ? 8px + min(220px, root.height * 0.4) : 0px);
-            vertical-stretch: 0;
-            migration-trigger := DeskButton {
-                x: 0px;
-                y: 0px;
-                width: parent.side-by-side ? (parent.width - 8px) / 2 : parent.width;
+        // OpenAI-Codex_ShortStudioAM: Use one mounted tool area in short windows.
+        studio-header := Rectangle {
+            visible: !root.records-review-active && !(root.short-files && (Studio.m-reviewing || (Studio.tab == 2 && Studio.v-review-stage != 0)));
+            min-height: 0px;
+            preferred-height: root.compact-tool ? 0px : (!self.visible ? 0px :
+                48px + (root.tools-visible && !root.short-files ? 8px + files-tools.height : 0px));
+            vertical-stretch: root.compact-tool ? 1 : 0;
+            if !root.records-review-active && !(root.short-files && (root.compact-tool || Studio.m-reviewing)) : HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: root.short-files && root.tools-visible ? max(0px, (parent.width - 6px) * 0.54) : parent.width;
                 height: 48px;
-                caption: root.migration-open
-                    ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
-                    : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
-                enabled: root.can-migrate;
-                activated => {
-                    root.migration-open = !root.migration-open;
-                    if (root.migration-open) { root.records-open = false; root.records-detail-visible = false; }
+                vertical-stretch: 0;
+                spacing: 6px;
+                DeskButton {
+                    horizontal-stretch: 1;
+                    caption: Desk.tx("Files", "Files", "檔案", "檔案", "文件");
+                    selected: Studio.tab == 0;
+                    enabled: root.can-switch;
+                    activated => { root.select-tab(0); }
+                }
+                DeskButton {
+                    horizontal-stretch: 1;
+                    caption: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据");
+                    selected: Studio.tab == 1;
+                    enabled: root.can-switch;
+                    activated => { root.select-tab(1); }
+                }
+                DeskButton {
+                    horizontal-stretch: 1;
+                    caption: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习");
+                    selected: Studio.tab == 2;
+                    enabled: root.can-switch;
+                    activated => { root.select-tab(2); }
                 }
             }
-            if Studio.tab == 0 && root.has-root && root.migration-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
-                x: 0px;
-                y: 56px;
-                width: parent.width;
-                height: min(220px, root.height * 0.4);
-                VerticalLayout {
-                    width: root.width - 40px;
-                    height: self.preferred-height;
-                    spacing: 8px;
-                    Text {
-                        text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
-                        color: #a8bbc5;
-                        wrap: word-wrap;
+            // Keep the original focus tree order when migration opens.
+            files-tools := Rectangle {
+                visible: root.tools-visible;
+                x: root.short-files && !root.compact-tool ? max(0px, (parent.width - 6px) * 0.54 + 6px) : 0px;
+                y: root.short-files ? 0px : 56px;
+                width: root.short-files && !root.compact-tool ? max(0px, (parent.width - 6px) * 0.46) : parent.width;
+                property <bool> side-by-side: root.short-files || (self.width >= 560px && !root.migration-open);
+                height: root.short-files ? (root.compact-tool ? parent.height : 48px) :
+                    records-trigger.y + 48px + (root.records-open ? 8px + min(220px, root.height * 0.4) : 0px);
+                migration-trigger := DeskButton {
+                    x: 0px;
+                    y: 0px;
+                    visible: !root.compact-tool || root.migration-open;
+                    width: root.compact-tool ? parent.width : (parent.side-by-side ? (parent.width - 8px) / 2 : parent.width);
+                    height: 48px;
+                    caption: root.short-files && !root.compact-tool
+                        ? Desk.tx("Migrate", "Migrate", "資料庫遷移", "資料庫移轉", "数据库迁移")
+                        : root.migration-open
+                            ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
+                            : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
+                    enabled: root.can-migrate;
+                    // Report actual focus only while this trigger is visible and enabled.
+                    property <bool> trigger-available: Desk.page == 5 && root.tools-visible && self.visible && self.enabled;
+                    changed keyboard-focused => {
+                        Studio.m-trigger-focused = self.keyboard-focused && self.trigger-available;
                     }
-                    Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
-                    LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); }
-                    Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
-                    LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); }
-                    Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
-                    LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); }
-                    if Studio.m-detail != "" : Text {
-                        text: Studio.m-detail;
-                        color: #a8bbc5;
-                        wrap: char-wrap;
+                    changed trigger-available => {
+                        Studio.m-trigger-focused = self.keyboard-focused && self.trigger-available;
                     }
-                    DeskButton {
-                        caption: Desk.tx("Preview migration", "Preview migration", "預覽遷移", "預覽移轉", "预览迁移");
-                        enabled: root.can-migrate && Studio.m-source != "" && Studio.m-backup != "" && Studio.m-destination != "";
-                        activated => { Desk.action("studio-migration-preview", ""); }
+                    activated => {
+                        root.migration-open = !root.migration-open;
+                        if (root.migration-open) { root.records-open = false; root.records-detail-visible = false; }
                     }
                 }
-            }
-            records-trigger := DeskButton {
-                x: parent.side-by-side ? (parent.width + 8px) / 2 : 0px;
-                y: root.migration-open ? 64px + min(220px, root.height * 0.4) : (parent.side-by-side ? 0px : 56px);
-                width: parent.side-by-side ? (parent.width - 8px) / 2 : parent.width;
-                height: 48px;
-                caption: root.records-open
-                    ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
-                    : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
-                enabled: root.can-migrate;
-                activated => {
-                    root.records-open = !root.records-open;
-                    root.records-detail-visible = false;
-                    if (root.records-open) { root.migration-open = false; }
-                }
-            }
-            if Studio.tab == 0 && root.has-root && root.records-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
-                x: 0px;
-                y: records-trigger.y + 56px;
-                width: parent.width;
-                height: min(220px, root.height * 0.4);
-                VerticalLayout {
-                    width: root.width - 40px;
-                    height: self.preferred-height;
-                    spacing: 8px;
-                    Text {
-                        text: Desk.tx("Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "输入此工作区内 v2 或 v3 数据库的绝对路径。目标路径留空可只读查看，或输入同一工作区内全新的 .jsonl 路径。副本仅含记录，不含完整历史或训练授权，不会自动登记。可在文件页打开编辑。");
-                        color: #a8bbc5;
-                        wrap: word-wrap;
+                migration-scroll := ScrollView {
+                    visible: root.tools-visible && root.migration-open;
+                    x: 0px;
+                    y: 56px;
+                    width: parent.width;
+                    height: root.compact-tool ? max(0px, parent.height - 56px) : min(220px, root.height * 0.4);
+                    content-width: self.width;
+                    content-height: max(self.height, migration-fields.preferred-height + 8px);
+                    property <bool> compact-open: root.compact-tool && root.migration-open;
+                    changed compact-open => {
+                        if (self.compact-open && !migration-source.has-focus && !migration-backup.has-focus &&
+                            !migration-destination.has-focus && !migration-preview.keyboard-focused) { migration-source.focus(); }
                     }
-                    Text { text: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径"); color: #eef5fa; wrap: word-wrap; }
-                    LineEdit {
-                        text <=> Studio.r-source;
-                        enabled: root.can-migrate;
-                        accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
-                        edited => { root.records-detail-visible = false; }
-                    }
-                    Text { text: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）"); color: #eef5fa; wrap: word-wrap; }
-                    LineEdit {
-                        text <=> Studio.r-destination;
-                        enabled: root.can-migrate;
-                        accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
-                        edited => { root.records-detail-visible = false; }
-                    }
-                    DeskButton {
-                        caption: Desk.tx("Preview records", "Preview records", "預覽記錄", "預覽記錄", "预览记录");
-                        enabled: root.can-migrate && Studio.r-source != "";
-                        activated => {
-                            root.records-detail-visible = true;
-                            Studio.r-detail = "";
-                            Desk.action("studio-records-preview", "");
+                    migration-fields := VerticalLayout {
+                        width: root.width - 40px;
+                        height: self.preferred-height;
+                        spacing: 8px;
+                        Text {
+                            text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
+                        migration-source := LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源");
+                            changed has-focus => {
+                                if (self.has-focus && root.compact-tool) {
+                                    if (self.y + migration-scroll.viewport-y < 0px) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
+                        migration-backup := LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径");
+                            changed has-focus => {
+                                if (self.has-focus && root.compact-tool) {
+                                    if (self.y + migration-scroll.viewport-y < 0px) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                        }
+                        Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
+                        migration-destination := LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径");
+                            changed has-focus => {
+                                if (self.has-focus && root.compact-tool) {
+                                    if (self.y + migration-scroll.viewport-y < 0px) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                        }
+                        if Studio.m-detail != "" : Text {
+                            text: Studio.m-detail;
+                            color: #a8bbc5;
+                            wrap: char-wrap;
+                        }
+                        migration-preview := DeskButton {
+                            caption: Desk.tx("Preview migration", "Preview migration", "預覽遷移", "預覽移轉", "预览迁移");
+                            enabled: root.can-migrate && Studio.m-source != "" && Studio.m-backup != "" && Studio.m-destination != "";
+                            property <bool> preview-available: Desk.page == 5 && root.tools-visible && root.migration-open && self.visible && self.enabled;
+                            changed preview-available => {
+                                Studio.m-preview-focused = self.keyboard-focused && self.preview-available;
+                            }
+                            changed keyboard-focused => {
+                                Studio.m-preview-focused = self.keyboard-focused && self.preview-available;
+                                if (self.keyboard-focused && root.compact-tool) {
+                                    if (self.y + migration-scroll.viewport-y < 0px) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + migration-scroll.viewport-y > migration-scroll.height) {
+                                        migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                            activated => { Desk.action("studio-migration-preview", ""); }
                         }
                     }
-                    if root.records-detail-visible && Studio.r-detail != "" : Text {
-                        text: Studio.r-detail;
-                        color: #a8bbc5;
-                        wrap: char-wrap;
+                }
+                records-trigger := DeskButton {
+                    visible: !root.compact-tool || root.records-open;
+                    x: root.short-files ? (root.compact-tool ? 0px : (parent.width + 8px) / 2) : (parent.side-by-side ? (parent.width + 8px) / 2 : 0px);
+                    y: root.short-files ? 0px : (root.migration-open ? 64px + min(220px, root.height * 0.4) : (parent.side-by-side ? 0px : 56px));
+                    width: root.compact-tool ? parent.width : (parent.side-by-side ? (parent.width - 8px) / 2 : parent.width);
+                    height: 48px;
+                    caption: root.short-files && !root.compact-tool
+                        ? Desk.tx("Records", "Records", "記錄副本", "記錄副本", "记录副本")
+                        : root.records-open
+                            ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
+                            : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
+                    enabled: root.can-migrate;
+                    // Report actual focus only while this trigger is visible and enabled.
+                    property <bool> trigger-available: Desk.page == 5 && root.tools-visible && self.visible && self.enabled;
+                    changed keyboard-focused => {
+                        Studio.r-trigger-focused = self.keyboard-focused && self.trigger-available;
                     }
-                    if root.records-detail-visible : DeskButton {
-                        caption: Desk.tx("Close preview", "Close preview", "關閉預覽", "關閉預覽", "关闭预览");
-                        enabled: root.can-migrate;
-                        activated => { root.records-detail-visible = false; }
+                    changed trigger-available => {
+                        Studio.r-trigger-focused = self.keyboard-focused && self.trigger-available;
+                    }
+                    activated => {
+                        root.records-open = !root.records-open;
+                        root.records-detail-visible = false;
+                        if (root.records-open) { root.migration-open = false; }
+                    }
+                }
+                records-scroll := ScrollView {
+                    visible: root.tools-visible && root.records-open;
+                    x: 0px;
+                    y: root.compact-tool ? 56px : records-trigger.y + 56px;
+                    width: parent.width;
+                    height: root.compact-tool ? max(0px, parent.height - 56px) : min(220px, root.height * 0.4);
+                    content-width: self.width;
+                    content-height: max(self.height, records-fields.preferred-height + 8px);
+                    property <bool> compact-open: root.compact-tool && root.records-open;
+                    changed compact-open => {
+                        if (self.compact-open && !records-source.has-focus && !records-destination.has-focus &&
+                            !records-preview.keyboard-focused) { records-source.focus(); }
+                    }
+                    records-fields := VerticalLayout {
+                        width: root.width - 40px;
+                        height: self.preferred-height;
+                        spacing: 8px;
+                        Text {
+                            text: Desk.tx("Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "输入此工作区内 v2 或 v3 数据库的绝对路径。目标路径留空可只读查看，或输入同一工作区内全新的 .jsonl 路径。副本仅含记录，不含完整历史或训练授权，不会自动登记。可在文件页打开编辑。");
+                            color: #a8bbc5;
+                            wrap: word-wrap;
+                        }
+                        Text { text: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径"); color: #eef5fa; wrap: word-wrap; }
+                        records-source := LineEdit {
+                            text <=> Studio.r-source;
+                            enabled: root.can-migrate;
+                            accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
+                            changed has-focus => {
+                                if (self.has-focus && root.compact-tool) {
+                                    if (self.y + records-scroll.viewport-y < 0px) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                            edited => { root.records-detail-visible = false; }
+                        }
+                        Text { text: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）"); color: #eef5fa; wrap: word-wrap; }
+                        records-destination := LineEdit {
+                            text <=> Studio.r-destination;
+                            enabled: root.can-migrate;
+                            accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
+                            changed has-focus => {
+                                if (self.has-focus && root.compact-tool) {
+                                    if (self.y + records-scroll.viewport-y < 0px) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                            edited => { root.records-detail-visible = false; }
+                        }
+                        records-preview := DeskButton {
+                            caption: Desk.tx("Preview records", "Preview records", "預覽記錄", "預覽記錄", "预览记录");
+                            enabled: root.can-migrate && Studio.r-source != "";
+                            changed keyboard-focused => {
+                                if (self.keyboard-focused && root.compact-tool) {
+                                    if (self.y + records-scroll.viewport-y < 0px) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                            activated => {
+                                root.records-detail-visible = true;
+                                Studio.r-detail = "";
+                                Desk.action("studio-records-preview", "");
+                            }
+                        }
+                        if root.records-detail-visible && Studio.r-detail != "" : Text {
+                            text: Studio.r-detail;
+                            color: #a8bbc5;
+                            wrap: char-wrap;
+                        }
+                        if root.records-detail-visible : DeskButton {
+                            changed keyboard-focused => {
+                                if (self.keyboard-focused && root.compact-tool) {
+                                    if (self.y + records-scroll.viewport-y < 0px) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
+                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    }
+                                }
+                            }
+                            caption: Desk.tx("Close preview", "Close preview", "關閉預覽", "關閉預覽", "关闭预览");
+                            enabled: root.can-migrate;
+                            activated => { root.records-detail-visible = false; }
+                        }
                     }
                 }
             }
@@ -448,7 +589,10 @@ export component StudioPanel inherits Rectangle {
             wrap: word-wrap;
         }
         Rectangle {
-            vertical-stretch: 1;
+            min-height: 0px;
+            max-height: root.compact-tool ? 0px : root.height;
+            vertical-stretch: root.compact-tool ? 0 : 1;
+            visible: !root.compact-tool;
             // Keep the original file workspace mounted so its local drafts survive tab changes.
             WorkspacePage {
                 width: parent.width;
@@ -618,6 +762,15 @@ export component StudioPanel inherits Rectangle {
                         if (!event.repeat) { root.cancel-records-review(); }
                         return accept;
                     }
+                    // OpenAI-Codex_ShortStudioAM: Scroll review details without moving focus.
+                    if (root.short-files && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                        if (event.text == Key.UpArrow) {
+                            records-review-scroll.viewport-y = min(0px, records-review-scroll.viewport-y + 32px);
+                        } else {
+                            records-review-scroll.viewport-y = max(min(0px, records-review-scroll.height - records-review-scroll.content-height), records-review-scroll.viewport-y - 32px);
+                        }
+                        return accept;
+                    }
                     return reject;
                 }
                 VerticalLayout {
@@ -625,10 +778,12 @@ export component StudioPanel inherits Rectangle {
                     height: parent.height;
                     padding: 12px;
                     spacing: 8px;
-                    ScrollView {
+                    records-review-scroll := ScrollView {
                         vertical-stretch: 1;
                         min-height: 32px;
-                        VerticalLayout {
+                        content-width: self.width;
+                        content-height: max(self.height, records-review-content.preferred-height + 8px);
+                        records-review-content := VerticalLayout {
                             width: max(0px, root.width - 64px);
                             height: self.preferred-height;
                             spacing: 10px;
@@ -695,6 +850,15 @@ export component StudioPanel inherits Rectangle {
                         }
                         return accept;
                     }
+                    // OpenAI-Codex_ShortStudioAM: Scroll review details without moving focus.
+                    if (root.short-files && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                        if (event.text == Key.UpArrow) {
+                            migration-review-scroll.viewport-y = min(0px, migration-review-scroll.viewport-y + 32px);
+                        } else {
+                            migration-review-scroll.viewport-y = max(min(0px, migration-review-scroll.height - migration-review-scroll.content-height), migration-review-scroll.viewport-y - 32px);
+                        }
+                        return accept;
+                    }
                     return reject;
                 }
                 VerticalLayout {
@@ -702,10 +866,12 @@ export component StudioPanel inherits Rectangle {
                     height: parent.height;
                     padding: 12px;
                     spacing: 8px;
-                    ScrollView {
+                    migration-review-scroll := ScrollView {
                         vertical-stretch: 1;
                         min-height: 32px;
-                        VerticalLayout {
+                        content-width: self.width;
+                        content-height: max(self.height, migration-review-content.preferred-height + 8px);
+                        migration-review-content := VerticalLayout {
                             width: max(0px, root.width - 64px);
                             height: self.preferred-height;
                             spacing: 10px;

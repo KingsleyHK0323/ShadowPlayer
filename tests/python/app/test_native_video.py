@@ -2528,7 +2528,9 @@ class NativeVideoTests(unittest.TestCase):
         before = self.repo.read(GAME, "video")
         writes = self.repo.writes
         self.now = 120.0
-        self.assertEqual(correct(230, 380)["status_code"], "changed")
+        expired = correct(230, 380)
+        self.assertEqual(expired["status_code"], "sync_expired")
+        self.assertEqual(expired["sync_index"], -1)
         self.assertEqual(self.repo.read(GAME, "video"), before)
         self.assertEqual(self.repo.writes, writes)
         self.call("select-sync", "0")
@@ -2540,6 +2542,119 @@ class NativeVideoTests(unittest.TestCase):
         self.call("select-sync", "0")
         self.assertEqual(correct(230, 380)["status_code"], "saved")
         self.assertEqual(self.repo.writes, writes + 1)
+
+    # OpenAI-Codex_SyncPreflightAM: Only a fully revalidated pre-write expiry is specific.
+    def test_sync_expiry_localization_and_reselection(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        messages = (
+            ("en-US", "The time mapping selection expired. No changes were saved. Select the mapping again and review it."),
+            ("en-GB", "The time mapping selection expired. No changes were saved. Select the mapping again and review it."),
+            ("zh-HK", "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。"),
+            ("zh-TW", "時間對映的選取已逾時，未儲存變更。請重新選取並檢查。"),
+            ("zh-CN", "时间映射的选择已超时，未保存更改。请重新选择并检查。"))
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        for language, message in messages:
+            self.now = 0.0
+            selected = self.call("select-sync", "0", language=language)
+            row_id = selected["sync_projection"][0]["id"]
+            self.now = 120.0
+            expired = self.call("correct-sync", row_id, edits=edits, language=language)
+            self.assertEqual((expired["status_code"], expired["status"], expired["sync_index"]),
+                             ("sync_expired", message, -1))
+            self.assertEqual(expired["sync_projection"], selected["sync_projection"])
+            self.assertIsNone(expired["selected_evidence"])
+            self.assertEqual((expired["review_token"], expired["stop_jobs"]), ("", []))
+            self.assertIsNone(self.video._sync_selection)
+            self.assertEqual(self.call("correct-sync", row_id, edits=edits, language=language)["status_code"], "changed")
+            self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+
+    def test_sync_expiry_does_not_mask_invalid_context_or_read_failure(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        for change, value, language in (({}, "wrong", "en-US"),
+                ({"sync_source_clip": b, "sync_target_clip": a}, None, "en-US"),
+                ({"sync_source_time": "1000"}, None, "en-US"), ({}, None, "zh-HK")):
+            self.now = 0.0
+            row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+            self.now = 120.0
+            result = self.call("correct-sync", value or row_id, edits={**edits, **change}, language=language)
+            self.assertNotEqual(result["status_code"], "sync_expired")
+            self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+        for failure in ("revision", "root", "content"):
+            self.now = 0.0
+            row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+            self.now = 120.0
+            original_read = self.repo.read
+            reads = 0
+
+            def read(game, domain):
+                nonlocal reads
+                result = original_read(game, domain)
+                if domain == "video":
+                    reads += 1
+                    if reads == 2:
+                        if failure == "root":
+                            raise OSError("synthetic")
+                        if failure == "content":
+                            changed = copy.deepcopy(result[1])
+                            changed["sync"][0]["source_ms"] += 1
+                            return result[0], changed
+                        return result[0] + 1, result[1]
+                return result
+
+            with patch.object(self.repo, "read", side_effect=read):
+                result = self.call("correct-sync", row_id, edits=edits)
+            self.assertEqual(result["status_code"], "changed")
+            self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+
+    def test_sync_expiry_with_changed_evidence_uses_general_protection(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.select_sync_frame(500)
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        self.now = 120.0
+        result = self.call("correct-sync", row_id, edits={
+            "sync_source_clip": a, "sync_target_clip": b,
+            "sync_source_time": "210", "sync_target_time": "360"})
+        self.assertEqual(result["status_code"], "changed")
+        self.assertIsNone(result["selected_evidence"])
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+
+    def test_sync_write_failure_remains_uncertain_even_if_clock_expires(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+        self.now = 119.0
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        original_write = self.repo.write
+        with patch.object(self.repo, "write", side_effect=OSError("synthetic")) as write:
+            result = self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(result["status_code"], "save_uncertain")
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+
+        def uncertain(*args, **kwargs):
+            original_write(*args, **kwargs)
+            self.now = 120.0
+            raise OSError("synthetic")
+
+        with patch.object(self.repo, "write", side_effect=uncertain) as write:
+            result = self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(result["status_code"], "save_uncertain")
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual(self.repo.writes, writes + 1)
+        self.assertEqual(self.repo.read(GAME, "video")[0], before[0] + 1)
+        self.assertIsNone(self.video._sync_selection)
 
     def test_correct_sync_only_changes_selected_anchor_and_keeps_evidence(self):
         a, b = self.sync_pair()
@@ -2643,6 +2758,31 @@ class NativeVideoTests(unittest.TestCase):
         self.assertNotIn("/private/blocked.spvideo", self.repo.exports)
         self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
 
+    # OpenAI-Codex_SyncPreflightAM: A blocked selection never authorizes correction.
+    def test_pending_review_blocks_sync_selection_and_correction(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+        self.call("select-clip", "0")
+        pending = self.call("review-area", edits=AREA)["confirmation"]
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        blocked = self.call("select-sync", "0")
+        self.assertEqual(blocked["status_code"], "changed")
+        self.assertEqual(blocked["sync_index"], -1)
+        self.assertIsNone(self.video._sync_selection)
+        self.assertNotIn("confirmation", blocked)
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        rejected = self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(rejected["status_code"], "changed")
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+        self.call("cancel-review", pending["token"])
+        selected = self.call("select-sync", "0")
+        self.assertEqual(selected["status_code"], "ready")
+        self.assertEqual(selected["sync_index"], 0)
+        self.assertEqual(self.call("correct-sync", row_id, edits=edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, writes + 1)
     def test_correct_sync_records_one_compatible_summary(self):
         a, b = self.sync_pair()
         self.save_sync(a, b, 200, 350)

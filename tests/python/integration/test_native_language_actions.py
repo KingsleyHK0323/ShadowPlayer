@@ -1,4 +1,4 @@
-"""Static language wiring checks. OpenAI-Codex_LanguageEntry, OpenAI-Codex_LanguageCheckAH."""
+"""Static language wiring checks. OpenAI-Codex_LanguageEntry, OpenAI-Codex_LanguageCheckAH, OpenAI-Codex_HeaderLanguageAM."""
 
 from pathlib import Path
 import re
@@ -140,22 +140,46 @@ class NativeLanguageActionsTests(unittest.TestCase):
 
     def test_header_and_controller_validate_language(self):
         main = read_ui("main.slint")
-        header_choices = []
-        for body in blocks(main, r"\bDeskButton\s*\{"):
-            if re.search(r"\broot\s*\.\s*choose_language\s*\(", body):
-                header_choices.append(body)
-        self.assertEqual(len(header_choices), 5)
-        seen = set()
-        for body in header_choices:
-            choice = re.search(r"\broot\s*\.\s*choose_language\s*\(\s*(\d+)\s*\)", body)
-            selected = re.search(r"\bselected\s*:\s*Desk\s*\.\s*lang\s*==\s*(\d+)", body)
-            self.assertIsNotNone(choice)
-            self.assertIsNotNone(selected)
-            self.assertEqual(choice.group(1), selected.group(1))
-            seen.add(int(choice.group(1)))
-        self.assertEqual(seen, set(range(5)))
+        # The full and short shells expose mutually exclusive language controls.
+        self.assertRegex(main, r"\bproperty\s*<bool>\s+short-shell\s*:\s*root\.height\s*<\s*480px\s*;")
+        standard = one_block(
+            main, r"\bif\s+root\.language_open\s*&&\s*!root\.short-shell\s*&&\s*!Desk\.confirming\s*:\s*Rectangle\s*\{"
+        )
+        compact = one_block(main, r"\blanguage_focus\s*:=\s*FocusScope\s*\{")
+        for property_name in ("visible", "enabled"):
+            self.assertRegex(
+                compact,
+                rf"\b{property_name}\s*:\s*root\.short-shell\s*&&\s*root\.language_open\s*&&\s*!Desk\.confirming\s*;",
+            )
+
+        labels = ("English (US)", "English (UK)", "繁體中文（香港）", "繁體中文（台灣）", "简体中文")
+        choose_call = r"\broot\s*\.\s*choose_language\s*\("
+        for name, region in (("standard", standard), ("compact", compact)):
+            with self.subTest(region=name):
+                choices = blocks(region, r"\bDeskButton\s*\{")
+                self.assertEqual(len(choices), 5)
+                self.assertEqual(len(re.findall(choose_call, region)), 5)
+                for index, body in enumerate(choices):
+                    caption = re.search(r'\bcaption\s*:\s*"([^"]*)"\s*;', body)
+                    selected = re.search(r"\bselected\s*:\s*Desk\s*\.\s*lang\s*==\s*(\d+)\s*;", body)
+                    self.assertIsNotNone(caption)
+                    self.assertIsNotNone(selected)
+                    self.assertEqual(caption.group(1), labels[index])
+                    self.assertEqual(int(selected.group(1)), index)
+                    self.assertRegex(body, r"\benabled\s*:\s*!root\.language-save-wait\s*;")
+                    activated = one_block(body, r"\bactivated\s*=>\s*\{")
+                    self.assertRegex(activated, rf"^\s*root\s*\.\s*choose_language\s*\(\s*{index}\s*\)\s*;\s*$")
+                    self.assertEqual(len(re.findall(choose_call, body)), 1)
+
+        # No language choices may sit outside the two guarded regions.
+        self.assertEqual(main.count(standard), 1)
+        self.assertEqual(main.count(compact), 1)
+        outside = main.replace(standard, "", 1).replace(compact, "", 1)
+        self.assertNotRegex(outside, choose_call)
         header = one_block(main, r"\bfunction\s+choose_language\s*\([^)]*\)\s*\{")
         self.assertEqual(len(re.findall(r'\bDesk\s*\.\s*action\s*\(\s*"language"\s*,', header)), 1)
+        guarded = one_block(header, r"\bif\s*\(\s*!root\.language-save-wait\s*\)\s*\{")
+        self.assertIn(r'Desk.action("language", "\{language}")', guarded)
         shell = strip_comments(SHELL.read_text(encoding="utf-8-sig"))
         branch = one_block(shell, r'\bif\s+op\s*==\s*"language"\s*\{')
         self.assertRegex(branch, r"\.parse\s*::\s*<\s*i32\s*>\s*\(")

@@ -691,7 +691,9 @@ export component PracticePage inherits Rectangle {
     property <string> practice-status: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
                 : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
                 : root.teaching && Desk.running && Desk.teach-pending
-                    ? (root.keyboard-enabled
+                    ? (Desk.selected-devices == 8
+                        ? Desk.tx("Pen not recording? Stop, then open Input devices. Previous samples stay until valid input.", "Pen not recording? Stop, then open Input devices. Previous samples stay until valid input.", "手寫筆沒有記錄？請停止，再開啟輸入裝置。首次有效輸入前會保留上輪樣本。", "手寫筆沒有紀錄？請停止，再開啟輸入裝置。首次有效輸入前會保留上輪樣本。", "手写笔没有记录？请停止，再打开输入设备。首次有效输入前会保留上轮样本。")
+                        : root.keyboard-enabled
                         ? Desk.tx("Hold Left or Right in the play area. Previous samples stay until the first valid input.", "Hold Left or Right in the play area. Previous samples stay until the first valid input.", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在游戏区按住左右键。首次有效输入前会保留上轮样本。")
                         : Desk.tx("Use a selected input. Previous samples stay until the first valid input.", "Use a selected input. Previous samples stay until the first valid input.", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已选输入。首次有效输入前会保留上轮样本。"))
                 : root.teaching && Desk.running && Desk.training-ready
@@ -1036,19 +1038,38 @@ export component PracticePage inherits Rectangle {
                             VerticalLayout {
                                 width: max(1px, input-scroll.width - 32px);
                                 spacing: 4px;
-                                for device[index] in Desk.devices : DeviceToggle {
-                                    fit-label: root.compact-setup;
-                                    focus-request: root.setup-focus-pending && index == 0;
-                                    focus-claimed => { root.setup-focus-pending = false; }
-                                    label: device + (root.selected(index)
-                                        ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选")
-                                        : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"))
-                                        + (root.has-draft(index) ? Desk.tx(" · Unapplied changes", " · Unapplied changes", " · 有未套用變更", " · 有未套用變更", " · 有未应用更改") : "");
-                                    checked: root.selected(index);
-                                    available: !root.settings-locked;
-                                    toggle => {
-                                        if (root.active-device == index) { root.active-device = -1; }
-                                        Desk.action("device", "\{index}");
+                                for device[index] in Desk.devices : VerticalLayout {
+                                    spacing: 0px;
+                                    DeviceToggle {
+                                        fit-label: root.compact-setup;
+                                        focus-request: root.setup-focus-pending && index == 0;
+                                        focus-claimed => { root.setup-focus-pending = false; }
+                                        label: device + (root.selected(index)
+                                            ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选")
+                                            : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"))
+                                            + (root.has-draft(index) ? Desk.tx(" · Unapplied changes", " · Unapplied changes", " · 有未套用變更", " · 有未套用變更", " · 有未应用更改") : "");
+                                        checked: root.selected(index);
+                                        available: !root.settings-locked;
+                                        toggle => {
+                                            if (root.active-device == index) { root.active-device = -1; }
+                                            Desk.action("device", "\{index}");
+                                        }
+                                    }
+                                    // OpenAI-Codex_InputGuideAM: Keep the first choice visible in short windows.
+                                    if index == 0 : VerticalLayout {
+                                        spacing: 4px;
+                                if Desk.selected-devices == 8 : Text {
+                                    text: Desk.tx("Focus the window. If the system reports a pointer, try Mouse / touchpad.", "Focus the window. If the system reports a pointer, try Mouse / touchpad.", "請聚焦視窗。若系統識別為指標，請試滑鼠／觸控板。", "請聚焦視窗。若系統識別為指標，請試滑鼠／觸控板。", "请聚焦窗口。若系统识别为指针，请试鼠标／触控板。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
+                                if root.input-setup-needed && Desk.selected-devices != 0 : Text {
+                                    text: Desk.tx("Under ‘Select a device for details’, choose your controller to apply or discard changes.", "Under ‘Select a device for details’, choose your controller to apply or discard changes.", "在「選擇裝置以查看詳細資料」選取控制器，再套用繫結或捨棄變更。", "在「選擇裝置以查看詳細資料」選取控制器，再套用繫結或捨棄變更。", "在“选择设备以查看详情”选择控制器，再应用绑定或放弃更改。");
+                                    color: #ffce8d;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
                                     }
                                 }
                             }
@@ -1088,12 +1109,6 @@ export component PracticePage inherits Rectangle {
                                         }
                                         Text {
                                             text: Desk.tx("Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置亦使用此指標。系統識別為筆時才會獨立記錄。", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置也使用此指標。系統識別為筆時才會獨立記錄。", "请选择实际发送移动的来源。鼠标和触控板共用系统指针，模拟鼠标的设备也使用此指针。系统识别为笔时才会单独记录。");
-                                            color: #a8bbc5;
-                                            font-size: 14px;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: Desk.tx("If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "若只選手寫筆卻沒有記錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只選手寫筆卻沒有紀錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只选手写笔却没有记录，请检查设备、窗口焦点和来源。未识别的输入不会记为手写笔。");
                                             color: #a8bbc5;
                                             font-size: 14px;
                                             wrap: word-wrap;

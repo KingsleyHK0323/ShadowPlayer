@@ -15,13 +15,14 @@ import os
 import re
 import secrets
 import threading
-from time import monotonic
+from time import monotonic, sleep
 
 from shadowplayer_worker.workspace.video_registry import (
     VideoRegistry, VideoUseLeases, _digest, _identity, _ref, _split, _review_proof, bind_independent_result, inspect_source,
 )
 from shadowplayer_worker.workspace.video_storage_io import StorageError, VideoStorageService, _stage_path
 from shadowplayer_worker.workspace.studio_repository import _key
+from shadowplayer_worker.workspace.learning_workspace_store import WorkspaceBusy
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
@@ -515,6 +516,20 @@ class NativeVideoStorage:
             leases.enter_context(self._use_leases.hold(file))
             yield
 
+    # OpenAI-Codex_LeaseGameAM
+    def _clip_for_use(self, repository, game, clip, deadline):
+        """Retry only a busy lock while reading this reader's clip snapshot."""
+        for attempt in range(31):
+            if attempt and monotonic() >= deadline:
+                break
+            try:
+                return self._clip(repository, game, clip)
+            except WorkspaceBusy:
+                remaining = deadline - monotonic()
+                if remaining <= 0 or attempt == 30:
+                    break
+                sleep(min(0.025, remaining))
+        raise StorageError("registry_busy") from None
     @contextmanager
     def use(self, repository, game_id, clip_id):
         """Host-only lease around the entire decoder or preview lifetime."""
@@ -525,12 +540,13 @@ class NativeVideoStorage:
                 registry, key = self._registry(repository)
                 self._inventory_scope(repository, key, game_id)
                 ref = _ref(game_id, clip_id)
-                revision, clip = self._clip(repository, game_id, clip_id)
+                deadline = monotonic() + 0.75
+                revision, clip = self._clip_for_use(repository, game_id, clip_id, deadline)
                 source = registry.sources.get(ref)
                 if source is None or source.path != clip["path"] or source.digest != clip["sha256"]:
                     raise StorageError("source_not_bound")
                 leases.enter_context(self._operation_lease(repository, game_id, shared=True))
-                if self._clip(repository, game_id, clip_id) != (revision, clip):
+                if self._clip_for_use(repository, game_id, clip_id, deadline) != (revision, clip):
                     raise StorageError("registry_changed")
                 leases.enter_context(self._hold_source(source))
                 self._active_uses += 1

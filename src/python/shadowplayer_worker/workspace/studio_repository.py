@@ -28,7 +28,9 @@ from .learning_workspace import (
     resolve_in_root,
 )
 from .learning_workspace_drop import ensure_local_drop_path
-from .learning_workspace_store import _canonical_root, _exclusive_database_write, _registered_roots
+from .learning_workspace_store import (
+    WorkspaceBusy, _canonical_root, _exclusive_database_write, _registered_roots,
+)
 
 _GAME_ID = re.compile(r"[0-9a-f]{32}")
 _PENDING_ID = re.compile(r"\.pending-[0-9a-f]{32}")
@@ -605,7 +607,7 @@ class StudioRepository:
     @contextmanager
     def _guard(self, *, create=False):
         if not _WRITER.acquire(blocking=False):
-            raise WorkspaceConflict("Another studio operation is in progress")
+            raise WorkspaceBusy("Another studio operation is in progress")
         try:
             identity = self._namespace_id(create)
             if identity is None:
@@ -628,7 +630,7 @@ class StudioRepository:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
-                        raise WorkspaceConflict("Another studio operation is in progress") from None
+                        raise WorkspaceBusy("Another studio operation is in progress") from None
                     try:
                         if self._namespace_id() != identity:
                             raise WorkspaceConflict("The studio namespace changed")

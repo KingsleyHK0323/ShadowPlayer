@@ -14,7 +14,7 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_StorageInfoAI
 # OpenAI-Codex_RelinkMoveAK
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from tempfile import TemporaryDirectory
@@ -485,6 +485,52 @@ class NativeVideoStorageTests(unittest.TestCase):
 
 
 # OpenAI-Codex_VideoBatchBinding
+# OpenAI-Codex_LeaseGameAM
+class ClipReadWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.storage = api.NativeVideoStorage()
+        self.addCleanup(self.storage.close)
+
+    def test_busy_read_succeeds_within_budget(self):
+        from shadowplayer_worker.workspace.learning_workspace_store import WorkspaceBusy
+
+        result = (7, {"id": "synthetic"})
+        with patch.object(self.storage, "_clip", side_effect=[WorkspaceBusy(), result]) as read:
+            with patch.object(api, "monotonic", side_effect=[0.1, 0.2]), patch.object(api, "sleep") as wait:
+                self.assertEqual(self.storage._clip_for_use(None, "game", "clip", 1.0), result)
+        self.assertEqual(read.call_count, 2)
+        wait.assert_called_once_with(0.025)
+
+    def test_busy_read_times_out_without_retrying(self):
+        from shadowplayer_worker.workspace.learning_workspace_store import WorkspaceBusy
+
+        with patch.object(self.storage, "_clip", side_effect=WorkspaceBusy()) as read:
+            with patch.object(api, "monotonic", return_value=1.0), patch.object(api, "sleep") as wait:
+                with self.assertRaisesRegex(StorageError, "registry_busy"):
+                    self.storage._clip_for_use(None, "game", "clip", 1.0)
+        read.assert_called_once()
+        wait.assert_not_called()
+
+    def test_nonbusy_conflict_is_never_retried(self):
+        from shadowplayer_worker.workspace.learning_workspace import WorkspaceConflict
+
+        with patch.object(self.storage, "_clip", side_effect=WorkspaceConflict()) as read:
+            with patch.object(api, "sleep") as wait:
+                with self.assertRaises(WorkspaceConflict):
+                    self.storage._clip_for_use(None, "game", "clip", 1.0)
+        read.assert_called_once()
+        wait.assert_not_called()
+
+    def test_frozen_clock_still_bounds_attempts(self):
+        from shadowplayer_worker.workspace.learning_workspace_store import WorkspaceBusy
+
+        with patch.object(self.storage, "_clip", side_effect=WorkspaceBusy()) as read:
+            with patch.object(api, "monotonic", return_value=0.0), patch.object(api, "sleep") as wait:
+                with self.assertRaisesRegex(StorageError, "registry_busy"):
+                    self.storage._clip_for_use(None, "game", "clip", 1.0)
+        self.assertEqual(read.call_count, 31)
+        self.assertEqual(wait.call_count, 30)
+
 class VideoBatchBindingTests(unittest.TestCase):
     def setUp(self):
         from contextlib import contextmanager
@@ -701,36 +747,73 @@ class VideoBatchBindingTests(unittest.TestCase):
 
 
 # OpenAI-Codex_ParallelReadAL
-# OpenAI-Codex_ParallelReadAL
 def _parallel_start_child(connection, start, release, root, game, clip, path, digest):
     """Hold one synthetic source until the parent releases both readers."""
+    from shadowplayer_worker.workspace.learning_workspace import WorkspaceConflict
+    from shadowplayer_worker.workspace.learning_workspace_store import WorkspaceBusy
     from shadowplayer_worker.workspace.studio_repository import StudioRepository
 
     class SyntheticExit(Exception):
         pass
 
-    storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+    storage = None
+    stage = "initialize"
     try:
+        storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
         root = Path(root)
         repo = StudioRepository(root, registered_roots=(root,))
-        if storage.bind_source(repo, game, clip, path, digest)["status"] != "ok":
-            raise AssertionError("Synthetic binding failed")
+        stage = "bind"
+        reply = storage.bind_source(repo, game, clip, path, digest)
+        if reply["status"] != "ok":
+            raise StorageError(reply["error"])
         connection.send("ready")
+        stage = "start"
         if not start.wait(20):
-            raise AssertionError("Synthetic start timed out")
+            raise TimeoutError()
         try:
-            with storage.use(repo, game, clip):
+            with ExitStack() as active:
+                stage = "setup"
+                active.enter_context(storage.use(repo, game, clip))
+
+                stage = "holding"
                 connection.send("holding")
                 if not release.wait(20):
-                    raise AssertionError("Synthetic release timed out")
+                    raise TimeoutError()
+                stage = "release"
                 raise SyntheticExit()
         except SyntheticExit:
             pass
-        connection.send("released")
-    finally:
+        stage = "close"
         storage.close()
+        storage = None
+        connection.send("released")
+    except Exception as exc:
+        # Never send exception text, source paths or arbitrary error codes.
+        allowed = {"registry_busy", "registry_changed", "source_in_use",
+                   "source_not_bound", "usage_unverified", "invalid_binding",
+                   "incomplete_registry", "verification_failed", "unknown_reference"}
+        if isinstance(exc, StorageError) and exc.code in allowed:
+            code = exc.code
+        elif isinstance(exc, WorkspaceBusy):
+            code = "workspace_busy"
+        elif isinstance(exc, WorkspaceConflict):
+            code = "workspace_conflict"
+        elif isinstance(exc, TimeoutError):
+            code = "timeout"
+        else:
+            code = "unexpected"
+        try:
+            connection.send(("failed", stage, code))
+        except (OSError, EOFError):
+            pass
+        if storage is not None:
+            try:
+                storage.close()
+            except Exception:
+                pass
+        raise SystemExit(1) from None
+    finally:
         connection.close()
-
 
 def _parallel_read_child(connection, root, game, clips, paths, digests, copy):
     """Exercise only the explicitly supplied hosted synthetic repository."""
@@ -1189,6 +1272,124 @@ class ReferenceInventoryTests(unittest.TestCase):
         self.assertNotIn(ref, registry.attested)
         self.assertNotIn(ref, registry.results)
 
+# OpenAI-Codex_LeaseGameAM
+    def test_cross_root_reader_blocks_both_delete_confirmations(self):
+        """A separately authorized process retains the physical source lease."""
+        import multiprocessing
+        from shadowplayer_worker.app import native_video
+        from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+        from shadowplayer_worker.workspace.video_evidence import (
+            AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+        )
+
+        game, clip = self.games[1], self.clips[1]
+        source, digest = self.paths[1], self.digests[1]
+        revision, _ = self.repo.read(game, "video")
+        state = native_video._empty()
+        scope = AuthorizedScope("scope", clip, "authorization", 0, 1000, (0, 0, 20, 20))
+        book = EvidenceBook()
+        book.add_scope(scope)
+        for index, at in enumerate((100, 200)):
+            evidence_id = "e" + str(index)
+            book.add_evidence(Evidence(evidence_id, scope.id, at, at + 1))
+            proposal = Proposal("p" + str(index), evidence_id, "manual", InputLink("jump", None, at))
+            book.add_proposal(proposal)
+            book.review(proposal.id, "local_user", "confirm", at)
+            feature = FeatureEvidence(evidence_id, clip, digest, scope.id, (),
+                                      Frame(at, (10,) * 64, 0, None, None))
+            state["features"].append(native_video._feature_data(feature))
+        state["book"] = native_video._json(book.to_json().encode("ascii"))
+        state["clips"] = [{"id": clip, "sha256": digest, "path": str(source),
+                           "start": 0, "end": 1000, "masks": [], "area": None}]
+        self.repo.write(game, "video", revision, native_video._state(state), "Synthetic reviewed source")
+        self.storage.revoke()
+        self.assertEqual(self.storage.bind_source(self.repo, game, clip, str(source), digest)["status"], "ok")
+        for proposal, sequence in (("p0", 1), ("p1", 2)):
+            self.assertEqual(self.storage.attest_review(self.repo, game, clip, proposal, sequence)["status"], "ok")
+        current_revision, state = self.repo.read(game, "video")
+        # Inventory receipts cover the other registered files without granting
+        # source access. The selected source is the sole physical reference.
+        for index in (0, 2):
+            self.check(index, revision=current_revision)
+        info = self.info()
+        self.assertEqual(info["reference_pending"], 0)
+        self.assertEqual(info["shared_references"], 1)
+        portable = native_video._portable(state)
+        _, _, model = native_video._model(portable)
+        body = {"format": "shadowplayer-video-v1", "game_id": game, "state": portable,
+                "model_sha256": sha256(model.to_bytes()).hexdigest()}
+        archive = self.root / "lease-game.spvideo"
+        self.repo.write_export(str(archive), native_video._canonical(
+            {"body": body, "sha256": native_video._digest(body)}))
+        self.assertEqual(self.storage.bind_result(self.repo, game, str(archive))["status"], "ok")
+
+        # The second root is independently registered, with a different game ID.
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        other_root = Path(temp.name).resolve(strict=True)
+        other_repo = StudioRepository(other_root, registered_roots=(other_root,))
+        other_game, other_clip = other_repo.create_game("Independent synthetic game"), uuid4().hex
+        self.assertNotEqual(game, other_game)
+        other_state = native_video._empty()
+        other_state["clips"] = [{"id": other_clip, "sha256": digest, "path": str(source),
+                                 "start": 0, "end": 1000, "masks": [], "area": None}]
+        other_repo.write(other_game, "video", 0, other_state, "Synthetic shared source")
+
+        def files(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        def request(action, token=""):
+            return self.storage.handle(action, repository=self.repo, game_id=game, clip_id=clip, token=token)
+
+        def receive(pipe):
+            self.assertTrue(pipe.poll(20), "Synthetic reader timed out")
+            return pipe.recv()
+
+        before = (files(self.root), files(other_root))
+        context = multiprocessing.get_context("spawn")
+        start, release = context.Event(), context.Event()
+        parent, child = context.Pipe()
+        process = context.Process(target=_parallel_start_child, args=(
+            child, start, release, str(other_root), other_game, other_clip, str(source), digest))
+        process.start()
+        child.close()
+        try:
+            self.assertEqual(receive(parent), "ready")
+            first = request("review-delete")
+            self.assertEqual((first["status"], first["stage"]), ("confirm", "review"))
+            final = request("confirm-review", first["token"])
+            self.assertEqual((final["status"], final["stage"]), ("confirm", "delete_source"))
+            start.set()
+            self.assertEqual(receive(parent), "holding")
+            denied = request("review-delete")
+            self.assertEqual((denied["status"], denied["error"]), ("error", "source_in_use"))
+            denied = request("confirm-review", final["token"])
+            self.assertEqual((denied["status"], denied["error"]), ("error", "source_in_use"))
+            self.assertEqual(request("confirm-review", final["token"])["error"], "invalid_token")
+            self.assertEqual((files(self.root), files(other_root)), before)
+            release.set()
+            # The child exits its use context through a synthetic exception.
+            self.assertEqual(receive(parent), "released")
+            process.join(20)
+            self.assertFalse(process.is_alive(), "Synthetic reader did not exit")
+            self.assertEqual(process.exitcode, 0)
+            with self.storage.use(self.repo, game, clip):
+                pass
+            self.assertEqual((files(self.root), files(other_root)), before)
+        finally:
+            start.set()
+            release.set()
+            parent.close()
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            if not process.is_alive():
+                process.close()
+
     def test_simultaneous_readers_and_exception_release(self):
         import multiprocessing
 
@@ -1206,10 +1407,13 @@ class ReferenceInventoryTests(unittest.TestCase):
 
         def receive(pipe):
             self.assertTrue(pipe.poll(20), "Synthetic reader timed out")
-            return pipe.recv()
+            try:
+                return pipe.recv()
+            except EOFError:
+                self.fail("Synthetic reader exited without a stage report")
 
         try:
-            # Bind sequentially, then release both readers at the same instant.
+            # Bind sequentially, then start both readers together.
             for clip, path, digest in ((first, self.paths[1], self.digests[1]),
                                        (second, self.paths[0], self.digests[0])):
                 parent, child = context.Pipe()
