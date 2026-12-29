@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import native_knowledge as knowledge
@@ -184,6 +185,108 @@ class NativeKnowledgeTests(unittest.TestCase):
                                     repository=self.repo)
         self.assertIsNone(self.service._display_schema(dict(result, game_id="")))
         self.assertIsNone(self.service._display_schema(dict(result, reviewing=True)))
+
+    def test_copy_schema_localizes_only_fixed_keys_without_extra_reads(self):
+        # OpenAI-Codex_CopyServiceAK: User names and subjects never enter the copy projection.
+        game = self.create_game("Private game label")
+        self.create_record("Private record label", effect="Private effect")
+        writes = list(self.repo.writes)
+        for language in LANGUAGES:
+            with self.subTest(language=language):
+                params = {"action": "refresh", "value": "", "edits": {}, "query": "",
+                          "filter": 0, "language": language, "display_schema": 1}
+                before = len(self.repo.reads)
+                legacy = self.service.handle("workspace_knowledge", params, repository=self.repo)
+                legacy_reads = self.repo.reads[before:]
+                self.assertNotIn("ui_copy", legacy)
+                before = len(self.repo.reads)
+                with patch.object(self.service, "_snapshot", wraps=self.service._snapshot) as snapshot:
+                    current = self.service.handle("workspace_knowledge", dict(params, copy_schema=1),
+                                                  repository=self.repo)
+                snapshot.assert_called_once()
+                self.assertEqual(self.repo.reads[before:], legacy_reads)
+                copy_data = current.pop("ui_copy")
+                self.assertEqual(current, legacy)
+                self.assertEqual(copy_data["language"], language)
+                index = LANGUAGES.index(language)
+                self.assertEqual(copy_data["notice"][index], current["notice"])
+                self.assertEqual([s["id"] for s in copy_data["steps"]],
+                                 [s["id"] for s in current["steps"]])
+                for item, original in zip(copy_data["steps"], current["steps"]):
+                    self.assertEqual(item["title"][index], original["title"])
+                    self.assertIsNone(item["detail"])
+                encoded = json.dumps(copy_data, ensure_ascii=False)
+                for private in (game, "Private game label", "Private record label", "Private effect"):
+                    self.assertNotIn(private, encoded)
+                self.assertEqual(self.repo.writes, writes)
+
+    def test_copy_schema_changes_and_hidden_notices(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Private game")
+        self.repo.changes[game] = [
+            {"seq": 7, "domain": "video", "revision": 3, "action": "analyze"},
+            {"seq": 5, "domain": "knowledge", "revision": 2, "action": "save"},
+        ]
+        self.call("section", "5")
+        writes = list(self.repo.writes)
+
+        def refresh():
+            params = {"action": "refresh", "value": "", "edits": {}, "query": "",
+                      "filter": 0, "language": self.language, "display_schema": 1, "copy_schema": 1}
+            return self.service.handle("workspace_knowledge", params, repository=self.repo)
+
+        for language in LANGUAGES:
+            self.language = language
+            result = refresh()
+            copy_data = result["ui_copy"]
+            index = LANGUAGES.index(language)
+            self.assertEqual(copy_data["language"], language)
+            self.assertEqual(copy_data["notice"][index], result["notice"])
+            self.assertEqual(len(copy_data["steps"]), 2)
+            for item, original in zip(copy_data["steps"], result["steps"]):
+                self.assertEqual(item["id"], original["id"])
+                self.assertEqual(item["title"][index], original["title"])
+                self.assertEqual(item["detail"][index], original["detail"])
+                self.assertTrue(all(len(text.encode("utf-8")) <= 1024
+                                    for text in item["title"] + item["detail"]))
+        self.repo.changes[game][0]["revision"] = 4
+        result = refresh()
+        self.assertEqual(result["ui_copy"]["notice"][4], knowledge._t("zh-CN", "stale"))
+        self.repo.change_error = True
+        result = refresh()
+        self.assertEqual(result["ui_copy"]["notice"][4], knowledge._t("zh-CN", "failed"))
+        self.assertEqual(result["notice"], result["ui_copy"]["notice"][4])
+        self.assertEqual(result["ui_copy"]["steps"], [])
+        self.assertEqual(result["game_id"], "")
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_copy_schema_validation_and_review_do_not_write(self):
+        self.create_game("Private game")
+        self.call("new")
+        review = self.call("save", edits={"name": "Private draft"})
+        writes = list(self.repo.writes)
+        params = {"action": "refresh", "value": "", "edits": {}, "query": "",
+                  "filter": 0, "language": "zh-HK", "display_schema": 1}
+        with patch.object(self.service, "_handle", wraps=self.service._handle) as handle:
+            for invalid in (True, False, 0, 2, "1", None):
+                with self.assertRaises(KnowledgeServiceError):
+                    self.service.handle("workspace_knowledge", dict(params, copy_schema=invalid),
+                                        repository=self.repo)
+            without_display = {key: value for key, value in params.items() if key != "display_schema"}
+            with self.assertRaises(KnowledgeServiceError):
+                self.service.handle("workspace_knowledge", dict(without_display, copy_schema=1),
+                                    repository=self.repo)
+            handle.assert_not_called()
+        result = self.service.handle("workspace_knowledge", dict(params, copy_schema=1), repository=self.repo)
+        self.assertTrue(result["reviewing"])
+        self.assertEqual(result["review_id"], review["review_id"])
+        self.assertEqual(result["ui_copy"]["notice"][2], result["notice"])
+        self.assertNotIn("Private draft", json.dumps(result["ui_copy"], ensure_ascii=False))
+        self.assertNotIn(review["review_id"], json.dumps(result["ui_copy"], ensure_ascii=False))
+        self.assertEqual(self.repo.writes, writes)
+        for bad in ("", "bad\ntext", "x" * 1025, "\x7f"):
+            with self.assertRaises(KnowledgeServiceError):
+                knowledge._checked_copy([bad] * 5)
 
     def test_knowledge_transfer_paths_and_scope(self):
         game = self.create_game("Source")

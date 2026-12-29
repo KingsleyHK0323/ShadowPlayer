@@ -588,7 +588,12 @@ class VideoContractTests(unittest.TestCase):
             binary = root / "example"
             binary.write_bytes(b"synthetic executable")
             cases = (
-                (0, "progress\n" + build.VIDEO_QA_OK + "\n", "", None),
+                (0, "progress\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", None),
+                (0, build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
+                (0, build.MOTION_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
+                (0, build.VIDEO_QA_OK + "\n" + build.MOTION_QA_OK + "\n", "", "stage=terminal, case=unknown"),
+                (0, "VIDEO_MOTION_QA_OK private\n" + build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
+                (1, "", "VIDEO_DECODE_QA_FAILED stage=motion\n", "stage=motion, case=unknown"),
                 (0, build.VIDEO_QA_OK + "\nextra\n", "", "stage=terminal, case=unknown"),
                 (1, "", "VIDEO_DECODE_QA_FAILED stage=mask\n", "stage=mask, case=unknown"),
                 (1, "VIDEO_DECODE_QA_CASE_BEGIN case=1\nVIDEO_DECODE_QA_CASE_BEGIN case=2\n",
@@ -616,8 +621,85 @@ class VideoContractTests(unittest.TestCase):
                         self.assertEqual(captured.getvalue(), "")
                     else:
                         build.run_video_qa(binary, root, {})
-                        self.assertEqual(captured.getvalue(), build.VIDEO_QA_OK + "\n")
+                        self.assertEqual(captured.getvalue(), build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n")
                     self.assertEqual(run.call_args.kwargs["timeout"], 480)
+
+    # OpenAI-Codex_MotionBuildAK: Exercise only synthetic data and mocked tools.
+    def test_motion_frames_match_patch_scene(self):
+        data = build.motion_frames()
+        size = 160 * 160 * 4
+        self.assertEqual(len(data), size * 4)
+        frames = [data[i * size:(i + 1) * size] for i in range(4)]
+
+        def pixel(frame, grid_x, grid_y):
+            offset = ((grid_y * 10) * 160 + grid_x * 10) * 4
+            return frame[offset:offset + 4]
+
+        self.assertEqual(frames[0], frames[3])
+        self.assertEqual(frames[1], frames[2])
+        self.assertNotEqual(frames[0], frames[1])
+        self.assertEqual(pixel(frames[0], 0, 0), bytes((145, 145, 145, 0)))
+        self.assertEqual(pixel(frames[0], 2, 2), bytes((73, 73, 73, 0)))
+        self.assertEqual(pixel(frames[1], 3, 2), bytes((73, 73, 73, 0)))
+        self.assertEqual(pixel(frames[0], 10, 8), bytes((56, 56, 56, 0)))
+        self.assertEqual(pixel(frames[1], 9, 8), bytes((56, 56, 56, 0)))
+
+    def test_motion_fixture_requires_verified_tool_and_fresh_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            build_dir = temp / "shadowplayer-video-build"
+            build_dir.mkdir()
+            tools = temp / "shadowplayer-video-verified/VideoTools"
+            tools.mkdir(parents=True)
+            tool = tools / "ffmpeg"
+            hashes = {"ffmpeg": hashlib.sha256(b"synthetic tool").hexdigest(), "ffprobe": "b" * 64}
+            env = {"PATH": "hosted", "GITHUB_TOKEN": "private"}
+            with patch.object(build.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    build.make_motion_fixture(temp, "linux", hashes, env)
+                tool.write_bytes(b"changed tool")
+                with self.assertRaises(ValueError):
+                    build.make_motion_fixture(temp, "linux", hashes, env)
+                run.assert_not_called()
+            tool.write_bytes(b"synthetic tool")
+            target = build_dir / "synthetic-motion.mkv"
+            target.write_bytes(b"occupied")
+            with patch.object(build.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    build.make_motion_fixture(temp, "linux", hashes, env)
+                run.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"occupied")
+
+    def test_motion_fixture_accepts_only_bounded_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            build_dir = temp / "shadowplayer-video-build"
+            build_dir.mkdir()
+            tools = temp / "shadowplayer-video-verified/VideoTools"
+            tools.mkdir(parents=True)
+            (tools / "ffmpeg").write_bytes(b"synthetic tool")
+            hashes = {"ffmpeg": hashlib.sha256(b"synthetic tool").hexdigest(), "ffprobe": "b" * 64}
+            env = {"PATH": "hosted", "GITHUB_TOKEN": "private"}
+            for result in (SimpleNamespace(returncode=1, stdout=b"private"),
+                           SimpleNamespace(returncode=0, stdout=b"invalid"),
+                           SimpleNamespace(returncode=0, stdout=b"\x1aE\xdf\xa3" + b"x" * build.MOTION_MAX_BYTES)):
+                with self.subTest(result=result.returncode), patch.object(build.subprocess, "run", return_value=result):
+                    with self.assertRaises(ValueError) as failure:
+                        build.make_motion_fixture(temp, "linux", hashes, env)
+                    self.assertNotIn("private", str(failure.exception))
+                    self.assertFalse((build_dir / "synthetic-motion.mkv").exists())
+            result = SimpleNamespace(returncode=0, stdout=b"\x1aE\xdf\xa3synthetic")
+            with patch.object(build.subprocess, "run", return_value=result) as run:
+                target = build.make_motion_fixture(temp, "linux", hashes, env)
+            self.assertEqual(target, build_dir / "synthetic-motion.mkv")
+            self.assertEqual(target.read_bytes(), result.stdout)
+            call = run.call_args
+            self.assertEqual(call.args[0][0], str(tools / "ffmpeg"))
+            self.assertEqual(call.args[0][-1], "pipe:1")
+            self.assertIn("pipe:0", call.args[0])
+            self.assertEqual(len(call.kwargs["input"]), 160 * 160 * 4 * 4)
+            self.assertEqual(call.kwargs["timeout"], 60)
+            self.assertNotIn("GITHUB_TOKEN", call.kwargs["env"])
 
     def test_video_qa_start_and_timeout_do_not_disclose_output(self):
         with tempfile.TemporaryDirectory() as directory:

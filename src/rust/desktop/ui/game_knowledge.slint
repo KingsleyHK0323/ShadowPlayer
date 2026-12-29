@@ -529,9 +529,15 @@ export component GameKnowledge inherits Rectangle {
                         vertical-stretch: root.game-form ? 0 : 1;
                         spacing: 8px;
                         for field in root.fields : VerticalLayout {
+                            // OpenAI-Codex_EmptyGameLabelsAK: Translate new-game labels from the current language.
+                            property <string> form-label: root.game-form && !root.reviewing && field.id == "game-name"
+                                ? Desk.tx("Game name", "Game name", "遊戲名稱", "遊戲名稱", "游戏名称")
+                                : root.game-form && !root.reviewing && field.id == "restore-path"
+                                    ? Desk.tx("Knowledge backup JSON path", "Knowledge backup JSON path", "知識備份 JSON 路徑", "知識備份 JSON 路徑", "知识备份 JSON 路径")
+                                    : field.label;
                             spacing: 3px;
                             BodyText { value: (field.id == "strokes" && root.binding-steps ? Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤") :
-                                root.game-id != "" && !root.reviewing && field.label-texts.length == 5 ? field.label-texts[root.display-language] : field.label)
+                                root.game-id != "" && !root.reviewing && field.label-texts.length == 5 ? field.label-texts[root.display-language] : form-label)
                                 + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
                             if field.type-label != "" : BodyText {
                                 value: root.game-id != "" && !root.reviewing && field.type-texts.length == 5
@@ -574,14 +580,14 @@ export component GameKnowledge inherits Rectangle {
                             if root.game-form && field.id == "game-name" && field.kind != "multiline" && field.kind != "choice" : FieldInput {
                                 height: 44px;
                                 vertical-stretch: 0;
-                                label: field.label;
+                                label: form-label;
                                 value: field.value;
                                 enabled: !root.locked && !field.readonly;
                                 initial-focus: field.id == "game-name";
                                 edited(value) => { root.field-edited(field.id, value); }
                             }
                             if field.kind != "choice" && (!(field.id == "strokes" && root.binding-steps) || root.raw-strokes-open) && !(root.game-form && field.id == "game-name" && field.kind != "multiline") : FieldInput {
-                                label: field.label;
+                                label: form-label;
                                 value: field.value;
                                 multiline: field.kind == "multiline";
                                 enabled: !root.locked && !field.readonly;

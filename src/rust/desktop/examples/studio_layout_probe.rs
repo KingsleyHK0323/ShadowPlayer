@@ -9,6 +9,7 @@
 //! OpenAI-Codex_ProbeMomentAG
 //! OpenAI-Codex_KnowledgeLocaleAI
 //! OpenAI-Codex_StudioFontAJ
+//! OpenAI-Codex_EmptyLabelsProbeAK
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -73,16 +74,15 @@ fn configure(ui: &DeskWindow, case: Case) {
     studio.set_k_games(slint::ModelRc::new(slint::VecModel::from(Vec::<KnowledgeGame>::new())));
     studio.set_k_editing(case.view == 1);
     studio.set_k_dirty(case.view == 1);
-    // Match the game editor's localized fallback; the entered name remains user data.
-    let game_name_labels = ["Game name", "Game name", "遊戲名稱", "遊戲名稱", "游戏名称"];
+    // Simulate a stale backend label without translation templates.
+    let stale_game_name_label = if case.lang < 2 { "遊戲名稱" } else { "Game name" };
     studio.set_k_fields(slint::ModelRc::new(slint::VecModel::from(if case.view == 1 {
         vec![KnowledgeField {
-            id: "game-name".into(), label: game_name_labels[case.lang].into(),
+            id: "game-name".into(), label: stale_game_name_label.into(),
             kind: "text".into(), value: "合成遊戲".into(), mandatory: true, readonly: false,
             type_label: "".into(), help: "".into(), error: "".into(),
             choices: slint::ModelRc::default(),
-            label_texts: slint::ModelRc::new(slint::VecModel::from(
-                game_name_labels.iter().map(|s| slint::SharedString::from(*s)).collect::<Vec<_>>())),
+            label_texts: slint::ModelRc::default(),
             type_texts: slint::ModelRc::default(), help_texts: slint::ModelRc::default(),
             choice_texts: slint::ModelRc::default(), choice_values: slint::ModelRc::default(),
             selected_choice: "".into(),

@@ -84,6 +84,7 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "s_recovery_effect" => ["This may cancel a prepared operation or restore a staged original. No file will be deleted.", "This may cancel a prepared operation or restore a staged original. No file will be deleted.", "這可能會取消已準備的操作或還原已暫存的原片，不會刪除檔案。", "這可能會取消已準備的操作或還原已暫存的原始影片，不會刪除檔案。", "这可能会取消已准备的操作或恢复已暂存的原始视频，不会删除文件。"],
         "s_manual" => ["Keep the original, staging file and workspace. Inspect them manually before any further action.", "Keep the original, staging file and workspace. Inspect them manually before any further action.", "請保留原片、暫存檔及工作區，進一步操作前請先手動核對。", "請保留原始影片、暫存檔案及工作區，進一步操作前請先手動核對。", "请保留原始视频、暂存文件和工作区，进一步操作前请先手动核对。"],
         "m_ready" => ["Review local video evidence.", "Review local video evidence.", "檢視本機影片證據。", "檢視本機影片證據。", "查看本地视频证据。"],
+        "m_mapping_read_only" => view::MAPPING_READ_ONLY_WORDS,
         "m_invalid" => ["The request or evidence could not be verified.", "The request or evidence could not be verified.", "無法核實要求或證據。", "無法核實要求或證據。", "无法核实请求或证据。"],
         "m_confirm" => ["Confirm the displayed operation before continuing.", "Confirm the displayed operation before continuing.", "繼續前請確認所顯示的操作。", "繼續前請確認顯示的操作。", "继续前请确认所显示的操作。"],
         "m_saved" => ["Changes saved.", "Changes saved.", "已儲存變更。", "已儲存變更。", "已保存更改。"],
@@ -106,6 +107,7 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "m_export_portable" => ["Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。", "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。"],
         "m_export_unbound" => ["Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。", "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。"],
         "m_unbound" => ["Changes were saved, but storage could not be verified. Relink the source before managing it.", "Changes were saved, but storage could not be verified. Relink the source before managing it.", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "更改已保存，但无法核实存储来源。管理前请重新关联来源。"],
+        "local_annotation_draft" => ["Save or clear the manually edited annotation times before selecting another frame.", "Save or clear the manually edited annotation times before selecting another frame.", "選取其他影格前，請先儲存或清除手動編輯的標註時間。", "選取其他影格前，請先儲存或清除手動編輯的標註時間。", "选择其他帧前，请先保存或清除手动编辑的标注时间。"],
         "local_error" => ["The video operation could not be verified. Review the selection again.", "The video operation could not be verified. Review the selection again.", "無法核實影片操作，請重新檢視選取項目。", "無法核實影片操作，請重新檢視選取項目。", "无法核实视频操作，请重新查看所选项目。"],
         "local_add_unknown" => ["The save could not be verified. Check the workspace before adding files again.", "The save could not be verified. Check the workspace before adding files again.", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "无法核实保存结果。再次添加文件前请先检查工作区。"],
         "local_export_unknown" => ["Export outcome is unknown. Check the destination before restarting the app.", "Export outcome is unknown. Check the destination before restarting the app.", "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "导出结果未知。重启程序前请先检查目标文件。"],
@@ -132,6 +134,10 @@ impl StatusDisplay {
     fn from_view(v: &View, lang: i32, action: &str) -> Option<Self> {
         use view::StatusCode::*;
         let key = match v.status_code {
+            MappingReadOnly => {
+                if !matches!(action, "refresh" | "leave" | "select-sync") { return None; }
+                "m_mapping_read_only"
+            }
             Ready => "m_ready", Invalid => "m_invalid", Confirm => "m_confirm", Saved => "m_saved",
             Cancelled => "m_cancelled", Running => "m_running", Paused => "m_paused",
             Expired => "m_expired", Changed => "m_changed", Capacity => "m_capacity",
@@ -378,6 +384,24 @@ fn same_draft(base: &Edits, current: &Edits) -> bool {
     *base == comparable
 }
 
+// OpenAI-Codex_ReadOnlyMapAK: Only replace untouched annotation time fields.
+fn annotation_time_replaceable(base: &Edits, current: &Edits) -> bool {
+    (current.annotation_time.is_empty() || annotation_ms(&current.annotation_time)
+        .is_some_and(|n| n.to_string() == current.annotation_time))
+        && base.annotation_time == current.annotation_time && base.annotation_input_time.is_empty()
+        && current.annotation_input_time.is_empty()
+}
+
+// Generated times are canonical milliseconds. Preserve any manual spelling or input time.
+fn clear_generated_time(base: &mut Edits, current: &Edits, expected: &str) -> bool {
+    if expected.is_empty() || !annotation_ms(expected).is_some_and(|n| n.to_string() == expected)
+        || base.annotation_time != expected || current.annotation_time != expected
+        || !base.annotation_input_time.is_empty() || !current.annotation_input_time.is_empty()
+    { return false; }
+    base.annotation_time.clear();
+    true
+}
+
 fn mask_pending(e: &Edits) -> bool {
     [&e.mask_left, &e.mask_top, &e.mask_right, &e.mask_bottom].iter().any(|v| !v.is_empty())
 }
@@ -459,10 +483,35 @@ fn batch_ack(c: &BatchCommit, v: &View) -> bool {
         })
 }
 
+// OpenAI-Codex_ReadOnlyMapAK: The service status and exact language must agree.
+fn mapping_reply_allowed(v: &View, action: &str, value: &str, lang: i32) -> bool {
+    v.mapping_read_only() && v.mapping_action(action, value)
+        && (action != "select-sync" || value.parse::<i32>().ok() == Some(v.sync_index))
+        && StatusDisplay::from_view(v, lang, action).is_some_and(|d| d.key == "m_mapping_read_only")
+}
+
+// A leave reply can arrive after the page context has been retired. Drain it
+// without painting, restoring grants, or scheduling another request.
+fn mapping_leave_ack(v: &View, release: bool, write: bool, action: &str, value: &str, lang: i32) -> bool {
+    release && !write && action == "leave" && mapping_reply_allowed(v, action, value, lang)
+}
+
 fn revoked_status(code: view::StatusCode) -> bool {
     matches!(code, view::StatusCode::Invalid | view::StatusCode::Changed | view::StatusCode::Expired
         | view::StatusCode::Unbound | view::StatusCode::SourceRequired
         | view::StatusCode::ExportUncertain | view::StatusCode::ExportUnbound)
+}
+
+// A portable export and a bound export both have verified saved text.
+fn export_ack(v: &View, lang: i32) -> bool {
+    v.status_code == view::StatusCode::Saved && v.verified && !v.busy && !v.paused && v.stop_jobs.is_empty()
+        && v.extra.get("review_stage").and_then(Value::as_u64) == Some(0)
+        && ["confirmation", "job", "job_control", "preview_job", "size_job", "storage_request"]
+            .iter().all(|key| !v.extra.contains_key(*key))
+        && ["review_kind", "review_token", "review_path", "review_detail"].iter()
+            .all(|key| v.extra.get(*key).and_then(Value::as_str) == Some(""))
+        && StatusDisplay::from_view(v, lang, "export")
+            .is_some_and(|d| matches!(d.key, "m_saved" | "m_export_portable"))
 }
 
 fn same_export_draft(base: &Edits, current: &Edits) -> bool {
@@ -1264,8 +1313,9 @@ impl VideoHost {
 
     fn invalidate_observation(&mut self, ui: &DeskWindow) {
         if self.observation_scope.is_some() {
-            let s = ui.global::<Studio>();
-            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+            if let Some(expected) = self.baseline.as_ref().map(|b| b.annotation_time.clone()) {
+                self.clear_annotation_projection(ui, &expected);
+            }
         }
         if self.view.as_ref().is_some_and(|v| v.observation_index >= 0)
             || self.pending.as_ref().is_some_and(|p| p.action == "select-observation") {
@@ -1297,13 +1347,16 @@ impl VideoHost {
             && self.observation_proven(ui, v, proposal)
     }
 
+    fn clear_annotation_projection(&mut self, ui: &DeskWindow, expected: &str) {
+        let current = Edits::read(ui);
+        if self.baseline.as_mut().is_some_and(|base| clear_generated_time(base, &current, expected)) {
+            ui.global::<Studio>().set_v_annotation_time("".into());
+        }
+    }
+
     fn clear_moment(&mut self, ui: &DeskWindow) {
         if let Some(choice) = self.moment_choice.take() {
-            let s = ui.global::<Studio>();
-            if annotation_ms(&s.get_v_annotation_time()) == Some(choice.moment.frame_ms) {
-                s.set_v_annotation_time("".into());
-            }
-            s.set_v_annotation_input_time("".into());
+            self.clear_annotation_projection(ui, &choice.moment.frame_ms.to_string());
         }
     }
 
@@ -1470,7 +1523,7 @@ impl VideoHost {
             self.grant.as_ref() != Some(&c.grant) || self.epoch != c.epoch
                 || !self.view.as_ref().is_some_and(|v| scope_revision(v) == Some(c.revision))
                 || !self.published_moments.iter().any(|(_, m)| *m == c.moment)
-                || annotation_ms(&Edits::read(ui).annotation_time) != Some(c.moment.frame_ms)) {
+                || Edits::read(ui).annotation_time != c.moment.frame_ms.to_string()) {
             self.clear_moment(ui);
         }
     }
@@ -1516,11 +1569,17 @@ impl VideoHost {
             || ui.global::<Studio>().get_v_observation_index() != -1 || self.observation_clear_needed
         { evidence_notice(ui); return; }
         let Some(revision) = scope_revision(v) else { evidence_notice(ui); return; };
+        let current = Edits::read(ui);
+        if !self.baseline.as_ref().is_some_and(|base| annotation_time_replaceable(base, &current)) {
+            self.status_display = Some(StatusDisplay::local(ui, "local_annotation_draft"));
+            return;
+        }
         let moment = moment.clone();
         self.moment_choice = Some(MomentChoice { grant:grant.clone(), epoch:self.epoch, revision, moment:moment.clone() });
         let s = ui.global::<Studio>();
-        s.set_v_annotation_time(moment.frame_ms.to_string().into());
-        s.set_v_annotation_input_time("".into());
+        let time = moment.frame_ms.to_string();
+        s.set_v_annotation_time(time.as_str().into());
+        if let Some(base) = self.baseline.as_mut() { base.annotation_time = time; }
         moment_notice(ui);
     }
 
@@ -1981,6 +2040,7 @@ impl VideoHost {
                 return false;
             }
         }
+        if p.action == "export" { return export_ack(v, p.lang); }
         if p.action == "ingest" {
             let Some(budget) = p.job.as_ref().map(|j| j.review_budget as u64) else { return false; };
             let counts = v.extra.get("analysis_counts");
@@ -2009,11 +2069,13 @@ impl VideoHost {
             "add-mask" => {
                 base.mask_left.clear(); base.mask_top.clear(); base.mask_right.clear(); base.mask_bottom.clear();
             }
-            "save-annotation" => {
+            "save-annotation" | "correct-observation" => {
                 base.annotation_time.clone_from(&e.annotation_time);
                 base.annotation_input_time.clone_from(&e.annotation_input_time);
-                base.annotation_label.clone_from(&e.annotation_label);
-                base.annotation_value.clone_from(&e.annotation_value);
+                if p.action == "save-annotation" {
+                    base.annotation_label.clone_from(&e.annotation_label);
+                    base.annotation_value.clone_from(&e.annotation_value);
+                }
             }
             "save-configuration" => {
                 base.configuration_name.clone_from(&e.configuration_name);
@@ -2023,7 +2085,7 @@ impl VideoHost {
                 base.sync_source_clip.clone_from(&e.sync_source_clip); base.sync_target_clip.clone_from(&e.sync_target_clip);
                 base.sync_source_time.clone_from(&e.sync_source_time); base.sync_target_time.clone_from(&e.sync_target_time);
             }
-            "relink" => base.transfer_path.clone_from(&e.transfer_path),
+            "relink" | "export" => base.transfer_path.clone_from(&e.transfer_path),
             "confirm-review" if p.confirmation.as_deref() == Some("review-area") => {
                 base.video_path.clone_from(&e.video_path); base.clip_start.clone_from(&e.clip_start);
                 base.clip_end.clone_from(&e.clip_end); base.region_left.clone_from(&e.region_left);
@@ -2034,6 +2096,25 @@ impl VideoHost {
             _ => {}
         }
     }
+    // Apply only to a verified acknowledgement. Newer edits remain in the form.
+    fn finish_annotation_reply(&mut self, ui: &DeskWindow, p: &Pending) {
+        if matches!(p.action.as_str(), "save-annotation" | "correct-observation") {
+            let current = Edits::read(ui);
+            if current.annotation_time == p.edits.annotation_time
+                && current.annotation_input_time == p.edits.annotation_input_time
+            {
+                self.moment_choice = None;
+                let s = ui.global::<Studio>();
+                s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+                if let Some(base) = self.baseline.as_mut() {
+                    base.annotation_time.clear(); base.annotation_input_time.clear();
+                }
+            }
+        } else if matches!(p.action.as_str(), "confirm-observation" | "reject-observation") && p.observation.is_some() {
+            self.clear_annotation_projection(ui, &p.edits.annotation_time);
+        }
+    }
+
     fn finish_mask(&mut self, ui: &DeskWindow, p: &Pending) {
         if p.action != "add-mask" { return; }
         let current = Edits::read(ui);
@@ -2247,6 +2328,7 @@ impl VideoHost {
               job: Option<Job>) -> bool {
         let Some(context) = self.context.clone() else { return false; };
         if self.faulted || self.revoke_needed || Context::read(ui).as_ref() != Some(&context) || self.pending.is_some() || worker.busy() { return false; }
+        if self.view.as_ref().is_some_and(|v| v.mapping_read_only() && !v.mapping_action(action, value)) { return false; }
         let edits = Edits::read(ui);
         let mut wire = edits.clone();
         if matches!(action, "save-annotation" | "save-configuration") {
@@ -2527,6 +2609,8 @@ impl VideoHost {
         }
         if current.is_none() || current != self.context { return true; }
         if self.faulted || self.revoke_needed { return true; }
+        // Read-only views expose only inspection. Keep the existing leave lifecycle.
+        if self.view.as_ref().is_some_and(|v| v.mapping_read_only() && !v.mapping_action(action, value)) { return true; }
         // Stop and cancel remain available while a probe or decoder is busy.
         if action == "cancel-size" && value.is_empty() {
             if self.size_state == 1 { self.stop_size(); }
@@ -2813,10 +2897,13 @@ impl VideoHost {
                 let index = value.parse::<usize>().ok().filter(|i| i.to_string() == value);
                 let target = index.and_then(|i| self.view.as_ref().and_then(|v| observation_target(v, i, false)));
                 let Some(target) = target else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
+                let current = Edits::read(ui);
+                if !self.baseline.as_ref().is_some_and(|base| annotation_time_replaceable(base, &current)) {
+                    self.status_display = Some(StatusDisplay::local(ui, "local_annotation_draft")); return true;
+                }
                 let payload = json!({"proposal_id":target.proposal});
                 self.clear_moment(ui);
-                let s = ui.global::<Studio>();
-                s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+                self.clear_annotation_projection(ui, &current.annotation_time);
                 if self.submit(ui, worker, action, value, payload, false, None, None) {
                     if let Some(p) = self.pending.as_mut() { p.observation = Some(target); }
                     self.observation_scope = None; self.observation_lang = None;
@@ -2940,7 +3027,8 @@ impl VideoHost {
         self.status_display = StatusDisplay::from_view(v, p.lang, &p.action);
         self.progress_display = StatusDisplay::progress(v, p.lang);
         self.reconcile_links(ui, v);
-        if matches!(p.action.as_str(), "leave" | "select-clip" | "add-clip")
+        if v.mapping_read_only() { s.set_v_can_compose(false); }
+        if !v.mapping_read_only() && matches!(p.action.as_str(), "leave" | "select-clip" | "add-clip")
             && Edits::read(ui) == p.edits {
             if let Some((clip, _)) = v.selected() {
                 if matches!(p.action.as_str(), "leave" | "select-clip") {
@@ -3035,6 +3123,8 @@ impl VideoHost {
         } else { self.clear_review(ui); }
         // A receipt is never carried through a different operation or source.
         // A language refresh may change its description and receipt, but not its identity.
+        let prior_observation_time = self.observation_scope.as_ref()
+            .and_then(|_| self.baseline.as_ref().map(|b| b.annotation_time.clone()));
         let same_selected = self.view.as_ref().and_then(|old| {
             let i = usize::try_from(old.observation_index).ok()?;
             observation_target(old, i, true)
@@ -3073,19 +3163,13 @@ impl VideoHost {
                 }
             }
         }
-        if p.action == "clear-observation" {
-            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
-            if let Some(base) = self.baseline.as_mut() {
-                base.annotation_time.clear(); base.annotation_input_time.clear();
-            }
-        }
+        if p.action == "clear-observation" { self.clear_annotation_projection(ui, &p.edits.annotation_time); }
         let binding_changed = matches!(p.action.as_str(), "add-clip" | "add-clips" | "relink" | "select-clip" |
             "reload" | "merge" | "add-mask" | "remove-mask")
             || (p.action == "confirm-review" && p.confirmation.as_deref() == Some("review-area"));
         if binding_changed || p.action == "review-area" { self.clear_moment(ui); }
         if binding_changed {
-            let s = ui.global::<Studio>();
-            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+            if let Some(expected) = prior_observation_time.as_deref() { self.clear_annotation_projection(ui, expected); }
         }
         if binding_changed {
             self.clear_cues(ui); self.review_evidence.clear(); self.decoded_evidence.clear();
@@ -3098,7 +3182,7 @@ impl VideoHost {
                     && scope_revision(v) == Some(d.area_revision)
                     && v.selected().is_some_and(|(c,r)| c.path == g.path && r.title == g.clip && r.clip_sha256 == g.digest)));
         } else { self.review_evidence.clear(); self.decoded_evidence.clear(); }
-        if self.baseline.is_none() || matches!(p.action.as_str(), "leave" | "select-clip") {
+        if self.baseline.is_none() || (!v.mapping_read_only() && matches!(p.action.as_str(), "leave" | "select-clip")) {
             self.baseline = Some(Edits::read(ui));
         }
         self.dirty = self.baseline.as_ref().is_some_and(|base| !same_draft(base, &Edits::read(ui)));
@@ -3198,7 +3282,33 @@ impl VideoHost {
                     && active.as_ref() == Some(&p.context);
                 let availability_reply = self.availability_refresh_id == Some(p.id);
                 if availability_reply { self.availability_refresh_id = None; }
-                if p.recheck.is_some() {
+                // A read-only projection cannot complete a write or inherit a live lease.
+                let mapping_reply = v.as_ref().is_some_and(View::mapping_read_only);
+                let was_mapping = self.view.as_ref().is_some_and(View::mapping_read_only);
+                let mapping_leave = v.as_ref().is_some_and(|v|
+                    mapping_leave_ack(v, p.release, p.write, &p.action, &p.value, p.lang));
+                let mapping_rejected = mapping_reply && !mapping_leave && (!valid || p.write || p.release || p.recheck.is_some()
+                    || p.edits != Edits::read(ui) || invalid_review || invalid_prediction || availability_reply || self.busy() || self.review.is_some() || self.faulted || self.revoke_needed
+                    || !v.as_ref().is_some_and(|v| mapping_reply_allowed(v, &p.action, &p.value, p.lang))
+                    || (p.action == "select-sync" && !self.view.as_ref().is_some_and(|old|
+                        v.as_ref().is_some_and(|fresh| old.sync_maps == fresh.sync_maps))));
+                let mapping_lost = was_mapping && !mapping_reply && !released;
+                if mapping_reply && !mapping_leave && !mapping_rejected && !was_mapping {
+                    self.recheck_basis = None; self.grant = None; self.bound.clear(); self.last_frame = None;
+                    self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+                    self.preview_result = None; self.seek = None;
+                    self.observation_lang = None; self.observation_clear_needed = false; self.trust_path = None;
+                    self.clear_cues(ui); self.clear_moment(ui); Self::clear_preview(ui);
+                    ui.global::<Studio>().set_v_trust_import(false);
+                    ui.global::<Studio>().set_v_can_recheck(false);
+                }
+                if mapping_rejected || mapping_lost {
+                    if p.write { self.uncertain_write(ui, &p); }
+                    self.revoke_needed = true;
+                    self.status_display = Some(StatusDisplay::local(ui, "local_error"));
+                } else if mapping_leave {
+                    // The validated read-only leave response grants nothing.
+                } else if p.recheck.is_some() {
                     self.recheck_reply(ui, &p, v.as_ref(), valid);
                 } else if v.as_ref().is_some_and(View::review_only) {
                     self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
@@ -3293,6 +3403,7 @@ impl VideoHost {
                             let v = v.as_ref().unwrap();
                             self.mark_committed(&p);
                             self.accept_view(ui, v, &p);
+                            self.finish_annotation_reply(ui, &p);
                             if p.storage_review.as_ref().is_some_and(|r|
                                 matches!(r.kind.as_str(), "review-delete" | "review-unlink" | "review-recovery")) {
                                 self.bound.clear(); self.grant = None; self.last_frame = None;
@@ -3335,14 +3446,7 @@ impl VideoHost {
                             let key = if v.reference_pending == 0 { "local_ref_clear" } else { "local_ref_shared" };
                             self.status_display = Some(StatusDisplay::local(ui, key));
                         }
-                        if matches!(p.action.as_str(), "save-annotation" | "correct-observation") {
-                            self.clear_moment(ui);
-                            let s = ui.global::<Studio>();
-                            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
-                            if let Some(base) = self.baseline.as_mut() {
-                                base.annotation_time.clear(); base.annotation_input_time.clear();
-                            }
-                        }
+                        self.finish_annotation_reply(ui, &p);
                         if p.action == "add-clips" { self.finish_batch(ui, &p, &v); }
                         if p.action == "add-mask" { self.finish_mask(ui, &p); }
                         if p.storage_review.as_ref().is_some_and(|r|
@@ -3651,13 +3755,14 @@ impl VideoHost {
             if self.last_frame.as_ref().is_some_and(|(_,_,e)| *e != current) {
                 self.last_frame = None; Self::clear_preview(ui); s.set_v_prediction_current(false);
             }
-            s.set_v_can_compose(!busy && self.links.iter().any(Option::is_some));
+            s.set_v_can_compose(!busy && !self.view.as_ref().is_some_and(View::mapping_read_only)
+                && self.links.iter().any(Option::is_some));
             s.set_v_can_predict(!busy && !mask_pending(&current) && self.last_frame.is_some() && self.grant.is_some());
             if !s.get_v_trust_import() { self.trust_path = None; }
             else if self.trust_path.as_ref().is_some_and(|p| *p != current.transfer_path) {
                 s.set_v_trust_import(false); self.trust_path = None;
             } else if self.trust_path.is_none() { self.trust_path = Some(current.transfer_path.clone()); }
-            let query_changed = self.view.as_ref().is_some_and(|v|
+            let query_changed = self.view.as_ref().is_some_and(|v| !v.mapping_read_only() &&
                 v.extra.get("catalog_query").and_then(Value::as_str) != Some(current.catalog_query.as_str()));
             if query_changed && !self.faulted && !busy && self.review.is_none() && !worker.busy() {
                 let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None);
@@ -4140,6 +4245,163 @@ mod tests {
         }).as_object().unwrap().clone());
         value
     }
+    // OpenAI-Codex_ReadOnlyMapAK: Exercise the exact service projection and fail-closed gates.
+    fn mapping_fixture(lang: usize) -> Value {
+        let mut value = storage_value(1, &"c".repeat(32));
+        let obj = value.as_object_mut().unwrap();
+        for key in ["confirmation", "review_kind", "review_token", "review_path", "review_detail"] {
+            obj.remove(key);
+        }
+        for key in ["busy", "paused", "region_authorized", "can_edit", "can_analyze", "can_pause", "can_resume",
+                    "can_cancel", "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+                    "can_clear_cache", "can_delete_original"] {
+            obj.insert(key.into(), json!(false));
+        }
+        for key in ["review_kind", "review_token", "review_path", "review_detail", "region_summary", "progress_label"] {
+            obj.insert(key.into(), json!(""));
+        }
+        obj.insert("review_stage".into(), json!(0));
+        obj.insert("analysis_counts".into(), Value::Null);
+        obj.insert("status_code".into(), json!("mapping_read_only"));
+        obj.insert("status".into(), json!(view::MAPPING_READ_ONLY_WORDS[lang]));
+        obj.insert("sync_maps".into(), json!([{"title":"Source","detail":"opaque","status":""}]));
+        value
+    }
+
+    #[test]
+    fn mapping_read_only_requires_exact_projection_language_and_action() {
+        for lang in 0..5 {
+            let raw = mapping_fixture(lang);
+            let v = View::parse(raw.clone()).unwrap();
+            assert!(mapping_reply_allowed(&v, "refresh", "", lang as i32));
+            assert!(mapping_reply_allowed(&v, "leave", "", lang as i32));
+            assert!(mapping_leave_ack(&v, true, false, "leave", "", lang as i32));
+            assert!(!mapping_leave_ack(&v, false, false, "leave", "", lang as i32));
+            assert!(!mapping_leave_ack(&v, true, true, "leave", "", lang as i32));
+            assert!(!mapping_leave_ack(&v, true, false, "refresh", "", lang as i32));
+            for action in ["analyze", "seek", "review-area", "confirm-review", "save-sync", "export"] {
+                assert!(!mapping_reply_allowed(&v, action, "", lang as i32));
+            }
+            assert!(!mapping_reply_allowed(&v, "refresh", "x", lang as i32));
+            assert!(!mapping_reply_allowed(&v, "select-sync", "0", lang as i32)); // No matching selection yet.
+            let mut selected = raw.clone(); selected["sync_index"] = json!(0);
+            let selected = View::parse(selected).unwrap();
+            assert!(mapping_reply_allowed(&selected, "select-sync", "0", lang as i32));
+            assert!(!mapping_reply_allowed(&selected, "select-sync", "00", lang as i32));
+            assert!(!mapping_reply_allowed(&selected, "select-sync", "1", lang as i32));
+            let wrong_lang = if lang < 2 { 4 } else { 0 };
+            assert!(!mapping_reply_allowed(&v, "refresh", "", wrong_lang));
+        }
+    }
+
+    #[test]
+    fn mapping_read_only_rejects_capabilities_tokens_work_and_unknown_status() {
+        let raw = mapping_fixture(0);
+        for key in ["busy", "paused", "region_authorized", "can_edit", "can_analyze", "can_pause", "can_resume",
+                    "can_cancel", "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+                    "can_clear_cache", "can_delete_original"] {
+            let mut bad = raw.clone(); bad[key] = json!(true);
+            assert!(View::parse(bad).is_none(), "{key}");
+        }
+        for (key, value) in [
+            ("review_stage", json!(1)), ("review_token", json!("token")), ("review_kind", json!("area")),
+            ("review_path", json!("path")), ("review_detail", json!("detail")), ("region_summary", json!("0, 0, 1, 1")),
+            ("selected_evidence", json!({})), ("stop_jobs", json!([{"job_id":"a".repeat(32),"kind":"analysis"}])),
+            ("job", json!({})), ("can_recheck", json!(true)), ("confirmation", json!({})),
+            ("sync_maps", json!([])), ("status", json!("Read-only")), ("progress", json!(0.5)),
+        ] {
+            let mut bad = raw.clone(); bad[key] = value;
+            assert!(View::parse(bad).is_none(), "{key}");
+        }
+        assert!(revoked_status(view::StatusCode::Invalid));
+        assert!(revoked_status(view::StatusCode::Changed));
+        assert!(!revoked_status(view::StatusCode::MappingReadOnly));
+        let mut invalid = raw; invalid["status_code"] = json!("invalid");
+        assert!(View::parse(invalid).is_some()); // Existing invalid status remains revoked by the host.
+    }
+
+    #[test]
+    fn mapping_manual_notice_never_authorizes_recovery() {
+        for manual in [false, true] {
+            let mut raw = mapping_fixture(0);
+            raw["manual_recovery_required"] = json!(manual);
+            let v = View::parse(raw.clone()).unwrap();
+            assert_eq!(v.manual_recovery_required, manual);
+            assert!(mapping_reply_allowed(&v, "refresh", "", 0));
+            assert!(v.recovery_choice().is_none() && !v.cleanup_allowed());
+            for action in ["review-recovery", "confirm-review", "review-delete", "review-unlink",
+                           "review-clear-cache", "save-sync", "analyze", "export"] {
+                assert!(!mapping_reply_allowed(&v, action, "", 0));
+            }
+            // Even a structurally valid recovery ID cannot coexist with this projection.
+            raw["storage_recoveries"] = json!([{"id":"a".repeat(32),"state":"prepared"}]);
+            assert!(View::parse(raw).is_none());
+        }
+        for key in ["can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel", "can_review",
+                    "can_configure", "can_transfer", "can_relink", "can_unlink", "can_clear_cache",
+                    "can_delete_original", "region_authorized", "busy", "paused"] {
+            let mut raw = mapping_fixture(0);
+            raw["manual_recovery_required"] = json!(true);
+            raw[key] = json!(true);
+            assert!(View::parse(raw).is_none(), "{key}");
+        }
+        for key in ["review_token", "review_kind", "review_path", "review_detail"] {
+            let mut raw = mapping_fixture(0);
+            raw["manual_recovery_required"] = json!(true);
+            raw[key] = json!("unexpected");
+            assert!(View::parse(raw).is_none(), "{key}");
+        }
+        let mut raw = mapping_fixture(0);
+        raw["manual_recovery_required"] = json!(true);
+        raw["storage_items"][0]["delete_token"] = json!("a".repeat(32));
+        assert!(View::parse(raw).is_none());
+    }
+
+    // OpenAI-Codex_ReadOnlyMapAK: A projected time is not an unsaved editor change.
+    #[test]
+    fn export_commits_only_its_destination_and_preserves_manual_drafts() {
+        let mut base = Edits::default();
+        let mut current = base.clone();
+        assert!(annotation_time_replaceable(&base, &current));
+        base.annotation_time = "500".into();
+        current.annotation_time = "500".into();
+        current.transfer_path = "/local/new.json".into();
+        assert!(same_export_draft(&base, &current));
+        let mut pending = pending_review("export", true);
+        pending.edits = current.clone();
+        let mut host = VideoHost::default();
+        host.baseline = Some(base.clone());
+        for lang in 0..5 {
+            pending.lang = lang as i32;
+            for key in ["m_saved", "m_export_portable"] {
+                let mut raw = mapping_fixture(lang);
+                raw["status_code"] = json!("saved");
+                raw["status"] = json!(video_word(lang as i32, key).unwrap());
+                let v = View::parse(raw.clone()).unwrap();
+                assert!(VideoHost::write_ack(&pending, &v));
+                host.mark_committed(&pending);
+                assert!(same_draft(host.baseline.as_ref().unwrap(), &current));
+                raw["status"] = json!("unverified");
+                assert!(!VideoHost::write_ack(&pending, &View::parse(raw).unwrap()));
+            }
+        }
+        current.annotation_input_time = "490".into();
+        assert!(!annotation_time_replaceable(&base, &current));
+        assert!(!clear_generated_time(&mut base, &current, "500"));
+        current.annotation_input_time.clear();
+        current.annotation_time = "00:00:00.500".into();
+        assert!(!annotation_time_replaceable(&base, &current));
+        assert!(!clear_generated_time(&mut base, &current, "500"));
+        current.annotation_time = "500".into();
+        current.annotation_label = "manual".into();
+        assert!(!same_export_draft(&base, &current));
+        assert!(clear_generated_time(&mut base, &current, "500"));
+        current.annotation_time.clear();
+        assert!(!same_export_draft(&base, &current));
+        current.annotation_label.clear();
+        assert!(same_export_draft(&base, &current));
+    }
+
     fn reference_fixture() -> Value {
         let mut value = storage_value(1, &"c".repeat(32));
         value.as_object_mut().unwrap().remove("confirmation");

@@ -677,10 +677,13 @@ export component PracticePage inherits Rectangle {
     }
     // Pause and resume use fixed intents in their respective controls. OpenAI-Codex_ManualDirectionsAC
     // OpenAI-Codex_PracticeFitAI: Keep the device list visible in short windows.
-    property <bool> compact-inputs: root.inputs-open && root.height < 480px;
+    // OpenAI-Codex_PracticeSizeAK: Use the spare width in short windows.
+    property <bool> side-by-side: !root.inputs-open && root.width >= 624px && root.height < 520px;
+    property <bool> show-directions: root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3));
+    property <bool> compact-inputs: root.inputs-open && root.height < 520px;
     // OpenAI-Codex_PracticeFitAI: Reserve a full device control in short active views.
-    property <bool> compact-operation: root.height < 480px && (Desk.running || Desk.paused || Desk.busy || Desk.confirming);
-    property <bool> compact-status: root.height < 480px && (root.inputs-open || (!Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming));
+    property <bool> compact-operation: root.height < 520px && (Desk.running || Desk.paused || Desk.busy || Desk.confirming);
+    property <bool> compact-status: root.height < 520px && (root.inputs-open || (!Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming));
     property <string> practice-status: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
                 : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
                 : root.teaching && Desk.running && Desk.teach-pending
@@ -802,37 +805,9 @@ export component PracticePage inherits Rectangle {
                     }
                 }
             }
-        if root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
-            spacing: 8px;
-            HoldPointer {
-                label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
-                direction: "-1";
-                available: root.input-enabled;
-                pointer-available: root.pointer-enabled;
-                keyboard-available: root.keyboard-enabled;
-                active: root.button-left || root.button-key-left;
-                start(direction) => { root.button-held(direction, true); }
-                stop(direction) => { root.button-held(direction, false); }
-                key-start(direction) => { root.button-key-held(direction, true); }
-                key-stop(direction) => { root.button-key-held(direction, false); }
-                abandon => { root.interrupt-held-input(); }
-            }
-            HoldPointer {
-                label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
-                direction: "1";
-                available: root.input-enabled;
-                pointer-available: root.pointer-enabled;
-                keyboard-available: root.keyboard-enabled;
-                active: root.button-right || root.button-key-right;
-                start(direction) => { root.button-held(direction, true); }
-                stop(direction) => { root.button-held(direction, false); }
-                key-start(direction) => { root.button-key-held(direction, true); }
-                key-stop(direction) => { root.button-key-held(direction, false); }
-                abandon => { root.interrupt-held-input(); }
-            }
+        // Direction controls are placed in the play region.
         }
-        }
-        if root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused && !root.compact-status : Text {
+        if root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused && !root.compact-status && !root.side-by-side : Text {
             text: Desk.selected-devices == 0
                 ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
                 : root.selected-draft
@@ -842,18 +817,62 @@ export component PracticePage inherits Rectangle {
             font-size: 14px;
             wrap: word-wrap;
         }
-        if !root.compact-status : Text {
+        if !root.compact-status && !root.side-by-side : Text {
             text: root.practice-status;
             color: Desk.paused ? #ffce8d : #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
         }
+        play-region := Rectangle {
+            vertical-stretch: 1;
+            min-height: root.inputs-open ? 176px : 96px;
+            direction-slot := Rectangle {
+                x: root.side-by-side ? arena-focus.width + 8px : 0px;
+                y: root.side-by-side ? 0px : arena-focus.height + (root.show-directions ? 4px : 0px);
+                width: root.side-by-side ? max(0px, parent.width - self.x) : parent.width;
+                height: root.show-directions ? 52px : 0px;
+                if root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3)) : HorizontalLayout {
+                width: parent.width;
+                height: parent.height;
+                    spacing: 8px;
+                    HoldPointer {
+                        label: Desk.tx("Hold left", "Hold left", "按住向左", "按住向左", "按住向左");
+                        direction: "-1";
+                        available: root.input-enabled;
+                        pointer-available: root.pointer-enabled;
+                        keyboard-available: root.keyboard-enabled;
+                        active: root.button-left || root.button-key-left;
+                        start(direction) => { root.button-held(direction, true); }
+                        stop(direction) => { root.button-held(direction, false); }
+                        key-start(direction) => { root.button-key-held(direction, true); }
+                        key-stop(direction) => { root.button-key-held(direction, false); }
+                        abandon => { root.interrupt-held-input(); }
+                    }
+                    HoldPointer {
+                        label: Desk.tx("Hold right", "Hold right", "按住向右", "按住向右", "按住向右");
+                        direction: "1";
+                        available: root.input-enabled;
+                        pointer-available: root.pointer-enabled;
+                        keyboard-available: root.keyboard-enabled;
+                        active: root.button-right || root.button-key-right;
+                        start(direction) => { root.button-held(direction, true); }
+                        stop(direction) => { root.button-held(direction, false); }
+                        key-start(direction) => { root.button-key-held(direction, true); }
+                        key-stop(direction) => { root.button-key-held(direction, false); }
+                        abandon => { root.interrupt-held-input(); }
+                    }
+                }
+            }
         arena-focus := FocusScope {
             accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
             accessible-role: text;
-            height: root.inputs-open ? 48px : root.compact-operation
-                ? max(80px, min(min(root.width * 0.50, 400px), root.height - (root.width < 600px ? 224px : 208px)))
-                : max(40px, min(min(root.width * 0.50, 400px), max(40px, root.height - (root.width < 600px ? 192px : (root.compact-status ? 176px : 160px)))));
+            x: 0px;
+            y: 0px;
+            width: root.side-by-side ? min(max(0px, (parent.width - 8px) * 0.62), max(0px, parent.width - 224px)) : parent.width;
+            height: root.side-by-side ? parent.height : root.inputs-open
+                ? min(48px, max(0px, parent.height - 124px - (root.show-directions ? 56px : 0px)))
+                : min(min(parent.width * 0.50, 400px), max(0px, parent.height - (root.show-directions ? 56px : 0px)
+                    - ((root.compact-status || root.compact-operation) ? 64px : 32px)));
             changed has-focus => {
                 if (!arena-focus.has-focus) { root.clear-arena-input(); }
             }
@@ -929,19 +948,23 @@ export component PracticePage inherits Rectangle {
             }
         }
         input-scroll := ScrollView {
-            vertical-stretch: 1;
-            min-height: root.inputs-open ? 124px : ((root.compact-status || root.compact-operation) ? 64px : 32px);
+            x: root.side-by-side ? arena-focus.width + 8px : 0px;
+            y: root.side-by-side ? (root.show-directions ? 56px : 0px) : direction-slot.y + direction-slot.height + 4px;
+            width: max(0px, parent.width - self.x);
+            height: max(0px, parent.height - self.y);
+            min-height: 0px;
+            content-width: self.width;
             content-height: max(self.height, input-content.preferred-height); // OpenAI-Codex_VS_Designer02
             input-content := VerticalLayout {
-                width: root.width - 32px;
+                width: max(1px, input-scroll.width - 16px);
                 spacing: 12px;
-                if root.compact-status && !root.inputs-open : Text {
+                if (root.compact-status || root.side-by-side) && !root.inputs-open : Text {
                     text: root.practice-status;
                     color: Desk.paused ? #ffce8d : #a8bbc5;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
-                if root.compact-status && !root.inputs-open && root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
+                if (root.compact-status || root.side-by-side) && !root.inputs-open && root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
                     text: Desk.selected-devices == 0
                         ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
                         : root.selected-draft
@@ -1003,7 +1026,7 @@ export component PracticePage inherits Rectangle {
                         spacing: 8px;
                         if Desk.devices.length > 0 : VerticalLayout {
                             VerticalLayout {
-                                width: root.width - 48px;
+                                width: max(1px, input-scroll.width - 32px);
                                 spacing: 4px;
                                 for device[index] in Desk.devices : DeviceToggle {
                                     focus-request: root.setup-focus-pending && index == 0;
@@ -1021,7 +1044,7 @@ export component PracticePage inherits Rectangle {
                                 }
                             }
                         }
-                        if root.compact-inputs : Text {
+                        if root.compact-inputs || root.side-by-side : Text {
                             text: root.practice-status;
                             color: Desk.paused ? #ffce8d : #a8bbc5;
                             font-size: 14px;
@@ -1085,7 +1108,7 @@ export component PracticePage inherits Rectangle {
                             }
                             VerticalLayout {
                                 VerticalLayout {
-                                    width: root.width - 48px;
+                                    width: max(1px, input-scroll.width - 32px);
                                     spacing: 4px;
                                     for device[index] in Desk.devices : DeskButton {
                                         label: device;
@@ -1384,6 +1407,7 @@ export component PracticePage inherits Rectangle {
                     invoke => { root.release-input(); Desk.action("page", "5"); }
                 }
             }
+        }
         }
     }
 }

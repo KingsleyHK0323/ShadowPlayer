@@ -144,12 +144,13 @@ export component HomePage inherits Rectangle {
     // The keyboard is one bit in the existing multi-select device mask.
     property <bool> keyboard-selected: Desk.selected-devices - 2 * floor(Desk.selected-devices / 2) == 1;
     preferred-height: content.preferred-height + 24px;
+    // OpenAI-Codex_HomeFitAK: Tighten only narrow home spacing to keep the guide visible.
     content := VerticalLayout {
         x: 12px;
-        y: 12px;
+        y: root.width < 900px ? 8px : 12px;
         width: parent.width - 24px;
         height: self.preferred-height;
-        spacing: 8px;
+        spacing: root.width < 900px ? 4px : 8px;
         Text {
             text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
             color: #eef5fa;

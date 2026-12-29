@@ -267,6 +267,77 @@ def _journal(store):
     return row
 
 
+# OpenAI-Codex_JournalReadAK: Inspect only the selected game's guarded, in-memory journal.
+def mapping_needs_manual_recovery(repository, game_id, revision) -> bool:
+    """Return a conservative reminder; this grants no recovery or file capability."""
+    if type(repository) is not StudioRepository:
+        return True
+    return _mapping_needs_manual_recovery(repository, game_id, revision)
+
+
+# OpenAI-Codex_JournalReadAK: Keep guarded journal inspection separate from the public type gate.
+def _mapping_needs_manual_recovery(repository, game_id, revision) -> bool:
+    if (type(game_id) is not str or _HEX.fullmatch(game_id) is None
+            or type(revision) is not int or not 0 <= revision <= 2**63 - 1):
+        return True
+    try:
+        # Match StudioRepository.read's guard and load in the same critical section.
+        with repository._guard() as exists:
+            if not exists:
+                return True
+            store, _, _ = repository._load(game_id)
+            try:
+                current, value = store.read_document("video")
+                if type(current) is not int or current != revision:
+                    return True
+                if value is None:
+                    return current != 0 or _journal(store) is not None
+                if current <= 0:
+                    return True
+                # Historical sync times remain opaque in this read-only reminder.
+                state = _video()._state(value, read_legacy_sync=True)
+                clips = {clip["id"]: clip for clip in state["clips"]}
+                row = _journal(store)
+                if row is None:
+                    return False
+                records = {}
+                for record in row["payload"]["records"]:
+                    intent = _intent(record["intent"])
+                    game, clip = _split(intent.reference_id)
+                    stages = ("review", "delete_source") if intent.action == "delete_source" else ("confirm",)
+                    if (game != game_id or clip not in clips or clips[clip]["sha256"] != intent.target.digest
+                            or intent.intent_id in records or type(intent.revision) is not str
+                            or _SHA.fullmatch(intent.revision) is None
+                            or len(intent.approvals) != len(stages)
+                            or any(a.plan_id != intent.plan_id or a.stage != stage or a.confirmed is not True
+                                   for a, stage in zip(intent.approvals, stages))):
+                        return True
+                    if (intent.action == "delete_source"
+                            and (not result_available(intent.result, intent.target)
+                                 or intent.result.source_reference_id != intent.reference_id)):
+                        return True
+                    records[intent.intent_id] = record["state"]
+                # A terminal record is only conclusive when its event history agrees.
+                transitions = {"prepared": {"staged", "aborted", "restored"},
+                               "staged": {"restored", "committed"}, "committed": {"finalized"}}
+                last = {}
+                for event in row["payload"]["events"]:
+                    intent_id, status = event["id"], event["state"]
+                    if intent_id not in records:
+                        return True
+                    previous = last.get(intent_id)
+                    if ((previous is None and status != "prepared")
+                            or (previous is not None and status not in transitions.get(previous, ()))):
+                        return True
+                    last[intent_id] = status
+                return last != records or any(status not in _TERMINAL for status in records.values())
+            finally:
+                store.close()
+    except Exception:
+        # An unavailable or changed store must never be treated as a clean journal.
+        return True
+
+
 @contextmanager
 def _extra_lease(repo):
     # Match the repository's namespace lock without nesting its process-wide

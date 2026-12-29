@@ -389,7 +389,7 @@ def _model(state):
     return book, features, VideoModel(book, features)
 
 
-def _state(raw):
+def _state(raw, *, read_legacy_sync=False):
     _need(len(_canonical(raw)) <= _LIMIT)
     s = _fields(raw, "version clips book features configurations sync")
     _need(type(s["version"]) is int and s["version"] == 1)
@@ -433,12 +433,140 @@ def _state(raw):
         _text(c["name"], 80)
         InputLink(c["binding_id"], c["object_id"], 0, c["card_id"])
     for row in s["sync"]:
-        _fields(row, "id source target source_ms target_ms")
+        if read_legacy_sync:
+            # Keep malformed historical times opaque in read-only views.
+            _need(type(row) is dict and {"id", "source", "target"} <= set(row)
+                  <= {"id", "source", "target", "source_ms", "target_ms"})
+        else:
+            _fields(row, "id source target source_ms target_ms")
+            _number(row["source_ms"])
+            _number(row["target_ms"])
         _id(row["id"])
         _need(row["source"] in clips and row["target"] in clips and row["source"] != row["target"])
-        _number(row["source_ms"])
-        _number(row["target_ms"])
+        if not read_legacy_sync:
+            _need(_sync_times(row, clips) is not None)
     return s
+
+
+# OpenAI-Codex_TimeMapAK
+_SYNC_WORDS = {
+    "source": ("Source", "Source", "來源", "來源", "来源"),
+    "target": ("Target", "Target", "目標", "目標", "目标"),
+    "anchor": ("anchor", "anchor", "錨點", "錨點", "锚点"),
+    "offset": ("offset", "offset", "時間差", "時間差", "时间差"),
+    "range": ("range", "range", "區間", "區間", "区间"),
+    "read_only": ("Read-only · invalid time mapping. Correct the stored data before editing.",
+                  "Read-only · invalid time mapping. Correct the stored data before editing.",
+                  "唯讀 · 時間對映無效。修正已儲存資料後才能編輯。",
+                  "唯讀 · 時間對映無效。修正已儲存資料後才能編輯。",
+                  "只读 · 时间映射无效。修正已保存的数据后才能编辑。"),
+    "frame_estimate": ("Selected frame estimate (unverified)", "Selected frame estimate (unverified)",
+                       "已選影格估算（未核實）", "已選影格估算（未核實）", "所选帧估算（未核实）"),
+    "estimate": ("Estimated, unverified · start included, end excluded",
+                 "Estimated, unverified · start included, end excluded",
+                 "估算、未核實 · 包含起點，不含終點",
+                 "估算、未核實 · 包含起點，不含終點",
+                 "估算、未核实 · 包含起点，不含终点"),
+    "conflict": ("Unavailable · conflicting offsets", "Unavailable · conflicting offsets",
+                 "無法估算 · 時間差互相衝突", "無法估算 · 時間差互相衝突", "无法估算 · 时间差互相冲突"),
+    "invalid": ("Unavailable · invalid anchor or interval", "Unavailable · invalid anchor or interval",
+                "無法估算 · 錨點或區間無效", "無法估算 · 錨點或區間無效", "无法估算 · 锚点或区间无效"),
+}
+
+
+# OpenAI-Codex_TimeMapAK
+_MAPPING_READ_ONLY = (
+    "Read-only. A time mapping is invalid. Check the clip times and keep the original data.",
+    "Read-only. A time mapping is invalid. Check the clip times and keep the original data.",
+    "時間對映無效，目前只供檢視。請核對片段時間並保留原資料。",
+    "時間對映無效，目前只供檢視。請核對片段時間並保留原資料。",
+    "时间映射无效，目前只读。请核对片段时间并保留原数据。",
+)
+
+
+def _sync_values(row):
+    a, b = row.get("source_ms"), row.get("target_ms")
+    if all(type(t) is int and 0 <= t <= (1 << 63) - 1 for t in (a, b)):
+        return a, b
+    return None
+
+
+def _sync_times(row, clips):
+    # Each timestamp belongs to its own clip's half-open interval.
+    times = _sync_values(row)
+    source, target = clips.get(row["source"]), clips.get(row["target"])
+    if times is None or source is None or target is None or source is target:
+        return None
+    a, b = times
+    return times if source["start"] <= a < source["end"] and target["start"] <= b < target["end"] else None
+
+
+def _invalid_sync(state):
+    clips = {clip["id"]: clip for clip in state["clips"]}
+    return any(_sync_times(row, clips) is None for row in state["sync"])
+
+
+def _sync_maps(clips, rows, language, selected=None):
+    # Project only stored anchors and clip bounds. No source is opened or authorized.
+    def word(key):
+        return _SYNC_WORDS[key][_LANG.index(language)]
+
+    clip_by_id = {clip["id"]: (i + 1, clip) for i, clip in enumerate(clips)}
+    clips_by_id = {clip["id"]: clip for clip in clips}
+    pairs = {}
+    for row in rows:
+        source, target = row["source"], row["target"]
+        pair = tuple(sorted((source, target)))
+        offsets, invalid = pairs.setdefault(pair, (set(), set()))
+        times = _sync_times(row, clips_by_id)
+        src, dst = clip_by_id[source][1], clip_by_id[target][1]
+        if times is None:
+            invalid.add(True)
+        else:
+            a, b = times
+            if not (src["start"] <= a < src["end"] and dst["start"] <= b < dst["end"]):
+                invalid.add(True)
+            else:
+                offsets.add(b - a if source == pair[0] else a - b)
+
+    result = []
+    for row in rows:
+        source, target = row["source"], row["target"]
+        si, src = clip_by_id[source]
+        ti, dst = clip_by_id[target]
+        pair = tuple(sorted((source, target)))
+        offsets, invalid = pairs[pair]
+        times = _sync_times(row, clips_by_id)
+        title = row["id"]
+        location = (f"{word('source')} {si} ({source}) → "
+                    f"{word('target')} {ti} ({target})")
+        detail = location
+        delta = 0
+        if times is not None:
+            a, b = times
+            delta = b - a
+            detail += (f"\n{word('source')} {word('anchor')}: {a} ms · "
+                       f"{word('target')} {word('anchor')}: {b} ms · {word('offset')}: {delta:+d} ms")
+        status = (word("read_only") if _sync_values(row) is None else word("invalid") if invalid
+                  else word("conflict") if len(offsets) != 1 else "")
+        if not status:
+            # Translate both half-open intervals into source time before intersecting.
+            lo = max(src["start"], dst["start"] - delta)
+            hi = min(src["end"], dst["end"] - delta)
+            if lo >= hi:
+                status = word("invalid")
+            else:
+                detail += (f"\n{word('source')} {word('range')}: [{lo}, {hi}) ms ↔ "
+                           f"{word('target')} {word('range')}: [{lo + delta}, {hi + delta}) ms")
+                status = word("estimate")
+                if selected is not None and selected[0] in (source, target):
+                    selected_id, at = selected
+                    source_at = at if selected_id == source else at - delta
+                    if lo <= source_at < hi:
+                        detail += (f"\n{word('frame_estimate')}: {word('source')} {source_at} ms ↔ "
+                                   f"{word('target')} {source_at + delta} ms")
+        result.append({"title": title, "detail": detail, "status": status})
+    return result
 
 
 def _portable(state):
@@ -727,11 +855,11 @@ class NativeVideo:
         return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
                                                          revision, kind, 1)}
 
-    def _storage_view(self, repository, game, state, language, view):
+    def _storage_view(self, repository, game, state, language, view, *, read_only=False):
         unknown = _STORAGE_WORDS["unknown"][_LANG.index(language)]
         selected = self._selected["storage"]
         info = {}
-        if 0 <= selected < len(state["clips"]):
+        if not read_only and 0 <= selected < len(state["clips"]):
             clip = state["clips"][selected]
             reply = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
             if reply.get("status") == "ok" and type(reply.get("info")) is dict:
@@ -1017,9 +1145,15 @@ class NativeVideo:
                                  "detail": f"{frame_ms} ms · {link.binding_id or link.object_id or link.card_id}",
                                  "status": word(statuses[proposal.id])})
         selected_evidence_view = None
+        sync_frame = None
         if self._evidence_selection:
             try:
-                *_, selected_evidence_view = self._selected_projection(state, knowledge, language, self._revision)
+                _, _, feature, selected_book, selected_evidence_view = self._selected_projection(
+                    state, knowledge, language, self._revision)
+                if (self._live(self._game_id, clip) and self._moment_verified(
+                        self._game_id, selected_book, clip, feature)
+                        and self._review_bound(self._evidence_selection["repository"], clip)):
+                    sync_frame = (clip["id"], feature.frame.at_ms)
             except (ValueError, KeyError, TypeError, IndexError, OverflowError, UnicodeError, RecursionError):
                 self._clear_observation()
         clips = [{"title": f"{word('clip')} {i + 1}", "path": c["path"], "start": str(c["start"]),
@@ -1054,8 +1188,7 @@ class NativeVideo:
                 "selected_evidence": selected_evidence_view,
                 "configurations": [{"title": c["name"], "detail": c["id"], "status": ""}
                                    for c in state["configurations"]],
-                "catalog": catalog, "sync_maps": [{"title": r["id"], "detail": f'{r["source"]} → {r["target"]}',
-                                                   "status": ""} for r in state["sync"]],
+                "catalog": catalog, "sync_maps": _sync_maps(state["clips"], state["sync"], language, sync_frame),
                 "storage_items": [],  # Populated from verified storage information below.
                 "clip_index": self._selected["clip"], "mask_index": self._selected["mask"],
                 "observation_index": self._selected["observation"],
@@ -1124,6 +1257,7 @@ class NativeVideo:
         _need(op == "workspace_video")
         _fields(params, "action value edits language game_id payload")
         action = _text(params["action"], 64)
+        requested_action = action
         value = _text(params["value"], 128)
         edits, language, game, payload = (params[k] for k in ("edits", "language", "game_id", "payload"))
         _game(game)
@@ -1215,7 +1349,7 @@ class NativeVideo:
             self._selected = {k: -1 for k in self._selected}
             self._position = 0.0
         self._revision = revision
-        state = _state(json.loads(_canonical(raw)) if raw is not None else _empty())
+        state = _state(json.loads(_canonical(raw)) if raw is not None else _empty(), read_legacy_sync=True)
         clip = self._current(state)
         if self._inventory_context is not None:
             owner, owner_game, owner_revision, owner_index, owner_clip, owner_path, owner_sha, epoch = self._inventory_context
@@ -1255,6 +1389,7 @@ class NativeVideo:
 
         write_started = False
         write_verified = False
+        mapping_ok = False
 
         def save():
             nonlocal revision, raw, write_started, write_verified
@@ -1326,6 +1461,12 @@ class NativeVideo:
             return proposal, feature, book, projection
 
         try:
+            if _invalid_sync(state):
+                # Malformed legacy anchors remain inspectable but cannot be used for work.
+                self._revoke()
+                self._storage.revoke()
+                self._local_features.clear()
+                _need(requested_action in ("refresh", "leave", "select-sync"), "changed")
             if action in ("refresh", "leave"):
                 no_payload()
                 if action == "leave":
@@ -1891,14 +2032,54 @@ class NativeVideo:
                     self._storage.revoke()
                     self._selected = {k: -1 for k in self._selected}
                 self._revision = latest
-                state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+                state = _state(json.loads(_canonical(committed)) if committed is not None else _empty(), read_legacy_sync=True)
             except Exception:
                 self._revoke()
                 self._storage.revoke()
                 self._selected = {k: -1 for k in self._selected}
                 state = _empty()
                 self._status = "save_uncertain" if write_started else "changed"
+        else:
+            mapping_ok = requested_action in ("refresh", "leave", "select-sync") and not extra
         view = self._view(state, knowledge, language, extra)
-        return self._storage_view(repository, game, state, language, view)
+        read_only = _invalid_sync(state)
+        view = self._storage_view(repository, game, state, language, view, read_only=read_only)
+        if read_only:
+            # Apply after storage projection so it cannot re-enable management actions.
+            for key in ("can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",
+                        "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+                        "can_clear_cache", "can_delete_original", "region_authorized"):
+                view[key] = False
+            # Optional affirmative-only fields must be absent when disabled.
+            view.pop("can_recheck", None)
+            view["selected_evidence"] = None
+            view["moments"] = []
+            view["region_summary"] = ""
+            # An outstanding decoder must still be joined before read-only status is emitted.
+            if (mapping_ok and view["sync_maps"] and view["verified"] is True
+                    and not self._uses and not self._job and not self._size_job
+                    and not self._pending and not self._storage_pending
+                    and not self._permit and not self._evidence_selection):
+                view["status_code"] = "mapping_read_only"
+                view["status"] = _MAPPING_READ_ONLY[_LANG.index(language)]
+                view["observations"] = []
+                view["review_stage"] = 0
+                view["review_kind"] = view["review_token"] = view["review_path"] = view["review_detail"] = ""
+                view["analysis_counts"] = None
+                view["busy"] = view["paused"] = False
+                view["stop_jobs"] = []
+                view["progress_label"] = ""
+                view["progress"] = 0.0
+                # This is a journal reminder only. A missing or failed reader stays conservative.
+                try:
+                    from shadowplayer_worker.workspace import video_registry
+                    reminder = video_registry.mapping_needs_manual_recovery(repository, game, self._revision)
+                    view["manual_recovery_required"] = reminder if type(reminder) is bool else True
+                except Exception:
+                    view["manual_recovery_required"] = True
+            elif view["status_code"] not in ("invalid", "changed", "busy", "save_uncertain", "unbound"):
+                view["status_code"] = "changed"
+                view["status"] = _MESSAGES["changed"][_LANG.index(language)]
+        return view
 
 # OpenAI-Codex_SizeServiceU

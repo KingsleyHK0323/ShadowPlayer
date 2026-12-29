@@ -11,6 +11,7 @@
 // OpenAI-Codex_GameStartGate
 // OpenAI-Codex_BindingBridgeAF
 // OpenAI-Codex_DraftGuardAH
+//! OpenAI-Codex_CopyViewAK
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -98,6 +99,32 @@ struct BindingConflict {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct UiCopy {
+    language: String,
+    notice: [String; 5],
+    steps: Vec<StepCopy>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepCopy {
+    id: String,
+    title: [String; 5],
+    // An explicit null is required for user-authored subjects.
+    #[serde(deserialize_with = "copy_detail")]
+    detail: Option<[String; 5]>,
+}
+
+fn copy_detail<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[String; 5]>, D::Error> {
+    Option::<[String; 5]>::deserialize(d)
+}
+
+fn copy_object<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<UiCopy>, D::Error> {
+    UiCopy::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
     games: Vec<Game>,
     game_id: String,
@@ -131,6 +158,8 @@ struct Snapshot {
     binding_conflicts: Vec<BindingConflict>,
     #[serde(default)]
     display: Option<DisplaySchema>,
+    #[serde(default, deserialize_with = "copy_object")]
+    ui_copy: Option<UiCopy>,
 }
 
 fn game_id(s: &str) -> bool {
@@ -498,6 +527,54 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
     }
 }
 
+fn copy_index(language: &str) -> Option<usize> {
+    ["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"].iter().position(|v| *v == language)
+}
+
+fn copy_texts(texts: &[String; 5]) -> bool {
+    texts.iter().all(|v| !v.trim().is_empty() && v.len() <= 1024 && !v.chars().any(char::is_control))
+}
+
+// Copy is tied to the exact response and request language. Subjects remain in the original rows.
+fn valid_copy(s: &Snapshot, requested: &str) -> bool {
+    let Some(copy) = s.ui_copy.as_ref() else { return true };
+    let Some(index) = copy_index(requested) else { return false };
+    if copy.language != requested || !copy_texts(&copy.notice) || copy.notice[index] != s.notice
+        || copy.steps.len() != s.steps.len() || copy.steps.len() > 100
+    { return false; }
+    let mut ids = BTreeSet::new();
+    copy.steps.iter().zip(&s.steps).all(|(p, row)| {
+        p.id == row.id && ids.insert(p.id.as_str()) && copy_texts(&p.title) && p.title[index] == row.title
+            && match (&p.detail, s.section == 5) {
+                (Some(detail), true) => copy_texts(detail) && detail[index] == row.detail,
+                (None, false) => true,
+                _ => false,
+            }
+    })
+}
+
+fn copy_steps(s: &Snapshot, language: &str) -> Vec<KnowledgeRow> {
+    let index = copy_index(language);
+    s.steps.iter().enumerate().map(|(i, r)| {
+        let mut out = row(r);
+        if let (Some(copy), Some(index)) = (s.ui_copy.as_ref(), index) {
+            if let Some(p) = copy.steps.get(i).filter(|p| p.id == r.id) {
+                out.title = p.title[index].as_str().into();
+                if s.section == 5 {
+                    if let Some(detail) = p.detail.as_ref() {
+                        out.detail = detail[index].as_str().into();
+                    }
+                }
+            }
+        }
+        out
+    }).collect()
+}
+
+fn review_display_allowed(rendered: Option<&str>, current: &str, locked: bool) -> bool {
+    !locked && rendered == Some(current)
+}
+
 fn display_key(key: &str) -> bool {
     matches!(key, "name" | "cost" | "value" | "effect" | "trigger" | "game-name"
         | "restore-path" | "field-key" | "field-label" | "field-kind" | "required"
@@ -731,6 +808,17 @@ fn visible_suspended_game(suspended: bool, snapshot: Option<&Snapshot>, game: &s
     suspended && game_id(game) && visible == game && snapshot.is_some_and(|s| s.game_id == game)
 }
 
+// OpenAI-Codex_CopyViewAK: An empty selection is valid only in the same live context.
+fn same_empty_game(suspended: bool, snapshot: Option<&Snapshot>, game: &str, visible: &str) -> bool {
+    !suspended && game.is_empty() && visible.is_empty() && snapshot.is_some_and(|s| s.game_id.is_empty())
+}
+
+// Legacy snapshots retain their original notice when no copy is available.
+fn copy_notice<'a>(s: &'a Snapshot, language: &str) -> &'a str {
+    s.ui_copy.as_ref().and_then(|copy| copy_index(language).map(|i| copy.notice[i].as_str()))
+        .unwrap_or(s.notice.as_str())
+}
+
 // A stale translation is never inferred from the contents of a field.
 fn stale_labels(rendered: Option<&str>, current: &str) -> bool {
     rendered.is_some_and(|previous| previous != current)
@@ -909,7 +997,7 @@ impl KnowledgeHost {
         let lang = ui.global::<Desk>().get_lang();
         let base: slint::SharedString = if self.suspended {
             super::text(lang, "draft")
-        } else { snapshot.notice.as_str().into() };
+        } else { copy_notice(snapshot, language(ui)).into() };
         if snapshot.reviewing && self.review_language_locked {
             let guidance = super::tr(lang, "Language changed. Cancel this review and start it again to confirm.",
                 "Language changed. Cancel this review and start it again to confirm.",
@@ -927,7 +1015,7 @@ impl KnowledgeHost {
         } else if self.suspended {
             // A suspended draft remains local until the existing recovery flow verifies it.
             base
-        } else if stale_labels(self.rendered_language, language(ui)) {
+        } else if snapshot.ui_copy.is_none() && stale_labels(self.rendered_language, language(ui)) {
             let guidance = if snapshot.display.is_some() {
                 super::tr(lang, "Standard field labels follow the selected language. Draft values are unchanged.",
                     "Standard field labels follow the selected language. Draft values are unchanged.",
@@ -947,23 +1035,36 @@ impl KnowledgeHost {
             || self.snapshot.as_ref().is_some_and(|s| s.reviewing);
     }
 
-    // Update only the notice for the same visible game; never republish
-    // user fields, review data or rows on a language change.
+    // Refresh only standard copy for the same visible game; never republish
+    // user fields or review data on a language change.
     pub(super) fn refresh_language_notice(&self, ui: &DeskWindow, game: &str) {
         let st = ui.global::<Studio>();
         if visible_suspended_game(true, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
             if let Some(snapshot) = self.snapshot.as_ref() {
                 st.set_k_notice(self.notice_text(ui, snapshot));
+                if !self.suspended && snapshot.ui_copy.is_some() {
+                    st.set_k_steps(model(copy_steps(snapshot, language(ui))));
+                }
             }
-            if self.review_language_locked || self.suspended {
+            if !review_display_allowed(self.rendered_language, language(ui),
+                self.review_language_locked || self.suspended) {
+                st.set_k_review_title("".into());
+                st.set_k_review_lines(strings(&[]));
                 st.set_k_review_id("".into());
                 st.set_k_can_confirm(false);
             }
         } else {
             st.set_k_review_id("".into());
             st.set_k_can_confirm(false);
-            // A draft without a verifiable visible game remains local and unarmed.
-            if self.dirty() || self.suspended {
+            st.set_k_review_title("".into());
+            st.set_k_review_lines(strings(&[]));
+            if same_empty_game(self.suspended, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
+                // Empty-game drafts and reviews still have a verified presentation context.
+                if let Some(snapshot) = self.snapshot.as_ref() {
+                    st.set_k_notice(self.notice_text(ui, snapshot));
+                }
+            } else if self.dirty() || self.suspended {
+                // An unverified draft remains local and unarmed.
                 st.set_k_notice(draft_language_notice(ui.global::<Desk>().get_lang()));
             }
         }
@@ -1056,12 +1157,16 @@ impl KnowledgeHost {
         st.set_k_can_delete(s.can_delete && !locked);
         st.set_k_busy(self.pending.is_some());
         st.set_k_transfer_path(s.transfer_path.as_str().into());
-        st.set_k_steps(model(s.steps.iter().map(row).collect()));
+        st.set_k_steps(model(if self.suspended {
+            s.steps.iter().map(row).collect()
+        } else { copy_steps(s, language(ui)) }));
         st.set_k_selected_step(s.selected_step.as_str().into());
         st.set_k_reviewing(s.reviewing && !self.suspended);
         self.publish_review_controls(ui);
-        st.set_k_review_title(s.review_title.as_str().into());
-        st.set_k_review_lines(strings(&s.review_lines));
+        let show_review = review_display_allowed(self.rendered_language, language(ui),
+            self.review_language_locked || self.suspended);
+        st.set_k_review_title(if show_review { s.review_title.as_str().into() } else { "".into() });
+        st.set_k_review_lines(if show_review { strings(&s.review_lines) } else { strings(&[]) });
 
         st.set_k_notice(self.notice_text(ui, s));
     }
@@ -1072,7 +1177,7 @@ impl KnowledgeHost {
         let params = json!({
             "action": action, "value": value, "edits": self.edits,
             "query": st.get_k_query().as_str(), "filter": st.get_k_filter(),
-            "language": language(ui), "display_schema": 1,
+            "language": language(ui), "display_schema": 1, "copy_schema": 1,
         });
         match worker.submit("workspace_knowledge", params) {
             Ok(id) => {
@@ -1225,7 +1330,8 @@ impl KnowledgeHost {
             let Some(reply) = worker.poll() else { return };
             let request = self.pending.take().expect("pending knowledge request");
             let decoded = if reply.id == id && reply.frame_rgb.is_none() {
-                reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok()).filter(valid)
+                reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok())
+                    .filter(|s| valid(s) && valid_copy(s, request.language))
             } else { None };
             let decoded = decoded.filter(|next| {
                 if !binding_projection_reply(self.snapshot.as_ref(), &request.action, &request.value, next) {
@@ -1327,6 +1433,107 @@ impl KnowledgeHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_game_language_changes_keep_guidance_but_never_rearm_reviews() {
+        for restore in [false, true] {
+            let mut s = restore_snapshot("Synthetic game", if restore { "/local/backup.json" } else { "" });
+            if !restore { s.fields.retain(|f| f.id == "game-name"); }
+            s.notice = "Review ready".into();
+            s.ui_copy = Some(UiCopy {
+                language: "en-US".into(),
+                notice: std::array::from_fn(|i| if i == 0 { s.notice.clone() } else { format!("Notice {i}") }),
+                steps: Vec::new(),
+            });
+            s.reviewing = true;
+            s.can_confirm = true;
+            s.review_id = "ticket".into();
+            s.review_lines = vec!["Original review".into()];
+            assert!(same_empty_game(false, Some(&s), "", ""));
+            assert!(!same_empty_game(true, Some(&s), "", ""));
+            assert!(!same_empty_game(false, Some(&s), "other", ""));
+            assert!(!same_empty_game(false, Some(&s), "", "other"));
+            assert!(!same_empty_game(false, None, "", ""));
+            assert_eq!(copy_notice(&s, "zh-TW"), "Notice 3");
+            let mut legacy = s.clone();
+            legacy.ui_copy = None;
+            assert_eq!(copy_notice(&legacy, "zh-TW"), "Review ready");
+            let mut host = KnowledgeHost { snapshot: Some(s), rendered_language: Some("en-US"), ..Default::default() };
+            host.language_changed();
+            host.language_changed();
+            assert!(host.review_language_locked);
+            let snapshot = host.snapshot.as_ref().unwrap();
+            assert!(review_button_id(snapshot, host.rendered_language, "en-US", host.review_language_locked).is_empty());
+            assert_eq!(snapshot.review_id, "ticket");
+            assert_eq!(snapshot.review_lines, ["Original review"]);
+        }
+    }
+
+
+    fn copy_fixture() -> Snapshot {
+        let mut s = audit_snapshot(0, &[3, 2], false);
+        s.notice = "Ready".into();
+        s.ui_copy = Some(UiCopy {
+            language: "en-US".into(),
+            notice: std::array::from_fn(|i| if i == 0 { s.notice.clone() } else { format!("Notice {i}") }),
+            steps: s.steps.iter().map(|r| StepCopy {
+                id: r.id.clone(),
+                title: std::array::from_fn(|i| if i == 0 { r.title.clone() } else { format!("Title {i}") }),
+                detail: Some(std::array::from_fn(|i| if i == 0 { r.detail.clone() } else { format!("Detail {i}") })),
+            }).collect(),
+        });
+        s
+    }
+
+    #[test]
+    fn copy_requires_matching_language_rows_and_bounded_text() {
+        let s = copy_fixture();
+        assert!(valid_copy(&s, "en-US"));
+        assert!(!valid_copy(&s, "zh-TW"));
+        let mut bad = s.clone();
+        bad.ui_copy.as_mut().unwrap().steps.swap(0, 1);
+        assert!(!valid_copy(&bad, "en-US"));
+        let mut bad = s.clone();
+        bad.ui_copy.as_mut().unwrap().notice[0] = "Other".into();
+        assert!(!valid_copy(&bad, "en-US"));
+        for text in ["".to_string(), "bad\ntext".into(), "x".repeat(1025)] {
+            let mut bad = s.clone();
+            bad.ui_copy.as_mut().unwrap().steps[0].title[2] = text;
+            assert!(!valid_copy(&bad, "en-US"));
+        }
+        let mut bad = s.clone();
+        bad.ui_copy.as_mut().unwrap().steps[0].detail = None;
+        assert!(!valid_copy(&bad, "en-US"));
+        assert!(copy_object(Value::Null).is_err());
+        assert!(serde_json::from_value::<StepCopy>(json!({"id":"3","title":["a","b","c","d","e"]})).is_err());
+    }
+
+    #[test]
+    fn copy_changes_only_standard_step_text_and_never_rearms_review() {
+        let mut s = copy_fixture();
+        let projected = copy_steps(&s, "zh-TW");
+        assert_eq!(projected[0].title.as_str(), "Title 3");
+        assert_eq!(projected[0].detail.as_str(), "Detail 3");
+        s.section = 4;
+        s.steps[0].detail = "User subject · Changed".into();
+        for step in &mut s.ui_copy.as_mut().unwrap().steps { step.detail = None; }
+        assert!(valid_copy(&s, "en-US"));
+        let projected = copy_steps(&s, "zh-TW");
+        assert_eq!(projected[0].detail.as_str(), "User subject · Changed");
+        assert_eq!(s.steps[0].detail, "User subject · Changed");
+        s.reviewing = true;
+        s.can_confirm = true;
+        s.review_id = "ticket".into();
+        s.review_lines = vec!["Original review".into()];
+        let mut host = KnowledgeHost { snapshot: Some(s), rendered_language: Some("en-US"), ..Default::default() };
+        host.language_changed();
+        host.language_changed();
+        assert!(host.review_language_locked);
+        assert!(!review_display_allowed(host.rendered_language, "en-US", host.review_language_locked));
+        assert_eq!(host.snapshot.as_ref().unwrap().review_lines, ["Original review"]);
+        assert_eq!(host.snapshot.as_ref().unwrap().review_id, "ticket");
+        assert!(review_button_id(host.snapshot.as_ref().unwrap(), Some("en-US"), "en-US", true).is_empty());
+    }
 
     fn audit_snapshot(page: i32, ids: &[u64], more: bool) -> Snapshot {
         let row = |n: &u64| json!({

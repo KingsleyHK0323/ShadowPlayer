@@ -46,12 +46,13 @@ fn cases(scale: f32) -> VecDeque<Case> {
     let views: &[usize] = if scale == 1.0 {
         &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     } else {
-        &[0, 1, 5, 6, 8, 9]
+        &[0, 1, 2, 3, 5, 6, 8, 9]
     };
     let mut result = VecDeque::new();
     for wide in [false, true] {
         for language in 0..LANGUAGES.len() {
             for &view in views {
+                if scale != 1.0 && wide && matches!(view, 2 | 3) { continue; }
                 result.push_back(Case { wide, language, view });
             }
         }
@@ -146,6 +147,159 @@ fn evidence_directory(scale: f32) -> Result<Option<PathBuf>, &'static str> {
     Ok(Some(directory))
 }
 // A sampled signature detects unchanged frames during this run only. It is not a golden image.
+// OpenAI-Codex_ArenaProofAK: Match only the synthetic play field in narrow practice views.
+// Five grid lines, the field fill and both positioned markers distinguish it from UI chrome.
+fn arena_matches(
+    width: usize, height: usize, scale: f32, pixel: impl Fn(usize, usize) -> [u8; 3],
+) -> bool {
+    if width == 0 || height == 0 || !scale.is_finite() || !(0.5..=4.0).contains(&scale) {
+        return false;
+    }
+    fn near(p: [u8; 3], color: [u8; 3], tolerance: i32) -> bool {
+        p.iter().zip(color).map(|(&a, b)| {
+            let d = i32::from(a) - i32::from(b);
+            d * d
+        }).sum::<i32>() <= tolerance * tolerance
+    }
+    let top_limit = (156.0 * scale).floor() as usize;
+    let bottom = height.saturating_sub((36.0 * scale).ceil() as usize);
+    let min_span = (217.0 * scale).ceil() as usize;
+    let gap = (12.0 * scale).ceil() as usize;
+    if top_limit >= bottom || min_span > width { return false; }
+    let grid = [0x1d, 0x30, 0x39];
+    let fill = [0x0c, 0x15, 0x1c];
+    let grid_at = |x, y| near(pixel(x, y), grid, 23);
+    let candidate = |left: usize, right: usize, first_y: usize| {
+        let w = (right - left + 1) as f32;
+        let h = w / 1.6;
+        let top = first_y as f32 - h / 6.0;
+        if top < top_limit as f32 - 2.0 * scale
+            || top + h > bottom as f32 + 2.0 * scale
+            || top < 0.0 || top + h >= height as f32
+        { return false; }
+        let x0 = left as f32;
+        let radius = (2.0 * scale).ceil() as usize;
+        // Each line must cover most of the inferred field at the expected spacing.
+        for line in 1..=5 {
+            let y = (top + h * line as f32 / 6.0).round() as usize;
+            let mut best = 0;
+            for yy in y.saturating_sub(radius)..=y.saturating_add(radius).min(height - 1) {
+                let count = (left..=right).filter(|&x| grid_at(x, yy)).count();
+                best = best.max(count);
+            }
+            if best * 100 < (right - left + 1) * 75 { return false; }
+        }
+        let mut background = 0;
+        for iy in 0..12 {
+            for ix in 0..12 {
+                let x = (x0 + w * (ix as f32 + 0.5) / 12.0) as usize;
+                let y = (top + h * (iy as f32 + 0.5) / 12.0) as usize;
+                if x < width && y < height && near(pixel(x, y), fill, 15) { background += 1; }
+            }
+        }
+        if background < 100 { return false; }
+        let marker = |cx: f32, cy: f32, mw: f32, mh: f32, color: [u8; 3], fraction: f32| {
+            let pad = 2.0 * scale;
+            let xa = (cx - mw / 2.0 - pad).floor().max(0.0) as usize;
+            let xb = ((cx + mw / 2.0 + pad).ceil() as usize).min(width);
+            let ya = (cy - mh / 2.0 - pad).floor().max(0.0) as usize;
+            let yb = ((cy + mh / 2.0 + pad).ceil() as usize).min(height);
+            let mut count = 0;
+            for y in ya..yb {
+                for x in xa..xb {
+                    count += usize::from(near(pixel(x, y), color, 45));
+                }
+            }
+            count as f32 >= mw * mh * fraction
+        };
+        let ball = w * 0.035;
+        let paddle_h = (h * 0.028).max(5.0 * scale);
+        marker(x0 + w * 0.68, top + h * 0.42, ball, ball, [0xff, 0xce, 0x8d], 0.30)
+            && marker(x0 + w * 0.35, top + h * 0.89 + paddle_h / 2.0,
+                      w * 0.20, paddle_h, [0x8e, 0xea, 0xf1], 0.40)
+    };
+    for y in top_limit..bottom {
+        let mut start = None;
+        let mut last = 0;
+        let mut hits = 0;
+        for x in 0..width {
+            if grid_at(x, y) {
+                if start.is_none() { start = Some(x); }
+                last = x;
+                hits += 1;
+            } else if let Some(left) = start {
+                if x - last > gap {
+                    let span = last - left + 1;
+                    if span >= min_span && hits * 100 >= span * 80 && candidate(left, last, y) {
+                        return true;
+                    }
+                    start = None;
+                    hits = 0;
+                }
+            }
+        }
+        if let Some(left) = start {
+            let span = last - left + 1;
+            if span >= min_span && hits * 100 >= span * 80 && candidate(left, last, y) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod arena_probe_tests {
+    use super::arena_matches;
+
+    fn fixture(scale: f32, field_width: f32, top: f32, missing: u8) -> (usize, usize, Vec<[u8; 3]>) {
+        let width = (720.0 * scale) as usize;
+        let height = (480.0 * scale) as usize;
+        let mut pixels = vec![[0x0c, 0x10, 0x14]; width * height];
+        let left = 80.0 * scale;
+        let w = field_width * scale;
+        let h = w / 1.6;
+        let top = top * scale;
+        for y in 0..height {
+            for x in 0..width {
+                let xx = x as f32 - left;
+                let yy = y as f32 - top;
+                if xx < 0.0 || xx >= w || yy < 0.0 || yy >= h { continue; }
+                let mut p = [0x0c, 0x15, 0x1c];
+                for line in 1..=5 {
+                    if missing != line && (yy - h * line as f32 / 6.0).abs() < 0.6 * scale {
+                        p = [0x1d, 0x30, 0x39];
+                    }
+                }
+                let ball = w * 0.035;
+                if missing != 6 && (xx - w * 0.68).abs() < ball / 2.0
+                    && (yy - h * 0.42).abs() < ball / 2.0
+                { p = [0xff, 0xce, 0x8d]; }
+                let ph = (h * 0.028).max(5.0 * scale);
+                if missing != 7 && (xx - w * 0.35).abs() < w * 0.10
+                    && yy >= h * 0.89 && yy < h * 0.89 + ph
+                { p = [0x8e, 0xea, 0xf1]; }
+                pixels[y * width + x] = p;
+            }
+        }
+        (width, height, pixels)
+    }
+
+    #[test]
+    fn field_size_grid_and_markers_are_required_at_scaled_sizes() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (w, top, missing, expected) in [
+                (224.0, 190.0, 0, true), (115.0, 190.0, 0, false),
+                (224.0, 40.0, 0, false), (224.0, 190.0, 3, false),
+                (224.0, 190.0, 6, false), (224.0, 190.0, 7, false),
+            ] {
+                let (width, height, pixels) = fixture(scale, w, top, missing);
+                assert_eq!(arena_matches(width, height, scale, |x, y| pixels[y * width + x]), expected);
+            }
+        }
+    }
+}
+
 fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32, evidence: Option<&Path>) -> Result<u64, &'static str> {
     let window = ui.window();
     let scale = window.scale_factor();
@@ -174,6 +328,15 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32, evidence: Option<&P
     }
     if width.abs_diff(size.width as usize) > 2 || height.abs_diff(size.height as usize) > 2 {
         return Err("snapshot-size-mismatch");
+    }
+
+    if !case.wide && matches!(case.view, 2 | 3)
+        && !arena_matches(width, height, scale, |x, y| {
+            let p = pixels[y * width + x];
+            [p.r, p.g, p.b]
+        })
+    {
+        return Err("practice-arena-size");
     }
 
     // Exclude the common header, footer and navigation from the content check.

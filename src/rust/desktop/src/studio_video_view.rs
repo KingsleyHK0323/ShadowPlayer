@@ -227,12 +227,21 @@ pub(super) struct Storage {
     pub clip_sha256: String,
 }
 
+// OpenAI-Codex_ReadOnlyMapAK: These strings are the exact service contract.
+pub(super) const MAPPING_READ_ONLY_WORDS: [&str; 5] = [
+    "Read-only. A time mapping is invalid. Check the clip times and keep the original data.",
+    "Read-only. A time mapping is invalid. Check the clip times and keep the original data.",
+    "時間對映無效，目前只供檢視。請核對片段時間並保留原資料。",
+    "時間對映無效，目前只供檢視。請核對片段時間並保留原資料。",
+    "时间映射无效，目前只读。请核对片段时间并保留原数据。",
+];
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StatusCode {
     Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
     Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy, SaveUncertain,
-    CommittedStageRetained, RecoveryRequired,
+    CommittedStageRetained, RecoveryRequired, MappingReadOnly,
 }
 
 impl StatusCode {
@@ -402,6 +411,7 @@ impl View {
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
                 | "review_detail" | "prediction" | "can_recheck" | "review_only" | "verified_proposals"))
         { return None; }
+        if v.status_code == StatusCode::MappingReadOnly && !v.mapping_read_only_valid() { return None; }
         if !v.moments.is_empty() {
             let (clip, _) = v.selected()?;
             let start = super::milliseconds(&clip.start)?;
@@ -433,6 +443,44 @@ impl View {
             { return None; }
         }
         Some(v)
+    }
+
+    // A malformed historical mapping is inspectable without granting any operation.
+    fn mapping_read_only_valid(&self) -> bool {
+        self.status_code == StatusCode::MappingReadOnly && self.verified
+            && MAPPING_READ_ONLY_WORDS.contains(&self.status.as_str())
+            && !self.sync_maps.is_empty() && self.observations.is_empty() && self.observation_index == -1
+            && self.selected_evidence.is_none() && self.moments.is_empty() && self.region_summary.is_empty()
+            && !self.region_authorized && !self.busy && !self.paused && self.stop_jobs.is_empty()
+            && self.storage_recoveries.is_empty()
+            && !self.can_edit && !self.can_analyze && !self.can_pause && !self.can_resume
+            && !self.can_cancel && !self.can_review && !self.can_configure && !self.can_transfer
+            && !self.can_relink && !self.can_unlink && !self.can_clear_cache && !self.can_delete_original
+            && self.progress == 0.0 && self.progress_label.is_empty()
+            && self.extra.get("review_stage").and_then(Value::as_u64) == Some(0)
+            && ["review_kind", "review_token", "review_path", "review_detail"].iter()
+                .all(|k| self.extra.get(*k).and_then(Value::as_str) == Some(""))
+            && self.extra.iter().all(|(key, value)| match key.as_str() {
+                "review_stage" | "review_kind" | "review_token" | "review_path" | "review_detail" => true,
+                "analysis_counts" => value.is_null(),
+                "area_revision" => value.as_u64().is_some(),
+                "game_selected" => value.as_bool() == Some(true),
+                "catalog_query" | "selected_configuration_id" | "selected_catalog_id" | "selected_catalog_kind"
+                | "selected_binding_id" | "selected_card_id" | "selected_object_id" =>
+                    value.as_str().is_some_and(|s| s.len() <= 4096),
+                _ => false,
+            })
+    }
+
+    pub(super) fn mapping_read_only(&self) -> bool { self.status_code == StatusCode::MappingReadOnly }
+
+    pub(super) fn mapping_action(&self, action: &str, value: &str) -> bool {
+        self.mapping_read_only() && match action {
+            "refresh" | "leave" => value.is_empty(),
+            "select-sync" => value.parse::<usize>().ok().is_some_and(|i|
+                i < self.sync_maps.len() && i.to_string() == value),
+            _ => false,
+        }
     }
 
     pub(super) fn can_recheck(&self) -> bool { self.extra.get("can_recheck").and_then(Value::as_bool) == Some(true) }
@@ -469,7 +517,7 @@ impl View {
 
     /// A recovery is actionable only for the selected, identified clip.
     pub(super) fn recovery_choice(&self) -> Option<&Recovery> {
-        if self.manual_recovery_required || self.storage_recoveries.len() != 1 { return None; }
+        if self.mapping_read_only() || self.manual_recovery_required || self.storage_recoveries.len() != 1 { return None; }
         let index = usize::try_from(self.storage_index).ok()?;
         let row = self.storage_items.get(index)?;
         let clip = self.clips.get(index)?;
@@ -483,7 +531,7 @@ impl View {
     }
 
     pub(super) fn cleanup_allowed(&self) -> bool {
-        self.reference_pending == 0 && !self.recovery_manual() && self.storage_recoveries.is_empty()
+        !self.mapping_read_only() && self.reference_pending == 0 && !self.recovery_manual() && self.storage_recoveries.is_empty()
     }
 
     pub(super) fn clear_reference(ui: &DeskWindow) {
@@ -492,6 +540,13 @@ impl View {
     }
 
     pub(super) fn paint_recovery(&self, ui: &DeskWindow) {
+        if self.mapping_read_only() {
+            // OpenAI-Codex_ReadOnlyMapAK: A manual notice never exposes a recovery ticket.
+            let s = ui.global::<Studio>();
+            s.set_v_recovery_id("".into()); s.set_v_recovery_state("".into());
+            s.set_v_recovery_manual(self.manual_recovery_required);
+            return;
+        }
         let s = ui.global::<Studio>();
         let choice = self.recovery_choice();
         s.set_v_recovery_id(choice.map_or("", |r| r.id.as_str()).into());
@@ -516,7 +571,8 @@ impl View {
             v.selected().map(|(clip, row)| (clip.path.as_str(), clip.start.as_str(),
                 clip.end.as_str(), row.title.as_str(), row.clip_sha256.as_str()))
         }
-        if !fresh.verified || fresh.busy || fresh.paused || !fresh.stop_jobs.is_empty()
+        if self.mapping_read_only() || fresh.mapping_read_only()
+            || !fresh.verified || fresh.busy || fresh.paused || !fresh.stop_jobs.is_empty()
             || fresh.status_code != StatusCode::Ready || fresh.extra.contains_key("confirmation")
             || fresh.extra.get("review_stage").and_then(Value::as_i64) != Some(0)
             || fresh.can_pause || fresh.can_resume || fresh.can_cancel

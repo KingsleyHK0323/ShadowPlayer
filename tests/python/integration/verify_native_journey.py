@@ -25,6 +25,7 @@ import time
 import zipfile
 
 # OpenAI-Codex_JourneyDiagnosis
+# OpenAI-Codex_JourneySignalAK
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
 # OpenAI-Codex_journey_wire_u
@@ -360,6 +361,15 @@ studio_game_identity studio_game_selection studio_entry_review studio_game_chang
 studio_video_identity studio_video_authority studio_return_identity studio_exit_state
 video_environment video_tools video_fixture video_profile video_root video_game video_entry
 video_select video_clip video_mask video_scope video_analyze video_export video_reload video_exit
+video_reload_authorized video_reload_error video_reload_page video_reload_preview video_reload_running video_reload_select_authorized video_reload_select_error video_reload_select_page video_reload_select_preview video_reload_select_running video_return_authorized video_return_error video_return_page video_return_preview video_return_running
+video_export_draft video_export_draft_timeout video_export_wait video_export_wait_timeout
+video_reload_authority video_reload_busy_timeout video_reload_clip video_reload_clips
+video_reload_fixture video_reload_game video_reload_game_timeout video_reload_mask
+video_reload_observations video_reload_select video_reload_select_authority video_reload_select_busy_timeout
+video_reload_select_clip video_reload_select_game video_reload_select_mask video_reload_select_observations
+video_reload_select_timeout video_reload_tab_timeout video_reload_verify_timeout video_reload_wait
+video_return video_return_authority video_return_dirty video_return_game
+video_return_knowledge video_return_timeout
 editor_environment editor_exists editor_fixture editor_path editor_bytes editor_changed
 editor_tree editor_backup editor_replace editor_timeout editor_state editor_navigation
 editor_cancel editor_save editor_reload
@@ -370,32 +380,79 @@ FAILURE_LINES = {
 }
 
 
-def read_journey_stderr(stream):
-    """Discard all bytes except a single exact, bounded, allowlisted failure code."""
+# OpenAI-Codex_JourneySignalAK: Prefixes classify failures only; none authorize output.
+OUTPUT_PREFIXES = (
+    ("slint_binding", (b"Binding loop detected", b"Slint: Binding loop detected")),
+    ("fontconfig", (b"Fontconfig error:", b"Fontconfig warning:")),
+    ("xdg_runtime", (b"error: XDG_RUNTIME_DIR", b"XDG_RUNTIME_DIR is invalid")),
+    ("x11", (b"X11 error:", b"X11 connection", b"X Error of failed request:",
+             b"Failed to initialize X11", b"Xlib:")),
+    ("xkb", (b"xkbcommon:",)),
+    ("graphics", (b"libEGL warning:", b"MESA:", b"libGL error:")),
+    ("gtk", (b"Gtk-WARNING **:", b"Gtk-WARNING:")),
+    ("panic", (b"thread 'main' panicked at ", b"panicked at ")),
+)
+OUTPUT_CATEGORIES = frozenset(("other", "mixed", *(name for name, _ in OUTPUT_PREFIXES)))
+
+
+def output_category(line):
+    if type(line) is bytes:
+        for category, prefixes in OUTPUT_PREFIXES:
+            if line.startswith(prefixes):
+                return category
+    return "other"
+
+
+def output_failure(phase, stream, category):
+    # Only these constants may enter the public failure code.
+    if phase not in EVIDENCE or stream not in ("stdout", "stderr") or category not in OUTPUT_CATEGORIES:
+        return qa.Failure("journey_extra_output")
+    return qa.Failure(f"journey_output_{phase}_{stream}_{category}")
+
+
+def read_journey_stderr_detail(stream):
+    """Discard bytes after bounded prefix classification and exact failure-line checks."""
     code, seen, invalid, total = None, False, False, 0
+    category, line_start = "other", True
     while True:
-        line = stream.readline(129)
-        if not line:
-            return (None if invalid else code), seen, False
-        total += len(line)
+        chunk = stream.readline(129)
+        if not chunk:
+            return (None if invalid else code), seen, False, category
+        total += len(chunk)
         if total > 65536:
-            return None, True, True
-        if seen or line not in FAILURE_LINES:
+            return None, True, True, "other"
+        if line_start:
+            # Recognized prefixes are hints only. Unknown continuation lines do not
+            # erase a hint, and distinct recognized prefixes produce a fixed category.
+            current = output_category(chunk)
+            if current != "other":
+                category = current if category == "other" else (
+                    category if category == current else "mixed")
+        if seen or chunk not in FAILURE_LINES:
             invalid = True
         else:
-            code = FAILURE_LINES[line]
+            code = FAILURE_LINES[chunk]
         seen = True
+        line_start = chunk.endswith(b"\n")
+
+
+def read_journey_stderr(stream):
+    """Return only the exact failure code and stream flags for existing callers."""
+    return read_journey_stderr_detail(stream)[:3]
+
 
 
 class JourneyChild(qa.Child):
     def __init__(self, *args):
         self.failure_code = None
         self.stderr_seen = False
+        self.stderr_category = "other"
         super().__init__(*args)
 
     def _stderr(self):
         try:
-            self.failure_code, self.stderr_seen, overflow = read_journey_stderr(self.process.stderr)
+            (self.failure_code, self.stderr_seen, overflow,
+             self.stderr_category) = read_journey_stderr_detail(self.process.stderr)
             if overflow:
                 self.failed.set()
         except (OSError, ValueError):
@@ -478,9 +535,12 @@ def run_phase(probe, phase, env, system, deadline, child_factory=None):
                 raise qa.Failure("journey_child_" + code)
             raise qa.Failure("journey_no_output")
         qa.require(line in (expected + b"\n", expected + b"\r\n"), "journey_wrong_line")
-        qa.require(child.line() == b"", "journey_extra_output")
+        extra = child.line()
+        if extra != b"":
+            raise output_failure(phase, "stdout", output_category(extra))
         child.finish()
-        qa.require(not getattr(child, "stderr_seen", False), "journey_extra_output")
+        if getattr(child, "stderr_seen", False):
+            raise output_failure(phase, "stderr", getattr(child, "stderr_category", "other"))
     within_budget(deadline)
 
 

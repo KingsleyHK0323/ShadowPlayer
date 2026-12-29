@@ -77,6 +77,8 @@ export global Desk {
     // OpenAI-Codex_WorkspaceControlsO
     in-out property <[string]> folders: [];
     in-out property <[string]> steps: [];
+    // OpenAI-Codex_DraftSurfaceAK: Memory-only summaries supplied by the host.
+    in-out property <[string]> pending-text-steps: [];
     in-out property <[string]> records: [];
     in-out property <int> root-index: -1;
     in-out property <int> file-index: -1;

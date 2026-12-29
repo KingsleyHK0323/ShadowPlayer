@@ -4,6 +4,7 @@
 //! OpenAI-Codex_EvidenceJourneyW
 //! OpenAI-Codex_MomentJourneyX
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_VideoJourneyAK
 //! The fixture uses the production decoder's source fingerprint.
 
 use super::{absent, action, checked_directory, plain_file, Desk, DeskWindow, Studio};
@@ -110,7 +111,45 @@ enum Stage {
     OriginalPick, OriginalConfirmed, RestorePick, RestoreDraft, Restored, RestoreConfirmPick, RestoreConfirmed,
     ExportDraft, Exported, Return, Reload, ReloadSelect, Exit, Done,
 }
+#[derive(Clone, Copy)]
+enum GuardFailure { Error, Authorized, Running, Preview, Page }
 impl Stage {
+    fn guard_code(self, failure: GuardFailure) -> &'static str {
+        match (self, failure) {
+            (Self::Return, GuardFailure::Error) => "video_return_error",
+            (Self::Return, GuardFailure::Authorized) => "video_return_authorized",
+            (Self::Return, GuardFailure::Running) => "video_return_running",
+            (Self::Return, GuardFailure::Preview) => "video_return_preview",
+            (Self::Return, GuardFailure::Page) => "video_return_page",
+            (Self::Reload, GuardFailure::Error) => "video_reload_error",
+            (Self::Reload, GuardFailure::Authorized) => "video_reload_authorized",
+            (Self::Reload, GuardFailure::Running) => "video_reload_running",
+            (Self::Reload, GuardFailure::Preview) => "video_reload_preview",
+            (Self::Reload, GuardFailure::Page) => "video_reload_page",
+            (Self::ReloadSelect, GuardFailure::Error) => "video_reload_select_error",
+            (Self::ReloadSelect, GuardFailure::Authorized) => "video_reload_select_authorized",
+            (Self::ReloadSelect, GuardFailure::Running) => "video_reload_select_running",
+            (Self::ReloadSelect, GuardFailure::Preview) => "video_reload_select_preview",
+            (Self::ReloadSelect, GuardFailure::Page) => "video_reload_select_page",
+            _ => self.code(),
+        }
+    }
+    fn timeout_code(self, ready: bool, tab: i32, verified: bool, game_selected: bool, clip_index: i32) -> &'static str {
+        match self {
+            Self::ExportDraft => "video_export_draft_timeout",
+            Self::Exported => "video_export_wait_timeout",
+            Self::Return => "video_return_timeout",
+            Self::Reload if !ready => "video_reload_busy_timeout",
+            Self::Reload if tab != 2 => "video_reload_tab_timeout",
+            Self::Reload if !verified => "video_reload_verify_timeout",
+            Self::Reload if !game_selected => "video_reload_game_timeout",
+            Self::Reload => "video_reload_wait",
+            Self::ReloadSelect if !ready => "video_reload_select_busy_timeout",
+            Self::ReloadSelect if clip_index != 0 => "video_reload_select_timeout",
+            Self::ReloadSelect => "video_reload_select",
+            _ => self.code(),
+        }
+    }
     fn code(self) -> &'static str {
         match self {
             Self::Profile | Self::Consent => "video_profile",
@@ -127,7 +166,11 @@ impl Stage {
                 | Self::Confirmed | Self::RejectPick | Self::Rejected | Self::RejectInspect
                 | Self::RejectClear | Self::OriginalPick | Self::OriginalConfirmed | Self::RestorePick
                 | Self::RestoreDraft | Self::Restored | Self::RestoreConfirmPick | Self::RestoreConfirmed => "video_analyze",
-            Self::ExportDraft | Self::Exported | Self::Return | Self::Reload | Self::ReloadSelect => "video_reload",
+            Self::ExportDraft => "video_export_draft",
+            Self::Exported => "video_export_wait",
+            Self::Return => "video_return",
+            Self::Reload => "video_reload_wait",
+            Self::ReloadSelect => "video_reload_select",
             Self::Exit | Self::Done => "video_exit",
         }
     }
@@ -319,15 +362,21 @@ impl Probe {
     fn step(&mut self, ui: &DeskWindow) {
         if self.stage == Stage::Done { return; }
         if self.started.elapsed() > Duration::from_secs(360) || self.entered.elapsed() > Duration::from_secs(90) {
-            self.fail(self.stage.code()); return;
+            let s = ui.global::<Studio>();
+            let ready = !ui.global::<Desk>().get_busy() && !ui.global::<Desk>().get_confirming()
+                && !s.get_k_busy() && !s.get_v_busy();
+            self.fail(self.stage.timeout_code(ready, s.get_tab(), s.get_v_verified(),
+                s.get_v_game_selected(), s.get_v_clip_index())); return;
         }
         let desk = ui.global::<Desk>();
         let studio = ui.global::<Studio>();
-        if desk.get_error() || desk.get_authorized() || desk.get_running() || studio.get_v_has_preview() {
-            self.fail(self.stage.code()); return;
-        }
+        let guard = if desk.get_error() { Some(GuardFailure::Error) }
+            else if desk.get_authorized() { Some(GuardFailure::Authorized) }
+            else if desk.get_running() { Some(GuardFailure::Running) }
+            else if studio.get_v_has_preview() { Some(GuardFailure::Preview) } else { None };
+        if let Some(reason) = guard { self.fail(self.stage.guard_code(reason)); return; }
         if !matches!(self.stage, Stage::Profile | Stage::Consent | Stage::Page) && desk.get_page() != 5 {
-            self.fail(self.stage.code()); return;
+            self.fail(self.stage.guard_code(GuardFailure::Page)); return;
         }
         let ready = !desk.get_busy() && !desk.get_confirming() && !studio.get_k_busy() && !studio.get_v_busy();
         match self.stage {
@@ -669,32 +718,37 @@ impl Probe {
             }
             Stage::Return => {
                 if !ready || studio.get_tab() != 1 || studio.get_k_game_id().is_empty() { return; }
-                if studio.get_k_game_id().as_str() != self.game || knowledge_rows(ui).as_ref() != Some(&self.knowledge)
-                    || studio.get_k_dirty() || studio.get_k_editing() || studio.get_k_reviewing()
-                    || studio.get_v_region_authorized()
-                { self.fail("video_reload"); return; }
+                if studio.get_k_game_id().as_str() != self.game { self.fail("video_return_game"); return; }
+                if knowledge_rows(ui).as_ref() != Some(&self.knowledge) { self.fail("video_return_knowledge"); return; }
+                if studio.get_k_dirty() || studio.get_k_editing() || studio.get_k_reviewing()
+                { self.fail("video_return_dirty"); return; }
+                if studio.get_v_region_authorized() { self.fail("video_return_authority"); return; }
                 self.go(Stage::Reload); action(ui, "studio-tab", "2");
             }
             Stage::Reload => {
                 if !ready || studio.get_tab() != 2 || !studio.get_v_verified() || !studio.get_v_game_selected() { return; }
-                if studio.get_k_game_id().as_str() != self.game || studio.get_v_region_authorized()
-                    || fixture_digest(&self.clip) != Ok(self.digest) { self.fail("video_reload"); return; }
+                if studio.get_k_game_id().as_str() != self.game { self.fail("video_reload_game"); return; }
+                if studio.get_v_region_authorized() { self.fail("video_reload_authority"); return; }
+                if fixture_digest(&self.clip) != Ok(self.digest) { self.fail("video_reload_fixture"); return; }
                 // A fresh tab grants no media access. Select the persisted row explicitly.
-                if studio.get_v_clips().row_count() != 1 { self.fail("video_reload"); return; }
+                if studio.get_v_clips().row_count() != 1 { self.fail("video_reload_clips"); return; }
                 if studio.get_v_clip_index() != 0 {
                     self.go(Stage::ReloadSelect); action(ui, "video-select-clip", "0"); return;
                 }
-                if !self.clip_matches(ui) || !self.mask_matches(ui)
-                    || observations(ui, &self.entry).as_ref() != Some(&self.observations)
-                { self.fail("video_reload"); return; }
+                if !self.clip_matches(ui) { self.fail("video_reload_clip"); return; }
+                if !self.mask_matches(ui) { self.fail("video_reload_mask"); return; }
+                if observations(ui, &self.entry).as_ref() != Some(&self.observations)
+                { self.fail("video_reload_observations"); return; }
                 self.go(Stage::Exit);
             }
             Stage::ReloadSelect => {
                 if !ready || studio.get_v_clip_index() != 0 { return; }
-                if studio.get_k_game_id().as_str() != self.game || studio.get_v_region_authorized()
-                    || !self.clip_matches(ui) || !self.mask_matches(ui)
-                    || observations(ui, &self.entry).as_ref() != Some(&self.observations)
-                { self.fail("video_reload"); return; }
+                if studio.get_k_game_id().as_str() != self.game { self.fail("video_reload_select_game"); return; }
+                if studio.get_v_region_authorized() { self.fail("video_reload_select_authority"); return; }
+                if !self.clip_matches(ui) { self.fail("video_reload_select_clip"); return; }
+                if !self.mask_matches(ui) { self.fail("video_reload_select_mask"); return; }
+                if observations(ui, &self.entry).as_ref() != Some(&self.observations)
+                { self.fail("video_reload_select_observations"); return; }
                 self.go(Stage::Exit);
             }
             Stage::Exit => {
@@ -753,7 +807,30 @@ pub(super) fn run(zip: PathBuf) {
 
 #[cfg(test)]
 mod scene_cue_detail_tests {
-    use super::moment_change;
+    use super::{moment_change, GuardFailure, Stage};
+
+    #[test]
+    fn reload_guards_identify_stage_and_reason() {
+        assert_eq!(Stage::Return.guard_code(GuardFailure::Page), "video_return_page");
+        assert_eq!(Stage::Reload.guard_code(GuardFailure::Authorized), "video_reload_authorized");
+        assert_eq!(Stage::ReloadSelect.guard_code(GuardFailure::Preview), "video_reload_select_preview");
+        assert_eq!(Stage::ReloadSelect.guard_code(GuardFailure::Error), "video_reload_select_error");
+        assert_eq!(Stage::Reload.guard_code(GuardFailure::Running), "video_reload_running");
+        assert_eq!(Stage::Analyze.guard_code(GuardFailure::Error), "video_analyze");
+    }
+
+    #[test]
+    fn reload_timeouts_identify_only_the_waited_stage() {
+        assert_eq!(Stage::ExportDraft.timeout_code(false, 0, false, false, -1), "video_export_draft_timeout");
+        assert_eq!(Stage::Exported.timeout_code(false, 0, false, false, -1), "video_export_wait_timeout");
+        assert_eq!(Stage::Return.timeout_code(false, 0, false, false, -1), "video_return_timeout");
+        assert_eq!(Stage::Reload.timeout_code(false, 2, true, true, 0), "video_reload_busy_timeout");
+        assert_eq!(Stage::Reload.timeout_code(true, 1, true, true, 0), "video_reload_tab_timeout");
+        assert_eq!(Stage::Reload.timeout_code(true, 2, false, true, 0), "video_reload_verify_timeout");
+        assert_eq!(Stage::Reload.timeout_code(true, 2, true, false, 0), "video_reload_game_timeout");
+        assert_eq!(Stage::ReloadSelect.timeout_code(false, 2, true, true, 0), "video_reload_select_busy_timeout");
+        assert_eq!(Stage::ReloadSelect.timeout_code(true, 2, true, true, -1), "video_reload_select_timeout");
+    }
 
     #[test]
     fn checks_complete_local_estimates_and_legacy_detail() {

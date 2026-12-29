@@ -1,9 +1,70 @@
 //! Bounded, display-only Step metadata. No workspace paths are opened here.
 //! OpenAI-Codex_StepDisplay
+//! OpenAI-Codex_DraftLedgerAK
 
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+
+// OpenAI-Codex_DraftLedgerAK: Retain byte counts only, never text or paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DraftDelta {
+    page_start: usize,
+    page_end: usize,
+    offset: usize,
+    removed: usize,
+    inserted: usize,
+}
+
+impl DraftDelta {
+    pub(super) fn between(range: std::ops::Range<usize>, before: &str, after: &str) -> Option<Self> {
+        if before == after || range.end.checked_sub(range.start) != Some(before.len()) { return None; }
+        let old = before.as_bytes();
+        let new = after.as_bytes();
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        Some(Self {
+            page_start: range.start, page_end: range.end, offset: range.start + prefix,
+            removed: old.len() - prefix - suffix, inserted: new.len() - prefix - suffix,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DraftLedger {
+    total: u64,
+    recent: VecDeque<(u64, DraftDelta)>,
+}
+
+impl DraftLedger {
+    pub(super) fn can_record(&self) -> bool { self.total < u64::MAX }
+
+    pub(super) fn record(&mut self, delta: DraftDelta) {
+        let Some(number) = self.total.checked_add(1) else { return };
+        self.total = number;
+        self.recent.push_front((number, delta));
+        self.recent.truncate(12);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.total = 0;
+        self.recent.clear();
+    }
+
+    pub(super) fn labels(&self, lang: i32) -> Vec<String> {
+        let draft = super::tr(lang, "Draft · memory only", "Draft · memory only",
+            "草稿 · 僅存記憶體", "草稿 · 僅存記憶體", "草稿 · 仅存内存");
+        let page = super::tr(lang, "page bytes (0-based)", "page bytes (0-based)",
+            "頁面位元組範圍（從 0 起算）", "頁面位元組範圍（從 0 起算）", "页面字节范围（从 0 起算）");
+        let offset = super::tr(lang, "byte offset (0-based)", "byte offset (0-based)",
+            "位元組位置（從 0 起算）", "位元組位置（從 0 起算）", "字节位置（从 0 起算）");
+        self.recent.iter().map(|(number, d)| format!(
+            "#{number} / {} · {draft} · {page} [{}, {}) · {offset} {} · -{} / +{} B",
+            self.total, d.page_start, d.page_end, d.offset, d.removed, d.inserted
+        )).collect()
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +263,31 @@ mod tests {
             "before": [true, 1, 8, 1], "after": [true, 1, 9, 1],
             "fields": [["$.score", 1, 2]], "limited": false
         })
+    }
+
+    #[test]
+    fn draft_ledger_keeps_only_numeric_deltas_and_bounded_history() {
+        let delta = DraftDelta::between(10..13, "abc", "axc").unwrap();
+        assert_eq!((delta.offset, delta.removed, delta.inserted), (11, 1, 1));
+        assert!(DraftDelta::between(10..13, "abc", "abc").is_none());
+        assert!(DraftDelta::between(10..12, "abc", "axc").is_none());
+        let utf8 = DraftDelta::between(0..4, "😀", "😁").unwrap();
+        assert_eq!((utf8.offset, utf8.removed, utf8.inserted), (3, 1, 1));
+        let mut ledger = DraftLedger::default();
+        for _ in 0..15 { ledger.record(delta); }
+        assert_eq!(ledger.total, 15);
+        assert_eq!(ledger.recent.len(), 12);
+        for lang in 0..5 {
+            let labels = ledger.labels(lang);
+            assert!(labels[0].starts_with("#15 / 15"));
+            assert!(labels[11].starts_with("#4 / 15"));
+            assert!(labels[0].contains("[10, 13)") && labels[0].contains("-1 / +1 B"));
+            assert!(!labels[0].contains("abc") && !labels[0].contains("axc"));
+        }
+        ledger.clear();
+        assert!(ledger.labels(0).is_empty() && ledger.total == 0);
+        ledger.record(utf8);
+        assert!(ledger.labels(0)[0].starts_with("#1 / 1"));
     }
 
     #[test]

@@ -91,8 +91,182 @@ def _archive(repo, game, path):
     repo.write_export(str(path), native_video._canonical({"body": body, "sha256": native_video._digest(body)}))
 
 
+# OpenAI-Codex_JournalReadAK: The reminder must not open media or mutate the journal.
+class MappingJournalReadTests(unittest.TestCase):
+    def test_guarded_read_only_journal_states_and_failures(self):
+        from contextlib import contextmanager
+        from copy import deepcopy
+        from shadowplayer_worker.workspace import video_registry as registry
+        from shadowplayer_worker.workspace.video_storage import Approval, FileEvidence, ResultReceipt
+        from shadowplayer_worker.workspace.video_storage_io import RemovalIntent, _stage_path
+
+        game, clip = "a" * 32, "b" * 32
+        path = str(Path("C:/synthetic/clip.mp4")) if os.name == "nt" else "/synthetic/clip.mp4"
+        platform = "windows" if os.name == "nt" else "posix"
+        target = FileEvidence(path, 1, 2, 10, "c" * 64, 1, True, False, platform)
+        output = FileEvidence(path + ".spvideo", 1, 3, 20, "d" * 64, 1, True, False, platform)
+        plan = "e" * 64
+        receipt = ResultReceipt(output, output.digest, True, True, True, "sqlite", "f" * 32,
+                                1, game + "/" + clip, target.digest, "synthetic", 2)
+        intent_id = "1" * 32
+        intent = RemovalIntent(intent_id, "2" * 64, game + "/" + clip, "delete_source", plan,
+                               (Approval(plan, "review", True), Approval(plan, "delete_source", True)),
+                               target, receipt, _stage_path(target, intent_id))
+        state = native_video._empty()
+        state["clips"].append({"id": clip, "sha256": target.digest, "path": path,
+                               "start": 0, "end": 1000, "masks": [], "area": None})
+
+        class MemoryStore:
+            def __init__(self, repo):
+                self.repo = repo
+
+            def read_document(self, domain):
+                if domain != "video" or not self.repo.guarded:
+                    raise ValueError()
+                return self.repo.revision, self.repo.state
+
+            def list_items(self, *, kind):
+                if kind != "session" or not self.repo.guarded:
+                    raise ValueError()
+                return [] if self.repo.journal is None else [{"payload": self.repo.journal}]
+
+            def close(self):
+                self.repo.closes += 1
+
+        class MemoryRepository:
+            def __init__(self):
+                self.state, self.revision, self.journal = state, 1, None
+                self.guarded, self.closes, self.fail = False, 0, False
+                self.loads = []
+
+            @contextmanager
+            def _guard(self):
+                if self.fail:
+                    raise OSError()
+                self.guarded = True
+                try:
+                    yield True
+                finally:
+                    self.guarded = False
+
+            def _load(self, selected):
+                if not self.guarded or selected != game:
+                    raise ValueError()
+                self.loads.append(selected)
+                return MemoryStore(self), None, None
+
+        repo = MemoryRepository()
+
+        def journal(sequence):
+            return {"role": "video-storage-registry/1",
+                    "records": [{"intent": registry._intent_data(intent), "state": sequence[-1]}],
+                    "events": [{"id": intent_id, "state": status} for status in sequence]}
+
+        with patch.object(registry, "_open_verified", side_effect=AssertionError("media opened")) as opened, \
+                patch.object(registry, "inspect_source", side_effect=AssertionError("media inspected")) as inspected, \
+                patch.object(Path, "open", side_effect=AssertionError("file opened")) as path_open:
+            repo.state, repo.revision = None, 0
+            self.assertFalse(registry._mapping_needs_manual_recovery(repo, game, 0))
+            repo.journal = {"role": "video-storage-registry/1", "records": [], "events": []}
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 0))
+            repo.state, repo.revision, repo.journal = state, 1, None
+            self.assertFalse(registry._mapping_needs_manual_recovery(repo, game, 1))
+            for sequence, expected in (
+                (("prepared",), True), (("prepared", "staged"), True),
+                (("prepared", "staged", "committed"), True),
+                (("prepared", "aborted"), False), (("prepared", "restored"), False),
+                (("prepared", "staged", "restored"), False),
+                (("prepared", "staged", "committed", "finalized"), False),
+            ):
+                with self.subTest(sequence=sequence):
+                    repo.journal = journal(sequence)
+                    original = deepcopy(repo.journal)
+                    self.assertIs(registry._mapping_needs_manual_recovery(repo, game, 1), expected)
+                    self.assertEqual(repo.journal, original)
+                    self.assertFalse(repo.guarded)
+            valid = deepcopy(repo.journal)
+            # Legacy invalid times alone do not imply an unfinished removal.
+            legacy = deepcopy(state)
+            legacy["clips"].append(dict(legacy["clips"][0], id="4" * 32))
+            legacy["sync"] = [{"id": "3" * 32, "source": clip, "target": "4" * 32,
+                               "source_ms": "invalid", "target_ms": None}]
+            original = deepcopy(legacy)
+            with self.assertRaises(ValueError):
+                native_video._state(legacy)
+            native_video._state(legacy, read_legacy_sync=True)
+            repo.state, repo.journal = legacy, None
+            self.assertFalse(registry._mapping_needs_manual_recovery(repo, game, 1))
+            repo.journal = journal(("prepared", "staged"))
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 1))
+            repo.journal = None
+            legacy["clips"][1]["sha256"] = "invalid"
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 1))
+            legacy["clips"][1]["sha256"] = target.digest
+            self.assertEqual(legacy, original)
+            legacy["sync"][0]["target"] = "9" * 32
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 1))
+            repo.state, repo.journal = state, deepcopy(valid)
+            for defect in ("event", "missing-event", "other-game", "digest", "approval", "shape"):
+                with self.subTest(defect=defect):
+                    repo.journal = deepcopy(valid)
+                    record = repo.journal["records"][0]["intent"]
+                    if defect == "event":
+                        repo.journal["events"][-1]["state"] = "aborted"
+                    elif defect == "missing-event":
+                        repo.journal["events"].pop()
+                    elif defect == "other-game":
+                        record["reference_id"] = "9" * 32 + "/" + clip
+                    elif defect == "digest":
+                        record["target"]["digest"] = "9" * 64
+                    elif defect == "approval":
+                        record["approvals"][0]["confirmed"] = False
+                    else:
+                        repo.journal["records"] = {}
+                    self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 1))
+            repo.journal = valid
+            repo.revision = 2
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 1))
+            self.assertFalse(registry._mapping_needs_manual_recovery(repo, game, 2))
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, "9" * 32, 2))
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, True))
+            self.assertTrue(registry._mapping_needs_manual_recovery(object(), game, 2))
+            repo.fail = True
+            self.assertTrue(registry._mapping_needs_manual_recovery(repo, game, 2))
+            opened.assert_not_called()
+            inspected.assert_not_called()
+            path_open.assert_not_called()
+        self.assertTrue(all(selected == game for selected in repo.loads))
+        self.assertGreater(repo.closes, 0)
+
+
+    def test_public_reminder_rejects_untrusted_repository_without_access(self):
+        from shadowplayer_worker.workspace import video_registry as registry
+
+        class Trap:
+            def __getattribute__(self, name):
+                raise AssertionError("untrusted repository accessed")
+
+        self.assertTrue(registry.mapping_needs_manual_recovery(Trap(), "a" * 32, 0))
+
 @unittest.skipUnless(_HOSTED, "file operations require a hosted synthetic environment")
 class VideoRegistryTests(unittest.TestCase):
+    def test_legacy_sync_reminder_uses_real_repository(self):
+        from copy import deepcopy
+        from shadowplayer_worker.workspace.video_registry import mapping_needs_manual_recovery
+
+        revision, state = self.repo.read(self.game, "video")
+        legacy = deepcopy(state)
+        peer = uuid4().hex
+        legacy["clips"].append(dict(legacy["clips"][0], id=peer))
+        legacy["sync"] = [{"id": uuid4().hex, "source": self.clip, "target": peer,
+                           "source_ms": "invalid", "target_ms": None}]
+        current = self.repo.write(self.game, "video", revision, legacy, "Synthetic legacy")
+        self.assertFalse(mapping_needs_manual_recovery(self.repo, self.game, current))
+        self.assertEqual(self.repo.read(self.game, "video"), (current, legacy))
+        legacy["clips"][1]["sha256"] = "invalid"
+        current = self.repo.write(self.game, "video", current, legacy, "Synthetic corruption")
+        self.assertTrue(mapping_needs_manual_recovery(self.repo, self.game, current))
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -388,6 +388,81 @@ fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<
     Ok(())
 }
 
+// OpenAI-Codex_MotionDecodeAK
+// Every frame remains provisional until the scoped decoder reports Finished.
+const MOTION_RECT: Rect = Rect { x: 0, y: 0, w: 160, h: 160 };
+const MOTION_MASKS: [Rect; 2] = [
+    Rect { x: 20, y: 20, w: 50, h: 40 },
+    Rect { x: 90, y: 80, w: 60, h: 40 },
+];
+
+fn motion_frames(file: &Path, root: &Path, hashes: Hashes, hash: [u8; 32],
+    start: u64, end: u64, masks: Vec<Rect>) -> QaResult<Vec<FeatureFrame>>
+{
+    let mut req = request(file, hash, start, end, false, masks);
+    req.rect = MOTION_RECT;
+    let scope = video_features::RegionScope { session: 1, authorization: 2 };
+    let decoder = VideoDecoder::start_scoped(tools(root, hashes), req, scope)
+        .map_err(|_| "motion")?;
+    completed(collect(decoder, false).map_err(|_| "motion")?).map_err(|_| "motion")
+}
+
+fn motion_times(frames: &[FeatureFrame], expected: &[u64]) -> bool {
+    frames.len() == expected.len() && frames.iter().zip(expected).all(|(frame, at)| {
+        frame.feature.valid() && frame.feature.at_ms == *at && frame.preview.is_none()
+            && frame.patches.valid_for(MOTION_RECT)
+    })
+}
+
+fn no_motion_history(frame: &FeatureFrame) -> bool {
+    frame.feature.change_milli == 0 && frame.feature.dx.is_none() && frame.feature.dy.is_none()
+        && frame.region_cue.is_none() && frame.patches == Default::default()
+}
+
+// The fixed hosted FFV1 fixture uses the same two textured patches as the
+// region-cue tests. No raw pixels or local paths are emitted by this check.
+fn verify_motion(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
+    let file = fixtures.join("synthetic-motion.mkv");
+    let hash = fingerprint_source(&file, TIMEOUT).map_err(|_| "motion")?;
+    let dimensions = run_probe(&file, root, hashes, hash, false).map_err(|_| "motion")?;
+    if dimensions != (VideoDimensions { width: 160, height: 160 }) { return Err("motion"); }
+
+    let plain = motion_frames(&file, root, hashes, hash, 0, 400, vec![])?;
+    if !motion_times(&plain, &[0, 100, 200, 300]) || !no_motion_history(&plain[0]) {
+        return Err("motion");
+    }
+    let patches = plain[1].patches.0;
+    let [Some(a), Some(b)] = patches else { return Err("motion"); };
+    let positive = |p: video_features::PatchCue| p.grid_x < 6 && p.grid_y < 6
+        && p.motion.dx_px == 10 && p.motion.dy_px == 0 && p.motion.elapsed_ms == 100;
+    let negative = |p: video_features::PatchCue| p.grid_x >= 8 && p.grid_y >= 6
+        && p.motion.dx_px == -10 && p.motion.dy_px == 0 && p.motion.elapsed_ms == 100;
+    if !((positive(a) && negative(b)) || (positive(b) && negative(a)))
+        || plain[2].patches != Default::default()
+    {
+        return Err("motion");
+    }
+
+    // Both moving regions are fully masked before feature extraction.
+    let masked = motion_frames(&file, root, hashes, hash, 0, 400, MOTION_MASKS.to_vec())?;
+    if !motion_times(&masked, &[0, 100, 200, 300]) || !no_motion_history(&masked[0])
+        || masked.iter().any(|frame| frame.patches != Default::default())
+    {
+        return Err("motion");
+    }
+
+    // The half-open clip starts a new history at 100 ms.
+    let clip = motion_frames(&file, root, hashes, hash, 100, 300, vec![])?;
+    if !motion_times(&clip, &[100, 200]) || !no_motion_history(&clip[0])
+        || clip[0].feature.luma != plain[1].feature.luma
+        || clip[1].feature.luma != plain[2].feature.luma
+        || clip[1].patches != Default::default()
+    {
+        return Err("motion");
+    }
+    Ok(())
+}
+
 fn acceptance() -> QaResult<()> {
     let (fixtures, root, hashes) = hosted_inputs()?;
     println!("VIDEO_DECODE_QA_ENV_OK");
@@ -397,6 +472,8 @@ fn acceptance() -> QaResult<()> {
         verify_case(&file, &root, hashes, index < 2)?;
         println!("VIDEO_DECODE_QA_CASE_OK case={} frames=2 clip_frames=1", index + 1);
     }
+    verify_motion(&fixtures, &root, hashes).map_err(|_| "motion")?;
+    println!("VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2");
     Ok(())
 }
 

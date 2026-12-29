@@ -9,6 +9,7 @@
 //! OpenAI-Codex_EditorSaveGuard
 //! OpenAI-Codex_EditorWire36
 //! OpenAI-Codex_ZipGateAI
+//! OpenAI-Codex_DraftLedgerAK
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -112,6 +113,8 @@ pub struct Workspace {
     draft: String,
     // Last full document published to Desk. Paged edits live in `pages` until publication.
     pages: Option<WorkspacePages>,
+    // OpenAI-Codex_DraftLedgerAK: Numeric, session-local summaries only.
+    draft_ledger: step_changes::DraftLedger,
     page_token: Option<PageToken>,
     page_id: u64,
     page_serial: u64,
@@ -836,10 +839,27 @@ impl Workspace {
     }
 
     fn reset_pages(&mut self) {
+        self.draft_ledger.clear();
         self.pages = self.text_editable().then(|| WorkspacePages::new(self.draft.clone()));
         self.page_id = 0;
         self.page_token = None;
         if self.pages.is_some() { self.renew_page(); }
+    }
+
+    // Record only accepted page edits. A full revert ends the local ledger.
+    fn finish_draft_step(&mut self, delta: Option<step_changes::DraftDelta>) -> bool {
+        let dirty = self.dirty();
+        if !self.session_valid || !dirty {
+            self.draft_ledger.clear();
+        } else if let Some(delta) = delta {
+            self.draft_ledger.record(delta);
+        }
+        dirty
+    }
+
+    fn publish_draft_steps(&self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        desk.set_pending_text_steps(string_model(&self.draft_ledger.labels(desk.get_lang())));
     }
 
     fn accepts_full_save(&self, value: &str) -> bool {
@@ -887,6 +907,7 @@ impl Workspace {
         if !self.text_editable() || !self.page_id_matches(id) || self.page_serial == u64::MAX
             || (edit.is_some() && !draft_target_allowed(self.snapshot.as_ref(), ui.global::<Desk>().get_record_dirty()))
             || (edit.is_none() && self.busy())
+            || (edit.is_some() && self.session_valid && !self.draft_ledger.can_record())
         {
             self.reject_page(ui);
             return;
@@ -898,12 +919,15 @@ impl Workspace {
             (page.has_previous, page.has_next)
         };
         let previously_oversized = pages.draft().len() > MAX_DOCUMENT;
+        let mut delta = None;
         let result = match (op, edit) {
             ("edit-page", Some(text)) => {
                 let Some(revision) = self.draft_revision.checked_add(1) else { self.reject_page(ui); return };
-                let original = pages.page().text;
+                let page = pages.page();
+                let original = page.text;
                 let text = page_editor_text(original, text);
                 let changed = text != original;
+                if changed { delta = step_changes::DraftDelta::between(page.token.range(), original, &text); }
                 let result = pages.replace_page(&token, &text);
                 if result.is_ok() && changed { self.draft_revision = revision; }
                 result
@@ -920,7 +944,9 @@ impl Workspace {
             self.organization_proof = None;
             let desk = ui.global::<Desk>();
             desk.set_confirming(false);
-            desk.set_dirty(self.dirty() || self.recovery_active || self.studio.has_draft());
+            let dirty = self.finish_draft_step(delta);
+            self.publish_draft_steps(ui);
+            desk.set_dirty(dirty || self.recovery_active || self.studio.has_draft());
             desk.set_can_save(self.can_save());
             if self.current_draft().len() > MAX_DOCUMENT {
                 set_status(ui, true, |lang| tr(lang,
@@ -1054,6 +1080,7 @@ impl Workspace {
     }
 
     fn publish_language(&self, ui: &DeskWindow) {
+        self.publish_draft_steps(ui);
         if let Some(plan) = self.transfer.plan.as_ref() {
             let desk = ui.global::<Desk>();
             desk.set_transfer_review(plan.review(desk.get_lang()).into());
@@ -1107,6 +1134,8 @@ impl Workspace {
 
     fn invalidate(&mut self, ui: &DeskWindow) {
         self.session_valid = false;
+        self.draft_ledger.clear();
+        self.publish_draft_steps(ui);
         self.organization_proof = None;
         self.prompt = None;
         self.review_proof = None;
@@ -2301,6 +2330,31 @@ mod tests {
         assert!(workspace.pages.as_mut().unwrap().replace_page(&old, "other file").is_err());
         workspace.draft_revision += 1;
         assert!(!workspace.pending_draft_matches(&pending, false));
+    }
+
+    #[test]
+    fn accepted_page_summaries_follow_reverts_and_session_resets() {
+        let mut workspace = paged_workspace("data.json", "abc");
+        let token = workspace.page_token.clone().unwrap();
+        let pages = workspace.pages.as_mut().unwrap();
+        let delta = step_changes::DraftDelta::between(pages.page().token.range(), pages.page().text, "axc");
+        pages.replace_page(&token, "axc").unwrap();
+        assert!(workspace.finish_draft_step(delta));
+        assert_eq!(workspace.draft_ledger.labels(0).len(), 1);
+        let pages = workspace.pages.as_mut().unwrap();
+        let token = pages.page().token;
+        let delta = step_changes::DraftDelta::between(pages.page().token.range(), pages.page().text, "abc");
+        pages.replace_page(&token, "abc").unwrap();
+        assert!(!workspace.finish_draft_step(delta));
+        assert!(workspace.draft_ledger.labels(0).is_empty());
+        let pages = workspace.pages.as_mut().unwrap();
+        let token = pages.page().token;
+        let delta = step_changes::DraftDelta::between(pages.page().token.range(), pages.page().text, "ab!");
+        pages.replace_page(&token, "ab!").unwrap();
+        assert!(workspace.finish_draft_step(delta));
+        workspace.draft = "abc".into();
+        workspace.reset_pages();
+        assert!(workspace.draft_ledger.labels(0).is_empty());
     }
 
     #[test]

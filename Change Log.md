@@ -1,5 +1,14 @@
 # Change Log
 
+## Unreleased — Video mapping, draft steps and Knowledge review
+
+- Describe explicit clip selection, bidirectional unverified time estimates and read-only historical mappings. Preserve the workspace, original and temporary files when recovery is uncertain.
+- Explain compact retained-moment selection and details. A confirmed export destination alone is not a manual draft edit; other changes still require handling.
+- Clarify stopping source use before reconnecting, workspace-limited reference checks and the two confirmations required for original deletion.
+- Describe the current JSON/JSONL draft's 12 most recent numeric edit summaries and the limits of recorded workspace history.
+- Explain the five Knowledge display languages and cancellation of an open review after a language change. Preserve draft values.
+- Describe bounded motion-block cues without semantic object or input identification. Document narrow Home spacing and the short-window Practice layout. These changes are unpublished candidates. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_ak -->
+
 ## Unreleased — Drafts, display preferences and frame review
 
 - Describe the Studio-only eighth exchange file, review.spvideo, and the NativeVideo export, explicit load, prediction without the original and re-export checks. Other exchanges retain seven files. Clarify workspace-scoped reference checks, retired exports and file-step failure recovery. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_aj -->

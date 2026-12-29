@@ -546,7 +546,7 @@ VIDEO_QA_STAGES = frozenset({
     "invalid_request", "lifetime", "mask", "nonlocal_path", "path_unavailable", "preview",
     "probe_cancel", "probe_dimensions", "probe_failed", "probe_lifetime", "probe_limit", "probe_memory_limit",
     "probe_source", "probe_timeout", "probe_tool", "probe_tools", "process_start", "process_wait",
-    "seek_feature", "seek_scope", "seek_start", "serialization", "source_changed", "start",
+    "motion", "seek_feature", "seek_scope", "seek_start", "serialization", "source_changed", "start",
     "terminal", "timeout", "timestamp", "tool_hash", "unsafe_path", "unsafe_tool",
     "unsupported_media", "unsupported_platform", "windows_rust_version", "worker_failed", "worker_start",
 })
@@ -583,6 +583,96 @@ def video_inputs(root: Path, temp: Path, platform: str) -> dict[str, str]:
     return expected
 
 
+# OpenAI-Codex_MotionBuildAK: Mirror the synthetic Rust patch scene in packed BGR0.
+MOTION_QA_OK = "VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2"
+MOTION_MAX_BYTES = 1024 * 1024
+
+
+def _motion_shade(x: int, y: int, salt: int) -> int:
+    n = ((x + y * 16 + salt) * 0x9e3779b9) & 0xffffffff
+    n ^= n >> 16
+    n = (n * 0x85ebca6b) & 0xffffffff
+    n ^= n >> 13
+    return 30 + n % 190
+
+
+def motion_frames() -> bytes:
+    """Return four fixed 160x160 BGR0 frames at 10 Hz."""
+    frames = bytearray()
+    for first_dx, second_dx in ((0, 0), (1, -1), (1, -1), (0, 0)):
+        for py in range(160):
+            y = py // 10
+            for px in range(160):
+                x = px // 10
+                if 2 + first_dx <= x < 6 + first_dx and 2 <= y < 6:
+                    value = _motion_shade(x - 2 - first_dx, y - 2, 501)
+                elif 10 + second_dx <= x < 14 + second_dx and 8 <= y < 12:
+                    value = _motion_shade(x - 10 - second_dx, y - 8, 913)
+                else:
+                    value = _motion_shade(x, y, 17)
+                frames.extend((value, value, value, 0))
+    return bytes(frames)
+
+
+def _motion_ffmpeg(temp: Path, platform: str, hashes: dict[str, str]):
+    require(temp.is_absolute() and platform in ("win32", "linux")
+            and type(hashes) is dict and set(hashes) == {"ffmpeg", "ffprobe"}
+            and all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) for v in hashes.values()),
+            "Invalid motion tool contract")
+    path = temp / "shadowplayer-video-verified" / "VideoTools" / (
+        "ffmpeg.exe" if platform == "win32" else "ffmpeg")
+    identity = probe_identity(probe_stat(path, single_link=True))
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(probe_identity(opened) == identity, "Motion tool changed")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        finished = os.fstat(stream.fileno())
+        require(probe_identity(finished) == identity and finished.st_ctime_ns == opened.st_ctime_ns,
+                "Motion tool changed")
+    require(digest == hashes["ffmpeg"] and probe_identity(probe_stat(path, single_link=True)) == identity,
+            "Motion tool hash changed")
+    return path, identity
+
+
+def make_motion_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
+    """Create only the fixed hosted fixture from verified FFmpeg, without exposing tool output."""
+    try:
+        ffmpeg, identity = _motion_ffmpeg(temp, platform, hashes)
+        directory = temp / "shadowplayer-video-build"
+        initial = probe_stat(directory, directory=True)
+        destination = directory / "synthetic-motion.mkv"
+        require(not os.path.lexists(destination), "Motion fixture already exists")
+        args = [str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
+                "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", "160x160",
+                "-framerate", "10", "-i", "pipe:0", "-frames:v", "4", "-an", "-c:v",
+                "ffv1", "-pix_fmt", "bgr0", "-threads", "1", "-f", "matroska", "pipe:1"]
+        frames = motion_frames()
+        # Recheck immediately before and after execution. No tool output is logged.
+        require(_motion_ffmpeg(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
+        result = subprocess.run(args, input=frames, cwd=directory, env=child_environment(env),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=60, check=False)
+        require(_motion_ffmpeg(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
+        require(result.returncode == 0 and 0 < len(result.stdout) <= MOTION_MAX_BYTES
+                and result.stdout.startswith(b"\x1a\x45\xdf\xa3"), "Motion fixture failed")
+        current = probe_stat(directory, directory=True)
+        require((current.st_dev, current.st_ino) == (initial.st_dev, initial.st_ino),
+                "Motion directory changed")
+        with destination.open("xb") as output:
+            require(output.write(result.stdout) == len(result.stdout), "Motion fixture failed")
+        info = probe_stat(destination, single_link=True)
+        require(info.st_size == len(result.stdout) <= MOTION_MAX_BYTES, "Motion fixture size changed")
+        with destination.open("rb") as stream:
+            require(probe_identity(os.fstat(stream.fileno())) == probe_identity(info)
+                    and hashlib.file_digest(stream, "sha256").digest() == hashlib.sha256(result.stdout).digest(),
+                    "Motion fixture changed")
+        require(probe_identity(probe_stat(destination, single_link=True)) == probe_identity(info),
+                "Motion fixture changed")
+        return destination
+    except (OSError, subprocess.SubprocessError):
+        raise ContractError("Motion fixture failed") from None
+
+
 def _video_qa_case(lines: list[str]) -> str:
     """Read only the ordered, fixed case markers emitted by the Rust example."""
     # OpenAI-Codex_VideoGateAD: never expose arbitrary subprocess output.
@@ -613,8 +703,11 @@ def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
                              stderr[-1] if stderr else "")
         stage = match.group(1) if match and match.group(1) in VIDEO_QA_STAGES else "terminal"
         raise ContractError(f"Video decode QA failed (stage={stage}, case={_video_qa_case(lines)})")
-    require(bool(lines) and lines[-1] == VIDEO_QA_OK,
+    motion = [line for line in lines if line.startswith("VIDEO_MOTION_QA")]
+    require(len(lines) >= 2 and lines[-2:] == [MOTION_QA_OK, VIDEO_QA_OK]
+            and motion == [MOTION_QA_OK] and lines.count(VIDEO_QA_OK) == 1,
             "Video decode QA failed (stage=terminal, case=unknown)")
+    print(MOTION_QA_OK)
     print(VIDEO_QA_OK)
 
 
@@ -716,6 +809,7 @@ def main() -> None:
     qa = temp / "shadowplayer-package-target/release/examples" / (
         "video_decode_qa.exe" if sys.platform == "win32" else "video_decode_qa")
     contained(regular(qa), temp / "shadowplayer-package-target")
+    make_motion_fixture(temp, sys.platform, video_hashes, env)
     run_video_qa(qa, desktop, env)
     journey, journey_digest = journey_handoff(temp, sys.platform)
     binary = temp / "shadowplayer-package-target/release" / (

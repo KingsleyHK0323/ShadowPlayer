@@ -364,6 +364,29 @@ def _t(language, key):
     return _TEXT.get(key, _TEXT["unknown"])[LANGUAGES.index(language)]
 
 
+# OpenAI-Codex_CopyServiceAK: Only fixed presentation keys and bounded numbers are copied.
+def _checked_copy(values):
+    _require(type(values) in (tuple, list) and len(values) == len(LANGUAGES))
+    for text in values:
+        _require(type(text) is str and bool(text) and len(text.encode("utf-8")) <= 1024
+                 and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text))
+    return list(values)
+
+
+def _copy_variants(key, count=None):
+    _require(key in _TEXT)
+    if count is None:
+        return _checked_copy(_TEXT[key])
+    _require(type(count) is int and 0 <= count <= 2**63 - 1)
+    return _checked_copy([f"{text} ({count})" for text in _TEXT[key]])
+
+
+def _set_snapshot_notice(snapshot, key, language):
+    snapshot["notice"] = _t(language, key)
+    if "ui_copy" in snapshot:
+        snapshot["ui_copy"]["notice"] = _copy_variants(key)
+
+
 def _new_id():
     return uuid4().hex
 
@@ -1747,7 +1770,7 @@ class NativeKnowledge:
             rows = [row for row in rows if any(query in text.casefold() for text in row.values())]
         return rows
 
-    def _snapshot(self, games, *, hide=False):
+    def _snapshot(self, games, *, hide=False, copy_schema=False):
         t = lambda key: _t(self._language, key)
         domain = None if hide else self._domain
         profile = None
@@ -1771,21 +1794,34 @@ class NativeKnowledge:
                                      for b in profile.bindings if b.id in steps]
         rows = [] if hide or self._section in (3, 4, 5) else self._rows(binding_conflicts=conflicts)
         total = len(domain.steps) if domain is not None and self._section == 4 else len(rows)
+        copy_steps = []
         if self._section == 5:
             page = 0 if hide else self._page
             more = not hide and self._change_more and page + 1 < _MAX_CHANGE_PAGES
-            steps = [] if hide else [
-                _row(id=str(s["seq"]), title=f'#{s["seq"]} · {t("change-" + s["domain"])}',
-                     detail=f'{_CHANGE_LABELS[s["action"]][LANGUAGES.index(self._language)]} · '
-                            f'{t("change-revision")} {s["revision"]}')
-                for s in self._change_items]
+            steps = []
+            for s in ([] if hide else self._change_items):
+                title = f'#{s["seq"]} · {t("change-" + s["domain"])}'
+                detail = f'{_CHANGE_LABELS[s["action"]][LANGUAGES.index(self._language)]} · {t("change-revision")} {s["revision"]}'
+                steps.append(_row(id=str(s["seq"]), title=title, detail=detail))
+                if copy_schema:
+                    titles = _checked_copy([
+                        f'#{s["seq"]} · {_TEXT["change-" + s["domain"]][i]}' for i in range(len(LANGUAGES))])
+                    details = _checked_copy([
+                        f'{_CHANGE_LABELS[s["action"]][i]} · {_TEXT["change-revision"][i]} {s["revision"]}'
+                        for i in range(len(LANGUAGES))])
+                    copy_steps.append({"id": str(s["seq"]), "title": titles, "detail": details})
         else:
             page = 0 if hide else min(self._page, max(0, (total - 1) // MAX_ROWS))
             more = (page + 1) * MAX_ROWS < total
-            steps = [] if domain is None else [
-                _row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
-                     version=str(s["number"])) for s in
-                list(reversed(domain.steps))[page * MAX_ROWS:(page + 1) * MAX_ROWS]]
+            source_steps = [] if domain is None else list(reversed(domain.steps))[
+                page * MAX_ROWS:(page + 1) * MAX_ROWS]
+            steps = []
+            for s in source_steps:
+                steps.append(_row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
+                                  version=str(s["number"])))
+                if copy_schema:
+                    copy_steps.append({"id": str(s["number"]), "title": _copy_variants(s["action"]),
+                                       "detail": None})
         visible = [] if hide else rows[page * MAX_ROWS:(page + 1) * MAX_ROWS]
         if not hide:
             self._page = page
@@ -1815,12 +1851,13 @@ class NativeKnowledge:
                         and review is None and self._dirty() else ("", 0))
         if notice == "ready" and issue:
             notice = issue
-        notice_text = t(notice)
+        notice_count = None
         if notice == issue and issue in ("field-required-existing", "field-type-conflict") and count:
-            notice_text += f" ({count})"
+            notice_count = count
         if not hide and notice == "field-in-use":
-            notice_text += f" ({self._field_block_count})"
-        return {
+            notice_count = self._field_block_count
+        notice_text = t(notice) + (f" ({notice_count})" if notice_count is not None else "")
+        result = {
             "games": [{"id": key, "title": name} for key, name in sorted(games.items())],
             "game_id": "" if hide else self._game, "section": 0 if hide else self._section,
             "view": 0 if hide else {"entries": 0, "fields": 1, "profiles": 2}[self._view],
@@ -1839,6 +1876,11 @@ class NativeKnowledge:
             "can_confirm": bool(review and review.valid and not self._uncertain),
             "notice": notice_text,
         }
+        if copy_schema:
+            _require(len(copy_steps) == len(steps) <= MAX_ROWS)
+            result["ui_copy"] = {"language": self._language,
+                                 "notice": _copy_variants(notice, notice_count), "steps": copy_steps}
+        return result
 
     def _display_schema(self, snapshot):
         """Project fixed presentation keys without storage access."""
@@ -1920,10 +1962,14 @@ class NativeKnowledge:
 
     def handle(self, op, params, *, repository):
         """Optionally attach bounded display metadata to the existing response."""
+        copy_schema = type(params) is dict and "copy_schema" in params
+        if copy_schema:
+            _require("display_schema" in params and type(params["copy_schema"]) is int
+                     and params["copy_schema"] == 1)
         if type(params) is dict and "display_schema" in params:
             _require(type(params["display_schema"]) is int and params["display_schema"] == 1)
-            base = {key: value for key, value in params.items() if key != "display_schema"}
-            snapshot = self._handle(op, base, repository=repository)
+            base = {key: value for key, value in params.items() if key not in ("display_schema", "copy_schema")}
+            snapshot = self._handle(op, base, repository=repository, copy_schema=copy_schema)
             display = self._display_schema(snapshot)
             if display is not None:
                 # The opt-in client also receives a localized fallback for older renderers.
@@ -1935,7 +1981,7 @@ class NativeKnowledge:
             return snapshot
         return self._handle(op, params, repository=repository)
 
-    def _handle(self, op, params, *, repository):
+    def _handle(self, op, params, *, repository, copy_schema=False):
         """Handle one local request. Route field-edited through edit or refresh with edits."""
         _require(op == "workspace_knowledge")
         _keys(params, ("action", "value", "edits", "query", "filter", "language"))
@@ -1955,7 +2001,7 @@ class NativeKnowledge:
         if self._repository is not repository:
             if self._dirty() or self._review is not None:
                 self._review = None  # A different root invalidates every pending ticket.
-                return self._snapshot({}, hide=True)
+                return self._snapshot({}, hide=True, copy_schema=copy_schema)
             self.__init__()
             self._language = language
             self._repository = repository
@@ -1970,8 +2016,8 @@ class NativeKnowledge:
                 self._clear_changes()
                 self._page = 0
             self._notice = "failed"
-            result = self._snapshot({}, hide=True)
-            result["notice"] = _t(self._language, self._notice)
+            result = self._snapshot({}, hide=True, copy_schema=copy_schema)
+            _set_snapshot_notice(result, self._notice, self._language)
             return result
         if self._game and self._game not in games and action not in ("game", "discard"):
             if self._section == 5:
@@ -1979,8 +2025,8 @@ class NativeKnowledge:
                 self._page = 0
             self._review = None
             self._notice = "stale"
-            result = self._snapshot(games, hide=True)
-            result["notice"] = _t(self._language, self._notice)
+            result = self._snapshot(games, hide=True, copy_schema=copy_schema)
+            _set_snapshot_notice(result, self._notice, self._language)
             return result
         self._notice = "ready"
         try:
@@ -2013,10 +2059,10 @@ class NativeKnowledge:
         except Exception:
             self._notice = "failed"
         if self._section == 5 and not self._change_cursors:
-            result = self._snapshot({}, hide=True)
-            result["notice"] = _t(self._language, self._notice)
+            result = self._snapshot({}, hide=True, copy_schema=copy_schema)
+            _set_snapshot_notice(result, self._notice, self._language)
             return result
-        return self._snapshot(games)
+        return self._snapshot(games, copy_schema=copy_schema)
 
 
 # OpenAI-Codex_KnowledgeService53

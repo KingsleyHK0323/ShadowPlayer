@@ -4,6 +4,7 @@
 # OpenAI-Codex_journey_wire_u
 # OpenAI-Codex_journey_verifier_r
 # OpenAI-Codex_editor_wire_v
+# OpenAI-Codex_JourneySignalAK
 
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
@@ -295,7 +296,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
         expected = journey.EVIDENCE["teach"]
         for lines, code in (([b""], "journey_no_output"),
                             ([b"wrong\n"], "journey_wrong_line"),
-                            ([expected + b"\n", b"extra\n"], "journey_extra_output")):
+                            ([expected + b"\n", b"extra\n"], "journey_output_teach_stdout_other")):
             child = FakeChild(lines)
             with self.subTest(code=code), self.assertRaises(journey.qa.Failure) as failure:
                 journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
@@ -312,6 +313,92 @@ class NativeJourneyVerifierTests(unittest.TestCase):
         with self.assertRaises(journey.qa.Failure) as failure:
             journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
         self.assertEqual(failure.exception.code, "journey_no_output")
+
+    def test_output_diagnostics_are_fixed_and_never_accept_extra_streams(self):
+        samples = (
+            (b"Binding loop detected private-widget/private-path\n", "slint_binding"),
+            (b"Fontconfig warning: private-path\n", "fontconfig"),
+            (b"error: XDG_RUNTIME_DIR private-path\n", "xdg_runtime"),
+            (b"X11 connection private-path\n", "x11"),
+            (b"thread 'main' panicked at private-path\n", "panic"),
+            (b"private-path Binding loop detected\n", "other"),
+        )
+        for line, category in samples:
+            self.assertEqual(journey.output_category(line), category)
+            details = journey.read_journey_stderr_detail(io.BytesIO(line))
+            self.assertEqual(details, (None, True, False, category))
+            self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(line + line)),
+                             (None, True, False, category))
+            for phase in journey.EVIDENCE:
+                for stream in ("stdout", "stderr"):
+                    failure = journey.output_failure(phase, stream, category)
+                    self.assertEqual(failure.code, f"journey_output_{phase}_{stream}_{category}")
+                    self.assertNotIn("private", failure.code)
+                child = FakeChild([journey.EVIDENCE[phase] + b"\n", line])
+                with self.assertRaises(journey.qa.Failure) as failure:
+                    journey.run_phase(None, phase, {}, "linux", time.monotonic() + 30, lambda *_: child)
+                self.assertEqual(failure.exception.code, f"journey_output_{phase}_stdout_{category}")
+                child = FakeEngine([journey.EVIDENCE[phase] + b"\n", b""], stderr_seen=True)
+                child.stderr_category = category
+                with self.assertRaises(journey.qa.Failure) as failure:
+                    journey.run_phase(None, phase, {}, "linux", time.monotonic() + 30, lambda *_: child)
+                self.assertEqual(failure.exception.code, f"journey_output_{phase}_stderr_{category}")
+        self.assertEqual(journey.output_failure("private", "stdout", "other").code, "journey_extra_output")
+        self.assertEqual(journey.output_failure("teach", "private", "other").code, "journey_extra_output")
+        self.assertEqual(journey.output_failure("teach", "stdout", "private").code, "journey_extra_output")
+        self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(b"x" * 65537)),
+                         (None, True, True, "other"))
+
+    # OpenAI-Codex_JourneySignalAK: Classify only line prefixes, never stream content.
+    def test_multiline_output_categories_remain_bounded_and_rejected(self):
+        samples = (
+            (b"Xlib: private\n", "x11"),
+            (b"xkbcommon: private\n", "xkb"),
+            (b"libEGL warning: private\n", "graphics"),
+            (b"MESA: private\n", "graphics"),
+            (b"libGL error: private\n", "graphics"),
+            (b"Gtk-WARNING **: private\n", "gtk"),
+            (b"Gtk-WARNING: private\n", "gtk"),
+            (b"Fontconfig error: private\n", "fontconfig"),
+            (b"Fontconfig warning: private\n", "fontconfig"),
+            (b"thread 'main' panicked at private\n", "panic"),
+        )
+        for line, category in samples:
+            with self.subTest(category=category):
+                self.assertEqual(journey.output_category(line), category)
+                for data in (line + line, b"unknown\n" + line + b"continuation\n",
+                             line + b"continuation\n"):
+                    self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(data)),
+                                     (None, True, False, category))
+                self.assertNotIn("private", journey.output_failure("teach", "stderr", category).code)
+        for data in (b"Xlib: private\nxkbcommon: private\nXlib: private\n",
+                     b"Fontconfig warning: private\nFontconfig error: private\nMESA: private\n"):
+            self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(data)),
+                             (None, True, False, "mixed"))
+        for data in (b"private Xlib: text\n", b"Gtk-WARNINGfake\n", b"Fontconfig warning\n",
+                     b"x" * 129 + b"Xlib: private\n", b"prefix MESA: private\n"):
+            self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(data)),
+                             (None, True, False, "other"))
+        known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single\n"
+        self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(known + samples[0][0])),
+                         (None, True, False, "x11"))
+        self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(samples[0][0] + b"x" * 65537)),
+                         (None, True, True, "other"))
+    def test_output_prefixes_do_not_override_exact_evidence_or_failure_lines(self):
+        known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single\n"
+        self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(known)),
+                         ("readiness_single", True, False, "other"))
+        for data in (known + known, known + b"Fontconfig error: private\n",
+                     b"private " + known, known[:-1], known[:-1] + b" private\n"):
+            code, seen, overflow, _ = journey.read_journey_stderr_detail(io.BytesIO(data))
+            self.assertIsNone(code)
+            self.assertTrue(seen)
+            self.assertFalse(overflow)
+        for line in (b"Fontconfig warning: private\n", b"SHADOWPLAYER_JOURNEY_TEACH_OK private\n"):
+            child = FakeChild([line])
+            with self.assertRaises(journey.qa.Failure) as failure:
+                journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(failure.exception.code, "journey_wrong_line")
 
     def test_stderr_accepts_only_one_exact_fixed_code(self):
         known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single"
@@ -645,6 +732,34 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             journey.run_phase(None, "video", {}, "linux", time.monotonic() - 1,
                               lambda *_: self.fail("expired video must not start"))
 
+    # OpenAI-Codex_VideoJourneyAK: Keep each navigation failure distinct and exact.
+    def test_video_reload_diagnostics_are_exact_and_bounded(self):
+        codes = (
+                 "video_reload_authorized", "video_reload_error", "video_reload_page",
+                 "video_reload_preview", "video_reload_running", "video_reload_select_authorized",
+                 "video_reload_select_error", "video_reload_select_page", "video_reload_select_preview",
+                 "video_reload_select_running", "video_return_authorized", "video_return_error",
+                 "video_return_page", "video_return_preview", "video_return_running",
+                 "video_export_draft", "video_export_draft_timeout", "video_export_wait",
+                 "video_export_wait_timeout", "video_reload_authority", "video_reload_busy_timeout",
+                 "video_reload_clip", "video_reload_clips", "video_reload_fixture",
+                 "video_reload_game", "video_reload_game_timeout", "video_reload_mask",
+                 "video_reload_observations", "video_reload_select", "video_reload_select_authority",
+                 "video_reload_select_busy_timeout", "video_reload_select_clip", "video_reload_select_game",
+                 "video_reload_select_mask", "video_reload_select_observations", "video_reload_select_timeout",
+                 "video_reload_tab_timeout", "video_reload_verify_timeout", "video_reload_wait",
+                 "video_return", "video_return_authority", "video_return_dirty",
+                 "video_return_game", "video_return_knowledge", "video_return_timeout",
+        )
+        for code in codes:
+            self.assertIn(code, journey.JOURNEY_FAILURES)
+            for ending in (b"\n", b"\r\n"):
+                line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending
+                with self.subTest(code=code, ending=ending):
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line)), (code, True, False))
+                    for invalid in (line + line, line + b"private\n",
+                                    line.rstrip(b"\r\n") + b" private\n"):
+                        self.assertEqual(journey.read_journey_stderr(io.BytesIO(invalid)), (None, True, False))
     # OpenAI-Codex_JourneyDiagnosticsAG: include the export failure in the exact-line checks.
     def test_video_failure_codes_are_exact_and_warning_safe(self):
         codes = ("video_environment", "video_tools", "video_fixture", "video_profile", "video_root",

@@ -173,7 +173,7 @@ To convert an older database, open **Files → Create v3 from v1/v2**. Enter the
 
 In **Files → Inspect records / Save JSONL**, enter an absolute v2 or v3 database path within the authorized workspace. The candidate shows read-only model and evaluation totals and up to eight recent entries of each kind, ordered by ID. A model version or score may be unavailable. Scores have no specified unit and are not accuracy percentages. This view does not run an evaluation. Leave the destination empty for a read-only preview, or enter a new .jsonl path in the same workspace. Choose **Preview records**, review the source, count and destination, then choose **Save new JSONL** or cancel. The independent copy contains records only, without full history or training permissions. It is not registered automatically; open it in Files to edit it. Existing files are not overwritten. If saving has started, it cannot be cancelled. If the outcome is unknown, inspect the destination before starting another preview. <!-- OpenAI-Codex_studio_docs_qa -->
 
-**Steps** lists completed changes newest first. Draft edits do not save files or records. If changing the display language leaves older Knowledge labels visible, copy your draft entries before discarding and reopening Knowledge. A failed submission can retain the latest local edits. If a write may have occurred, inspect the saved data before submitting again. <!-- OpenAI-Codex_studio_docs_aa -->
+**Workspace history** lists recorded operations newest first. Older entries may include draft ranges. Current draft edits do not save files or records. Knowledge supports English (US), English (UK), Traditional Chinese (Hong Kong), Traditional Chinese (Taiwan) and Simplified Chinese. Changing the display language preserves draft values and invalidates an open review. Cancel that review and start it again in the selected language before confirming. A failed submission can retain the latest local edits. If a write may have occurred, inspect the saved data before submitting again. <!-- OpenAI-Codex_studio_docs_aa -->
 
 ### Paged editing and local video preview
 
@@ -358,6 +358,22 @@ The candidate's relevant controls include English (US), English (UK), Traditiona
 
 <!-- OpenAI-Codex_studio_docs_ae -->
 
+
+### Video mapping and workspace drafts
+
+In **Video learning**, choose distinct source and target clips and enter an anchor time within each clip's start-inclusive, end-exclusive interval. The offset estimates time in either direction within the overlapping intervals. Conflicting anchors make estimates unavailable. Estimates never confirm annotations.
+
+If a historical time mapping is invalid, the candidate may show it read-only. Keep the workspace and original video. If a temporary file is mentioned, preserve it too. Do not retry, delete or rename it. The reminder covers the selected workspace's guarded journal and grants no file or media permission.
+
+For retained moments, select a displayed time in the compact list to see its details, then choose **View this moment**. Selection alone does not play, seek or record. Only a current verified moment can be selected. A confirmed export to a new destination does not count as a manual draft edit. Other changed fields still need to be saved or discarded.
+
+Stop using a source before choosing **Reconnect original**. The candidate checks the selected local file's identity and SHA-256 around the change. Reference checks cover verifiable registrations in the opened workspace only. Original deletion requires a verified independent export and two confirmations, both defaulting to Cancel. Inspect uncertain outcomes before any further action.
+
+In the JSON/JSONL editor, **Draft edits** shows up to the 12 most recent changes in the current draft session. Entries show byte ranges and inserted or removed byte counts. The ledger retains no original text or paths and is not saved as workspace history. Save or discard the draft separately.
+
+Local motion-block cues are bounded estimates from successive masked frames. A cue can be absent when texture, timing, visibility or matching is insufficient. A moving block does not establish a semantic object, a character identity or an actual input. Review suggestions explicitly.
+
+The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. These changes are for the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_ak -->
 
 ## Quick start
 

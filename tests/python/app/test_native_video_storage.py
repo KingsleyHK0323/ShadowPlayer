@@ -12,8 +12,9 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_SharedReferenceCheck
 # OpenAI-Codex_RegistryFixtureAG
 # OpenAI-Codex_StorageInfoAI
+# OpenAI-Codex_RelinkMoveAK
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from tempfile import TemporaryDirectory
@@ -30,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 from shadowplayer_worker.app import native_video_storage as api
 from shadowplayer_worker.workspace.video_storage_io import StorageError
 from shadowplayer_worker.workspace.video_registry import BoundResult, VideoRegistry, VideoUseLeases
+
 from shadowplayer_worker.workspace.video_storage import FileEvidence, ResultReceipt
 
 
@@ -58,6 +60,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.service.begin.return_value = self.first
         self.patches = [
             patch.object(VideoUseLeases, "hold", return_value=nullcontext()),
+            patch.object(self.storage, "_operation_lease", return_value=nullcontext()),
             patch.object(self.storage, "_registry", return_value=(self.registry, ("root",))),
             patch.object(self.storage, "_clip", return_value=(1, {"path": self.source("clip.mp4", 1).path, "sha256": "a" * 64})),
             patch.object(api, "VideoStorageService", return_value=self.service),
@@ -313,7 +316,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         clip = {"path": old.path, "sha256": old.digest}
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", return_value=new) as inspect:
-            with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
+            with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, new.path, new.digest):
                 self.assertNotIn(self.ref, self.registry.sources)
                 self.assertNotIn(self.ref, self.registry.attested)
                 self.assertNotIn(self.ref, self.registry.results)
@@ -335,7 +338,7 @@ class NativeVideoStorageTests(unittest.TestCase):
              patch.object(api, "inspect_source", return_value=new) as inspect, \
              patch.object(VideoUseLeases, "hold", side_effect=StorageError("source_in_use")) as hold:
             with self.assertRaisesRegex(StorageError, "source_in_use"):
-                with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, new.path, new.digest):
                     self.fail("An active source must not be rebound")
         inspect.assert_called_once_with(new.path, new.digest)
         hold.assert_called_once_with(old)
@@ -354,7 +357,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", return_value=new) as inspect:
             with self.assertRaisesRegex(StorageError, "recovery_required"):
-                with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, new.path, new.digest):
                     self.fail("An unfinished recovery must be resolved first")
         self.assertEqual([call.args for call in inspect.call_args_list], [(new.path, new.digest)] * 2)
         self.assertNotIn(self.ref, self.registry.sources)
@@ -369,7 +372,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", return_value=new) as inspect, \
              patch.object(VideoUseLeases, "hold", return_value=nullcontext()) as hold:
-            with self.storage.relink_guard(object(), self.game, self.clip, new.path, new.digest):
+            with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, new.path, new.digest):
                 self.assertNotIn(self.ref, self.registry.sources)
                 clip["path"] = new.path
         self.assertEqual([call.args for call in inspect.call_args_list], [(new.path, new.digest)] * 3)
@@ -384,9 +387,80 @@ class NativeVideoStorageTests(unittest.TestCase):
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", side_effect=StorageError("invalid_binding")) as inspect:
             with self.assertRaisesRegex(StorageError, "invalid_binding"):
-                with self.storage.relink_guard(object(), self.game, self.clip, bad.path, old.digest):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, bad.path, old.digest):
                     self.fail("An invalid source must not reach the write")
         inspect.assert_called_once_with(bad.path, old.digest)
+        self.assertNotIn(self.ref, self.registry.sources)
+
+    def test_same_identity_with_changed_metadata_is_rejected(self):
+        old = self.source("old.mp4", 1)
+        selected = replace(old, path=self.source("moved.mp4", 1).path, size=old.size + 1)
+        self.registry.sources[self.ref] = old
+        clip = {"path": old.path, "sha256": old.digest}
+        with patch.object(self.storage, "_clip", return_value=(1, clip)), \
+             patch.object(api, "inspect_source", return_value=selected), \
+             patch.object(VideoUseLeases, "hold") as hold:
+            with self.assertRaisesRegex(StorageError, "registry_changed"):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, selected.path, selected.digest):
+                    self.fail("Changed metadata cannot be rebound")
+        hold.assert_not_called()
+        self.assertNotIn(self.ref, self.registry.sources)
+
+    def test_relink_release_failure_never_publishes_or_clears_conflict(self):
+        old, new = self.source("old.mp4", 1), self.source("new.mp4", 2)
+        self.registry.sources[self.ref] = old
+        self.registry.attested[self.ref] = {"proof"}
+        self.registry.results[self.ref] = object()
+        clip = {"path": old.path, "sha256": old.digest}
+        exits = []
+
+        @contextmanager
+        def failing_release(file):
+            try:
+                yield
+            finally:
+                self.assertNotIn(self.ref, self.registry.sources)
+                exits.append(file.path)
+                if file == new:
+                    raise StorageError("usage_unverified")
+
+        with patch.object(self.storage, "_clip", return_value=(1, clip)), \
+             patch.object(api, "inspect_source", return_value=new), \
+             patch.object(VideoUseLeases, "hold", side_effect=failing_release):
+            with self.assertRaisesRegex(StorageError, "usage_unverified"):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)),
+                                               self.game, self.clip, new.path, new.digest):
+                    clip["path"] = new.path
+            with self.assertRaisesRegex(StorageError, "relink_blocked"):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)),
+                                               self.game, self.clip, new.path, new.digest):
+                    self.fail("A failed release must not be retried")
+        self.assertEqual(exits, [new.path, old.path])
+        self.assertNotIn(self.ref, self.registry.sources)
+        self.assertNotIn(self.ref, self.registry.attested)
+        self.assertNotIn(self.ref, self.registry.results)
+
+    def test_operation_release_failure_never_publishes_relink(self):
+        old, new = self.source("old.mp4", 1), self.source("new.mp4", 2)
+        self.registry.sources[self.ref] = old
+        clip = {"path": old.path, "sha256": old.digest}
+
+        @contextmanager
+        def failed_operation(repository, game):
+            yield
+            raise StorageError("usage_unverified")
+
+        with patch.object(self.storage, "_operation_lease", side_effect=failed_operation), \
+             patch.object(self.storage, "_clip", return_value=(1, clip)), \
+             patch.object(api, "inspect_source", return_value=new):
+            with self.assertRaisesRegex(StorageError, "usage_unverified"):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)),
+                                               self.game, self.clip, new.path, new.digest):
+                    clip["path"] = new.path
+            with self.assertRaisesRegex(StorageError, "relink_blocked"):
+                with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)),
+                                               self.game, self.clip, new.path, new.digest):
+                    self.fail("An uncertain release cannot be retried")
         self.assertNotIn(self.ref, self.registry.sources)
 
     def test_same_source_is_leased_only_once(self):
@@ -396,7 +470,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         with patch.object(self.storage, "_clip", return_value=(1, clip)), \
              patch.object(api, "inspect_source", return_value=source) as inspect, \
              patch.object(VideoUseLeases, "hold", return_value=nullcontext()) as hold:
-            with self.storage.relink_guard(object(), self.game, self.clip, source.path, source.digest):
+            with self.storage.relink_guard(SimpleNamespace(_root_id=(1, 1)), self.game, self.clip, source.path, source.digest):
                 pass
         hold.assert_called_once_with(source)
         self.assertEqual([call.args for call in inspect.call_args_list], [(source.path, source.digest)] * 3)
@@ -424,7 +498,7 @@ class VideoBatchBindingTests(unittest.TestCase):
         self.addCleanup(self.storage.close)
         self.registry = SimpleNamespace(sources={}, attested={}, results={}, close=Mock())
         self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: (), get_intent=lambda _: None))
-        self.repo = SimpleNamespace(revision=0, value=None, writes=0, fail_read=False)
+        self.repo = SimpleNamespace(_root_id=(1, 1), revision=0, value=None, writes=0, fail_read=False)
 
         def read(game, domain):
             self.assertEqual((game, domain), (self.game, "video"))
@@ -917,6 +991,175 @@ class ReferenceInventoryTests(unittest.TestCase):
         self.assertEqual(info["clip_inventory"][self.clips[1]]["shared_references"], 2)
         self.assertNotIn(str(path), repr(info["clip_inventory"]))
         self.assertNotIn(private, repr(info["clip_inventory"]))
+
+    def _write_relink(self, path):
+        game, clip = self.games[1], self.clips[1]
+        revision, state = self.repo.read(game, "video")
+        with self.storage.relink_guard(self.repo, game, clip, str(path), self.digests[1]):
+            state["clips"][0]["path"] = str(path)
+            self.repo.write(game, "video", revision, state, "Synthetic relink")
+
+    def test_renamed_source_relinks_once_without_reopening_old_path(self):
+        original = self.paths[1]
+        moved = self.root / "moved.mp4"
+        content = original.read_bytes()
+        original.rename(moved)
+        with patch.object(self.storage._use_leases, "hold", wraps=self.storage._use_leases.hold) as hold:
+            self._write_relink(moved)
+        self.assertEqual([call.args[0].path for call in hold.call_args_list], [str(moved)])
+        self.assertFalse(original.exists())
+        self.assertEqual(moved.read_bytes(), content)
+        registry, _ = self.storage._registry(self.repo)
+        ref = self.games[1] + "/" + self.clips[1]
+        self.assertEqual(registry.sources[ref].path, str(moved))
+        self.assertNotIn(ref, registry.attested)
+        self.assertNotIn(ref, registry.results)
+        with self.storage.use(self.repo, self.games[1], self.clips[1]):
+            pass
+
+    def test_moved_source_in_use_or_wrong_digest_cannot_rebind(self):
+        original = self.paths[1]
+        moved = self.root / "moved.mp4"
+        content = original.read_bytes()
+        original.rename(moved)
+        selected = api.inspect_source(str(moved), self.digests[1])
+        registry, _ = self.storage._registry(self.repo)
+        ref = self.games[1] + "/" + self.clips[1]
+        before = self.repo.read(self.games[1], "video")
+        with self.storage._use_leases.hold(selected):
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                self._write_relink(moved)
+        self.assertNotIn(ref, registry.sources)
+        self.assertEqual(self.repo.read(self.games[1], "video"), before)
+        with self.assertRaisesRegex(StorageError, "relink_blocked"):
+            self._write_relink(moved)
+        self.storage.revoke()
+        moved.write_bytes(content + b"changed")
+        with self.assertRaisesRegex(StorageError, "file_identity"):
+            self._write_relink(moved)
+        self.assertNotIn(ref, registry.sources)
+        self.assertEqual(self.repo.read(self.games[1], "video"), before)
+        self.assertEqual(moved.read_bytes(), content + b"changed")
+
+    def test_equal_content_distinct_files_require_both_leases(self):
+        original = self.paths[1]
+        copy = self.root / "copy.mp4"
+        copy.write_bytes(original.read_bytes())
+        with patch.object(self.storage._use_leases, "hold", wraps=self.storage._use_leases.hold) as hold:
+            self._write_relink(copy)
+        self.assertEqual([call.args[0].path for call in hold.call_args_list], [str(original), str(copy)])
+        self.assertEqual(original.read_bytes(), copy.read_bytes())
+
+    def test_distinct_copy_cannot_bypass_a_failed_old_lease(self):
+        game, clip = self.games[1], self.clips[1]
+        original = self.paths[1]
+        copy = self.root / "copy.mp4"
+        copy.write_bytes(original.read_bytes())
+        old = api.inspect_source(str(original), self.digests[1])
+        new = api.inspect_source(str(copy), self.digests[1])
+        self.assertNotEqual(api._identity(old), api._identity(new))
+        self.assertEqual(self.storage.bind_source(
+            self.repo, self.games[0], self.clips[0], str(self.paths[0]), self.digests[0])["status"], "ok")
+        registry, _ = self.storage._registry(self.repo)
+        ref, other = game + "/" + clip, self.games[0] + "/" + self.clips[0]
+        before = self.repo.read(game, "video")
+        with self.storage._use_leases.hold(old):
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                self._write_relink(copy)
+        self.assertNotIn(ref, registry.sources)
+        self.assertNotIn(ref, registry.attested)
+        self.assertNotIn(ref, registry.results)
+        self.assertIn(other, registry.sources)
+        with patch.object(api, "inspect_source", side_effect=AssertionError("blocked path opened")):
+            with self.assertRaisesRegex(StorageError, "relink_blocked"):
+                self._write_relink(copy)
+            denied = self.storage.bind_source(self.repo, game, clip, str(original), self.digests[1])
+            self.assertEqual((denied["status"], denied["error"]), ("error", "relink_blocked"))
+        self.assertEqual(self.repo.read(game, "video"), before)
+        self.assertEqual(original.read_bytes(), copy.read_bytes())
+        self.storage.revoke()
+        self._write_relink(copy)
+        self.assertEqual(registry.sources[ref].path, str(copy))
+        self.assertNotIn(ref, registry.attested)
+        self.assertNotIn(ref, registry.results)
+        with self.storage.use(self.repo, game, clip):
+            pass
+
+    def test_distinct_moved_source_requires_full_revocation(self):
+        original = self.paths[1]
+        moved = self.root / "moved-original.mp4"
+        copy = self.root / "copy.mp4"
+        copy.write_bytes(original.read_bytes())
+        old = api.inspect_source(str(original), self.digests[1])
+        new = api.inspect_source(str(copy), self.digests[1])
+        self.assertNotEqual(api._identity(old), api._identity(new))
+        original.rename(moved)
+        game, clip = self.games[1], self.clips[1]
+        before = self.repo.read(game, "video")
+        registry, _ = self.storage._registry(self.repo)
+        ref = game + "/" + clip
+        with self.assertRaises((OSError, StorageError)):
+            self._write_relink(copy)
+        with self.assertRaisesRegex(StorageError, "relink_blocked"):
+            self._write_relink(copy)
+        self.assertNotIn(ref, registry.sources)
+        self.assertEqual(self.repo.read(game, "video"), before)
+        self.assertEqual(moved.read_bytes(), copy.read_bytes())
+        self.storage.revoke()
+        self._write_relink(copy)
+        self.assertEqual(registry.sources[ref].path, str(copy))
+        self.assertNotIn(ref, registry.attested)
+        self.assertNotIn(ref, registry.results)
+
+    def test_relink_waits_for_other_session_use_after_revoke(self):
+        game, clip = self.games[1], self.clips[1]
+        original = self.paths[1]
+        copy = self.root / "other-identity.mp4"
+        copy.write_bytes(original.read_bytes())
+        old = api.inspect_source(str(original), self.digests[1])
+        new = api.inspect_source(str(copy), self.digests[1])
+        self.assertNotEqual(api._identity(old), api._identity(new))
+        second = api.NativeVideoStorage(use_leases=VideoUseLeases())
+        self.addCleanup(second.close)
+        before = self.repo.read(game, "video")
+
+        def relink():
+            revision, state = self.repo.read(game, "video")
+            with second.relink_guard(self.repo, game, clip, str(copy), self.digests[1]):
+                state["clips"][0]["path"] = str(copy)
+                state["clips"][0]["area"] = None
+                self.repo.write(game, "video", revision, state, "Synthetic relink")
+
+        with self.storage.use(self.repo, game, clip):
+            self.storage.revoke()
+            # Revocation removes permissions, but cannot release a live decoder's lock.
+            with patch.object(api, "inspect_source", side_effect=AssertionError("media opened while busy")):
+                with self.assertRaisesRegex(StorageError, "source_in_use"):
+                    relink()
+                denied = second.bind_source(self.repo, game, clip, str(original), self.digests[1])
+                self.assertEqual((denied["status"], denied["error"]), ("error", "source_in_use"))
+            self.assertEqual(self.repo.read(game, "video"), before)
+            # A different game remains available to a separate session.
+            self.assertEqual(second.bind_source(self.repo, self.games[0], self.clips[0],
+                             str(self.paths[0]), self.digests[0])["status"], "ok")
+            registry, _ = second._registry(self.repo)
+            self.assertNotIn(game + "/" + clip, registry.sources)
+            self.assertNotIn(game + "/" + clip, registry.attested)
+            self.assertNotIn(game + "/" + clip, registry.results)
+
+        # A fresh, explicit selection after release may bind only the new source.
+        second.revoke()
+        relink()
+        registry, _ = second._registry(self.repo)
+        self.assertEqual(registry.sources[game + "/" + clip].path, str(copy))
+        self.assertNotIn(game + "/" + clip, registry.attested)
+        self.assertNotIn(game + "/" + clip, registry.results)
+        with self.assertRaisesRegex(StorageError, "source_not_bound"):
+            with self.storage.use(self.repo, game, clip):
+                self.fail("A revoked session cannot reuse the binding")
+        with second.use(self.repo, game, clip):
+            pass
+        self.assertEqual(original.read_bytes(), copy.read_bytes())
 
 if __name__ == "__main__":
     unittest.main()

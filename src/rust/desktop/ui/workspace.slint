@@ -1313,7 +1313,54 @@ export component WorkspacePage inherits Rectangle {
                         font-size: 14px;
                         wrap: word-wrap;
                     }
-                    if Desk.steps.length == 0 : Text {
+                    // OpenAI-Codex_DraftSurfaceAK: Draft summaries are supplied without document text.
+                    if Desk.pending-text-steps.length > 0 : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Draft edits · Memory only", "Draft edits · Memory only", "草稿編輯 · 僅存於記憶體", "草稿編輯 · 僅存於記憶體", "草稿编辑 · 仅存于内存");
+                            color: #ffce8d;
+                            font-size: 16px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Newest first · Up to 12 recent edits. Saving the changed document adds one saved step.", "Newest first · Up to 12 recent edits. Saving the changed document adds one saved step.", "最新的在最前，最多顯示最近 12 次編輯。儲存有變更的文件後，才會新增一筆已儲存步驟。", "最新的在最前，最多顯示最近 12 次編輯。儲存有變更的文件後，才會新增一筆已儲存步驟。", "最新的在最前，最多显示最近 12 次编辑。保存有更改的文档后，才会新增一条已保存步骤。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        for draft-step in Desk.pending-text-steps : Rectangle {
+                            height: max(44px, draft-copy.preferred-height + 16px);
+                            background: #211d17;
+                            border-color: #574630;
+                            border-width: 1px;
+                            border-radius: 5px;
+                            draft-copy := Text {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                text: draft-step;
+                                color: #ffce8d;
+                                font-size: 14px;
+                                vertical-alignment: top;
+                                wrap: char-wrap;
+                            }
+                        }
+                    }
+                    if Desk.steps.length == 0 && Desk.pending-text-steps.length > 0 : Text {
+                        text: Desk.tx("No workspace history yet. Save the changed document to record it.", "No workspace history yet. Save the changed document to record it.", "尚無工作區操作紀錄。儲存有變更的文件後才會記錄。", "尚無工作區操作紀錄。儲存有變更的文件後才會記錄。", "暂无工作区操作记录。保存有更改的文档后才会记录。");
+                        color: #a8bbc5;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+                    if Desk.steps.length > 0 : Text {
+                        text: Desk.tx("Workspace history", "Workspace history", "工作區操作紀錄", "工作區操作紀錄", "工作区操作记录");
+                        color: #eef5fa;
+                        font-size: 16px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if Desk.steps.length == 0 && Desk.pending-text-steps.length == 0 : Text {
                         text: Desk.tx("No steps yet. Create a JSON file or save a database record, then return to Steps.", "No steps yet. Create a JSON file or save a database record, then return to Steps.", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "尚無步驟。建立 JSON 檔案或儲存資料庫記錄後，可返回「步驟」查看。", "暂无步骤。创建 JSON 文件或保存数据库记录后，可返回“步骤”查看。");
                         color: #a8bbc5;
                         font-size: 14px;

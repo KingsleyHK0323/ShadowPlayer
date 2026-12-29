@@ -444,6 +444,7 @@ export component VideoLearning inherits Rectangle {
     property <bool> manual-frame-open: false;
     // A displayed moment must follow an explicit request and an exact host timestamp.
     property <string> moment-selected-ms: "";
+    property <int> moment-selected-index: -1;
     property <string> moment-preview-ms: "";
     property <bool> moment-preview-cleared: false;
     property <bool> moment-preview-ready: root.moment-preview-ms != "" &&
@@ -457,6 +458,7 @@ export component VideoLearning inherits Rectangle {
         !root.review-pending && !root.preview-active && root.moments.length > 0 &&
         root.moment-selected-ms != "" && root.annotation-time == root.moment-selected-ms;
     function clear-moment-view() {
+        root.moment-selected-index = -1;
         root.moment-selected-ms = "";
         root.moment-preview-ms = "";
         root.moment-preview-cleared = false;
@@ -1265,20 +1267,33 @@ export component VideoLearning inherits Rectangle {
                                     width: root.width - 64px;
                                     height: self.preferred-height;
                                     spacing: 4px;
-                                    for moment[index] in root.moments : VideoRow {
-                                        title: "\{moment.title} ms";
-                                        detail: moment.detail;
-                                        status: moment.status;
-                                        selected: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title;
+                                    for moment[index] in root.moments : VideoButton {
+                                        caption: "\{moment.title} ms · " + moment.status;
+                                        primary: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title;
+                                        section-description: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title
+                                            ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
                                         available: root.can-select-moment && !root.can-discard-draft && !root.review-pending;
                                         invoke => {
                                             if (root.can-select-moment && !root.can-discard-draft && !root.review-pending && index < root.moments.length) {
+                                                root.moment-selected-index = index;
                                                 root.moment-selected-ms = moment.title;
                                                 root.send("select-moment", "\{index}");
                                             }
                                         }
                                     }
                                 }
+                            }
+                            // OpenAI-Codex_MomentDetailsAL: Read the current row only after the host confirms its time.
+                            if root.can-select-moment && !root.can-discard-draft && !root.review-pending && !root.correction-open &&
+                                !Desk.busy && root.moment-selected-index >= 0 && root.moment-selected-index < root.moments.length &&
+                                root.moment-selected-ms != "" && root.annotation-time == root.moment-selected-ms &&
+                                root.moments[root.moment-selected-index].title == root.moment-selected-ms : VerticalLayout {
+                                spacing: 4px;
+                                VideoCopy {
+                                    text: Desk.tx("Frame details", "Frame details", "影格明細", "影格詳情", "画面详情");
+                                    color: #eef5fa;
+                                }
+                                VideoCopy { text: root.moments[root.moment-selected-index].detail; wrap: char-wrap; }
                             }
                             VideoCopy {
                                 text: Desk.tx("Frame time (ms)", "Frame time (ms)", "影格時間（毫秒）", "影格時間（毫秒）", "画面时间（毫秒）")
@@ -1449,12 +1464,108 @@ export component VideoLearning inherits Rectangle {
                     }
                     VideoHeading { text: Desk.tx("Time mapping", "Time mapping", "時間對映", "時間對映", "时间映射"); }
                     for entry[index] in root.sync-maps : VideoRow {
-                        title: entry.title;
-                        detail: entry.detail;
+                        title: Desk.tx("Mapping", "Mapping", "對映", "對映", "映射") + " \{index + 1}";
+                        detail: Desk.tx("Mapping ID", "Mapping ID", "對映 ID", "對映 ID", "映射 ID") + ": " + entry.title +
+                            (index == root.sync-index && entry.detail != "" ? "\n" + entry.detail : "");
                         status: entry.status;
                         selected: index == root.sync-index;
                         available: !root.busy;
                         invoke => { root.send("select-sync", "\{index}"); }
+                    }
+                    // OpenAI-Codex_TimeSurfaceAK: Clip selection edits the existing draft only.
+                    sync_picker := VerticalLayout {
+                        property <bool> expanded: false;
+                        property <int> page-start: 0;
+                        property <string> picker-game: root.game-id;
+                        property <bool> aligned: root.verified && root.draft-current &&
+                            root.clips.length == root.storage-items.length;
+                        property <bool> editable: root.panel-active && sync_picker.aligned &&
+                            root.game-selected && root.can-configure && !root.busy && !Desk.busy &&
+                            !Desk.confirming && !root.can-discard-draft && !root.review-pending &&
+                            root.review-stage == 0 && !root.preview-active && !root.batch-checking &&
+                            !root.evidence-pending && !root.correction-open;
+                        property <int> first: sync_picker.page-start < root.storage-items.length ? sync_picker.page-start : 0;
+                        changed picker-game => { sync_picker.page-start = 0; sync_picker.expanded = false; }
+                        function choose(index: int, as-source: bool) {
+                            if (sync_picker.editable && index >= 0 && index < root.clips.length && index < root.storage-items.length) {
+                                if (root.clips[index].path == root.storage-items[index].path &&
+                                    root.storage-items[index].title != "" &&
+                                    root.storage-items[index].title != root.sync-source-clip &&
+                                    root.storage-items[index].title != root.sync-target-clip) {
+                                    if (as-source) { root.sync-source-clip = root.storage-items[index].title; }
+                                    else { root.sync-target-clip = root.storage-items[index].title; }
+                                    root.send("draft-changed", "");
+                                }
+                            }
+                        }
+                        spacing: 6px;
+                        if sync_picker.aligned && root.storage-items.length > 0 : VideoButton {
+                            caption: sync_picker.expanded
+                                ? Desk.tx("Hide clip choices", "Hide clip choices", "收合片段選擇", "收合片段選擇", "收起片段选择")
+                                : Desk.tx("Choose clips", "Choose clips", "選擇片段", "選擇片段", "选择片段");
+                            available: sync_picker.editable;
+                            invoke => { if (sync_picker.editable) { sync_picker.expanded = !sync_picker.expanded; } }
+                        }
+                        if sync_picker.expanded && sync_picker.aligned : VerticalLayout {
+                            spacing: 6px;
+                            for slot in 4 : VerticalLayout {
+                                property <int> item-index: sync_picker.first + slot;
+                                if item-index < root.clips.length && item-index < root.storage-items.length &&
+                                    root.clips[item-index].path == root.storage-items[item-index].path &&
+                                    root.storage-items[item-index].title != "" : VerticalLayout {
+                                    spacing: 4px;
+                                    VideoCopy {
+                                        text: Desk.tx("Clip", "Clip", "片段", "片段", "片段") + " \{item-index + 1} · ID " +
+                                            root.storage-items[item-index].title + "\n[" + root.clips[item-index].start +
+                                            ", " + root.clips[item-index].end + ") ms";
+                                        wrap: char-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        VideoButton {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            caption: Desk.tx("Set as source", "Set as source", "設為來源", "設為來源", "设为来源");
+                                            available: sync_picker.editable && root.storage-items[item-index].title != root.sync-source-clip &&
+                                                root.storage-items[item-index].title != root.sync-target-clip;
+                                            invoke => { sync_picker.choose(item-index, true); }
+                                        }
+                                        VideoButton {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            caption: Desk.tx("Set as target", "Set as target", "設為目標", "設為目標", "设为目标");
+                                            available: sync_picker.editable && root.storage-items[item-index].title != root.sync-source-clip &&
+                                                root.storage-items[item-index].title != root.sync-target-clip;
+                                            invoke => { sync_picker.choose(item-index, false); }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.storage-items.length > 4 : HorizontalLayout {
+                                spacing: 6px;
+                                VideoButton {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页");
+                                    available: sync_picker.editable && sync_picker.first >= 4;
+                                    invoke => { if (sync_picker.editable && sync_picker.first >= 4) { sync_picker.page-start = sync_picker.first - 4; } }
+                                }
+                                VideoButton {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页");
+                                    available: sync_picker.editable && sync_picker.first + 4 < root.storage-items.length;
+                                    invoke => { if (sync_picker.editable && sync_picker.first + 4 < root.storage-items.length) { sync_picker.page-start = sync_picker.first + 4; } }
+                                }
+                            }
+                        }
+                    }
+                    VideoCopy {
+                        text: Desk.tx("Enter times in milliseconds within each clip's [start, end) range. Check both times after changing clips. Time estimates are unverified.",
+                            "Enter times in milliseconds within each clip's [start, end) range. Check both times after changing clips. Time estimates are unverified.",
+                            "時間以毫秒輸入，須在片段範圍內（含起點、不含終點）。更換片段後請核對兩端時間。估算時間尚未核實。",
+                            "時間以毫秒輸入，須在片段範圍內（含起點、不含終點）。更換片段後請核對兩端時間。估算時間尚未核實。",
+                            "时间以毫秒输入，须在片段范围内（含起点、不含终点）。更换片段后请核对两端时间。估算时间尚未核实。");
                     }
                     VideoField { caption: Desk.tx("Source clip", "Source clip", "來源片段", "來源片段", "来源片段"); value <=> root.sync-source-clip; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
                     VideoField { caption: Desk.tx("Target clip", "Target clip", "目標片段", "目標片段", "目标片段"); value <=> root.sync-target-clip; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
@@ -1462,7 +1573,7 @@ export component VideoLearning inherits Rectangle {
                     VideoField { caption: Desk.tx("Target time", "Target time", "目標時間", "目標時間", "目标时间"); value <=> root.sync-target-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-configure && !root.busy; }
                     VideoButton {
                         caption: Desk.tx("Save time mapping", "Save time mapping", "儲存時間對映", "儲存時間對映", "保存时间映射");
-                        available: root.verified && root.can-configure && !root.busy && root.sync-source-clip != "" && root.sync-target-clip != "" && root.sync-source-time != "" && root.sync-target-time != "";
+                        available: root.verified && root.can-configure && !root.busy && root.sync-source-clip != "" && root.sync-target-clip != "" && root.sync-source-clip != root.sync-target-clip && root.sync-source-time != "" && root.sync-target-time != "";
                         invoke => { root.send("save-sync", ""); }
                     }
                 }
@@ -1479,7 +1590,7 @@ export component VideoLearning inherits Rectangle {
                     for item[index] in root.storage-items : VideoRow {
                         title: item.title;
                         detail: Desk.tx("Last checked size (bytes)", "Last checked size (bytes)", "最近核對的大小（位元組）", "最近核對的大小（位元組）", "上次核对的大小（字节）") + ": " + item.size + " · " +
-                            Desk.tx("Registered references", "Registered references", "已登記引用", "已登記參照", "已登记引用") + ": " + item.references +
+                            Desk.tx("References in this session's registered workspaces", "References in this session's registered workspaces", "本次已登記工作區的引用", "本次已登記工作區的參照", "本次已登记工作区的引用") + ": " + item.references +
                             ((index == root.storage-index && !root.recovery-blocked) ? "\n" + item.path : "");
                         status: "";
                         selected: index == root.storage-index;
@@ -1683,6 +1794,16 @@ export component VideoLearning inherits Rectangle {
                         height: self.preferred-height;
                         spacing: root.review-kind == "delete_source" ? 3px : 6px;
                         if root.review-kind != "recovery" : VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
+                        // OpenAI-Codex_TimeSurfaceAK: Both deletion stages share this scope warning.
+                        if root.review-kind == "delete_source" : VideoCopy {
+                            text: Desk.tx("Only this session's open workspaces are checked. If others use this video, cancel and open them first, or unlink only.",
+                                "Only this session's open workspaces are checked. If others use this video, cancel and open them first, or unlink only.",
+                                "只檢查本次開啟的工作區。若其他工作區也使用此影片，請取消，先開啟該工作區或只解除連結。",
+                                "只檢查本次開啟的工作區。若其他工作區也使用此影片，請取消，先開啟該工作區或只解除參照。",
+                                "只检查本次打开的工作区。若其他工作区也使用此视频，请取消，先打开这些工作区或仅解除链接。");
+                            color: #ffce8d;
+                            wrap: word-wrap;
+                        }
                         if root.review-kind != "recovery" : VideoCopy { text: root.review-detail; wrap: char-wrap; }
                         if root.review-kind == "delete_source" : VideoCopy {
                             text: Desk.tx("Saved results remain. The deleted original cannot be replayed locally.",

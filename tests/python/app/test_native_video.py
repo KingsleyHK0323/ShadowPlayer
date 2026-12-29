@@ -15,6 +15,7 @@ OpenAI-Codex_VideoCasAF
 OpenAI-Codex_UnlinkedInventoryAI
 """
 # OpenAI-Codex_RecheckServiceAH
+# OpenAI-Codex_TimeMapAK
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -332,6 +333,206 @@ class NativeVideoTests(unittest.TestCase):
             "action": action, "value": value, "edits": edits or {}, "language": language,
             "game_id": game, "payload": payload or {},
         }, repository=self.repo)
+
+    def sync_pair(self):
+        for path, start, end, digest in (("/private/a.mp4", "100", "1000", "b" * 64),
+                                         ("/private/b.mp4", "300", "1200", "c" * 64)):
+            self.call("add-clip", edits={"video_path": path, "clip_start": start, "clip_end": end},
+                      payload={"clip_sha256": digest})
+        _, state = self.repo.read(GAME, "video")
+        return tuple(c["id"] for c in state["clips"])
+
+    def save_sync(self, source, target, a, b):
+        return self.call("save-sync", edits={"sync_source_clip": source, "sync_target_clip": target,
+                                             "sync_source_time": str(a), "sync_target_time": str(b)})
+
+    def test_sync_projects_only_common_half_open_ranges_in_both_directions(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        view = self.save_sync(b, a, 350, 200)
+        first, reverse = view["sync_maps"]
+        _, state = self.repo.read(GAME, "video")
+        self.assertEqual(first["title"], state["sync"][0]["id"])
+        self.assertIn(f"Source 1 ({a}) → Target 2 ({b})", first["detail"])
+        self.assertIn("Source anchor: 200 ms · Target anchor: 350 ms · offset: +150 ms", first["detail"])
+        self.assertIn("Source range: [150, 1000) ms ↔ Target range: [300, 1150) ms", first["detail"])
+        self.assertIn("Source range: [300, 1150) ms ↔ Target range: [150, 1000) ms", reverse["detail"])
+        self.assertIn("offset: -150 ms", reverse["detail"])
+        self.assertEqual(first["status"], "Estimated, unverified · start included, end excluded")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        bindings = dict(self.storage.bound)
+        self.call("select-sync", "0")
+        for language, title, anchor, status in (
+            ("en-US", "Source 1", "Source anchor", "Estimated, unverified"),
+            ("en-GB", "Source 1", "Source anchor", "Estimated, unverified"),
+            ("zh-HK", "來源 1", "來源 錨點", "估算、未核實"),
+            ("zh-TW", "來源 1", "來源 錨點", "估算、未核實"),
+            ("zh-CN", "来源 1", "来源 锚点", "估算、未核实"),
+        ):
+            projected = self.call("refresh", language=language)["sync_maps"][0]
+            self.assertIn(title, projected["detail"])
+            self.assertIn(a, projected["detail"])
+            self.assertIn(anchor, projected["detail"])
+            self.assertIn("[150, 1000)", projected["detail"])
+            self.assertIn(status, projected["status"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.storage.bound, bindings)
+
+    def test_sync_conflicts_and_legacy_out_of_range_do_not_guess_or_write(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 350, 200)
+        view = self.save_sync(a, b, 200, 400)
+        for row in view["sync_maps"]:
+            self.assertEqual(row["status"], "Unavailable · conflicting offsets")
+            self.assertNotIn("range:", row["detail"])
+        revision, state = self.repo.read(GAME, "video")
+        state["sync"] = state["sync"][:1]
+        state["sync"][0]["source_ms"] = 1000  # The clip end is exclusive.
+        self.repo.write(GAME, "video", revision, state, "test:legacy")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        view = self.call("refresh")
+        self.assertEqual(view["sync_maps"][0]["status"], "Unavailable · invalid anchor or interval")
+        self.assertNotIn("range:", view["sync_maps"][0]["detail"])
+        self.assertEqual(len(view["clips"]), 2)
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_malformed_legacy_sync_is_read_only_and_never_invents_times(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        revision, state = self.repo.read(GAME, "video")
+        del state["sync"][0]["source_ms"]
+        state["sync"][0]["target_ms"] = "350"
+        self.repo.write(GAME, "video", revision, state, "test:legacy")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        flags = ("can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",
+                 "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+                 "can_clear_cache", "can_delete_original", "region_authorized", "can_recheck")
+        for language, reason in (
+            ("en-US", "Read-only · invalid time mapping"),
+            ("en-GB", "Read-only · invalid time mapping"),
+            ("zh-HK", "唯讀 · 時間對映無效"),
+            ("zh-TW", "唯讀 · 時間對映無效"),
+            ("zh-CN", "只读 · 时间映射无效"),
+        ):
+            view = self.call("refresh", language=language)
+            self.assertEqual(len(view["clips"]), 2)
+            self.assertEqual(view["status_code"], "mapping_read_only")
+            self.assertIn(reason, view["sync_maps"][0]["status"])
+            self.assertIn(a, view["sync_maps"][0]["detail"])
+            self.assertIsNone(view["selected_evidence"])
+            self.assertEqual(view["moments"], [])
+            self.assertEqual(view["region_summary"], "")
+            for flag in flags:
+                self.assertFalse(view.get(flag, False), (language, flag))
+        self.assertFalse(self.storage.bound)
+        # An existing storage selection must not re-enable actions in the final view.
+        self.video._selected["storage"] = 0
+        view = self.call("select-sync", "0")
+        self.assertEqual(view["sync_index"], 0)
+        for flag in flags:
+            self.assertFalse(view.get(flag, False), flag)
+        for action, edits in (
+            ("export", {"transfer_path": "/private/out.spvideo"}),
+            ("review-area", AREA), ("save-configuration", {"configuration_name": "Example"}),
+            ("relink", {}), ("review-delete", {}),
+        ):
+            view = self.call(action, edits=edits)
+            for flag in flags:
+                self.assertFalse(view.get(flag, False), (action, flag))
+        self.save_sync(a, b, 200, 350)
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertFalse(self.repo.exports)
+
+    def select_sync_frame(self, frame_ms):
+        self.call("select-clip", "0")
+        first = self.call("review-area", edits=AREA)
+        self.call("review-area", edits=AREA, payload={"confirm": first["confirmation"]["token"]})
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(frame_ms), frame(700)]))
+        self.call("save-annotation", edits={"annotation_time": str(frame_ms), "annotation_value": json.dumps(LINK)})
+        self.assertIsNotNone(self.select_evidence())
+
+    def test_sync_projection_uses_only_current_verified_frame_in_both_directions(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 350, 200)
+        self.select_sync_frame(500)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        for language, label in (("en-US", "Selected frame estimate (unverified)"),
+                                ("en-GB", "Selected frame estimate (unverified)"),
+                                ("zh-HK", "已選影格估算（未核實）"),
+                                ("zh-TW", "已選影格估算（未核實）"),
+                                ("zh-CN", "所选帧估算（未核实）")):
+            self.select_evidence(language=language)
+            rows = self.call("refresh", language=language)["sync_maps"]
+            self.assertIn(label, rows[0]["detail"])
+            self.assertIn("500 ms ↔", rows[0]["detail"])
+            self.assertIn("650 ms", rows[0]["detail"])
+            self.assertIn("650 ms ↔", rows[1]["detail"])
+            self.assertIn("500 ms", rows[1]["detail"])
+        self.now = 121.0
+        rows = self.call("refresh", language="zh-CN")["sync_maps"]
+        self.assertNotIn("所选帧估算", rows[0]["detail"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_sync_projection_rejects_outside_intersection_and_unverified_frame(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.select_sync_frame(110)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        row = self.call("refresh")["sync_maps"][0]
+        self.assertNotIn("Selected frame estimate", row["detail"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_sync_projection_loses_estimate_when_binding_is_revoked(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.select_sync_frame(500)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        self.assertIn("Selected frame estimate", self.call("refresh")["sync_maps"][0]["detail"])
+        self.storage.bound.clear()
+        self.assertNotIn("Selected frame estimate", self.call("refresh")["sync_maps"][0]["detail"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_sync_conflict_never_projects_a_verified_frame(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 400, 200)
+        self.select_sync_frame(500)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        for row in self.call("refresh")["sync_maps"]:
+            self.assertEqual(row["status"], "Unavailable · conflicting offsets")
+            self.assertNotIn("Selected frame estimate", row["detail"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_sync_projection_excludes_right_endpoint_in_both_directions(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 350, 200)
+        _, state = self.repo.read(GAME, "video")
+        for selected in ((a, 1000), (b, 1150), (a, 149), (b, 299)):
+            rows = native_video._sync_maps(state["clips"], state["sync"], "en-US", selected)
+            for row in rows:
+                self.assertNotIn("Selected frame estimate", row["detail"])
+        for selected in ((a, 150), (b, 300), (a, 999), (b, 1149)):
+            rows = native_video._sync_maps(state["clips"], state["sync"], "en-US", selected)
+            for row in rows:
+                self.assertIn("Selected frame estimate", row["detail"])
 
     def select_evidence(self, index=0, language="en-US"):
         rows = self.call("refresh", language=language)["observations"]
@@ -2156,6 +2357,130 @@ class NativeVideoTests(unittest.TestCase):
         self.assertEqual(self.call("cancel-job", second), {"released": True})
         self.assertFalse(self.storage.leases)
 
+
+    # OpenAI-Codex_TimeMapAK: Invalid anchors never grant write authority.
+    def test_sync_bounds_are_strict_for_both_clips_and_all_write_paths(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        _, original = self.repo.read(GAME, "video")
+        for source_ms, target_ms in ((99, 350), (1000, 350), (200, 299), (200, 1200),
+                                      (True, 350), (200, 350.0), (None, 350)):
+            with self.subTest(source_ms=source_ms, target_ms=target_ms):
+                revision, state = self.repo.read(GAME, "video")
+                state["sync"] = copy.deepcopy(original["sync"])
+                state["sync"][0].update(source_ms=source_ms, target_ms=target_ms)
+                self.repo.write(GAME, "video", revision, state, "test:legacy")
+                before = self.repo.read(GAME, "video")
+                writes = self.repo.writes
+                with self.assertRaises(ValueError):
+                    native_video._state(copy.deepcopy(state))
+                for language, message in zip(native_video._LANG, native_video._MAPPING_READ_ONLY):
+                    view = self.call("refresh", language=language)
+                    self.assertEqual((view["status_code"], view["status"]), ("mapping_read_only", message))
+                    self.assertTrue(view["verified"])
+                    self.assertTrue(view["sync_maps"])
+                    for key, flag in view.items():
+                        if key.startswith("can_") or key in ("busy", "paused", "region_authorized"):
+                            self.assertFalse(flag, key)
+                    self.assertIsNone(view["selected_evidence"])
+                    self.assertEqual((view["moments"], view["stop_jobs"], view["region_summary"],
+                                      view["review_stage"], view["review_token"]), ([], [], "", 0, ""))
+                self.assertEqual(self.call("select-sync", "0")["status_code"], "mapping_read_only")
+                self.assertEqual(self.call("select-sync", "99")["status_code"], "invalid")
+                for action, edits in (("export", {"transfer_path": "/private/out.spvideo"}),
+                                      ("reload", {"transfer_path": "/private/in.spvideo"}),
+                                      ("review-delete", {}), ("review-area", AREA)):
+                    self.assertEqual(self.call(action, edits=edits)["status_code"], "changed")
+                self.save_sync(a, b, 200, 350)
+                self.assertEqual(self.repo.read(GAME, "video"), before)
+                self.assertEqual(self.repo.writes, writes)
+                self.assertFalse(self.repo.exports)
+                self.assertFalse(self.storage.bound)
+
+    def test_invalid_sync_import_and_pending_join_do_not_grant_read_only_success(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.call("export", edits={"transfer_path": "/private/valid.spvideo"})
+        body = json.loads(self.repo.exports["/private/valid.spvideo"])["body"]
+        body["state"]["sync"][0]["target_ms"] = 1200
+        self.repo.exports["/private/bad.spvideo"] = native_video._canonical({
+            "body": body, "sha256": native_video._digest(body)})
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        view = self.call("reload", edits={"transfer_path": "/private/bad.spvideo"})
+        self.assertNotIn("confirmation", view)
+        self.assertNotEqual(view["status_code"], "mapping_read_only")
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]["job_id"]
+        revision, state = self.repo.read(GAME, "video")
+        state["sync"][0]["source_ms"] = 1000
+        self.repo.write(GAME, "video", revision, state, "test:legacy")
+        view = self.call("refresh")
+        self.assertNotEqual(view["status_code"], "mapping_read_only")
+        self.assertIn({"job_id": job, "kind": "analysis"}, view["stop_jobs"])
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("cancel-job", job), {"released": True})
+        self.assertEqual(self.call("refresh")["status_code"], "mapping_read_only")
+
+
+    # OpenAI-Codex_TimeMapAK: A reminder never grants recovery authority.
+    def test_mapping_read_only_reports_conservative_journal_reminder(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        from shadowplayer_worker.workspace import video_registry
+
+        with patch.object(video_registry, "mapping_needs_manual_recovery", create=True, return_value=False) as check:
+            self.assertNotEqual(self.call("refresh")["status_code"], "mapping_read_only")
+            check.assert_not_called()
+
+        revision, state = self.repo.read(GAME, "video")
+        state["sync"][0]["target_ms"] = 1200
+        revision = self.repo.write(GAME, "video", revision, state, "test:legacy")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        for result in (False, True, None):
+            with self.subTest(result=result):
+                with patch.object(video_registry, "mapping_needs_manual_recovery", create=True,
+                                  return_value=result) as check:
+                    view = self.call("refresh")
+                    check.assert_called_once_with(self.repo, GAME, revision)
+                    self.assertEqual(view["status_code"], "mapping_read_only")
+                    self.assertIs(view["manual_recovery_required"], result if type(result) is bool else True)
+                    self.assertEqual((view["review_stage"], view["review_token"], view["stop_jobs"]), (0, "", []))
+                    self.assertFalse(view["can_delete_original"])
+                    check.reset_mock()
+                    self.assertEqual(self.call("select-sync", "0")["status_code"], "mapping_read_only")
+                    check.assert_called_once_with(self.repo, GAME, revision)
+                    check.reset_mock()
+                    self.assertEqual(self.call("review-recovery")["status_code"], "changed")
+                    check.assert_not_called()
+        with patch.object(video_registry, "mapping_needs_manual_recovery", create=True,
+                          side_effect=ValueError("synthetic")):
+            self.assertTrue(self.call("refresh")["manual_recovery_required"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    # OpenAI-Codex_TimeMapAK: A real guarded store must distinguish a missing journal
+    # from an unverified one even when its time mapping is invalid.
+    def test_mapping_reminder_reads_clean_real_journal_without_accepting_bad_revision(self):
+        from shadowplayer_worker.workspace import video_registry
+
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        _, state = self.repo.read(GAME, "video")
+        state["sync"][0]["target_ms"] = state["clips"][1]["end"]
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve(strict=True)
+            repository = StudioRepository(root, registered_roots=(root,))
+            game = repository.create_game("Synthetic mapping")
+            revision = repository.write(game, "video", 0, state, "test:legacy")
+            before = repository.read(game, "video")
+            self.assertIs(video_registry.mapping_needs_manual_recovery(repository, game, revision), False)
+            self.assertIs(video_registry.mapping_needs_manual_recovery(repository, game, revision + 1), True)
+            self.assertEqual(repository.read(game, "video"), before)
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@
 # OpenAI-Codex_InventoryCountZ
 # OpenAI-Codex_VideoGroupAF
 # OpenAI-Codex_StorageInfoAI
+# OpenAI-Codex_RelinkMoveAK
 
 import json
 import os
@@ -90,6 +91,9 @@ class NativeVideoStorage:
         self._use_leases = use_leases
         self._clock = clock
         self._registries = {}
+        # Denial-only records never contain paths or grant source access.
+        self._relink_blocks = {}
+        self._relink_exhausted = False
         self._pending = {}
         self._checked_batches = {}
         self._active_uses = 0
@@ -245,6 +249,8 @@ class NativeVideoStorage:
                             or type(row["masks"]) is not list or row["masks"] or row["area"] is not None):
                         raise StorageError("invalid_binding")
                     ref = _ref(game, row["id"])
+                    if self._relink_exhausted or (repository._root_id, ref) in self._relink_blocks:
+                        raise StorageError("relink_blocked")
                     if ref in bindings or ref in registry.sources or ref in registry.attested or ref in registry.results:
                         raise StorageError("already_bound")
                     for bound in registry.sources.values():
@@ -316,9 +322,18 @@ class NativeVideoStorage:
             self._inventory_scope(repository, key, game_id)
             ref = _ref(game_id, clip_id)
             revision, clip = self._clip(repository, game_id, clip_id)
+            block_key = (repository._root_id, ref)
+            if self._relink_exhausted or block_key in self._relink_blocks:
+                raise StorageError("relink_blocked")
             old = registry.sources.pop(ref, None)
             registry.attested.pop(ref, None)
             registry.results.pop(ref, None)
+            if old is not None:
+                # Keep only a denial until successful relink or full revocation.
+                if len(self._relink_blocks) >= 4096:
+                    self._relink_exhausted = True
+                    raise StorageError("relink_blocked")
+                self._relink_blocks[block_key] = (revision, _identity(old), old.digest)
             if old is not None and (old.path != clip["path"] or old.digest != clip["sha256"]):
                 raise StorageError("registry_changed")
             if (type(path) is not str or str(Path(path)) != path
@@ -326,53 +341,154 @@ class NativeVideoStorage:
                 raise StorageError("invalid_binding")
             if self._use_leases is None:
                 raise StorageError("usage_unverified")
-            selected = inspect_source(path, sha256)
-            with ExitStack() as leases:
-                if old is not None:
-                    leases.enter_context(self._use_leases.hold(old))
-                if old is None or _identity(old) != _identity(selected):
+            with self._operation_lease(repository, game_id):
+                selected = inspect_source(path, sha256)
+                same_file = old is not None and _identity(old) == _identity(selected)
+                # A moved file is verified through the explicitly selected path only.
+                if same_file and replace(old, path=selected.path) != selected:
+                    raise StorageError("registry_changed")
+                expected_clip = dict(clip, path=path)
+                if "area" in expected_clip:
+                    expected_clip["area"] = None
+                with ExitStack() as leases:
+                    if old is not None and not same_file:
+                        leases.enter_context(self._use_leases.hold(old))
                     leases.enter_context(self._use_leases.hold(selected))
-                self._registry(repository)
-                if self._clip(repository, game_id, clip_id) != (revision, clip):
-                    raise StorageError("registry_changed")
-                if inspect_source(path, sha256) != selected:
-                    raise StorageError("registry_changed")
-                # An unfinished storage transaction must be resolved before relinking.
-                with registry.transaction() as tx:
-                    if any(intent.reference_id == ref for intent, _ in tx.pending_intents()):
-                        raise StorageError("recovery_required")
+                    current, _ = self._registry(repository)
+                    if current is not registry or self._clip(repository, game_id, clip_id) != (revision, clip):
+                        raise StorageError("registry_changed")
+                    if inspect_source(path, sha256) != selected:
+                        raise StorageError("registry_changed")
+                    with registry.transaction() as tx:
+                        if any(intent.reference_id == ref for intent, _ in tx.pending_intents()):
+                            raise StorageError("recovery_required")
+                    yield
+                    current, _ = self._registry(repository)
+                    updated_revision, updated = self._clip(repository, game_id, clip_id)
+                    if (current is not registry or updated_revision not in (revision, revision + 1)
+                            or updated != expected_clip or inspect_source(path, sha256) != selected):
+                        raise StorageError("registry_changed")
+            # Publish only after both logical and physical leases release successfully.
+            registry.sources[ref] = selected
+            self._relink_blocks.pop(block_key, None)
+
+    @contextmanager
+    def _operation_lease(self, repository, game):
+        """Coordinate cooperating processes for one registered root and game.
+
+        The game directory is distinct from the namespace locked by _guard.
+        This is not a media capability and does not protect against other programs.
+        """
+        from shadowplayer_worker.workspace.studio_repository import _directory_id, _game_id
+
+        def scope():
+            repository._check_root()
+            namespace = repository._namespace_id()
+            if namespace is None:
+                raise StorageError("registry_changed")
+            directory = repository._namespace / _game_id(game)
+            return repository._root_id, namespace, directory, _directory_id(directory)
+
+        identity = scope()
+
+        def recheck():
+            if scope() != identity:
+                raise StorageError("registry_changed")
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from hashlib import sha256
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create, wait = kernel.CreateSemaphoreW, kernel.WaitForSingleObject
+            release, close = kernel.ReleaseSemaphore, kernel.CloseHandle
+            create.argtypes = (ctypes.c_void_p, wintypes.LONG, wintypes.LONG, wintypes.LPCWSTR)
+            create.restype = wintypes.HANDLE
+            wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            wait.restype = wintypes.DWORD
+            release.argtypes = (wintypes.HANDLE, wintypes.LONG, ctypes.c_void_p)
+            release.restype = wintypes.BOOL
+            close.argtypes = (wintypes.HANDLE,)
+            close.restype = wintypes.BOOL
+            # Root identity and game ID are stable across registered path aliases.
+            key = sha256(_batch_json([*identity[0], game])).hexdigest()
+            handle = create(None, 1, 1, "Global\\ShadowPlayer.VideoOperation.v1." + key)
+            if not handle:
+                raise StorageError("usage_unverified")
+            acquired = False
+            try:
+                result = wait(handle, 0)
+                if result == 0x102:
+                    raise StorageError("source_in_use")
+                if result != 0:
+                    raise StorageError("usage_unverified")
+                acquired = True
+                recheck()
                 yield
-                self._registry(repository)
-                _, updated = self._clip(repository, game_id, clip_id)
-                if (updated["path"] != path or updated["sha256"] != sha256
-                        or inspect_source(path, sha256) != selected):
+                recheck()
+            finally:
+                try:
+                    if acquired and not release(handle, 1, None):
+                        raise StorageError("usage_unverified")
+                finally:
+                    if not close(handle):
+                        raise StorageError("usage_unverified")
+        elif __import__("sys").platform.startswith("linux"):
+            import fcntl
+            import errno
+
+            fd = os.open(identity[2], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            acquired = False
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != identity[3]:
                     raise StorageError("registry_changed")
-                registry.sources[ref] = selected
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as error:
+                    code = "source_in_use" if error.errno in (errno.EACCES, errno.EAGAIN) else "usage_unverified"
+                    raise StorageError(code) from None
+                acquired = True
+                recheck()
+                yield
+                recheck()
+            finally:
+                try:
+                    if acquired:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        else:
+            raise StorageError("usage_unverified")
 
     @contextmanager
     def use(self, repository, game_id, clip_id):
         """Host-only lease around the entire decoder or preview lifetime."""
-        with self._lock:
-            if self._use_leases is None:
-                raise StorageError("usage_unverified")
-            registry, key = self._registry(repository)
-            self._inventory_scope(repository, key, game_id)
-            ref = _ref(game_id, clip_id)
-            _, clip = self._clip(repository, game_id, clip_id)
-            source = registry.sources.get(ref)
-            if source is None or source.path != clip["path"] or source.digest != clip["sha256"]:
-                raise StorageError("source_not_bound")
-            lease = self._use_leases.hold(source)
-            lease.__enter__()
-            self._active_uses += 1
-        try:
-            yield
-        finally:
+        with ExitStack() as leases:
+            with self._lock:
+                if self._use_leases is None:
+                    raise StorageError("usage_unverified")
+                registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
+                ref = _ref(game_id, clip_id)
+                revision, clip = self._clip(repository, game_id, clip_id)
+                source = registry.sources.get(ref)
+                if source is None or source.path != clip["path"] or source.digest != clip["sha256"]:
+                    raise StorageError("source_not_bound")
+                leases.enter_context(self._operation_lease(repository, game_id))
+                if self._clip(repository, game_id, clip_id) != (revision, clip):
+                    raise StorageError("registry_changed")
+                leases.enter_context(self._use_leases.hold(source))
+                self._active_uses += 1
             try:
-                lease.__exit__(None, None, None)
+                yield
             finally:
-                with self._lock:
-                    self._active_uses -= 1
+                try:
+                    leases.close()
+                finally:
+                    with self._lock:
+                        self._active_uses -= 1
 
     def clear_reference_checks(self) -> None:
         """Discard inventory evidence without revoking genuine sources or leases."""
@@ -455,6 +571,8 @@ class NativeVideoStorage:
                 registry, key = self._registry(repository)
                 self._inventory_scope(repository, key, game_id)
                 ref = _ref(game_id, clip_id)
+                if self._relink_exhausted or (repository._root_id, ref) in self._relink_blocks:
+                    raise StorageError("relink_blocked")
                 revision, clip = self._clip(repository, game_id, clip_id)
                 if (type(path) is not str or clip["path"] != path or clip["sha256"] != sha256
                         or str(Path(path)) != path):
@@ -463,15 +581,17 @@ class NativeVideoStorage:
                     raise StorageError("already_bound")
                 if self._use_leases is None:
                     raise StorageError("usage_unverified")
-                source = inspect_source(path, sha256)
-                with self._use_leases.hold(source):
-                    self._registry(repository)
-                    if self._clip(repository, game_id, clip_id) != (revision, clip):
-                        raise StorageError("registry_changed")
-                    self._invalidate()
-                    registry.sources[ref] = source
-                    registry.attested.pop(ref, None)
-                    registry.results.pop(ref, None)
+                with self._operation_lease(repository, game_id):
+                    source = inspect_source(path, sha256)
+                    with self._use_leases.hold(source):
+                        current, _ = self._registry(repository)
+                        if current is not registry or self._clip(repository, game_id, clip_id) != (revision, clip):
+                            raise StorageError("registry_changed")
+                # No capability is published if either lease failed to close.
+                self._invalidate()
+                registry.sources[ref] = source
+                registry.attested.pop(ref, None)
+                registry.results.pop(ref, None)
                 return _reply("ok", info={"bytes": source.size})
             except (StorageError, OSError, ValueError, TypeError, KeyError) as exc:
                 return _error(exc)
@@ -500,7 +620,7 @@ class NativeVideoStorage:
                     raise StorageError("unverified_review")
             else:
                 _review_proof(state, clip_id, source.digest, proposal_id, sequence)
-            with self._use_leases.hold(source):
+            with self._operation_lease(repository, game_id), self._use_leases.hold(source):
                 if self._clip(repository, game_id, clip_id) != (revision, clip):
                     raise StorageError("registry_changed")
                 yield
@@ -602,6 +722,8 @@ class NativeVideoStorage:
             for registry in self._registries.values():
                 registry.close()
             self._inventory_context = None
+            self._relink_blocks.clear()
+            self._relink_exhausted = False
 
     def _ticket(self, key, game, clip, kind, stage, payload):
         self.expire()
