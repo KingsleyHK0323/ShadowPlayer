@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex_Ffmpeg52
+# Modified by: OpenAI-Codex_FfmpegWinP
 """Offline contracts for the hosted FFmpeg builder. No network or compilation."""
 
 import hashlib
@@ -58,6 +59,7 @@ class VideoContractTests(unittest.TestCase):
         with patch.object(video, "hosted_context", return_value=(Path("unused"), "linux")), \
              patch.object(Path, "mkdir"), patch.object(video, "fetch"), \
              patch.object(video, "trusted_gpg", return_value="gpg"), \
+             patch.object(video, "toolchain_availability"), \
              patch.object(video, "verify_signature", side_effect=lambda *args: events.append("signature")), \
              patch.object(video, "digest", side_effect=lambda *args: events.append("digest") or "a" * 64), \
              patch("builtins.print"), \
@@ -69,10 +71,33 @@ class VideoContractTests(unittest.TestCase):
         compile_tools.assert_not_called()
 
     def test_signature_requires_pinned_validsig(self):
-        self.assertTrue(video.valid_signer("[GNUPG:] VALIDSIG " + video.SIGNING_FINGERPRINT + " rest"))
-        self.assertFalse(video.valid_signer("[GNUPG:] GOODSIG " + video.SIGNING_FINGERPRINT))
-        self.assertFalse(video.valid_signer("[GNUPG:] VALIDSIG " + "A" * 40 + " rest"))
-        self.assertTrue(video.valid_signer("[GNUPG:] VALIDSIG " + "A" * 40 + " " + video.SIGNING_FINGERPRINT))
+        fingerprint = video.SIGNING_FINGERPRINT.encode("ascii")
+        valid = (b"[GNUPG:] GOODSIG 1234 synthetic\n[GNUPG:] VALIDSIG " + fingerprint +
+                 b" 2026-01-01 10 0 4 0 1 8 00 " + fingerprint + b"\n")
+        self.assertEqual(video.signature_state(valid, 100), "valid")
+        self.assertEqual(video.signature_state(valid + valid, 100), "invalid")
+        self.assertEqual(video.signature_state(valid.replace(fingerprint, b"A" * 40), 100), "invalid")
+        for tag, state in ((b"REVKEYSIG", "revoked"), (b"EXPKEYSIG", "expired"),
+                           (b"BADSIG", "bad-signature")):
+            self.assertEqual(video.signature_state(valid + b"[GNUPG:] " + tag + b" 1234\n", 100), state)
+        self.assertEqual(video.signature_state(valid.replace(b"10 0 4", b"10 50 4"), 100), "invalid")
+
+    def test_primary_key_requires_one_live_pinned_key(self):
+        fingerprint = video.SIGNING_FINGERPRINT.encode("ascii")
+        listing = b"pub:-:4096:1:ABC:1:0::::::\nfpr:::::::::" + fingerprint + b":\n"
+        self.assertTrue(video.primary_key_valid(listing, 100))
+        self.assertFalse(video.primary_key_valid(listing + listing, 100))
+        self.assertFalse(video.primary_key_valid(listing.replace(b"pub:-", b"pub:r"), 100))
+        self.assertFalse(video.primary_key_valid(listing.replace(b":1:0:", b":1:50:"), 100))
+
+    def test_gpg_diagnostics_do_not_expose_output(self):
+        result = video.subprocess.CompletedProcess([], 2, b"untrusted output")
+        with patch.object(video.subprocess, "run", return_value=result) as invoke:
+            with self.assertRaises(video.StageFailure) as failure:
+                video.gpg_call("gpg", [], Path("."), "signature-import")
+        self.assertEqual(failure.exception.args, ("signature-import-exit-2",))
+        self.assertEqual(invoke.call_args.kwargs["stderr"], video.subprocess.DEVNULL)
+        self.assertNotIn("untrusted", str(failure.exception))
 
     def test_extract_regular_and_reject_traversal_and_links(self):
         def archive_at(path, name, kind):

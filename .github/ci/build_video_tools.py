@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex_Ffmpeg52
+# Modified by: OpenAI-Codex_FfmpegWinP
 """Build pinned FFmpeg command-line tools on GitHub-hosted x64 runners."""
 
 from __future__ import annotations
@@ -92,40 +93,115 @@ def run(args: list[str], *, cwd: Path | None = None, env: dict | None = None,
         timeout: int | None = None, stdin=subprocess.DEVNULL) -> str:
     result = subprocess.run(args, cwd=cwd, env=env, timeout=timeout, check=True, stdin=stdin,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            encoding="utf-8", errors="strict")
+                            encoding="utf-8", errors="replace")
     return result.stdout
 
 
-def valid_signer(status: str) -> bool:
-    for line in status.splitlines():
-        fields = line.split()
-        if len(fields) >= 3 and fields[:2] == ["[GNUPG:]", "VALIDSIG"]:
-            # GnuPG reports the signing fingerprint and, for subkeys, the primary fingerprint.
-            if fields[2] == SIGNING_FINGERPRINT or fields[-1] == SIGNING_FINGERPRINT:
-                return True
-    return False
+def primary_key_valid(listing: bytes, now: int) -> bool:
+    """Require exactly one live, enabled primary key with the pinned fingerprint."""
+    try:
+        primaries = []
+        waiting = False
+        for line in listing.splitlines():
+            fields = line.split(b":")
+            if fields[0] == b"pub":
+                if len(fields) < 12 or fields[1] in (b"r", b"e", b"d", b"i") or b"D" in fields[11]:
+                    return False
+                if fields[6] and (not fields[6].isdigit() or (int(fields[6]) != 0 and int(fields[6]) <= now)):
+                    return False
+                if waiting:
+                    return False
+                waiting = True
+            elif fields[0] == b"sub":
+                if waiting:
+                    return False
+            elif fields[0] == b"fpr" and waiting:
+                if len(fields) < 10:
+                    return False
+                primaries.append(fields[9].decode("ascii"))
+                waiting = False
+        return not waiting and primaries == [SIGNING_FINGERPRINT]
+    except (ValueError, UnicodeError):
+        return False
+
+
+def signature_state(status: bytes, now: int) -> str:
+    """Return only a fixed diagnostic state from GnuPG machine status."""
+    try:
+        records = []
+        for line in status.splitlines():
+            if not line.startswith(b"[GNUPG:] "):
+                return "invalid"
+            fields = line[len(b"[GNUPG:] "):].split()
+            if not fields:
+                return "invalid"
+            records.append(fields)
+        tags = {fields[0] for fields in records}
+        if tags & {b"REVKEYSIG", b"KEYREVOKED"}:
+            return "revoked"
+        if tags & {b"EXPSIG", b"EXPKEYSIG", b"KEYEXPIRED", b"SIGEXPIRED"}:
+            return "expired"
+        if tags & {b"BADSIG", b"ERRSIG", b"NO_PUBKEY", b"NODATA", b"FAILURE", b"ERROR", b"BADARMOR"}:
+            return "bad-signature"
+        valid = [fields for fields in records if fields[0] == b"VALIDSIG"]
+        good = [fields for fields in records if fields[0] == b"GOODSIG"]
+        if len(valid) != 1 or len(good) != 1 or len(valid[0]) not in (10, 11):
+            return "invalid"
+        fields = valid[0]
+        signer = fields[1].decode("ascii")
+        primary = fields[10].decode("ascii") if len(fields) == 11 else signer
+        if not re.fullmatch(r"[0-9A-F]{40}", signer) or primary != SIGNING_FINGERPRINT:
+            return "invalid"
+        if (not fields[3].isdigit() or int(fields[3]) > now or not fields[4].isdigit()
+                or (int(fields[4]) != 0 and int(fields[4]) <= now)
+                or fields[8] not in (b"8", b"9", b"10", b"11") or fields[9] != b"00"):
+            return "invalid"
+        return "valid"
+    except (ValueError, UnicodeError, IndexError):
+        return "invalid"
+
+
+def gpg_call(gpg: str, args: list[str], cwd: Path, label: str, status: bool = False) -> bytes:
+    """Keep GnuPG output as bytes and discard stderr; never expose untrusted text."""
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in {"GNUPGHOME", "GPG_AGENT_INFO", "GPG_TTY", "GPGCONF", "GPG_AGENT_SOCK"}}
+    try:
+        result = subprocess.run([gpg, *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        raise StageFailure(label + "-timeout") from None
+    except OSError:
+        raise StageFailure(label + "-start") from None
+    if len(result.stdout) > 262144:
+        raise StageFailure(label + "-output")
+    if result.returncode != 0:
+        if status:
+            state = signature_state(result.stdout, int(time.time()))
+            if state in ("revoked", "expired", "bad-signature"):
+                raise StageFailure("signature-status-" + state)
+        category = {1: "exit-1", 2: "exit-2"}.get(result.returncode, "exit-other")
+        raise StageFailure(label + "-" + category)
+    return result.stdout
 
 
 def verify_signature(archive: Path, signature: Path, key: Path, home: Path, gpg: str) -> None:
+    require(archive.name == ARCHIVE and signature.name == ARCHIVE + ".asc" and key.name == "release-key.asc"
+            and signature.parent == archive.parent and key.parent == archive.parent
+            and home == archive.parent / "gnupg", "Unexpected signature inputs")
     home.mkdir(mode=0o700)
-    # Forward slashes work with native GnuPG and the hosted Git MSYS build.
-    base = [gpg, "--batch", "--no-tty", "--no-auto-key-retrieve", "--homedir", home.as_posix()]
-    run([*base, "--import", key.as_posix()], timeout=60)
-    listing = run([*base, "--with-colons", "--fingerprint", "--list-keys"], timeout=60)
-    fingerprints = []
-    primary = False
-    for line in listing.splitlines():
-        fields = line.split(":")
-        if fields[0] == "pub":
-            primary = True
-        elif fields[0] == "sub":
-            primary = False
-        elif fields[0] == "fpr" and primary:
-            fingerprints.append(fields[9])
-            primary = False
-    require(fingerprints == [SIGNING_FINGERPRINT], "Unexpected FFmpeg signing key")
-    status = run([*base, "--status-fd", "1", "--verify", signature.as_posix(), archive.as_posix()], timeout=60)
-    require(valid_signer(status), "FFmpeg signature does not match the pinned key")
+    # Relative names avoid MSYS path conversion and keep the keyring independent.
+    base = ["--no-options", "--batch", "--no-tty", "--no-autostart", "--no-auto-key-retrieve",
+            "--no-auto-check-trustdb", "--homedir", "gnupg"]
+    gpg_call(gpg, [*base, "--import", key.name], archive.parent, "signature-import")
+    listing = gpg_call(gpg, [*base, "--with-colons", "--fixed-list-mode", "--fingerprint", "--list-keys"],
+                       archive.parent, "signature-key-list")
+    if not primary_key_valid(listing, int(time.time())):
+        raise StageFailure("signature-primary-invalid")
+    status = gpg_call(gpg, [*base, "--status-fd", "1", "--verify", signature.name, archive.name],
+                      archive.parent, "signature-check", status=True)
+    state = signature_state(status, int(time.time()))
+    if state != "valid":
+        raise StageFailure("signature-status-" + state)
 
 
 def extract_source(archive: Path, destination: Path) -> Path:
@@ -320,6 +396,8 @@ class StageFailure(Exception):
 def stage(code: str, operation, *args):
     try:
         return operation(*args)
+    except StageFailure:
+        raise
     except Exception:
         raise StageFailure(code) from None
 
@@ -337,7 +415,7 @@ def trusted_gpg(platform: str) -> str:
 
 def check_toolchain(platform: str, gpg: str) -> None:
     """Check hosted build tools without printing environment values."""
-    run([gpg, "--version"], timeout=60)
+    gpg_call(gpg, ["--no-options", "--version"], Path(gpg).parent, "gpg-version")
     if platform == "linux":
         require(run(["/usr/bin/gcc", "-dumpmachine"], timeout=60).strip() == "x86_64-linux-gnu",
                 "Unexpected Linux compiler")
@@ -348,10 +426,27 @@ def check_toolchain(platform: str, gpg: str) -> None:
             require(Path(tool).is_file(), "Hosted MSYS2 tool unavailable")
         require(run([r"C:\msys64\mingw64\bin\gcc.exe", "-dumpmachine"], timeout=60).strip() ==
                 "x86_64-w64-mingw32", "Unexpected Windows compiler")
+        run([r"C:\msys64\usr\bin\make.exe", "--version"], timeout=60)
+        run([r"C:\msys64\mingw64\bin\objdump.exe", "--version"], timeout=60)
+
+
+def toolchain_availability(platform: str) -> None:
+    """Report availability only; signature verification remains the mandatory gate."""
+    paths = ({"gcc": "C:/msys64/mingw64/bin/gcc.exe", "make": "C:/msys64/usr/bin/make.exe",
+              "objdump": "C:/msys64/mingw64/bin/objdump.exe"} if platform == "win32" else
+             {"gcc": "/usr/bin/gcc", "make": "/usr/bin/make", "objdump": "/usr/bin/objdump"})
+    try:
+        trusted_gpg(platform)
+        gpg = 1
+    except (OSError, ValueError):
+        gpg = 0
+    flags = " ".join(f"{name}={int(Path(path).is_file())}" for name, path in paths.items())
+    print(f"VIDEO_TOOLCHAIN_AVAILABLE {flags} gpg={gpg}", file=sys.stderr, flush=True)
 
 
 def preflight() -> None:
     temp, platform = stage("identity", hosted_context)
+    stage("toolchain-availability", toolchain_availability, platform)
     work = temp / "shadowplayer-video-preflight"
     stage("temporary-directory", lambda: work.mkdir(mode=0o700))
     archive, signature, key = work / ARCHIVE, work / (ARCHIVE + ".asc"), work / "release-key.asc"
