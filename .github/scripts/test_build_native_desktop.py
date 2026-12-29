@@ -602,5 +602,46 @@ class VideoContractTests(unittest.TestCase):
                     self.assertEqual(run.call_args.kwargs["timeout"], 480)
 
 
+# OpenAI-Codex_BuildStageW: keep subprocess diagnostics bounded and path-free.
+class BuildStageTests(unittest.TestCase):
+    def test_exact_build_failures_report_only_fixed_stages(self):
+        cases = (
+            (["cargo", "build", "--release", "--locked", "--offline"], "cargo-build-desktop"),
+            (["cargo", "build", "--offline", "--release", "--locked", "--example", "first_journey"],
+             "cargo-build-first-journey"),
+            (["cargo", "build", "--release", "--locked", "--offline", "--example", "video_decode_qa"],
+             "cargo-build-video-decode-qa"),
+        )
+        result = SimpleNamespace(returncode=17, stdout="private-output", stderr="private-error")
+        for args, stage in cases:
+            with self.subTest(stage=stage), patch.object(build.subprocess, "run", return_value=result):
+                with self.assertRaises(ValueError) as caught:
+                    build.run(args, Path("private-directory"), {"PRIVATE": "private-value"})
+                self.assertEqual(str(caught.exception), stage + " failed")
+
+    def test_unknown_and_forged_commands_use_safe_fallback(self):
+        cases = (
+            [], ["private-command", "private-argument"],
+            ["cargo", "build", "--release", "--locked", "--offline", "private-argument"],
+            ["cargo", "build", "--release", "--locked", "--offline", "--example", "private-argument"],
+            ["cargo", "build", "--offline", "--release", "--locked", "--example", "video_decode_qa"],
+        )
+        result = SimpleNamespace(returncode=1, stdout="private-output", stderr="private-error")
+        for args in cases:
+            with self.subTest(args=args), patch.object(build.subprocess, "run", return_value=result):
+                with self.assertRaises(ValueError) as caught:
+                    build.run(args, Path("private-directory"), {"PRIVATE": "private-value"})
+                self.assertEqual(str(caught.exception), "subprocess failed")
+
+    def test_success_preserves_captured_stdout_contract(self):
+        args = ["cargo", "build", "--release", "--locked", "--offline"]
+        cwd = Path("synthetic-directory")
+        env = {"SYNTHETIC": "value"}
+        result = SimpleNamespace(returncode=0, stdout="  result\n", stderr="private-error")
+        with patch.object(build.subprocess, "run", return_value=result) as run:
+            self.assertEqual(build.run(args, cwd, env), "result")
+        run.assert_called_once_with(args, cwd=cwd, env=env, capture_output=True, text=True,
+                                    encoding="utf-8", errors="strict", check=False)
+
 if __name__ == "__main__":
     unittest.main()

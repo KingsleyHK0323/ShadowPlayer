@@ -1,6 +1,7 @@
 //! Hosted-only acceptance for the production video decoder.
 //! OpenAI-Codex_video_decoder_acceptance
 //! OpenAI-Codex_SizeProbeU
+//! OpenAI-Codex_SourceCode03
 //!
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
@@ -330,6 +331,29 @@ fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<
         || clip[0].feature.dy.is_some()
     {
         return Err("clip");
+    }
+    // A seek with authorized history must match the same continuous frame.
+    let seek = VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 500, 1000, true, vec![MASK]), 0).map_err(|_| "seek_start")?;
+    let sought = completed(collect(seek, false)?)?;
+    if sought.len() != 1 || sought[0].feature != masked[1].feature
+        || sought[0].candidate_change != masked[1].candidate_change
+    {
+        return Err("seek_feature");
+    }
+    // With no frame inside the authorized left boundary, change is unknown.
+    let bounded = VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 500, 1000, true, vec![MASK]), 250).map_err(|_| "seek_start")?;
+    let first = completed(collect(bounded, false)?)?;
+    if first.len() != 1 || first[0].feature != clip[0].feature {
+        return Err("seek_scope");
+    }
+    if !matches!(VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 500, 1000, false, vec![MASK]), 0), Err("invalid_request"))
+        || !matches!(VideoDecoder::start_preview(tools(root, hashes),
+            request(file, hash, 500, 1000, true, vec![MASK]), 501), Err("invalid_request"))
+    {
+        return Err("seek_scope");
     }
     let mut bad_hash = hash;
     bad_hash[0] ^= 1;

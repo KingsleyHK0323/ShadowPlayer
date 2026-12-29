@@ -1,11 +1,13 @@
 """Verify the hosted journey's fixed synthetic video and persisted evidence.
 
 OpenAI-Codex_journey_fixture_u
+OpenAI-Codex_EvidenceJourneyW
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import copy
 import hashlib
 import importlib.util
 import json
@@ -22,6 +24,7 @@ PROBE_LIMIT = 16384
 RECT = [0, 0, 64, 48]
 MASKS = [[0, 0, 8, 8]]
 GAME_NAME = "Journey synthetic game"
+ALTERNATE_NAME = "Journey corrected entry"
 
 
 @dataclass(frozen=True)
@@ -240,7 +243,7 @@ def _unchanged_files(evidence, deadline, journey):
                                  for n in names) == evidence.copied_tools, "media_changed")
 
 
-def _check_video(state, evidence, journey):
+def _check_video(state, evidence, journey, alternate_id):
     """Check the exact source, authorization, masks and two analyzed frames."""
     require = journey.qa.require
     require(type(state) is dict and set(state) == {
@@ -311,41 +314,95 @@ def _check_video(state, evidence, journey):
     difference = sum(abs(a - b) for a, b in zip(first["luma"], second["luma"]))
     require(difference > 0 and type(second.get("change_milli")) is int
             and second["change_milli"] == difference * 1000 // (64 * 255), "media_change")
-    # The hosted UI confirms one manual object annotation per evidence frame.
+    # Verify the original annotations and every subsequent explicit review.
     proposals, reviews = book.get("proposals"), book.get("reviews")
     require(type(proposals) is list and type(reviews) is list
-            and len(proposals) == len(reviews) == 2
+            and len(proposals) == 2 and len(reviews) == 8
+            and type(alternate_id) is str and re.fullmatch(r"[0-9a-f]{32}", alternate_id)
+            and alternate_id != evidence.object_id
             and journey.studio_same_json(state["configurations"], [])
             and journey.studio_same_json(state["sync"], []), "media_reviews")
-    by_proposal = {}
-    seen_evidence = set()
+    by_time_proposal, seen_evidence = {}, set()
     for proposal in proposals:
         require(type(proposal) is dict and set(proposal) == {"id", "evidence_id", "model_id", "link"}
                 and type(proposal["id"]) is str and re.fullmatch(r"[0-9a-f]{32}", proposal["id"])
-                and proposal["id"] not in by_proposal and proposal["model_id"] == "manual"
+                and proposal["id"] not in by_time_proposal.values() and proposal["model_id"] == "manual"
                 and type(proposal["evidence_id"]) is str and proposal["evidence_id"] in by_evidence
                 and proposal["evidence_id"] not in seen_evidence, "media_reviews")
         at = by_evidence[proposal["evidence_id"]]
         require(journey.studio_same_json(proposal["link"], {
             "binding_id": None, "object_id": evidence.object_id, "input_ms": at, "card_id": None
         }), "media_reviews")
-        by_proposal[proposal["id"]] = at
+        by_time_proposal[at] = proposal["id"]
         seen_evidence.add(proposal["evidence_id"])
-    require(seen_evidence == set(by_evidence), "media_reviews")
-    reviewed, sequences = set(), set()
+    require(seen_evidence == set(by_evidence) and set(by_time_proposal) == {0, 500}, "media_reviews")
+    corrected = {"binding_id": None, "object_id": alternate_id, "input_ms": 0, "card_id": None}
+    # A later confirmation must retain the explicit correction. Rejection must
+    # not restore the original suggestion or turn it into a training truth.
+    expected = [(0, "confirm", None), (500, "confirm", None),
+                (0, "correct", corrected), (0, "correct", corrected),
+                (0, "reject", None), (500, "confirm", None),
+                (0, "correct", {"binding_id": None, "object_id": evidence.object_id, "input_ms": 0, "card_id": None}),
+                (0, "confirm", None)]
+    by_sequence = {}
     for review in reviews:
-        require(type(review) is dict and set(review) == {
-            "sequence", "proposal_id", "reviewer_id", "reviewed_at_ms", "decision", "replacement"
-        } and type(review["proposal_id"]) is str and review["proposal_id"] in by_proposal
-            and review["proposal_id"] not in reviewed and review["reviewer_id"] == "local_user"
-            and review["decision"] == "confirm" and review["replacement"] is None
-            and type(review["reviewed_at_ms"]) is int
-            and review["reviewed_at_ms"] == by_proposal[review["proposal_id"]]
-            and type(review["sequence"]) is int and review["sequence"] in (1, 2)
-            and review["sequence"] not in sequences, "media_reviews")
-        reviewed.add(review["proposal_id"])
-        sequences.add(review["sequence"])
-    require(reviewed == set(by_proposal) and sequences == {1, 2}, "media_reviews")
+        require(type(review) is dict and type(review.get("sequence")) is int
+                and 1 <= review["sequence"] <= len(expected)
+                and review["sequence"] not in by_sequence, "media_reviews")
+        by_sequence[review["sequence"]] = review
+    for sequence, (at, decision, replacement) in enumerate(expected, 1):
+        require(journey.studio_same_json(by_sequence[sequence], {
+            "sequence": sequence, "proposal_id": by_time_proposal[at], "reviewer_id": "local_user",
+            "reviewed_at_ms": at, "decision": decision, "replacement": replacement,
+        }), "media_reviews")
+
+
+def _verify_knowledge(repository, evidence, journey, knowledge_type):
+    """Allow exactly the one explicitly created correction label."""
+    require = journey.qa.require
+    revision, current = repository.read(evidence.game_id, "knowledge")
+    history = repository.history(evidence.game_id, "knowledge")
+    require(type(revision) is int and revision == evidence.knowledge_revision + 1
+            and type(history) is list and len(history) == revision
+            and all(type(row) is dict and type(row.get("revision")) is int
+                    and row["revision"] == i for i, row in enumerate(history, 1))
+            and journey.studio_same_json(history[-1]["value"], current), "media_knowledge")
+    original = history[evidence.knowledge_revision - 1]["value"]
+    require(_digest(original) == evidence.knowledge_digest
+            and _knowledge_object_id(original, evidence.game_id, journey, knowledge_type) == evidence.object_id,
+            "media_knowledge")
+    require(type(current) is dict and type(current.get("manual")) is dict, "media_knowledge")
+    rows = knowledge_type.from_dict(current["manual"]).search(include_deleted=True)
+    require(len(rows) == 2, "media_knowledge")
+    candidates = [row for row in rows if row.id != evidence.object_id]
+    require(len(candidates) == 1 and type(candidates[0].id) is str
+            and re.fullmatch(r"[0-9a-f]{32}", candidates[0].id)
+            and candidates[0].values == {"name": ALTERNATE_NAME}
+            and type(candidates[0].version) is int and candidates[0].version == 1
+            and candidates[0].deleted is False, "media_knowledge")
+    alternate_id = candidates[0].id
+    expected = copy.deepcopy(original)
+    manual = knowledge_type.from_dict(expected["manual"])
+    require(manual.create_record(alternate_id, {"name": ALTERNATE_NAME}, confirmed=True), "media_knowledge")
+    expected["manual"] = manual.to_dict()
+    expected["steps"].append({"number": len(expected["steps"]) + 1, "action": "save",
+                              "section": 0, "subject": alternate_id})
+    require(journey.studio_same_json(current, expected), "media_knowledge")
+    return alternate_id
+
+
+def _check_export(data, state, evidence, journey, video):
+    # Independently reload the exact portable export and rebuild its numeric model.
+    require(type(data) is bytes and 0 < len(data) <= MEDIA_LIMIT, "media_export")
+    outer = video._fields(video._json(data), "body sha256")
+    body = video._fields(outer["body"], "format game_id state model_sha256")
+    require(outer["sha256"] == video._digest(body)
+            and body["format"] == "shadowplayer-video-v1" and body["game_id"] == evidence.game_id
+            and journey.studio_same_json(body["state"], video._portable(state)), "media_export")
+    portable = video._state(body["state"])
+    require(all(c["path"] == "" and c["area"] is None for c in portable["clips"]), "media_export")
+    _, _, model = video._model(portable)
+    require(body["model_sha256"] == hashlib.sha256(model.to_bytes()).hexdigest(), "media_export")
 
 
 def verify_media(home, evidence, deadline, journey):
@@ -355,20 +412,22 @@ def verify_media(home, evidence, deadline, journey):
     _unchanged_files(evidence, deadline, journey)
     repository = _repository(home, journey)
     qa.require(repository.games() == [{"id": evidence.game_id, "name": GAME_NAME}], "media_game")
-    revision, knowledge = repository.read(evidence.game_id, "knowledge")
-    qa.require(type(revision) is int and revision == evidence.knowledge_revision
-               and _digest(knowledge) == evidence.knowledge_digest, "media_knowledge")
     video_revision, state = repository.read(evidence.game_id, "video")
     qa.require(type(video_revision) is int and video_revision > 0, "media_video")
     # Reuse the application's strict decoder for feature and reference validation.
     source = Path(__file__).absolute().parents[3] / "src" / "python"
     sys.path.insert(0, str(source))
     try:
-        from shadowplayer_worker.app.native_video import _state
-        _state(state)
+        from shadowplayer_worker.app import native_video as video
+        from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+        alternate_id = _verify_knowledge(repository, evidence, journey, GameKnowledge)
+        video._state(state)
     finally:
         sys.path.pop(0)
-    _check_video(state, evidence, journey)
+    _check_video(state, evidence, journey, alternate_id)
+    # Read only the explicitly created exchange file in the isolated workspace.
+    _check_export(repository.read_import(str(home / "studio" / "journey.spvideo")),
+                  state, evidence, journey, video)
     history = repository.history(evidence.game_id, "video")
     qa.require(type(history) is list and len(history) == video_revision
                and history[-1]["revision"] == video_revision

@@ -903,13 +903,21 @@ export component MonitorPage inherits Rectangle {
                                     }
                                 }
                                 if Desk.details : Text {
-                                    text: Desk.tx("Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key / full: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键／完整：\{Desk.key-rate} / \{Desk.full-rate} Hz");
+                                    text: Desk.tx("Target key analysis / full frame: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key analysis / full frame: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵分析／完整影格：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵分析／完整影格：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键分析／完整帧：\{Desk.key-rate} / \{Desk.full-rate} Hz");
                                     color: #eef5fa;
                                     wrap: word-wrap;
                                 }
                                 if Desk.details : Text {
-                                    text: Desk.tx("Measured key / full: \{Desk.actual-key} / \{Desk.actual-full} Hz", "Measured key / full: \{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz", "实测关键／完整：\{Desk.actual-key} / \{Desk.actual-full} Hz");
+                                    text: Desk.rate-fresh
+                                        ? Desk.tx("Measured key analysis / full frame: \{Desk.actual-key} / \{Desk.actual-full} Hz", "Measured key analysis / full frame: \{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵分析／完整影格：\{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵分析／完整影格：\{Desk.actual-key} / \{Desk.actual-full} Hz", "实测关键分析／完整帧：\{Desk.actual-key} / \{Desk.actual-full} Hz")
+                                        : Desk.tx("No recent measurement", "No recent measurement", "沒有近期量測", "沒有近期量測", "暂无近期测量");
                                     color: #a8bbc5;
+                                    wrap: word-wrap;
+                                }
+                                if Desk.details : Text {
+                                    text: Desk.tx("Targets apply to this session. Changing pages stops monitoring.", "Targets apply to this session. Changing pages stops monitoring.", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目标速率仅用于本次会话。切换页面会停止监控。");
+                                    color: #a8bbc5;
+                                    font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if Desk.details : DeskButton {
@@ -929,3 +937,4 @@ export component MonitorPage inherits Rectangle {
         }
     }
 }
+// OpenAI-Codex_RateUXW

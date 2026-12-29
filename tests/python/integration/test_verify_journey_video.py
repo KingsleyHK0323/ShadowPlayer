@@ -1,6 +1,7 @@
 """Synthetic checks for the hosted journey video evidence verifier.
 
 OpenAI-Codex_journey_fixture_u
+OpenAI-Codex_EvidenceJourneyW
 """
 
 import copy
@@ -10,6 +11,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from . import verify_journey_video as media
+
+ALT_ID = "e" * 32
 
 
 class Failure(Exception):
@@ -62,9 +65,13 @@ def state_for(ev):
                      "link": {"binding_id": None, "object_id": ev.object_id, "input_ms": t,
                               "card_id": None}} for i, t in enumerate(times)],
                 "reviews": [
-                    {"sequence": i + 1, "proposal_id": proposal_ids[i], "reviewer_id": "local_user",
-                     "reviewed_at_ms": t, "decision": "confirm", "replacement": None}
-                    for i, t in enumerate(times)]},
+                    {"sequence": sequence, "proposal_id": proposal_ids[index], "reviewer_id": "local_user",
+                     "reviewed_at_ms": times[index], "decision": decision,
+                     "replacement": ({"binding_id": None, "object_id": ev.object_id if sequence == 7 else ALT_ID, "input_ms": 0, "card_id": None}
+                                     if decision == "correct" else None)}
+                    for sequence, (index, decision) in enumerate((
+                        (0, "confirm"), (1, "confirm"), (0, "correct"), (0, "correct"),
+                        (0, "reject"), (1, "confirm"), (0, "correct"), (0, "confirm")), 1)]},
             "features": [{"evidence_id": evidence_ids[i], "clip_id": "clip", "clip_sha256": ev.source[2],
                           "scope_id": "scope", "masks": [[0, 0, 8, 8]], "frame": {"at_ms": t,
                                     "luma": [0] + [10 + 10 * i] * 63,
@@ -95,7 +102,7 @@ class JourneyVideoTests(unittest.TestCase):
     def test_exact_video_binding_and_reject_modified_evidence(self):
         ev = evidence()
         original = state_for(ev)
-        media._check_video(original, ev, JOURNEY)
+        media._check_video(original, ev, JOURNEY, ALT_ID)
         changes = (
             lambda s: s["clips"][0].update(sha256="d" * 64),
             lambda s: s["clips"][0].update(path="elsewhere.mp4"),
@@ -116,16 +123,16 @@ class JourneyVideoTests(unittest.TestCase):
             altered = copy.deepcopy(original)
             change(altered)
             with self.subTest(change=change), self.assertRaises(Failure):
-                media._check_video(altered, ev, JOURNEY)
+                media._check_video(altered, ev, JOURNEY, ALT_ID)
 
     def test_manual_reviews_match_both_frames_independent_of_order(self):
         ev = evidence()
         state = state_for(ev)
-        media._check_video(state, ev, JOURNEY)
+        media._check_video(state, ev, JOURNEY, ALT_ID)
         state["features"].reverse()
         for key in ("evidence", "proposals", "reviews"):
             state["book"][key].reverse()
-        media._check_video(state, ev, JOURNEY)
+        media._check_video(state, ev, JOURNEY, ALT_ID)
 
     def test_manual_reviews_reject_missing_duplicate_or_mismatched_records(self):
         ev = evidence()
@@ -157,6 +164,12 @@ class JourneyVideoTests(unittest.TestCase):
             lambda s: s["book"]["reviews"][0].update(reviewed_at_ms=False),
             lambda s: s["book"]["reviews"][0].update(sequence=2),
             lambda s: s["book"]["reviews"][0].update(sequence=True),
+            lambda s: s["book"]["reviews"][2]["replacement"].update(object_id="f" * 32),
+            lambda s: s["book"]["reviews"][3].update(replacement=None),
+            lambda s: s["book"]["reviews"][4].update(decision="confirm"),
+            lambda s: s["book"]["reviews"][5].update(proposal_id=s["book"]["reviews"][0]["proposal_id"]),
+             lambda s: s["book"]["reviews"][6]["replacement"].update(object_id=ALT_ID),
+             lambda s: s["book"]["reviews"][7].update(decision="reject"),
             lambda s: s["book"]["evidence"][0].update(start_ms=500, end_ms=501),
             lambda s: s["book"]["evidence"][1].update(id=s["book"]["evidence"][0]["id"]),
         )
@@ -164,7 +177,7 @@ class JourneyVideoTests(unittest.TestCase):
             altered = copy.deepcopy(original)
             change(altered)
             with self.subTest(case=index), self.assertRaises(Failure):
-                media._check_video(altered, ev, JOURNEY)
+                media._check_video(altered, ev, JOURNEY, ALT_ID)
 
     def test_expected_hashes_reject_missing_and_uppercase(self):
         valid = {"SHADOWPLAYER_FFMPEG_SHA256": "a" * 64, "SHADOWPLAYER_FFPROBE_SHA256": "b" * 64}

@@ -5,6 +5,7 @@
 //! OpenAI-Codex_InputState
 //! OpenAI-Codex_SourceCode02
 //! OpenAI-Codex_DeviceOverlapV
+//! OpenAI-Codex_SharedButtonW
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -123,8 +124,9 @@ impl Binding {
         match (self.control, other.control) {
             (Control::Axis(a, _), Control::Axis(b, _)) => a == b,
             (Control::Pov, Control::Pov) => true,
+            // Either shared physical button makes the selected controls ambiguous.
             (Control::Buttons(a, b), Control::Buttons(c, d)) =>
-                (a == c && b == d) || (a == d && b == c),
+                a == c || a == d || b == c || b == d,
             _ => false,
         }
     }
@@ -999,7 +1001,9 @@ mod control_map_tests {
         let (_, other_pov) = Binding::parse("6,2,pov").unwrap();
         let (_, buttons) = Binding::parse("4,2,buttons,1,8").unwrap();
         let (_, reversed) = Binding::parse("6,2,buttons,8,1").unwrap();
-        let (_, other_buttons) = Binding::parse("6,2,buttons,1,9").unwrap();
+        let (_, other_buttons) = Binding::parse("6,2,buttons,2,9").unwrap();
+        let (_, shared_same) = Binding::parse("6,2,buttons,1,9").unwrap();
+        let (_, shared_opposite) = Binding::parse("6,2,buttons,9,1").unwrap();
         assert!(axis.overlaps(calibrated));
         assert!(pov.overlaps(other_pov));
         assert!(buttons.overlaps(reversed));
@@ -1008,6 +1012,10 @@ mod control_map_tests {
         assert!(!axis.overlaps(pov));
         assert!(!pov.overlaps(buttons));
         assert!(!buttons.overlaps(other_buttons));
+        assert!(buttons.overlaps(shared_same));
+        assert!(buttons.overlaps(shared_opposite));
+        let (_, other_slot_buttons) = Binding::parse("6,3,buttons,1,9").unwrap();
+        assert!(!buttons.overlaps(other_slot_buttons));
     }
 
     #[test]
@@ -1029,6 +1037,36 @@ mod control_map_tests {
         devices.bindings[6] = Some(duplicate);
         assert!(devices.bindings_ready(1 << 4));
         assert!(!devices.bindings_ready(selected));
+        assert!(devices.apply_binding(6, distinct, selected));
+        assert!(devices.bindings_ready(selected));
+    }
+
+    #[test]
+    fn shared_buttons_block_only_selected_same_slot_bindings() {
+        let mut devices = Devices::default();
+        let (_, first) = Binding::parse("4,2,buttons,1,8").unwrap();
+        let (_, same) = Binding::parse("6,2,buttons,1,9").unwrap();
+        let (_, opposite) = Binding::parse("6,2,buttons,9,1").unwrap();
+        let (_, distinct) = Binding::parse("6,2,buttons,2,9").unwrap();
+        let (_, other_slot) = Binding::parse("6,3,buttons,1,9").unwrap();
+        let selected = (1 << 4) | (1 << 6);
+        devices.bindings[4] = Some(first);
+        devices.bindings[6] = Some(distinct);
+        devices.drafts[6] = true;
+        for conflict in [same, opposite] {
+            assert!(!devices.apply_binding(6, conflict, selected));
+            assert_eq!(devices.bindings[6], Some(distinct));
+            assert!(devices.drafts[6]);
+            devices.bindings[6] = Some(conflict);
+            devices.drafts[6] = false;
+            assert!(devices.bindings_ready(1 << 4));
+            assert!(!devices.bindings_ready(selected));
+            devices.bindings[6] = Some(distinct);
+            devices.drafts[6] = true;
+        }
+        assert!(devices.apply_binding(6, other_slot, selected));
+        devices.drafts[6] = false;
+        assert!(devices.bindings_ready(selected));
         assert!(devices.apply_binding(6, distinct, selected));
         assert!(devices.bindings_ready(selected));
     }

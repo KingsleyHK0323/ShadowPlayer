@@ -181,17 +181,23 @@ export component SettingsPage inherits Rectangle {
             Rectangle { height: 1px; background: #26323b; }
             SettingsHeading { text: Desk.tx("Analysis rates", "Analysis rates", "分析速率", "分析速率", "分析速率"); }
             SettingsText {
-                text: Desk.tx("Choose target rates for key sampling and full-frame analysis. Measured rates are shown separately.", "Choose target rates for key sampling and full-frame analysis. Measured rates are shown separately.", "選擇按鍵取樣及完整影格分析的目標速率。實測速率另行顯示。", "選擇按鍵取樣與完整影格分析的目標速率。實測速率另行顯示。", "选择按键采样和完整帧分析的目标速率。实测速率单独显示。");
+                text: Desk.tx("Choose target rates for key analysis and full-frame analysis. Measured rates are shown separately.", "Choose target rates for key analysis and full-frame analysis. Measured rates are shown separately.", "選擇關鍵分析及完整影格分析的目標速率。實測速率另行顯示。", "選擇關鍵分析與完整影格分析的目標速率。實測速率另行顯示。", "选择关键分析和完整帧分析的目标速率。实测速率单独显示。");
             }
-            SettingsText { text: Desk.tx("Target key sampling", "Target key sampling", "目標按鍵取樣", "目標按鍵取樣", "目标按键采样"); }
+            SettingsText { text: Desk.tx("Target key analysis", "Target key analysis", "目標關鍵分析", "目標關鍵分析", "目标关键分析"); }
             Text { text: "\{Desk.key-rate} Hz"; color: #eef5fa; }
             SettingsText { text: Desk.tx("Target full-frame analysis", "Target full-frame analysis", "目標完整影格分析", "目標完整影格分析", "目标完整帧分析"); }
             Text { text: "\{Desk.full-rate} Hz"; color: #eef5fa; }
-            SettingsText { text: Desk.tx("Measured key sampling", "Measured key sampling", "實測按鍵取樣", "實測按鍵取樣", "实测按键采样"); }
-            Text { text: "\{Desk.actual-key} Hz"; color: #8eeaf1; }
-            SettingsText { text: Desk.tx("Measured full-frame analysis", "Measured full-frame analysis", "實測完整影格分析", "實測完整影格分析", "实测完整帧分析"); }
-            Text { text: "\{Desk.actual-full} Hz"; color: #8eeaf1; }
-            SettingsText { text: Desk.tx("Preset target rates: key / full frame (Hz)", "Preset target rates: key / full frame (Hz)", "預設目標速率：按鍵／完整影格（Hz）", "預設目標速率：按鍵／完整影格（Hz）", "预设目标速率：按键／完整帧（Hz）"); }
+            SettingsText {
+                text: Desk.tx("Targets apply to this session. Changing pages stops monitoring.", "Targets apply to this session. Changing pages stops monitoring.", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目标速率仅用于本次会话。切换页面会停止监控。");
+            }
+            if !Desk.rate-fresh : SettingsText {
+                text: Desk.tx("No recent measurement", "No recent measurement", "沒有近期量測", "沒有近期量測", "暂无近期测量");
+            }
+            if Desk.rate-fresh : SettingsText { text: Desk.tx("Measured key analysis", "Measured key analysis", "實測關鍵分析", "實測關鍵分析", "实测关键分析"); }
+            if Desk.rate-fresh : Text { text: "\{Desk.actual-key} Hz"; color: #8eeaf1; }
+            if Desk.rate-fresh : SettingsText { text: Desk.tx("Measured full-frame analysis", "Measured full-frame analysis", "實測完整影格分析", "實測完整影格分析", "实测完整帧分析"); }
+            if Desk.rate-fresh : Text { text: "\{Desk.actual-full} Hz"; color: #8eeaf1; }
+            SettingsText { text: Desk.tx("Preset target rates: key analysis / full frame (Hz)", "Preset target rates: key analysis / full frame (Hz)", "預設目標速率：關鍵分析／完整影格（Hz）", "預設目標速率：關鍵分析／完整影格（Hz）", "预设目标速率：关键分析／完整帧（Hz）"); }
             RatePreset { value: 0; caption: Desk.tx("30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz"); }
             RatePreset { value: 1; caption: Desk.tx("60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz"); }
             RatePreset { value: 2; caption: Desk.tx("90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz"); }
@@ -202,11 +208,11 @@ export component SettingsPage inherits Rectangle {
             RatePreset { value: 7; caption: Desk.tx("Custom rates", "Custom rates", "自訂速率", "自訂速率", "自定义速率"); }
             if Desk.mode == 7: VerticalLayout {
                 spacing: 8px;
-                SettingsText { text: Desk.tx("Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key sampling.", "Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key sampling.", "請輸入 30 至 360 的整數。完整影格分析速率不得高於按鍵取樣。", "請輸入 30 至 360 的整數。完整影格分析速率不得高於按鍵取樣。", "请输入 30 至 360 的整数。完整帧分析速率不得高于按键采样。"); }
-                SettingsText { text: Desk.tx("Key sampling (Hz)", "Key sampling (Hz)", "按鍵取樣（Hz）", "按鍵取樣（Hz）", "按键采样（Hz）"); }
+                SettingsText { text: Desk.tx("Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key analysis.", "Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key analysis.", "請輸入 30 至 360 的整數。完整影格分析速率不得高於關鍵分析。", "請輸入 30 至 360 的整數。完整影格分析速率不得高於關鍵分析。", "请输入 30 至 360 的整数。完整帧分析速率不得高于关键分析。"); }
+                SettingsText { text: Desk.tx("Key analysis (Hz)", "Key analysis (Hz)", "關鍵分析（Hz）", "關鍵分析（Hz）", "关键分析（Hz）"); }
                 LineEdit {
                     text <=> root.key-draft;
-                    accessible-label: Desk.tx("Key sampling in Hz", "Key sampling in Hz", "按鍵取樣頻率（Hz）", "按鍵取樣頻率（Hz）", "按键采样频率（Hz）");
+                    accessible-label: Desk.tx("Key analysis in Hz", "Key analysis in Hz", "關鍵分析頻率（Hz）", "關鍵分析頻率（Hz）", "关键分析频率（Hz）");
                 }
                 SettingsText { text: Desk.tx("Full-frame analysis (Hz)", "Full-frame analysis (Hz)", "完整影格分析（Hz）", "完整影格分析（Hz）", "完整帧分析（Hz）"); }
                 LineEdit {
@@ -346,3 +352,4 @@ export component SettingsPage inherits Rectangle {
     }
 }
 // OpenAI-Codex_Focus49P
+// OpenAI-Codex_RateUXW

@@ -103,10 +103,26 @@ def require(condition: bool, message: str) -> None:
         raise ContractError(message)
 
 
+# OpenAI-Codex_BuildStageW: report only exact, approved build stages.
+CARGO_BUILD_STAGES = (
+    (("cargo", "build", "--release", "--locked", "--offline"), "cargo-build-desktop"),
+    (("cargo", "build", "--offline", "--release", "--locked", "--example", "first_journey"),
+     "cargo-build-first-journey"),
+    (("cargo", "build", "--release", "--locked", "--offline", "--example", "video_decode_qa"),
+     "cargo-build-video-decode-qa"),
+)
+
+
+def failure_stage(args: list[str]) -> str:
+    for command, stage in CARGO_BUILD_STAGES:
+        if args == list(command):
+            return stage
+    return "subprocess"
+
 def run(args: list[str], cwd: Path, env: dict[str, str]) -> str:
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True,
                             encoding="utf-8", errors="strict", check=False)
-    require(result.returncode == 0, f"{args[0]} {args[1]} failed")
+    require(result.returncode == 0, f"{failure_stage(args)} failed")
     return result.stdout.strip()
 
 

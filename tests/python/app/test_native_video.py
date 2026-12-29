@@ -4,6 +4,7 @@ OpenAI-Codex_SourceCode02_Registry58
 OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
 OpenAI-Codex_RecoveryServiceV
+OpenAI-Codex_EvidenceServiceW
 """
 import copy
 from contextlib import contextmanager
@@ -283,12 +284,197 @@ class NativeVideoTests(unittest.TestCase):
             "game_id": game, "payload": payload or {},
         }, repository=self.repo)
 
+    def select_evidence(self, index=0, language="en-US"):
+        rows = self.call("refresh", language=language)["observations"]
+        return self.call("select-observation", str(index), payload={"proposal_id": rows[index]["title"]},
+                         language=language)["selected_evidence"]
+
+    def review_evidence(self, action, index=0, edits=None, language="en-US"):
+        selected = self.select_evidence(index, language)
+        return self.call(action, str(index), edits=edits,
+                         payload={"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]},
+                         language=language)
+
     def authorize(self):
         self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
                                      "clip_end": "1000"}, payload={"clip_sha256": SHA})
         first = self.call("review-area", edits=AREA)
         token = first["confirmation"]["token"]
         return self.call("review-area", edits=AREA, payload={"confirm": token})
+
+    def test_unbound_evidence_cannot_be_reviewed_or_written(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        selected = self.select_evidence()
+        payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
+        before = self.repo.writes
+        self.storage.bound.clear()
+        view = self.call("refresh")["selected_evidence"]
+        self.assertIsNotNone(view)
+        self.assertFalse(view["can_confirm"])
+        self.assertFalse(view["can_correct"])
+        self.assertNotEqual(self.call("reject-observation", "0", payload=payload)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+
+    def test_selected_review_uses_receipt_not_editor_draft(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        selected = self.select_evidence(language="zh-HK")
+        self.assertEqual(set(selected), {"proposal_id", "clip_id", "receipt", "description",
+                                         "can_confirm", "can_correct"})
+        self.assertIs(type(selected["can_confirm"]), bool)
+        self.assertIs(type(selected["can_correct"]), bool)
+        self.assertEqual(len(selected["receipt"]), 64)
+        self.assertNotIn("/private/", selected["description"])
+        before = self.repo.writes
+        payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
+        # A different draft cannot change the selected confirmation target.
+        result = self.call("confirm-observation", "0", edits={"annotation_time": "200",
+                           "annotation_value": "invalid draft"}, payload=payload, language="zh-HK")
+        self.assertEqual(result["status_code"], "saved")
+        self.assertIsNone(result["selected_evidence"])
+        self.assertEqual(self.repo.writes, before + 1)
+        self.assertEqual(self.repo.read(GAME, "video")[1]["book"]["reviews"][-1]["decision"], "confirm")
+
+    def test_host_correction_uses_only_the_verified_frame_time_and_explicit_link(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        replacement = {"binding_id": BINDING, "object_id": None, "card_id": CARD}
+        for time_fields in ({}, {"annotation_time": ""}, {"annotation_time": "100"}):
+            with self.subTest(time_fields=time_fields):
+                before = self.repo.writes
+                result = self.review_evidence("correct-observation", edits={
+                    **time_fields, "annotation_value": json.dumps(replacement)})
+                self.assertEqual(result["status_code"], "saved")
+                self.assertEqual(self.repo.writes, before + 1)
+                reviews = self.repo.read(GAME, "video")[1]["book"]["reviews"]
+                self.assertEqual(reviews[-1]["replacement"], {**replacement, "input_ms": 100})
+        for edits in (
+                {"annotation_time": "200", "annotation_value": json.dumps(replacement)},
+                {"annotation_time": 100, "annotation_value": json.dumps(replacement)},
+                {"annotation_time": None, "annotation_value": json.dumps(replacement)},
+                {"annotation_time": "", "annotation_value": ""},
+                {"annotation_value": json.dumps({"binding_id": None, "object_id": None, "card_id": None})},
+                {"annotation_value": "{}"}):
+            with self.subTest(edits=edits):
+                before = self.repo.writes
+                result = self.review_evidence("correct-observation", edits=edits)
+                self.assertNotEqual(result["status_code"], "saved")
+                self.assertEqual(self.repo.writes, before)
+        before = self.repo.writes
+        result = self.call("save-annotation", edits={"annotation_time": "", "annotation_value": json.dumps(LINK)})
+        self.assertNotEqual(result["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+
+    def test_corrections_rejection_and_reconfirmation_keep_the_latest_link(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        first = {"binding_id": None, "object_id": OBJECT, "card_id": CARD}
+        second = {"binding_id": BINDING, "object_id": None, "card_id": CARD}
+        selected = self.select_evidence()
+        payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
+        before = self.repo.writes
+        wrong = self.call("correct-observation", "0", edits={"annotation_time": "200",
+                          "annotation_value": json.dumps(first)}, payload=payload)
+        self.assertNotEqual(wrong["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        for link in (first, second):
+            result = self.review_evidence("correct-observation", edits={
+                "annotation_time": "100", "annotation_value": json.dumps(link)})
+            self.assertEqual(result["status_code"], "saved")
+        self.assertEqual(self.review_evidence("reject-observation")["status_code"], "saved")
+        selected = self.select_evidence()
+        self.assertIn(CARD, selected["description"])
+        self.assertIn(BINDING, selected["description"])
+        self.assertEqual(self.review_evidence("confirm-observation")["status_code"], "saved")
+        state = self.repo.read(GAME, "video")[1]
+        self.assertEqual(len(state["book"]["proposals"]), 1)
+        self.assertEqual(state["book"]["reviews"][-1]["replacement"], {**second, "input_ms": 100})
+        self.assertEqual(self.review_evidence("reject-observation")["status_code"], "saved")
+        from shadowplayer_worker.workspace.video_evidence import EvidenceBook
+        book = EvidenceBook.from_json(json.dumps(self.repo.read(GAME, "video")[1]["book"]))
+        self.assertEqual(book.confirmed_truths(), ())
+        self.assertEqual(self.call("refresh")["observations"][0]["detail"], f"100 ms · {BINDING}")
+
+    def test_selection_requires_exact_visible_id_receipt_and_current_session(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        selected = self.select_evidence()
+        payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
+        before = self.repo.writes
+        self.assertNotEqual(self.call("confirm-observation", "0", payload={**payload, "receipt": "0" * 64})
+                            ["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        selected = self.select_evidence()
+        self.assertIsNone(self.call("clear-observation")["selected_evidence"])
+        self.assertNotEqual(self.call("reject-observation", "0", payload=payload)["status_code"], "saved")
+        selected = self.select_evidence()
+        self.now += 121
+        self.assertIsNone(self.call("refresh")["selected_evidence"])
+        self.assertNotEqual(self.call("confirm-observation", "0", payload=payload)["status_code"], "saved")
+        self.select_evidence()
+        self.assertIsNone(self.call("refresh", language="zh-CN")["selected_evidence"])
+        self.assertEqual(self.repo.writes, before)
+
+    def test_visible_indices_are_clip_scoped_and_cannot_target_another_clip(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        first = self.select_evidence()
+        self.call("add-clip", edits={"video_path": "/private/second.mp4", "clip_start": "0",
+                                    "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        token = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.call("confirm-review", token, edits=AREA)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        rows = self.call("refresh")["observations"]
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0]["title"], first["proposal_id"])
+        before = self.repo.writes
+        self.assertIsNone(self.call("select-observation", "0", payload={"proposal_id": first["proposal_id"]})
+                          ["selected_evidence"])
+        self.assertNotEqual(self.call("reject-observation", "0", payload={
+            "proposal_id": first["proposal_id"], "receipt": first["receipt"]})["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        self.call("select-clip", "0")
+        self.assertEqual(self.call("refresh")["observations"][0]["title"], first["proposal_id"])
+
+    def test_missing_names_allow_rejection_but_never_confirmation_or_correction(self):
+        from unittest.mock import patch
+
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        original = self.video._knowledge
+
+        def missing(repository, game):
+            result = original(repository, game)
+            result["object_id"].pop(OBJECT)
+            return result
+
+        with patch.object(self.video, "_knowledge", side_effect=missing):
+            selected = self.select_evidence(language="zh-TW")
+            self.assertFalse(selected["can_confirm"])
+            self.assertFalse(selected["can_correct"])
+            payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
+            before = self.repo.writes
+            self.assertNotEqual(self.call("confirm-observation", "0", payload=payload,
+                                          language="zh-TW")["status_code"], "saved")
+            self.assertEqual(self.repo.writes, before)
+            self.assertEqual(self.review_evidence("reject-observation", language="zh-TW")["status_code"], "saved")
 
     def test_recovery_requires_selected_owned_intent_and_separate_confirmation(self):
         self.authorize()
@@ -348,10 +534,11 @@ class NativeVideoTests(unittest.TestCase):
         self.assertFalse(self.call("refresh")["region_authorized"])
         self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "saved")
         self.assertEqual(self.repo.writes, before + 2)
-        self.call("select-observation", "0")
+        selected = self.select_evidence()
         self.call("leave")
         before = self.repo.writes
-        self.assertEqual(self.call("reject-observation", "0")["status_code"], "source_required")
+        self.assertEqual(self.call("reject-observation", "0", payload={
+            "proposal_id": selected["proposal_id"], "receipt": selected["receipt"]})["status_code"], "changed")
         self.assertEqual(self.repo.writes, before)
 
     def test_new_session_cannot_review_unproven_local_features(self):
@@ -383,7 +570,7 @@ class NativeVideoTests(unittest.TestCase):
             job = self.call("analyze", edits=AREA)["job"]
             self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
             self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
-            self.call("reject-observation", "0")
+            self.review_evidence("reject-observation")
         self.assertEqual([call.args[-1] for call in write.call_args_list],
                          ["video:add-clip", "video:review-area", "video:analyze",
                           "video:save-annotation", "video:reject-observation"])
@@ -545,7 +732,7 @@ class NativeVideoTests(unittest.TestCase):
         self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
         self.call("save-annotation", edits={"annotation_time": "100",
                                            "annotation_value": json.dumps(LINK)})
-        self.call("reject-observation", "0")
+        self.review_evidence("reject-observation")
         result = self.call("predict", payload={"clip_id": job["clip_id"], "clip_sha256": SHA,
                            "scope_id": job["scope_id"], "authorization_id": job["authorization_id"],
                            "frame": frame(300)})

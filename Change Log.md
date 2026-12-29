@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Native evidence review and input guidance
+
+- Describe the candidate's explicit selection and review of local video evidence, correction versus a new annotation, and unavailable confirmation without trusted evidence. Mark saved sync anchors as unverified.
+- Document bounded masked preview history, current-session rate measurements and input guidance. Explain locating game-data binding conflicts and checking overlapping same-device button mappings.
+- Describe paged game data and bounded build diagnostics. Native hardware, game tracking and hosted acceptance remain unverified. <!-- OpenAI-Codex_studio_docs_w -->
+
+
 ## Unreleased — Game and video history and recovery review
 
 - Describe the candidate's read-only, paged per-game knowledge and video change history, separate game-data restore review, and explicit active-profile selection. Clarify duplicate physical control restrictions for selected bindings.

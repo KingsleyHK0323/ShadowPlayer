@@ -1,9 +1,10 @@
 //! Hosted, isolated video journey. No product test hooks or external input.
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_JourneyVideoFixV
+//! OpenAI-Codex_EvidenceJourneyW
 //! The fixture uses the production decoder's source fingerprint.
 
-use super::{action, checked_directory, plain_file, Desk, DeskWindow, Studio};
+use super::{absent, action, checked_directory, plain_file, Desk, DeskWindow, Studio};
 use slint::{ComponentHandle, Model, Timer, TimerMode};
 use std::cell::RefCell;
 use std::fs;
@@ -91,6 +92,7 @@ fn fixture(home: &Path) -> VideoResult<(PathBuf, [u8; 32])> {
 
 const GAME: &str = "Journey synthetic game";
 const ENTRY: &str = "Journey manual entry";
+const ALTERNATE: &str = "Journey corrected entry";
 
 fn id(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -99,8 +101,12 @@ fn id(value: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Profile, Consent, Page, Root, GameTab, SelectGame, VideoTab, ClipDraft, Clip,
+    NewAlt, AltName, AltReview, AltSaved,
     MaskDraft, Mask, AreaDraft, AreaReview, AreaReady, Analyze, LabelZeroDraft,
-    LabelZero, LabelHalfDraft, LabelHalf, Return, Reload, ReloadSelect, Exit, Done,
+    LabelZero, LabelHalfDraft, LabelHalf, ReviewPick, ReviewClear, ReviewRepick, CorrectionDraft,
+    Corrected, ConfirmPick, Confirmed, RejectPick, Rejected, RejectInspect, RejectClear,
+    OriginalPick, OriginalConfirmed, RestorePick, RestoreDraft, Restored, RestoreConfirmPick, RestoreConfirmed,
+    ExportDraft, Exported, Return, Reload, ReloadSelect, Exit, Done,
 }
 impl Stage {
     fn code(self) -> &'static str {
@@ -108,14 +114,18 @@ impl Stage {
             Self::Profile | Self::Consent => "video_profile",
             Self::Page | Self::Root => "video_root",
             Self::GameTab => "video_game",
-            Self::SelectGame => "video_entry",
+            Self::SelectGame | Self::NewAlt | Self::AltName | Self::AltReview | Self::AltSaved => "video_entry",
             Self::VideoTab => "video_select",
             Self::ClipDraft | Self::Clip => "video_clip",
             Self::MaskDraft | Self::Mask => "video_mask",
             Self::AreaDraft | Self::AreaReview | Self::AreaReady => "video_scope",
             Self::Analyze | Self::LabelZeroDraft | Self::LabelZero
-                | Self::LabelHalfDraft | Self::LabelHalf => "video_analyze",
-            Self::Return | Self::Reload | Self::ReloadSelect => "video_reload",
+                | Self::LabelHalfDraft | Self::LabelHalf | Self::ReviewPick | Self::ReviewClear
+                | Self::ReviewRepick | Self::CorrectionDraft | Self::Corrected | Self::ConfirmPick
+                | Self::Confirmed | Self::RejectPick | Self::Rejected | Self::RejectInspect
+                | Self::RejectClear | Self::OriginalPick | Self::OriginalConfirmed | Self::RestorePick
+                | Self::RestoreDraft | Self::Restored | Self::RestoreConfirmPick | Self::RestoreConfirmed => "video_analyze",
+            Self::ExportDraft | Self::Exported | Self::Return | Self::Reload | Self::ReloadSelect => "video_reload",
             Self::Exit | Self::Done => "video_exit",
         }
     }
@@ -131,6 +141,7 @@ struct Probe {
     clip_id: String,
     game: String,
     entry: String,
+    alternate: String,
     knowledge: Vec<Vec<String>>,
     observations: Vec<(String, String, String)>,
     failure: Option<&'static str>,
@@ -192,17 +203,43 @@ impl Probe {
         rows.row_count() == 1 && rows.row_data(0).is_some_and(|r| r.detail.as_str() == "0, 0, 8, 8")
     }
     // Recheck the selected manual label and the exact authorized clip before each save.
-    fn annotation_matches(&self, ui: &DeskWindow) -> bool {
+    fn annotation_matches(&self, ui: &DeskWindow, target: &str, name: &str) -> bool {
         let s = ui.global::<Studio>();
         let catalog = s.get_v_catalog();
         self.clip_matches(ui) && self.mask_matches(ui) && s.get_v_region_authorized()
             && s.get_v_region_summary().as_str() == "0, 0, 64, 48"
             && s.get_v_can_compose() && s.get_v_binding_index() == -1 && s.get_v_card_index() == -1
-            && s.get_v_object_label().as_str() == ENTRY && s.get_v_catalog_query().is_empty()
+            && s.get_v_object_label().as_str() == name && s.get_v_catalog_query().is_empty()
             && s.get_v_annotation_label().is_empty() && s.get_v_annotation_value().is_empty()
             && usize::try_from(s.get_v_object_index()).ok().and_then(|i| catalog.row_data(i))
                 .is_some_and(|r| r.status.as_str() == "object_id"
-                    && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY)
+                    && r.detail.as_str() == target && r.title.as_str() == name)
+    }
+    // A selection is valid only while the exact visible row and its readable details agree.
+    fn picked(&self, ui: &DeskWindow, index: usize, target: &str, name: &str) -> bool {
+        let s = ui.global::<Studio>();
+        let rows = s.get_v_observations();
+        let detail = s.get_v_evidence_description();
+        s.get_v_observation_index() == index as i32 && s.get_v_can_confirm() && s.get_v_can_correct()
+            && rows.row_count() == 2 && rows.row_data(index).is_some_and(|r|
+                self.observations.get(index).is_some_and(|old| r.title.as_str() == old.0))
+            && detail.contains(target) && detail.contains(name)
+    }
+    fn reviewed_rows(&self, ui: &DeskWindow, status: &str) -> bool {
+        let rows = ui.global::<Studio>().get_v_observations();
+        rows.row_count() == 2 && self.observations.len() == 2
+            && rows.row_data(0).is_some_and(|r| r.title.as_str() == self.observations[0].0
+                && r.detail.as_str() == format!("0 ms · {}", self.alternate) && r.status.as_str() == status)
+            && rows.row_data(1).is_some_and(|r| r.title.as_str() == self.observations[1].0
+                && r.detail.as_str() == format!("500 ms · {}", self.entry) && r.status.as_str() == "Confirmed")
+    }
+    fn restored_rows(&self, ui: &DeskWindow, status: &str) -> bool {
+        let rows = ui.global::<Studio>().get_v_observations();
+        rows.row_count() == 2 && self.observations.len() == 2
+            && rows.row_data(0).is_some_and(|r| r.title.as_str() == self.observations[0].0
+                && r.detail.as_str() == format!("0 ms · {}", self.entry) && r.status.as_str() == status)
+            && rows.row_data(1).is_some_and(|r| r.title.as_str() == self.observations[1].0
+                && r.detail.as_str() == format!("500 ms · {}", self.entry) && r.status.as_str() == "Confirmed")
     }
     fn step(&mut self, ui: &DeskWindow) {
         if self.stage == Stage::Done { return; }
@@ -260,6 +297,51 @@ impl Probe {
                 let Some(row) = rows.row_data(0).filter(|r| rows.row_count() == 1
                     && r.title.as_str() == ENTRY && !r.id.is_empty()) else { return; };
                 self.entry = row.id.to_string();
+                self.go(Stage::NewAlt); action(ui, "knowledge-new", "");
+            }
+            Stage::NewAlt => {
+                if !ready || !studio.get_k_editing() { return; }
+                let fields = studio.get_k_fields();
+                if fields.row_count() > 100 || !(0..fields.row_count()).any(|i| fields.row_data(i)
+                    .is_some_and(|f| f.id.as_str() == "name" && !f.readonly)) {
+                    self.fail("video_entry"); return;
+                }
+                self.go(Stage::AltName); action(ui, "field-name", ALTERNATE);
+            }
+            Stage::AltName => {
+                if !ready || !studio.get_k_can_save() { return; }
+                let fields = studio.get_k_fields();
+                if fields.row_count() > 100 || !(0..fields.row_count()).any(|i| fields.row_data(i)
+                    .is_some_and(|f| f.id.as_str() == "name" && f.value.as_str() == ALTERNATE)) {
+                    self.fail("video_entry"); return;
+                }
+                self.go(Stage::AltReview); action(ui, "knowledge-save", "");
+            }
+            Stage::AltReview => {
+                if !ready || !studio.get_k_reviewing() || !studio.get_k_can_confirm() { return; }
+                let token = studio.get_k_review_id().to_string();
+                if token.is_empty() { self.fail("video_entry"); return; }
+                self.go(Stage::AltSaved); action(ui, "knowledge-confirm", &token);
+            }
+            Stage::AltSaved => {
+                if !ready || studio.get_k_reviewing() || studio.get_k_editing() { return; }
+                let rows = studio.get_k_rows();
+                if studio.get_k_game_id().as_str() != self.game || rows.row_count() != 2 {
+                    self.fail("video_entry"); return;
+                }
+                let mut alternate = None;
+                let mut original = false;
+                for i in 0..rows.row_count() {
+                    let Some(row) = rows.row_data(i) else { self.fail("video_entry"); return; };
+                    if row.id.as_str() == self.entry && row.title.as_str() == ENTRY { original = true; }
+                    else if row.title.as_str() == ALTERNATE && id(row.id.as_str()) && alternate.is_none() {
+                        alternate = Some(row.id.to_string());
+                    } else { self.fail("video_entry"); return; }
+                }
+                let Some(alternate) = alternate.filter(|a| original && *a != self.entry) else {
+                    self.fail("video_entry"); return;
+                };
+                self.alternate = alternate;
                 let Some(snapshot) = knowledge_rows(ui) else { self.fail("video_entry"); return; };
                 self.knowledge = snapshot;
                 self.go(Stage::VideoTab); action(ui, "studio-tab", "2");
@@ -338,7 +420,7 @@ impl Probe {
             Stage::LabelZeroDraft | Stage::LabelHalfDraft => {
                 if !ready || !studio.get_v_can_compose() { return; }
                 let zero = self.stage == Stage::LabelZeroDraft;
-                if !self.annotation_matches(ui)
+                if !self.annotation_matches(ui, &self.entry, ENTRY)
                     || studio.get_v_observations().row_count() != if zero { 0 } else { 1 }
                     || studio.get_v_annotation_time().as_str() != if zero { "0" } else { "500" } {
                     self.fail("video_analyze"); return;
@@ -361,6 +443,145 @@ impl Probe {
                 let Some(rows) = observations(ui, &self.entry) else { self.fail("video_analyze"); return; };
                 if rows.first() != self.observations.first() { self.fail("video_analyze"); return; }
                 self.observations = rows;
+                self.go(Stage::ReviewPick); action(ui, "video-select-observation", "0");
+            }
+            Stage::ReviewPick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.entry, ENTRY)
+                    || observations(ui, &self.entry).as_ref() != Some(&self.observations) {
+                    self.fail("video_analyze"); return;
+                }
+                self.go(Stage::ReviewClear); action(ui, "video-clear-observation", "");
+            }
+            Stage::ReviewClear => {
+                if !ready || studio.get_v_observation_index() != -1 { return; }
+                if !studio.get_v_evidence_description().is_empty() || studio.get_v_can_confirm()
+                    || studio.get_v_can_correct() || observations(ui, &self.entry).as_ref() != Some(&self.observations) {
+                    self.fail("video_analyze"); return;
+                }
+                self.go(Stage::ReviewRepick); action(ui, "video-select-observation", "0");
+            }
+            Stage::ReviewRepick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.entry, ENTRY) { self.fail("video_analyze"); return; }
+                let catalog = studio.get_v_catalog();
+                if catalog.row_count() > 100 || !studio.get_v_catalog_query().is_empty() { self.fail("video_entry"); return; }
+                let mut rows = (0..catalog.row_count()).filter(|&i| catalog.row_data(i).is_some_and(|r|
+                    r.status.as_str() == "object_id" && r.detail.as_str() == self.alternate && r.title.as_str() == ALTERNATE));
+                let Some(index) = rows.next() else { self.fail("video_entry"); return; };
+                if rows.next().is_some() { self.fail("video_entry"); return; }
+                action(ui, "video-select-object", &index.to_string());
+                studio.set_v_annotation_time("0".into());
+                self.go(Stage::CorrectionDraft); action(ui, "video-draft-changed", "");
+            }
+            Stage::CorrectionDraft => {
+                if !ready { return; }
+                if !self.picked(ui, 0, &self.entry, ENTRY) || !self.annotation_matches(ui, &self.alternate, ALTERNATE)
+                    || studio.get_v_annotation_time().as_str() != "0" { self.fail("video_analyze"); return; }
+                self.go(Stage::Corrected); action(ui, "video-correct-observation", "0");
+            }
+            Stage::Corrected => {
+                if !ready || studio.get_v_observation_index() != -1 || !self.reviewed_rows(ui, "Corrected") { return; }
+                self.go(Stage::ConfirmPick); action(ui, "video-select-observation", "0");
+            }
+            Stage::ConfirmPick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.alternate, ALTERNATE) { self.fail("video_analyze"); return; }
+                self.go(Stage::Confirmed); action(ui, "video-confirm-observation", "0");
+            }
+            Stage::Confirmed => {
+                if !ready || studio.get_v_observation_index() != -1 || !self.reviewed_rows(ui, "Corrected") { return; }
+                self.go(Stage::RejectPick); action(ui, "video-select-observation", "0");
+            }
+            Stage::RejectPick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.alternate, ALTERNATE) { self.fail("video_analyze"); return; }
+                self.go(Stage::Rejected); action(ui, "video-reject-observation", "0");
+            }
+            Stage::Rejected => {
+                if !ready || studio.get_v_observation_index() != -1 || !self.reviewed_rows(ui, "Rejected") { return; }
+                self.go(Stage::RejectInspect); action(ui, "video-select-observation", "0");
+            }
+            Stage::RejectInspect => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.reviewed_rows(ui, "Rejected") {
+                    self.fail("video_analyze"); return;
+                }
+                self.go(Stage::RejectClear); action(ui, "video-clear-observation", "");
+            }
+            Stage::RejectClear => {
+                if !ready || studio.get_v_observation_index() != -1 { return; }
+                if !studio.get_v_evidence_description().is_empty() || studio.get_v_can_confirm()
+                    || studio.get_v_can_correct() || !self.reviewed_rows(ui, "Rejected") { self.fail("video_analyze"); return; }
+                self.go(Stage::OriginalPick); action(ui, "video-select-observation", "1");
+            }
+            Stage::OriginalPick => {
+                if !ready || studio.get_v_observation_index() != 1 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 1, &self.entry, ENTRY) { self.fail("video_analyze"); return; }
+                self.go(Stage::OriginalConfirmed); action(ui, "video-confirm-observation", "1");
+            }
+            Stage::OriginalConfirmed => {
+                if !ready || studio.get_v_observation_index() != -1 || !self.reviewed_rows(ui, "Rejected") { return; }
+                self.go(Stage::RestorePick); action(ui, "video-select-observation", "0");
+            }
+            Stage::RestorePick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.reviewed_rows(ui, "Rejected") {
+                    self.fail("video_analyze"); return;
+                }
+                let catalog = studio.get_v_catalog();
+                if catalog.row_count() > 100 || !studio.get_v_catalog_query().is_empty() { self.fail("video_entry"); return; }
+                let mut rows = (0..catalog.row_count()).filter(|&i| catalog.row_data(i).is_some_and(|r|
+                    r.status.as_str() == "object_id" && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY));
+                let Some(index) = rows.next() else { self.fail("video_entry"); return; };
+                if rows.next().is_some() { self.fail("video_entry"); return; }
+                action(ui, "video-select-object", &index.to_string());
+                studio.set_v_annotation_time("0".into());
+                self.go(Stage::RestoreDraft); action(ui, "video-draft-changed", "");
+            }
+            Stage::RestoreDraft => {
+                if !ready { return; }
+                if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.annotation_matches(ui, &self.entry, ENTRY)
+                    || studio.get_v_annotation_time().as_str() != "0" { self.fail("video_analyze"); return; }
+                self.go(Stage::Restored); action(ui, "video-correct-observation", "0");
+            }
+            Stage::Restored => {
+                if !ready || studio.get_v_observation_index() != -1 || !self.restored_rows(ui, "Corrected") { return; }
+                self.go(Stage::RestoreConfirmPick); action(ui, "video-select-observation", "0");
+            }
+            Stage::RestoreConfirmPick => {
+                if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
+                if !self.picked(ui, 0, &self.entry, ENTRY) || !self.restored_rows(ui, "Corrected") {
+                    self.fail("video_analyze"); return;
+                }
+                self.go(Stage::RestoreConfirmed); action(ui, "video-confirm-observation", "0");
+            }
+            Stage::RestoreConfirmed => {
+                if !ready || studio.get_v_observation_index() != -1
+                    || observations(ui, &self.entry).as_ref() != Some(&self.observations) { return; }
+                let export = self.root.join("journey.spvideo");
+                let Some(path) = export.to_str() else { self.fail("video_export"); return; };
+                if !checked_directory(&self.root) || !absent(&export) { self.fail("video_export"); return; }
+                // Restore the last saved editor time before exporting the complete game.
+                studio.set_v_annotation_time("500".into());
+                studio.set_v_transfer_path(path.into());
+                self.go(Stage::ExportDraft); action(ui, "video-draft-changed", "");
+            }
+            Stage::ExportDraft => {
+                if !ready { return; }
+                let export = self.root.join("journey.spvideo");
+                if !checked_directory(&self.root) || !absent(&export)
+                    || export.to_str() != Some(studio.get_v_transfer_path().as_str())
+                    || studio.get_v_annotation_time().as_str() != "500"
+                    || studio.get_v_observation_index() != -1
+                    || observations(ui, &self.entry).as_ref() != Some(&self.observations)
+                    || !studio.get_v_can_transfer() { self.fail("video_export"); return; }
+                self.go(Stage::Exported); action(ui, "video-export", "");
+            }
+            Stage::Exported => {
+                if !ready || studio.get_v_status().as_str() != "Changes saved." { return; }
+                if !checked_directory(&self.root) || plain_file(&self.root.join("journey.spvideo")) != Ok(true)
+                    || observations(ui, &self.entry).as_ref() != Some(&self.observations) { self.fail("video_export"); return; }
                 self.go(Stage::Return); action(ui, "studio-tab", "1");
             }
             Stage::Return => {
@@ -417,7 +638,7 @@ pub(super) fn run(zip: PathBuf) {
         Err(code) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}"); std::process::exit(1); }
     };
     let probe = Rc::new(RefCell::new(Probe { stage: Stage::Profile, started: Instant::now(),
-        entered: Instant::now(), root, clip, digest, clip_id: String::new(), game: String::new(), entry: String::new(),
+        entered: Instant::now(), root, clip, digest, clip_id: String::new(), game: String::new(), entry: String::new(), alternate: String::new(),
         knowledge: Vec::new(), observations: Vec::new(), failure: None, completed: false }));
     let timer = Rc::new(Timer::default());
     let hook_probe = Rc::clone(&probe);

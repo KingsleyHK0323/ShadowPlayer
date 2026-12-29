@@ -5,6 +5,7 @@ OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_DeviceOverlapV
+OpenAI-Codex_SharedButtonW
 """
 
 from __future__ import annotations
@@ -73,13 +74,14 @@ def _binding(index, slot, control, *buttons, calibration=None):
     )
 
 
-def _control_key(binding):
-    # Calibration and button direction do not change the physical control.
+def _control_keys(binding):
+    # Each button is a physical control, even when it belongs to a different pair.
     if binding.axis is not None:
-        return binding.slot, "axis", binding.axis
+        return frozenset(((binding.slot, "axis", binding.axis),))
     if binding.use_pov:
-        return binding.slot, "pov"
-    return binding.slot, "buttons", *sorted((binding.left_button, binding.right_button))
+        return frozenset(((binding.slot, "pov"),))
+    return frozenset((binding.slot, "button", button)
+                     for button in (binding.left_button, binding.right_button))
 
 
 class NativeDevices:
@@ -172,11 +174,11 @@ class NativeDevices:
                 index, binding = _binding(*entry[:3], calibration=_axis_calibration(entry[3:]))
             else:
                 index, binding = _binding(*entry)
-            key = _control_key(binding)
-            if index in seen or not selected & (1 << index) or key in controls:
+            keys = _control_keys(binding)
+            if index in seen or not selected & (1 << index) or not controls.isdisjoint(keys):
                 raise ValueError("invalid_device_request")
             seen.add(index)
-            controls.add(key)
+            controls.update(keys)
             bindings.append((index, binding))
         expected = {i for i in range(4, len(SUPPORTED_SOURCES)) if selected & (1 << i)}
         if not params["focused"] or not expected:

@@ -2,6 +2,7 @@
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_StepsStoreV
+# OpenAI-Codex_SequenceFixW
 
 from copy import deepcopy
 import json
@@ -120,15 +121,20 @@ class StudioRepositoryTests(unittest.TestCase):
         self.repo.write(first, "knowledge", 0, {"private": "first"}, "Unknown /private/first")
         self.repo.write(second, "video", 0, {"private": "second"}, "Video review")
         self.repo.write(first, "video", 0, {"private": "third"}, "Video storage reference")
+        empty = self.repo.create_game("Empty")
+        # Game creation occupies seq=1; cursors retain the actual audit sequence.
         self.assertEqual(self.repo.document_steps(first, limit=1), {
-            "items": [{"seq": 2, "domain": "video", "revision": 1,
+            "items": [{"seq": 3, "domain": "video", "revision": 1,
                        "action": "storage-reference"}], "has_more": True})
-        self.assertEqual(self.repo.document_steps(first, before_seq=2), {
-            "items": [{"seq": 1, "domain": "knowledge", "revision": 1,
+        self.assertEqual(self.repo.document_steps(first, before_seq=3), {
+            "items": [{"seq": 2, "domain": "knowledge", "revision": 1,
                        "action": "changed"}], "has_more": False})
+        self.assertEqual(self.repo.document_steps(first, before_seq=2), {
+            "items": [], "has_more": False})
         self.assertEqual(self.repo.document_steps(second), {
-            "items": [{"seq": 1, "domain": "video", "revision": 1,
+            "items": [{"seq": 2, "domain": "video", "revision": 1,
                        "action": "review"}], "has_more": False})
+        self.assertEqual(self.repo.document_steps(empty), {"items": [], "has_more": False})
         with self.assertRaises(repo.WorkspaceError):
             self.repo.document_steps("../other")
         for value in (True, 0, 51, "2"):

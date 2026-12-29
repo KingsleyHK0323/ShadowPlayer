@@ -18,6 +18,8 @@ export global Desk {
     in-out property <int> source-index: -1;
     in-out property <float> actual-key: 0;
     in-out property <float> actual-full: 0;
+    // OpenAI-Codex_RateUXW: Only a recent completed measurement is displayable.
+    in-out property <bool> rate-fresh: false;
     in-out property <bool> busy: false;
     in-out property <bool> running: false;
     in-out property <bool> authorized: false;
@@ -133,3 +135,4 @@ export global Desk {
 }
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_EditorUI36
+// OpenAI-Codex_RateUXW

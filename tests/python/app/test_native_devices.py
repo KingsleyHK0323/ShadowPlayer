@@ -6,6 +6,7 @@ OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_direction_matrix_qa
 OpenAI-Codex_DeviceOverlapV
+OpenAI-Codex_SharedButtonW
 """
 
 from dataclasses import replace
@@ -445,6 +446,9 @@ class NativeDevicesTests(unittest.TestCase):
             ([4, 2, "pov"], [6, 2, "pov"]),
             ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 1, 8]),
             ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 8, 1]),
+            ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 1, 9]),
+            ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 9, 1]),
+            ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 8, 9]),
         )
         for first, second in pairs:
             with self.subTest(first=first, second=second):
@@ -469,6 +473,30 @@ class NativeDevicesTests(unittest.TestCase):
         self.assertEqual(backend.calls[0][1:], (True, True))
         devices.close()
         self.assertEqual(backend.closes, 1)
+
+    def test_disjoint_buttons_and_shared_buttons_on_other_slots_are_allowed(self):
+        sample = JoystickReading((32767,) * 6, 0, observed_buttons=frozenset((1, 2, 8, 9)))
+        backend = FakeBackend({2: sample, 3: sample}, {2: "connected", 3: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            (1 << 4) | (1 << 6) | (1 << 7),
+            [[4, 2, "buttons", 1, 8], [6, 2, "buttons", 2, 9], [7, 3, "buttons", 1, 8]],
+        ))
+        self.assertEqual(result, {"value": 0.0, "states": [[i, "connected"] for i in (4, 6, 7)]})
+        self.assertEqual(len(backend.calls), 1)
+        devices.close()
+
+    def test_shared_button_closes_existing_poll_without_reading_again(self):
+        backend = FakeBackend({2: reading()}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        devices.handle("devices_poll", poll_params(bindings=[[4, 2, "buttons", 1, 8]]))
+        self.assertTrue(devices._polling)
+        with self.assertRaises(ValueError):
+            devices.handle("devices_poll", poll_params(
+                (1 << 4) | (1 << 6), [[4, 2, "buttons", 1, 8], [6, 2, "buttons", 9, 1]]))
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(backend.closes, 1)
+        self.assertFalse(devices._polling)
 
     def test_overlap_closes_existing_poll_without_reading_again(self):
         backend = FakeBackend({2: reading()}, {2: "connected"})

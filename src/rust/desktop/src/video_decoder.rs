@@ -1,6 +1,7 @@
 //! Bounded local video decoding. The host supplies trusted hashes for fixed tools.
 //! OpenAI-Codex_VideoCore52
 //! OpenAI-Codex_SizeProbeU
+//! OpenAI-Codex_SourceCode03
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
@@ -74,6 +75,14 @@ impl Control {
     }
 }
 
+/// A preview may use at most one second of already authorized history.
+fn preview_decode_start(request: &DecodeRequest, scope_start_ms: u64) -> VideoResult<u64> {
+    if !request.previews || scope_start_ms > request.start_ms {
+        return Err("invalid_request");
+    }
+    Ok(scope_start_ms.max(request.start_ms.saturating_sub(1000)))
+}
+
 /// Poll from the UI. Cancellation is asynchronous; dropping joins the bounded
 /// supervisor and reaps its child. The wall deadline includes paused time.
 pub struct VideoDecoder {
@@ -85,6 +94,18 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn start(tools: VerifiedTools, request: DecodeRequest) -> VideoResult<Self> {
+        let decode_start_ms = request.start_ms;
+        Self::start_inner(tools, request, decode_start_ms)
+    }
+
+    /// Warm the masked feature history without publishing frames before the target.
+    /// The host supplies the verified left boundary of the authorized scope.
+    pub fn start_preview(tools: VerifiedTools, request: DecodeRequest, scope_start_ms: u64) -> VideoResult<Self> {
+        let decode_start_ms = preview_decode_start(&request, scope_start_ms)?;
+        Self::start_inner(tools, request, decode_start_ms)
+    }
+
+    fn start_inner(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64) -> VideoResult<Self> {
         if request.start_ms >= request.end_ms || request.end_ms > MAX_TIMELINE_MS
             || request.end_ms - request.start_ms > MAX_DURATION_MS
             || request.timeout < Duration::from_secs(1) || request.timeout > Duration::from_secs(300)
@@ -95,7 +116,7 @@ impl VideoDecoder {
         let (send, frames) = mpsc::sync_channel(2);
         let active = Arc::clone(&control);
         let worker = thread::Builder::new().name("video-analysis".into())
-            .spawn(move || decode(tools, request, active, send)).map_err(|_| "worker_start")?;
+            .spawn(move || decode(tools, request, decode_start_ms, active, send)).map_err(|_| "worker_start")?;
         Ok(Self { control, frames, worker: Some(worker), terminal: false })
     }
 
@@ -1078,7 +1099,7 @@ fn time_filter(start_ms: u64, end_ms: u64, rect: Rect) -> String {
         rect.w, rect.h, rect.x, rect.y)
 }
 
-fn decode(tools: VerifiedTools, request: DecodeRequest, control: Arc<Control>,
+fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, control: Arc<Control>,
     sender: mpsc::SyncSender<FeatureFrame>) -> VideoResult<()>
 {
     control.ready()?;
@@ -1111,7 +1132,7 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, control: Arc<Control>,
     command.args(["-noautorotate", "-i", "fd:", "-map", &format!("0:{stream}"),
         "-an", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
     let r = request.rect;
-    let filter = time_filter(request.start_ms, request.end_ms, r);
+    let filter = time_filter(decode_start_ms, request.end_ms, r);
     let end = format!("{}.{:03}", request.end_ms / 1000, request.end_ms % 1000);
     command.args(["-vf", &filter, "-fps_mode", "passthrough", "-threads", "1", "-t", &end,
         "-frames:v", &(limit + 1).to_string(), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
@@ -1144,8 +1165,13 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, control: Arc<Control>,
             last_pts = Some(stamp.pts);
             index += 1;
             let at_ms = stamp_ms(stamp)?;
-            if at_ms < request.start_ms || at_ms >= request.end_ms { return Err("timestamp"); }
-            let mut frame = extractor.push(at_ms, rgb, (width, height), r, &request.masks, request.previews)?;
+            if at_ms < decode_start_ms || at_ms >= request.end_ms { return Err("timestamp"); }
+            // Warm-up uses the identical masking and extraction path. Its
+            // pixels and features never cross the decoder boundary.
+            let publish = at_ms >= request.start_ms;
+            let mut frame = extractor.push(at_ms, rgb, (width, height), r, &request.masks,
+                request.previews && publish)?;
+            if !publish { continue; }
             loop {
                 control.ready()?;
                 match sender.try_send(frame) {
@@ -1180,6 +1206,23 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, control: Arc<Control>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_history_stays_inside_the_authorized_scope() {
+        let mut request = DecodeRequest {
+            file: PathBuf::from("clip.mp4"), expected_sha256: [0; 32],
+            start_ms: 2500, end_ms: 3000, rect: Rect { x: 0, y: 0, w: 8, h: 8 },
+            masks: vec![], previews: true, timeout: Duration::from_secs(30),
+        };
+        assert_eq!(preview_decode_start(&request, 0), Ok(1500));
+        assert_eq!(preview_decode_start(&request, 2200), Ok(2200));
+        assert_eq!(preview_decode_start(&request, 2500), Ok(2500));
+        assert_eq!(preview_decode_start(&request, 2501), Err("invalid_request"));
+        request.start_ms = 300;
+        assert_eq!(preview_decode_start(&request, 0), Ok(0));
+        request.previews = false;
+        assert_eq!(preview_decode_start(&request, 0), Err("invalid_request"));
+    }
 
     #[test]
     fn metadata_probe_rejects_ambiguous_or_oversized_streams() {

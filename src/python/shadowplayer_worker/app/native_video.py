@@ -4,6 +4,7 @@ OpenAI-Codex_SourceCode02_Registry58
 OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
 OpenAI-Codex_RecoveryServiceV
+OpenAI-Codex_EvidenceServiceW
 """
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ from uuid import uuid4
 
 from shadowplayer_worker.workspace.video_storage_io import StorageError
 from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
+from shadowplayer_worker.app.native_video_review import (
+    effective_link, review_projection, selected_evidence, visible_proposals,
+)
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame, VideoModel
 from shadowplayer_worker.workspace.video_registry import VideoUseLeases
 from shadowplayer_worker.workspace.game_bindings import BindingLibrary
@@ -372,6 +376,7 @@ class NativeVideo:
         self._analysis_counts = None
         # Local evidence receipts are not permissions and never cross an export.
         self._local_features = {}
+        self._evidence_selection = None
 
     def _local_feature(self, game, feature):
         key = (game, feature.clip_id, feature.evidence_id)
@@ -590,6 +595,7 @@ class NativeVideo:
 
     def _revoke(self):
         self._cancel_storage()
+        self._clear_observation()
         for use in self._uses.values():
             use["cancelled"] = True
         self._job = None
@@ -648,6 +654,46 @@ class NativeVideo:
         index = self._selected["clip"]
         return state["clips"][index] if 0 <= index < len(state["clips"]) else None
 
+    def _clear_observation(self):
+        self._evidence_selection = None
+        self._selected["observation"] = -1
+
+    def _review_bound(self, repository, clip):
+        info = self._storage.handle("info", repository=repository, game_id=self._game_id, clip_id=clip["id"])
+        data = info.get("info", {})
+        return (info.get("status") == "ok" and data.get("bound") is True and data.get("path") == clip["path"]
+                and not data.get("manual_recovery_required") and not data.get("recoveries"))
+
+    def _project_observation(self, state, knowledge, language, revision, proposal_id, repository):
+        book, features, _ = _model(state)
+        clip = self._current(state)
+        proposals = visible_proposals(book, state, clip)
+        matches = [(i, p) for i, p in enumerate(proposals) if p.id == proposal_id]
+        _need(clip is not None and len(matches) == 1, "changed")
+        index, proposal = matches[0]
+        projection = selected_evidence(book=book, state=state, features=features, clip=clip,
+                                       proposal=proposal, knowledge=knowledge, language=language,
+                                       game_id=self._game_id, revision=revision)
+        matches = [f for f in features if f.evidence_id == proposal.evidence_id]
+        _need(len(matches) == 1, "changed")
+        feature = matches[0]
+        local = self._local_feature(self._game_id, feature) and self._review_bound(repository, clip)
+        # Imported evidence may be displayed without granting a local review capability.
+        projection["can_confirm"] = projection["can_confirm"] and local
+        projection["can_correct"] = projection["can_correct"] and local
+        return index, proposal, feature, book, projection
+
+    def _selected_projection(self, state, knowledge, language, revision):
+        selection = self._evidence_selection
+        clip = self._current(state)
+        _need(selection is not None and clip is not None and self._game_id == selection["game"]
+              and revision == selection["revision"] and clip["id"] == selection["clip"]
+              and language == selection["language"] and self._clock() < selection["deadline"], "changed")
+        index, proposal, feature, book, projection = self._project_observation(
+            state, knowledge, language, revision, selection["proposal"], selection["repository"])
+        _need(index == self._selected["observation"] and projection["receipt"] == selection["receipt"], "changed")
+        return index, proposal, feature, book, projection
+
     @staticmethod
     def _knowledge(repository, game):
         revision, value = repository.read(game, "knowledge")
@@ -685,6 +731,8 @@ class NativeVideo:
         now = self._clock()
         if self._storage_pending and now >= self._storage_pending["deadline"]:
             self._cancel_storage()
+        if self._evidence_selection and now >= self._evidence_selection["deadline"]:
+            self._clear_observation()
         if self._pending and now >= self._pending[4]:
             self._pending = None
             self._review_path = ""
@@ -758,15 +806,21 @@ class NativeVideo:
             return _WORDS[key][_LANG.index(language)]
 
         book, _, _ = _model(state)
-        truths = {t.proposal_id: t for t in book.confirmed_truths()}
+        clip = self._current(state)
+        proposals = visible_proposals(book, state, clip)
+        links, statuses = review_projection(book, proposals)
         observations = []
-        for raw in state["book"]["proposals"]:
-            p = book.get_proposal(raw["id"])
-            e = book.get_evidence(p.evidence_id)
-            status = book.review_status(p.id)
-            link = truths[p.id].link if p.id in truths else p.link
-            observations.append({"title": p.id, "detail": f"{link.input_ms} ms · {link.binding_id or link.object_id or link.card_id}",
-                                 "status": word(status)})
+        for proposal in proposals:
+            link = links[proposal.id]
+            observations.append({"title": proposal.id,
+                                 "detail": f"{link.input_ms} ms · {link.binding_id or link.object_id or link.card_id}",
+                                 "status": word(statuses[proposal.id])})
+        selected_evidence_view = None
+        if self._evidence_selection:
+            try:
+                *_, selected_evidence_view = self._selected_projection(state, knowledge, language, self._revision)
+            except (ValueError, KeyError, TypeError, IndexError, OverflowError, UnicodeError, RecursionError):
+                self._clear_observation()
         clips = [{"title": f"{word('clip')} {i + 1}", "path": c["path"], "start": str(c["start"]),
                   "end": str(c["end"]), "status": word("authorized" if c["area"] else "not_authorized")}
                  for i, c in enumerate(state["clips"])]
@@ -787,6 +841,7 @@ class NativeVideo:
         selected_config = (state["configurations"][self._selected["configuration"]]
                            if 0 <= self._selected["configuration"] < len(state["configurations"]) else None)
         view = {"clips": clips, "masks": masks, "observations": observations,
+                "selected_evidence": selected_evidence_view,
                 "configurations": [{"title": c["name"], "detail": c["id"], "status": ""}
                                    for c in state["configurations"]],
                 "catalog": catalog, "sync_maps": [{"title": r["id"], "detail": f'{r["source"]} → {r["target"]}',
@@ -883,6 +938,8 @@ class NativeVideo:
             return {"released": True}
         self._switch(game)
         self._expire()
+        if self._evidence_selection and self._evidence_selection["repository"] is not repository:
+            self._clear_observation()
         if self._storage_pending and action not in ("refresh", "confirm-review", "cancel-review"):
             self._cancel_storage()
         # The UI confirms a host-issued ticket; a token alone never trusts imports.
@@ -962,6 +1019,8 @@ class NativeVideo:
             nonlocal revision, write_started, write_verified
             _state(state)
             key = "analyze" if action == "ingest" else action
+            if key == "correct-observation":
+                key = "save-annotation"
             _need(key in ("add-clip", "add-clips", "review-area", "add-mask", "remove-mask",
                           "analyze", "save-annotation", "confirm-observation", "reject-observation",
                           "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
@@ -974,6 +1033,7 @@ class NativeVideo:
                   and _canonical(actual) == _canonical(state), "save_uncertain")
             write_verified = True
             self._revision = revision
+            self._clear_observation()
             self._status = "saved"
 
         def current():
@@ -989,6 +1049,36 @@ class NativeVideo:
 
         def no_payload():
             _need(not payload)
+
+        def annotation_link(at):
+            label = edits.get("annotation_label", "")
+            correction = edits.get("annotation_value", "")
+            if correction:
+                values = _json(correction.encode("utf-8"))
+            else:
+                if not label and 0 <= self._selected["configuration"] < len(state["configurations"]):
+                    label = state["configurations"][self._selected["configuration"]]["id"]
+                config = next((c for c in state["configurations"] if c["id"] == label), None)
+                _need(config is not None)
+                values = {k: config[k] for k in ("binding_id", "object_id", "card_id")}
+            return self._link(values, at, knowledge)
+
+        def verify_observation():
+            selection = self._evidence_selection
+            _fields(payload, "proposal_id receipt")
+            _need(selection is not None and selection["repository"] is repository
+                  and selection["game"] == game and payload["proposal_id"] == selection["proposal"]
+                  and payload["receipt"] == selection["receipt"], "changed")
+            latest, raw = repository.read(game, "video")
+            _need(latest == revision == selection["revision"] and raw is not None, "changed")
+            latest_state = _state(json.loads(_canonical(raw)))
+            latest_knowledge = self._knowledge(repository, game)
+            i, proposal, feature, book, projection = self._selected_projection(
+                latest_state, latest_knowledge, language, latest)
+            _need(value == str(i) and projection["receipt"] == payload["receipt"]
+                  and self._local_feature(game, feature)
+                  and self._review_bound(repository, self._current(latest_state)), "changed")
+            return proposal, feature, book, projection
 
         try:
             if action in ("refresh", "leave"):
@@ -1091,7 +1181,24 @@ class NativeVideo:
                 _need(self._job is None and (not self._uses or action == "select-clip"
                       or action == "predict" and all(u["kind"] == "preview" and not u["cancelled"]
                                                     for u in self._uses.values())), "busy")
-                if action.startswith("select-"):
+                if action == "clear-observation":
+                    no_payload()
+                    _need(value == "")
+                    self._clear_observation()
+                elif action == "select-observation":
+                    self._clear_observation()
+                    _fields(payload, "proposal_id")
+                    book, _, _ = _model(state)
+                    proposals = visible_proposals(book, state, current())
+                    i = index(value, len(proposals))
+                    _need(payload["proposal_id"] == proposals[i].id, "changed")
+                    _, _, _, _, projection = self._project_observation(
+                        state, knowledge, language, revision, proposals[i].id, repository)
+                    self._selected["observation"] = i
+                    self._evidence_selection = {"repository": repository, "game": game, "revision": revision,
+                        "clip": current()["id"], "proposal": proposals[i].id, "receipt": projection["receipt"],
+                        "language": language, "deadline": self._clock() + 120}
+                elif action.startswith("select-"):
                     no_payload()
                     group = action[7:]
                     query = self._catalog_query.casefold()
@@ -1099,8 +1206,7 @@ class NativeVideo:
                                        if not query or query in (name + " " + key).casefold())
                     sizes = {"clip": len(state["clips"]), "configuration": len(state["configurations"]),
                              "catalog": catalog_size, "sync": len(state["sync"]),
-                             "storage": len(state["clips"]), "mask": len(current()["masks"]) if group == "mask" else 0,
-                             "observation": len(state["book"]["proposals"])}
+                             "storage": len(state["clips"]), "mask": len(current()["masks"]) if group == "mask" else 0}
                     _need(group in sizes)
                     self._selected[group] = index(value, sizes[group])
                     if group == "clip":
@@ -1273,70 +1379,56 @@ class NativeVideo:
                                            "support": prediction.support}
                 elif action == "save-annotation":
                     no_payload()
+                    _need(value == "" and self._evidence_selection is None, "changed")
                     clip = current()
                     area = clip["area"]
                     at = _time(edits.get("annotation_time", ""))
                     book, features, _ = _model(state)
-                    # A relink does not restore a live scope. Review only an exact
-                    # locally observed feature, even when its old scope is historical.
+                    # New annotations never modify an existing proposal.
                     matches = [f for f in features if f.clip_id == clip["id"]
                                and f.clip_sha256 == clip["sha256"] and f.frame.at_ms == at
                                and (area is None or f.scope_id == area["scope_id"])
                                and self._local_feature(game, f)]
                     _need(len(matches) == 1, "source_required")
-                    feature = matches[0]
-                    label = edits.get("annotation_label", "")
-                    correction = edits.get("annotation_value", "")
-                    if correction:
-                        values = _json(correction.encode("utf-8"))
-                    else:
-                        if not label and 0 <= self._selected["configuration"] < len(state["configurations"]):
-                            label = state["configurations"][self._selected["configuration"]]["id"]
-                        config = next((c for c in state["configurations"] if c["id"] == label), None)
-                        _need(config is not None)
-                        values = {k: config[k] for k in ("binding_id", "object_id", "card_id")}
-                    link = self._link(values, at, knowledge)
-                    selected = self._selected["observation"]
-                    proposals = state["book"]["proposals"]
-                    previous = None
-                    if 0 <= selected < len(proposals):
-                        candidate = book.get_proposal(proposals[selected]["id"])
-                        if candidate.evidence_id == feature.evidence_id:
-                            previous = candidate
-                    if previous is None:
-                        proposal = Proposal(_new_id(), feature.evidence_id, "manual", link)
-                        book.add_proposal(proposal)
-                        review = book.review(proposal.id, "local_user", "confirm", at)
-                    else:
-                        review = book.review(previous.id, "local_user", "correct", at, link)
+                    link = annotation_link(at)
+                    proposal = Proposal(_new_id(), matches[0].evidence_id, "manual", link)
+                    book.add_proposal(proposal)
+                    review = book.review(proposal.id, "local_user", "confirm", at)
                     state["book"] = json.loads(book.to_json())
                     with self._storage.review_guard(repository, game, clip["id"], revision, state,
                                                     review.proposal_id, review.sequence):
                         save()
                         self._attest(repository, game, clip["id"], review)
-                elif action in ("confirm-observation", "reject-observation"):
-                    no_payload()
-                    book, features, _ = _model(state)
-                    proposals = state["book"]["proposals"]
-                    p = book.get_proposal(proposals[index(value, len(proposals))]["id"])
-                    truths = {t.proposal_id: t for t in book.confirmed_truths()}
-                    link = truths[p.id].link if p.id in truths else p.link
-                    if action == "confirm-observation":
+                elif action in ("confirm-observation", "reject-observation", "correct-observation"):
+                    proposal, feature, book, projection = verify_observation()
+                    link = effective_link(book, proposal)
+                    if action == "correct-observation":
+                        _need(projection["can_correct"] is True, "changed")
+                        # The host may omit the time when correcting the selected evidence.
+                        raw_time = edits.get("annotation_time", "")
+                        _need(type(raw_time) is str, "changed")
+                        at = feature.frame.at_ms if raw_time == "" else _time(raw_time)
+                        _need(at == feature.frame.at_ms == link.input_ms, "changed")
+                        # Corrections require an explicit link, never a selected editor default.
+                        _need(type(edits.get("annotation_value")) is str
+                              and bool(edits["annotation_value"].strip()), "changed")
+                        link = annotation_link(at)
+                        decision = "correct"
+                    elif action == "confirm-observation":
+                        _need(projection["can_confirm"] is True, "changed")
                         self._link(dict(zip(("binding_id", "object_id", "card_id"),
                                             (link.binding_id, link.object_id, link.card_id))), link.input_ms, knowledge)
-                    decision = "reject" if action == "reject-observation" else (
-                        "correct" if link != p.link else "confirm")
-                    feature = next((f for f in features if f.evidence_id == p.evidence_id), None)
-                    selected_clip = current()
-                    _need(feature is not None and feature.clip_id == selected_clip["id"]
-                          and feature.clip_sha256 == selected_clip["sha256"]
-                          and self._local_feature(game, feature), "source_required")
-                    review = book.review(p.id, "local_user", decision, link.input_ms,
+                        decision = "correct" if link != proposal.link else "confirm"
+                    else:
+                        decision = "reject"
+                    review = book.review(proposal.id, "local_user", decision, link.input_ms,
                                          link if decision == "correct" else None)
                     state["book"] = json.loads(book.to_json())
                     with self._storage.review_guard(repository, game, feature.clip_id, revision, state,
                                                     review.proposal_id, review.sequence,
                                                     rejected=decision == "reject"):
+                        # Recheck the visible receipt and knowledge after source verification.
+                        verify_observation()
                         save()
                         if decision != "reject":
                             self._attest(repository, game, feature.clip_id, review)
@@ -1447,13 +1539,19 @@ class NativeVideo:
                 self._permit = None
                 self._storage.revoke()
             elif isinstance(exc, StorageError):
-                self._status = ("source_required" if exc.code in ("source_not_bound", "file_identity")
-                                else "busy" if exc.code == "source_in_use" else "changed")
+                # A newly selected relink target failed verification before any write.
+                # It must not be reported as a missing previously bound source.
+                self._status = ("busy" if exc.code == "source_in_use"
+                                else "changed" if action == "relink"
+                                else "source_required" if exc.code in ("source_not_bound", "file_identity")
+                                else "changed")
             else:
                 self._status = (str(exc) if str(exc) in ("changed", "capacity", "source_required", "busy")
                                 else "invalid" if isinstance(exc, (ValueError, TypeError, KeyError,
                                     IndexError, OverflowError, UnicodeError, RecursionError)) else "changed")
             self._pending = None
+            if action in ("select-observation", "confirm-observation", "reject-observation", "correct-observation"):
+                self._clear_observation()
             extra = {}
             # Only a committed snapshot may replace the view after a failure.
             try:

@@ -219,6 +219,19 @@ The proposed hosted Studio exchange checks synthetic data in both directions bet
 
 These data-layer components do not themselves capture or decode video, dispatch input, establish authorization, or remove original recordings. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_q2_docs -->
 
+## Unpublished native desktop candidate
+
+The following steps describe the 1.1.1 development candidate. Hosted acceptance and real-device or game verification are still pending. The public Snapshot instructions remain applicable to the published build.
+
+- In **Game data**, select the game and use the paged lists to find records or bindings. Use **Locate** on a binding conflict to find the affected entry even when a filter or another page hides it. Review both mappings. In input device settings, check button pairs on the same device for partial overlap and apply or discard changes before using the device.
+- In local video learning, select a proposal and inspect its clip, authorized area, masks, time, proposed links and observed input. Choose **Confirm displayed value**, **Reject selected proposal** or **Correct selected proposal** explicitly. A correction uses the selected evidence time and area. **Add a new annotation** creates a separate entry. Without verified local evidence and available names, confirmation is unavailable. Saved sync anchors are displayed as unverified and do not establish time conversion.
+- A preview may decode up to one second before the target within the authorized scope to prepare masked motion information. Frames before the target are not published as preview frames. Review the area and masks before authorizing access.
+- **Game Monitor** shows no recent measurement until a completed sample is available and clears stale measurements. Targets apply to the current session. Follow the input guidance to select devices and apply required bindings before starting Teach or Practice.
+- In build information, a source checkout can report **Build source not verified**. Use the displayed source identity only when verified. Hosted video decode checks report a fixed failure stage for diagnosis. Inspect the corresponding hosted build record for acceptance results.
+
+<!-- Signature: OpenAI-Codex_studio_docs_w -->
+
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

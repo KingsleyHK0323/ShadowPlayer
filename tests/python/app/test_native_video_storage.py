@@ -6,6 +6,7 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode02_StorageRelink58
 # OpenAI-Codex_BatchLockU
+# OpenAI-Codex_SourceCode03
 
 from contextlib import nullcontext
 import os
@@ -32,7 +33,7 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.game, self.clip = "a" * 32, "b" * 32
         self.ref = self.game + "/" + self.clip
         self.registry = SimpleNamespace(sources={self.ref: self.source("clip.mp4", 1)},
-                                        results={self.ref: object()}, attested={}, close=Mock(), owned_intents=set())
+                                        results={self.ref: SimpleNamespace(source_revision=1)}, attested={}, close=Mock(), owned_intents=set())
         self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: (), get_intent=lambda _: None))
         self.service = Mock()
         plan = SimpleNamespace(reclaim_upper_bound=42, affected_references=(self.ref,))
@@ -75,6 +76,13 @@ class NativeVideoStorageTests(unittest.TestCase):
             pending_intents=lambda: tuple(record) if record[0][1] not in ("aborted", "restored") else (),
             get_intent=lambda key: record[0] if key == intent_id else None))
         return intent, record
+
+    def test_info_requires_a_result_for_the_current_source_revision(self):
+        self.assertTrue(self.call("info")["info"]["result_ready"])
+        self.registry.results[self.ref].source_revision = 2
+        self.assertFalse(self.call("info")["info"]["result_ready"])
+        del self.registry.results[self.ref]
+        self.assertFalse(self.call("info")["info"]["result_ready"])
 
     def test_recovery_requires_owned_exact_pending_and_does_not_disclose_errors(self):
         intent, record = self.recovery_fixture()

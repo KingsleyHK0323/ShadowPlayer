@@ -137,6 +137,10 @@ component HoldPointer inherits FocusScope {
 }
 
 component DeviceToggle inherits FocusScope {
+    in property <bool> focus-request: false;
+    callback focus-claimed();
+    init => { if (root.focus-request && root.available) { root.focus(); root.focus-claimed(); } }
+    changed focus-request => { if (root.focus-request && root.available) { root.focus(); root.focus-claimed(); } }
     in property <string> label;
     in property <bool> checked;
     in property <bool> available: true;
@@ -521,6 +525,23 @@ export component PracticePage inherits Rectangle {
     property <bool> button-key-right: false;
     property <string> canvas-direction: "0";
     property <bool> settings-locked: Desk.running || Desk.paused || Desk.busy || Desk.confirming;
+    // Controllers require an applied binding. Keyboard and pointer inputs do not.
+    pure function needs-binding(index: int) -> bool {
+        return index >= 4 && index <= 13 && root.selected(index) && root.binding-summary(index) == "";
+    }
+    property <bool> input-setup-needed: Desk.selected-devices == 0 || root.selected-draft
+        || root.needs-binding(4) || root.needs-binding(5) || root.needs-binding(6)
+        || root.needs-binding(7) || root.needs-binding(8) || root.needs-binding(9)
+        || root.needs-binding(10) || root.needs-binding(11) || root.needs-binding(12) || root.needs-binding(13);
+    property <bool> setup-focus-pending: false;
+    function open-input-setup() {
+        if (root.settings-locked) { return; }
+        root.release-input();
+        root.setup-focus-pending = Desk.devices.length > 0;
+        root.inputs-open = true;
+        input-scroll.content-y = 0px;
+    }
+    changed inputs-open => { if (!root.inputs-open) { root.setup-focus-pending = false; } }
     property <bool> input-enabled: root.teaching && Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming && !root.inputs-open;
     pure function selected(index: int) -> bool {
         if (index < 0 || index >= 14) { return false; }
@@ -615,7 +636,7 @@ export component PracticePage inherits Rectangle {
         if (root.operation-active) { root.inputs-open = false; root.release-input(); }
     }
     function begin-teaching() {
-        if (root.selected-draft || Desk.busy || Desk.confirming || Desk.running || Desk.paused) { return; }
+        if (root.input-setup-needed || Desk.busy || Desk.confirming || Desk.running || Desk.paused) { return; }
         root.inputs-open = false;
         root.advanced-open = false;
         root.release-input();
@@ -660,9 +681,14 @@ export component PracticePage inherits Rectangle {
             spacing: 6px;
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
                 primary: !Desk.training-ready;
-                label: Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
-                available: !root.selected-draft && !Desk.busy && !Desk.confirming;
-                invoke => { root.begin-teaching(); }
+                label: root.input-setup-needed
+                    ? Desk.tx("Set up input", "Set up input", "設定輸入", "設定輸入", "设置输入")
+                    : Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
+                available: !Desk.busy && !Desk.confirming;
+                invoke => {
+                    if (root.input-setup-needed) { root.open-input-setup(); }
+                    else { root.begin-teaching(); }
+                }
             }
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
                 label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
@@ -725,6 +751,16 @@ export component PracticePage inherits Rectangle {
                 key-stop(direction) => { root.button-key-held(direction, false); }
             }
         }
+        }
+        if root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
+            text: Desk.selected-devices == 0
+                ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
+                : root.selected-draft
+                    ? Desk.tx("Apply or discard selected device changes first.", "Apply or discard selected device changes first.", "請先套用或捨棄所選裝置的變更。", "請先套用或捨棄所選裝置的變更。", "请先应用或放弃所选设备的更改。")
+                    : Desk.tx("Bind each selected controller in Input devices.", "Bind each selected controller in Input devices.", "請在輸入裝置中綁定每個已選控制器。", "請在輸入裝置中綁定每個已選控制器。", "请在输入设备中绑定每个已选控制器。");
+            color: #ffce8d;
+            font-size: 14px;
+            wrap: word-wrap;
         }
         Text {
             text: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
@@ -818,7 +854,7 @@ export component PracticePage inherits Rectangle {
                 }
             }
         }
-        ScrollView {
+        input-scroll := ScrollView {
             vertical-stretch: 1;
             min-height: 32px;
             VerticalLayout {
@@ -878,6 +914,8 @@ export component PracticePage inherits Rectangle {
                                 width: root.width - 48px;
                                 spacing: 4px;
                                 for device[index] in Desk.devices : DeviceToggle {
+                                    focus-request: root.setup-focus-pending && index == 0;
+                                    focus-claimed => { root.setup-focus-pending = false; }
                                     label: device + (root.selected(index)
                                         ? Desk.tx(" · Selected", " · Selected", " · 已選", " · 已選", " · 已选")
                                         : Desk.tx(" · Off", " · Off", " · 未選", " · 未選", " · 未选"))
@@ -1213,3 +1251,4 @@ export component PracticePage inherits Rectangle {
 // OpenAI-Codex_PracticeStart
 // OpenAI-Codex_PracticeAlignment
 // OpenAI-Codex_JourneyFocus
+// OpenAI-Codex_RateUXW

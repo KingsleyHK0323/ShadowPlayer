@@ -5,6 +5,7 @@
 //! OpenAI-Codex_PlayerHostU
 //! OpenAI-Codex_HostOnlyU
 //! OpenAI-Codex_RecoveryHostV
+//! OpenAI-Codex_EvidenceHostW
 //!
 //! Decoder frames are provisional until the source digest has been checked again.
 //! Only a finished, bounded batch is handed to the evidence service.
@@ -57,8 +58,9 @@ struct Grant { context: Context, clip: String, digest: String, path: String }
 // This is evidence provenance, not a source grant. A new live grant is still required.
 #[derive(Clone, PartialEq, Eq)]
 struct ReviewEvidence {
-    context: Context, proposal: String, clip: String, digest: String,
+    context: Context, proposal: String, clip: String, digest: String, path: String,
     interval: (u64, u64), rect: [u32; 4], masks: Vec<[u32; 4]>,
+    scope_id: String, authorization_id: String, area_revision: i64, at_ms: u64,
 }
 
 impl ReviewEvidence {
@@ -68,10 +70,24 @@ impl ReviewEvidence {
             parts.try_into().ok()
         }).collect();
         self.proposal == proposal && self.context == grant.context && self.clip == grant.clip
-            && self.digest == grant.digest && supported_interval(&edits.clip_start, &edits.clip_end) == Some(self.interval)
+            && self.digest == grant.digest && self.path == grant.path && supported_interval(&edits.clip_start, &edits.clip_end) == Some(self.interval)
             && edges(&edits.region_left, &edits.region_top, &edits.region_right, &edits.region_bottom) == Some(self.rect)
             && masks.as_ref() == Some(&self.masks) && view.region_authorized
+            && view::hex(&self.scope_id, 32) && view::hex(&self.authorization_id, 32)
+            && scope_revision(view) == Some(self.area_revision)
+            && self.at_ms >= self.interval.0 && self.at_ms < self.interval.1
     }
+}
+
+// Only retain provenance for rows still present under this live source binding.
+fn retain_evidence(evidence: &mut Vec<ReviewEvidence>, context: &Context, grant: Option<&Grant>, view: &View) {
+    let selected = view.selected();
+    evidence.retain(|e| grant.zip(selected).is_some_and(|(g, (clip, row))|
+        e.context == *context && g.context == *context && e.clip == g.clip
+            && scope_revision(view) == Some(e.area_revision) && view.region_authorized
+            && e.digest == g.digest && e.path == g.path && row.title == g.clip
+            && row.clip_sha256 == g.digest && clip.path == g.path
+            && view.observations.iter().any(|r| r.title == e.proposal)));
 }
 
 #[derive(Deserialize, Clone)]
@@ -414,8 +430,121 @@ struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
-    batch: Option<BatchCommit>,
+    batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>,
 }
+// Only a successfully acknowledged ingest may publish these local frame times.
+// No source pixels or user-entered values are retained here.
+#[derive(Clone)]
+struct DecodedEvidence {
+    grant: Grant, epoch: u64, job: Job, interval: (u64, u64), area_revision: i64, at_ms: u64,
+}
+
+fn scope_revision(v: &View) -> Option<i64> {
+    v.extra.get("area_revision")?.as_i64().filter(|r| (0..=i64::from(i32::MAX)).contains(r))
+}
+
+impl DecodedEvidence {
+    fn matches(&self, context: &Context, epoch: u64, grant: &Grant, edits: &Edits, v: &View, at: u64) -> bool {
+        self.epoch == epoch && self.grant == *grant && grant.context == *context && self.at_ms == at
+            && scope_revision(v) == Some(self.area_revision)
+            && supported_interval(&edits.clip_start, &edits.clip_end) == Some(self.interval)
+            && self.job.valid(context, grant, edits, v)
+    }
+
+    fn proposal(&self, proposal: String) -> ReviewEvidence {
+        ReviewEvidence { context:self.grant.context.clone(), proposal, clip:self.grant.clip.clone(),
+            digest:self.grant.digest.clone(), path:self.grant.path.clone(), interval:self.interval,
+            rect:self.job.rect, masks:self.job.masks.clone(), scope_id:self.job.scope_id.clone(),
+            authorization_id:self.job.authorization_id.clone(), area_revision:self.area_revision, at_ms:self.at_ms }
+    }
+}
+
+fn row_time(row: &view::Entry) -> Option<u64> {
+    let (time, rest) = row.detail.split_once(" ms · ")?;
+    if time.is_empty() || time.len() > 12 || !time.bytes().all(|b| b.is_ascii_digit()) || rest.is_empty() { return None; }
+    time.parse().ok()
+}
+
+fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Option<Vec<DecodedEvidence>> {
+    let job = p.job.as_ref()?;
+    let interval = supported_interval(&p.edits.clip_start, &p.edits.clip_end)?;
+    let revision = scope_revision(old)?;
+    let retained = fresh.extra.get("analysis_counts")?.get("retained")?.as_u64()?;
+    if p.action != "ingest" || !p.write || fresh.status_code != view::StatusCode::Analyzed
+        || scope_revision(fresh) != Some(revision) || retained != p.ingest_times.len() as u64
+        || p.ingest_times.is_empty() || p.ingest_times.len() > job.review_budget
+        || p.ingest_times.iter().any(|t| *t < interval.0 || *t >= interval.1)
+        || p.ingest_times.windows(2).any(|w| w[0] >= w[1])
+        || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
+    { return None; }
+    Some(p.ingest_times.iter().map(|at_ms| DecodedEvidence { grant:grant.clone(), epoch:p.epoch,
+        job:job.clone(), interval, area_revision:revision, at_ms:*at_ms }).collect())
+}
+
+fn annotation_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant,
+                       epoch: u64, decoded: &[DecodedEvidence]) -> Option<ReviewEvidence> {
+    let at = milliseconds(&p.edits.annotation_time)?;
+    if p.action != "save-annotation" || !p.write || p.epoch != epoch || p.context != grant.context
+        || old.observation_index != -1 || fresh.status_code != view::StatusCode::Saved
+        || fresh.observations.len() != old.observations.len().checked_add(1)?
+        || !old.observations.iter().zip(&fresh.observations).all(|(a,b)| a.title == b.title)
+    { return None; }
+    let row = fresh.observations.last()?;
+    if !view::hex(&row.title, 32) || row_time(row) != Some(at)
+        || old.observations.iter().any(|r| r.title == row.title) { return None; }
+    let mut candidates = decoded.iter().filter(|d| d.matches(&p.context, epoch, grant, &p.edits, old, at)
+        && d.matches(&p.context, epoch, grant, &p.edits, fresh, at));
+    let proof = candidates.next()?;
+    if candidates.next().is_some() { return None; }
+    Some(proof.proposal(row.title.clone()))
+}
+
+// A UI index is only a lookup into this exact, clip-scoped view.
+#[derive(Clone, PartialEq, Eq)]
+struct ObservationTarget {
+    index: usize, proposal: String, clip: String, digest: String, receipt: Option<String>,
+}
+
+fn observation_target(v: &View, index: usize, selected: bool) -> Option<ObservationTarget> {
+    let (_, clip) = v.selected()?;
+    let row = v.observations.get(index)?;
+    if !view::hex(&row.title, 32) || !view::hex(&clip.title, 32) || !view::hex(&clip.clip_sha256, 64) {
+        return None;
+    }
+    let receipt = if selected {
+        if usize::try_from(v.observation_index).ok() != Some(index) || !v.evidence_consistent() { return None; }
+        Some(v.selected_evidence.as_ref()?.receipt.clone())
+    } else { None };
+    Some(ObservationTarget { index, proposal:row.title.clone(), clip:clip.title.clone(),
+        digest:clip.clip_sha256.clone(), receipt })
+}
+
+fn observation_reply(p: &Pending, v: &View) -> bool {
+    let cleared = v.observation_index == -1 && v.selected_evidence.is_none();
+    if p.action == "clear-observation" { return v.status_code == view::StatusCode::Ready && cleared; }
+    let Some(t) = &p.observation else { return false; };
+    let Some((_, clip)) = v.selected() else { return false; };
+    if clip.title != t.clip || clip.clip_sha256 != t.digest
+        || v.observations.get(t.index).map_or(true, |r| r.title != t.proposal) { return false; }
+    if p.action == "select-observation" {
+        v.status_code == view::StatusCode::Ready && observation_target(v, t.index, true)
+            .is_some_and(|now| now.proposal == t.proposal && now.clip == t.clip && now.digest == t.digest)
+    } else {
+        matches!(p.action.as_str(), "confirm-observation" | "reject-observation" | "correct-observation")
+            && t.receipt.as_ref().is_some_and(|r| view::hex(r, 64))
+            && v.status_code == view::StatusCode::Saved && cleared
+    }
+}
+
+// Link edits are intentionally excluded: they may be used only by an explicit correction.
+fn same_observation_scope(a: &Edits, b: &Edits) -> bool {
+    a.video_path == b.video_path && a.clip_start == b.clip_start && a.clip_end == b.clip_end
+        && a.region_left == b.region_left && a.region_top == b.region_top
+        && a.region_right == b.region_right && a.region_bottom == b.region_bottom
+        && a.mask_left == b.mask_left && a.mask_top == b.mask_top
+        && a.mask_right == b.mask_right && a.mask_bottom == b.mask_bottom
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct RecoveryProof { id: String, state: view::RecoveryState, staging: String }
 #[derive(Clone, PartialEq, Eq)]
@@ -460,7 +589,8 @@ fn review_request(p: &Pending) -> bool {
 pub(super) struct VideoHost {
     context: Option<Context>, epoch: u64, view: Option<View>, baseline: Option<Edits>, dirty: bool,
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
-    invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>,
+    invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
+    observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
     seek: Option<Seek>, paused: bool,
@@ -478,7 +608,7 @@ impl VideoHost {
         self.needs_enter || self.revoke_needed || !self.releases.is_empty() || self.pending.is_some()
             || self.fingerprint.is_some() || self.batch.is_some() || self.decode.is_some() || !self.retiring.is_empty()
             || self.probe.is_some() || !self.retiring_probes.is_empty() || self.play_decode.is_some() || self.playback.is_some()
-            || self.refresh_after_release.is_some()
+            || self.refresh_after_release.is_some() || self.observation_clear_needed
     }
     pub(super) fn write_pending(&self) -> bool { self.pending.as_ref().is_some_and(|p| p.write) }
     pub(super) fn dirty(&self) -> bool { self.dirty }
@@ -491,6 +621,8 @@ impl VideoHost {
     pub(super) fn engine_revoked(&mut self, _ui: &DeskWindow) -> bool {
         if !self.revoke_required() { return false; }
         self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
+        self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+        self.observation_clear_needed = false; self.observation_lang = None;
         self.preview_result = None; self.needs_enter = false;
         self.refresh_after_release = None; self.availability_refresh_id = None;
         self.faulted = true;
@@ -500,26 +632,69 @@ impl VideoHost {
     // Only newly returned proposals from a verified ingest can be associated with
     // its exact source and mask scope. Older or imported rows have no such proof.
     fn remember_ingest(&mut self, p: &Pending, fresh: &View) {
-        let Some(job) = p.job.as_ref() else { return; };
-        let Some(old) = self.view.as_ref() else { return; };
-        let Some(grant) = self.grant.as_ref() else { return; };
-        let Some(interval) = supported_interval(&p.edits.clip_start, &p.edits.clip_end) else { return; };
-        if p.action != "ingest" || self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch
-            || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
-            || fresh.observations.len() < old.observations.len()
+        let (Some(old), Some(grant)) = (self.view.as_ref(), self.grant.as_ref()) else { return; };
+        if self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch { return; }
+        let Some(decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
+        retain_evidence(&mut self.review_evidence, &p.context, Some(grant), fresh);
+        // Repeated ingests of the same frame do not create a second authority.
+        for d in decoded {
+            self.decoded_evidence.retain(|old| !(old.grant == d.grant && old.epoch == d.epoch
+                && old.job.scope_id == d.job.scope_id && old.job.authorization_id == d.job.authorization_id
+                && old.area_revision == d.area_revision && old.at_ms == d.at_ms));
+            self.decoded_evidence.push(d);
+        }
+        if self.decoded_evidence.len() > 256 {
+            let excess = self.decoded_evidence.len() - 256;
+            self.decoded_evidence.drain(..excess);
+        }
+        if fresh.observations.len() < old.observations.len()
             || !old.observations.iter().zip(&fresh.observations).all(|(a,b)| a.title == b.title)
         { return; }
         let new = &fresh.observations[old.observations.len()..];
         let Some(added) = fresh.extra.get("ingested").and_then(Value::as_u64) else { return; };
-        if new.len() as u64 > added || new.iter().any(|r| !view::hex(&r.title, 32))
-            || new.iter().enumerate().any(|(i,r)| fresh.observations[..old.observations.len()+i]
-                .iter().any(|p| p.title == r.title))
-            || self.review_evidence.len().saturating_add(new.len()) > 256
-        { return; }
+        if new.len() as u64 > added || self.review_evidence.len().saturating_add(new.len()) > 256 { return; }
         for row in new {
-            self.review_evidence.push(ReviewEvidence { context:p.context.clone(), proposal:row.title.clone(),
-                clip:job.clip_id.clone(), digest:job.clip_sha256.clone(), interval, rect:job.rect, masks:job.masks.clone() });
+            let Some(at) = row_time(row) else { continue; };
+            let mut matches = self.decoded_evidence.iter().filter(|d|
+                d.matches(&p.context, p.epoch, grant, &p.edits, fresh, at));
+            if let Some(d) = matches.next() {
+                if matches.next().is_none() && view::hex(&row.title, 32) {
+                    self.review_evidence.push(d.proposal(row.title.clone()));
+                }
+            }
         }
+    }
+
+    fn remember_annotation(&mut self, p: &Pending, fresh: &View) {
+        let (Some(old), Some(grant)) = (self.view.as_ref(), self.grant.as_ref()) else { return; };
+        if self.context.as_ref() != Some(&p.context) { return; }
+        let Some(proof) = annotation_evidence(p, old, fresh, grant, self.epoch, &self.decoded_evidence) else { return; };
+        retain_evidence(&mut self.review_evidence, &p.context, Some(grant), fresh);
+        if self.review_evidence.len() < 256 && !self.review_evidence.iter().any(|e| e.proposal == proof.proposal) {
+            self.review_evidence.push(proof);
+        }
+    }
+
+    fn invalidate_observation(&mut self, ui: &DeskWindow) {
+        if self.view.as_ref().is_some_and(|v| v.observation_index >= 0)
+            || self.pending.as_ref().is_some_and(|p| p.action == "select-observation") {
+            self.observation_clear_needed = true;
+        }
+        self.observation_scope = None; self.observation_lang = None;
+        View::clear_evidence(ui);
+    }
+
+    fn observation_proven(&self, ui: &DeskWindow, v: &View, proposal: &str) -> bool {
+        let (Some(context), Some(grant), Some((clip, row))) =
+            (self.context.as_ref(), self.grant.as_ref(), v.selected()) else { return false; };
+        let edits = Edits::read(ui);
+        Context::read(ui).as_ref() == Some(context) && grant.context == *context
+            && row.title == grant.clip && row.clip_sha256 == grant.digest && clip.path == grant.path
+            && edits.video_path == grant.path && !mask_pending(&edits)
+            && milliseconds(&clip.start) == milliseconds(&edits.clip_start)
+            && milliseconds(&clip.end) == milliseconds(&edits.clip_end)
+            && supported_interval(&edits.clip_start, &edits.clip_end).is_some()
+            && self.review_evidence.iter().any(|e| e.matches(proposal, grant, &edits, v))
     }
 
     fn media_scope(&self, ui: &DeskWindow) -> Option<MediaScope> {
@@ -731,6 +906,8 @@ impl VideoHost {
         }
         self.paused = false; self.releases.clear(); self.review = None;
         self.grant = None; self.bound.clear(); self.view = None; self.last_frame = None;
+        self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+        self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.preview_result = None; self.seek = None; self.needs_enter = false;
         self.faulted = true; self.revoke_needed = true; self.refresh_after_release = None;
         View::clear_recovery(ui);
@@ -862,6 +1039,8 @@ impl VideoHost {
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
         self.retire();
         self.view = None; self.grant = None; self.bound.clear(); self.last_frame = None;
+        self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+        self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
         self.fault_write = true;
@@ -947,6 +1126,9 @@ impl VideoHost {
     }
 
     fn write_ack(p: &Pending, v: &View) -> bool {
+        if matches!(p.action.as_str(), "confirm-observation" | "reject-observation" | "correct-observation") {
+            return observation_reply(p, v);
+        }
         if p.action == "add-clips" {
             return p.batch.as_ref().is_some_and(|c| batch_ack(c, v));
         }
@@ -1072,6 +1254,7 @@ impl VideoHost {
 
     /// Drop only review authority. Submitted writes and active decoding continue.
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.invalidate_observation(ui);
         self.cancel_batch();
         if self.size_state == 1 { self.stop_size(); }
         if matches!(self.play_state, 1..=3) { self.stop_playback(ui, 0); }
@@ -1111,6 +1294,8 @@ impl VideoHost {
             }
         }
         self.context = None; self.grant = None; self.bound.clear(); self.view = None; self.baseline = None;
+        self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+        self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.seek = None; self.dirty = false; self.preview_result = None;
         self.last_frame = None; self.links = [None, None, None];
         self.last_lang = None; self.trust_path = None; self.needs_enter = false;
@@ -1147,6 +1332,11 @@ impl VideoHost {
             if action == "save-annotation" { wire.annotation_value = text; }
             else { wire.configuration_value = text; }
         }
+        if matches!(action, "select-observation" | "clear-observation" | "confirm-observation" | "reject-observation" | "correct-observation") {
+            // Confirmation and rejection never consume the annotation editor.
+            wire.annotation_time.clear(); wire.annotation_label.clear(); wire.annotation_value.clear();
+            if action == "correct-observation" { wire.annotation_value = self.link_values().to_string(); }
+        }
         let Ok(mut wire) = serde_json::to_value(wire) else { return false; };
         // Batch requests contain only explicitly selected paths in the payload.
         if action == "add-clips" {
@@ -1156,7 +1346,7 @@ impl VideoHost {
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![] });
         true
     }
 
@@ -1261,7 +1451,11 @@ impl VideoHost {
         let request = DecodeRequest { file, expected_sha256:expected, start_ms:from, end_ms:to,
             rect:rect(job.rect), masks:job.masks.iter().copied().map(rect).collect(),
             previews:preview.is_some(), timeout:Duration::from_secs(if preview.is_some() { 30 } else { 300 }) };
-        let Ok(decoder) = VideoDecoder::start(tools, request) else { return false; };
+        // A seek may need an earlier masked frame to compute the target's change.
+        let decoder = if preview.is_some() {
+            VideoDecoder::start_preview(tools, request, start)
+        } else { VideoDecoder::start(tools, request) };
+        let Ok(decoder) = decoder else { return false; };
         self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job), sampler, preview:None, feature:None });
         Self::clear_preview(ui);
         true
@@ -1292,7 +1486,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![] });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -1391,6 +1585,10 @@ impl VideoHost {
         }
         if action == "draft-changed" {
             let edits = Edits::read(ui);
+            if self.observation_scope.as_ref().is_some_and(|old| !same_observation_scope(old, &edits))
+                || self.pending.as_ref().is_some_and(|p| p.action == "select-observation" && !same_observation_scope(&p.edits, &edits)) {
+                self.invalidate_observation(ui);
+            }
             if self.probe.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope)) { self.stop_size(); }
             if self.play_decode.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
                 || self.playback.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
@@ -1461,6 +1659,8 @@ impl VideoHost {
             if self.dirty {
                 if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
                 self.grant = None; self.bound.clear(); self.last_frame = None; self.links = [None, None, None];
+                self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
+                self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
                 self.clear_review(ui); Self::clear_preview(ui); Edits::clear(ui);
                 ui.global::<Studio>().set_v_batch_paths("".into());
                 self.baseline = Some(Edits::read(ui)); self.dirty = false; self.needs_enter = true;
@@ -1596,8 +1796,50 @@ impl VideoHost {
                     } else { Self::error(ui); }
                 } else { Self::error(ui); }
             }
-            "select-clip" | "select-mask" | "select-observation" | "select-sync" | "select-storage" => {
+            "select-observation" => {
+                let index = value.parse::<usize>().ok().filter(|i| i.to_string() == value);
+                let target = index.and_then(|i| self.view.as_ref().and_then(|v| observation_target(v, i, false)));
+                let Some(target) = target else { Self::error(ui); return true; };
+                let payload = json!({"proposal_id":target.proposal});
+                if self.submit(ui, worker, action, value, payload, false, None, None) {
+                    if let Some(p) = self.pending.as_mut() { p.observation = Some(target); }
+                    self.observation_scope = None; self.observation_lang = None;
+                    View::clear_evidence(ui);
+                }
+            }
+            "clear-observation" if value.is_empty() => {
+                if self.view.as_ref().is_some_and(|v| v.observation_index >= 0) {
+                    if self.submit(ui, worker, action, "", json!({}), false, None, None) {
+                        self.observation_clear_needed = true;
+                        self.observation_scope = None; self.observation_lang = None; View::clear_evidence(ui);
+                    }
+                }
+            }
+            "confirm-observation" | "reject-observation" | "correct-observation" => {
+                let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
+                let Some(index) = usize::try_from(v.observation_index).ok() else { Self::error(ui); return true; };
+                let Some(target) = observation_target(v, index, true) else { Self::error(ui); return true; };
+                let current = ui.global::<Studio>().get_v_observation_index() == v.observation_index
+                    && value == index.to_string() && !self.observation_clear_needed
+                    && self.observation_scope.as_ref().is_some_and(|e| same_observation_scope(e, &Edits::read(ui)))
+                    && self.observation_lang == Some(ui.global::<Desk>().get_lang());
+                let evidence = v.selected_evidence.as_ref();
+                let allowed = match action {
+                    "reject-observation" => true,
+                    "confirm-observation" => evidence.is_some_and(|e| e.can_confirm)
+                        && self.observation_proven(ui, v, &target.proposal),
+                    _ => evidence.is_some_and(|e| e.can_correct) && self.observation_proven(ui, v, &target.proposal)
+                        && self.links.iter().any(Option::is_some),
+                };
+                if !current || !allowed { evidence_notice(ui); return true; }
+                let payload = json!({"proposal_id":target.proposal, "receipt":target.receipt});
+                if self.submit(ui, worker, action, value, payload, true, None, None) {
+                    if let Some(p) = self.pending.as_mut() { p.observation = Some(target); }
+                }
+            }
+            "select-clip" | "select-mask" | "select-sync" | "select-storage" => {
                 if action == "select-clip" {
+                    self.invalidate_observation(ui);
                     self.last_frame = None;
                     ui.global::<Studio>().set_v_prediction_current(false); Self::clear_preview(ui);
                 }
@@ -1618,7 +1860,7 @@ impl VideoHost {
                 let _ = self.submit(ui, worker, action, "", json!({}), false, None, None);
             }
             "reload" | "merge" | "analyze" | "add-mask" | "remove-mask" |
-            "save-annotation" | "save-configuration" | "save-sync" | "confirm-observation" | "reject-observation" => {
+            "save-annotation" | "save-configuration" | "save-sync" => {
                 if matches!(action, "reload" | "merge") && (!ui.global::<Studio>().get_v_trust_import()
                     || self.trust_path.as_ref() != Some(&Edits::read(ui).transfer_path)) {
                     Self::error(ui); return true;
@@ -1626,21 +1868,14 @@ impl VideoHost {
                 if matches!(action, "analyze" | "save-annotation" | "confirm-observation")
                     && !self.media_scope(ui).is_some_and(|_| self.view.as_ref().is_some_and(|v| v.region_authorized))
                 { source_review_notice(ui); return true; }
-                if matches!(action, "confirm-observation" | "reject-observation") {
-                    let selected = self.view.as_ref().is_some_and(|v| {
-                        usize::try_from(v.observation_index).ok().is_some_and(|i|
-                            value == i.to_string() && v.observations.get(i).is_some_and(|r| view::hex(&r.title, 32))
-                                && ui.global::<Studio>().get_v_observation_index() == v.observation_index)
-                    });
-                    if !selected { Self::error(ui); return true; }
-                    if action == "confirm-observation" {
-                        let proven = self.grant.as_ref().zip(self.view.as_ref()).is_some_and(|(grant, v)| {
-                            usize::try_from(v.observation_index).ok().and_then(|i| v.observations.get(i))
-                                .is_some_and(|row| self.review_evidence.iter().any(|e|
-                                    e.matches(&row.title, grant, &Edits::read(ui), v)))
-                        });
-                        if !proven { evidence_notice(ui); return true; }
-                    }
+                if action == "save-annotation" {
+                    // A new annotation must name one locally decoded, currently authorized frame.
+                    let edits = Edits::read(ui);
+                    let valid = milliseconds(&edits.annotation_time).is_some_and(|at|
+                        self.grant.as_ref().zip(self.view.as_ref()).is_some_and(|(grant, v)|
+                            v.observation_index == -1 && self.decoded_evidence.iter().filter(|d|
+                                d.matches(&grant.context, self.epoch, grant, &edits, v, at)).count() == 1));
+                    if !valid { evidence_notice(ui); return true; }
                 }
                 if action == "analyze" {
                     let edits = Edits::read(ui);
@@ -1653,7 +1888,7 @@ impl VideoHost {
                     Self::error(ui); return true;
                 }
                 let write = matches!(action, "add-mask" | "remove-mask" | "save-annotation" |
-                    "save-configuration" | "save-sync" | "confirm-observation" | "reject-observation");
+                    "save-configuration" | "save-sync");
                 if matches!(action, "add-mask" | "remove-mask" | "review-area") {
                     self.last_frame = None;
                     ui.global::<Studio>().set_v_prediction_current(false); Self::clear_preview(ui);
@@ -1771,6 +2006,44 @@ impl VideoHost {
                 } else { self.revoke_needed = true; Self::error(ui); }
             }
         } else { self.clear_review(ui); }
+        // A receipt is never carried through a different operation or source.
+        // A language refresh may change its description and receipt, but not its identity.
+        let same_selected = self.view.as_ref().and_then(|old| {
+            let i = usize::try_from(old.observation_index).ok()?;
+            observation_target(old, i, true)
+        }).zip(usize::try_from(v.observation_index).ok().and_then(|i| observation_target(v, i, true)))
+            .is_some_and(|(old, new)| old.index == new.index && old.proposal == new.proposal
+                && old.clip == new.clip && old.digest == new.digest);
+        if v.observation_index < 0 {
+            self.observation_scope = None; self.observation_lang = None; self.observation_clear_needed = false;
+        } else if !self.observation_clear_needed && (p.action == "select-observation"
+            || (p.action == "refresh" && same_selected)) {
+            if p.action == "select-observation" { self.observation_scope = Some(p.edits.clone()); }
+            self.observation_lang = Some(p.lang);
+        } else {
+            self.observation_clear_needed = true; self.observation_scope = None; self.observation_lang = None;
+        }
+        if self.observation_clear_needed {
+            View::clear_evidence(ui);
+        } else if let Some(e) = v.selected_evidence.as_ref() {
+            let current = self.observation_scope.as_ref().is_some_and(|old| same_observation_scope(old, &Edits::read(ui)))
+                && self.observation_lang == Some(ui.global::<Desk>().get_lang());
+            let proven = current && self.observation_proven(ui, v, &e.proposal_id);
+            if !current {
+                s.set_v_evidence_description("".into()); s.set_v_can_confirm(false); s.set_v_can_correct(false);
+            } else {
+                s.set_v_can_confirm(e.can_confirm && proven); s.set_v_can_correct(e.can_correct && proven);
+            }
+        }
+        if matches!(p.action.as_str(), "add-clip" | "add-clips" | "relink") { self.review_evidence.clear(); self.decoded_evidence.clear(); }
+        if let Some(ctx) = self.context.as_ref() {
+            retain_evidence(&mut self.review_evidence, ctx, self.grant.as_ref(), v);
+            let grant = self.grant.as_ref();
+            self.decoded_evidence.retain(|d| d.epoch == self.epoch && grant.is_some_and(|g|
+                d.grant == *g && g.context == *ctx && v.region_authorized
+                    && scope_revision(v) == Some(d.area_revision)
+                    && v.selected().is_some_and(|(c,r)| c.path == g.path && r.title == g.clip && r.clip_sha256 == g.digest)));
+        } else { self.review_evidence.clear(); self.decoded_evidence.clear(); }
         if self.baseline.is_none() || matches!(p.action.as_str(), "leave" | "select-clip") {
             self.baseline = Some(Edits::read(ui));
         }
@@ -1812,6 +2085,15 @@ impl VideoHost {
     pub(super) fn tick(&mut self, ui: &DeskWindow, worker: &mut Worker) {
         let active = Context::read(ui);
         if self.context.is_some() && self.context != active { self.reset(ui); }
+        let edits = Edits::read(ui);
+        if self.observation_scope.as_ref().is_some_and(|old| !same_observation_scope(old, &edits))
+            || self.pending.as_ref().is_some_and(|p| p.action == "select-observation"
+                && !same_observation_scope(&p.edits, &edits)) {
+            self.invalidate_observation(ui);
+        } else if self.observation_lang.is_some_and(|lang| lang != ui.global::<Desk>().get_lang()) {
+            let s = ui.global::<Studio>();
+            s.set_v_evidence_description("".into()); s.set_v_can_confirm(false); s.set_v_can_correct(false);
+        }
         if self.batch.as_ref().is_some_and(|w| w.epoch != self.epoch
             || active.as_ref() != Some(&w.context) || w.edits != Edits::read(ui) || w.draft != batch_draft(ui)) {
             self.cancel_batch();
@@ -1943,9 +2225,13 @@ impl VideoHost {
                     }
                 } else if let Some(v) = v {
                     let edits_match = p.edits == Edits::read(ui);
-                    if p.write && (!Self::write_ack(&p, &v) || (!edits_match && p.action != "add-clips")) {
+                    if matches!(p.action.as_str(), "select-observation" | "clear-observation")
+                        && !observation_reply(&p, &v) {
+                        self.invalidate_observation(ui); self.revoke_needed = true; Self::error(ui);
+                    } else if p.write && (!Self::write_ack(&p, &v) || (!edits_match && p.action != "add-clips")) {
                         self.abandon_reply(&p, Some(&v)); self.uncertain_write(ui, &p); self.revoke_needed = true;
-                    } else if !edits_match && !matches!(p.action.as_str(), "pause" | "resume" | "cancel-job" | "refresh") {
+                    } else if !edits_match && !matches!(p.action.as_str(), "pause" | "resume" | "cancel-job" | "refresh" | "clear-observation") {
+                        if p.action == "select-observation" { self.revoke_needed = true; }
                         self.abandon_reply(&p, Some(&v)); self.retire(); self.last_frame = None;
                         self.clear_review(ui); Self::clear_preview(ui); Self::error(ui);
                     } else if edits_match || p.action != "refresh" || !same_draft(&p.edits, &Edits::read(ui)) {
@@ -1953,6 +2239,7 @@ impl VideoHost {
                             self.mark_committed(&p);
                         }
                         if p.action == "ingest" { self.remember_ingest(&p, &v); }
+                        if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
                         if p.action == "add-clips" { self.finish_batch(ui, &p, &v); }
                         if p.action == "add-mask" { self.finish_mask(ui, &p); }
@@ -2077,9 +2364,10 @@ impl VideoHost {
                                 let mut payload = job.payload();
                                 payload["complete"] = json!(true); payload["processed_frames"] = json!(processed);
                                 payload["frames"] = json!(frames);
+                                let times: Vec<u64> = frames.iter().map(|f| f.at_ms).collect();
                                 if !self.submit(ui, worker, "ingest", "", payload, true, None, Some(job.clone())) {
                                     self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
-                                }
+                                } else if let Some(p) = self.pending.as_mut() { p.ingest_times = times; }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
                                 self.release(d.context, d.epoch, d.edits, "cancel-job", id); Self::error(ui);
@@ -2117,6 +2405,19 @@ impl VideoHost {
                 self.refresh_after_release = None;
             }
         }
+        // Clearing a stale selection is read-only. Never interrupt a submitted write
+        // or use an old receipt to authorize a new action.
+        if self.observation_clear_needed && self.pending.is_none() && self.releases.is_empty()
+            && self.decode.is_none() && self.retiring.is_empty() && self.probe.is_none()
+            && self.retiring_probes.is_empty() && self.play_decode.is_none() && self.playback.is_none()
+            && !self.faulted && !self.revoke_needed && !self.needs_enter && !worker.busy()
+            && self.context.is_some() && self.context == active {
+            if self.view.as_ref().is_some_and(|v| v.observation_index >= 0) {
+                if !self.submit(ui, worker, "clear-observation", "", json!({}), false, None, None) {
+                    self.revoke_needed = true;
+                }
+            } else { self.observation_clear_needed = false; }
+        }
         if self.refresh_after_release.is_some() && self.pending.is_none() && self.releases.is_empty()
             && self.decode.is_none() && self.retiring.is_empty() && self.probe.is_none()
             && self.retiring_probes.is_empty() && self.play_decode.is_none() && self.playback.is_none()
@@ -2150,6 +2451,13 @@ impl VideoHost {
             s.set_v_can_cancel(self.decode.is_some() && self.pending.is_none());
             let busy = self.busy();
             if let Some(v) = &self.view {
+                let current_evidence = !self.observation_clear_needed
+                    && self.observation_lang == Some(ui.global::<Desk>().get_lang())
+                    && self.observation_scope.as_ref().is_some_and(|e| same_observation_scope(e, &Edits::read(ui)));
+                let evidence = v.selected_evidence.as_ref().filter(|_| current_evidence && v.evidence_consistent());
+                let proven = evidence.is_some_and(|e| self.observation_proven(ui, v, &e.proposal_id));
+                s.set_v_can_confirm(!busy && proven && evidence.is_some_and(|e| e.can_confirm));
+                s.set_v_can_correct(!busy && proven && evidence.is_some_and(|e| e.can_correct));
                 s.set_v_can_edit(v.can_edit && !busy);
                 s.set_v_can_analyze(v.can_analyze && self.grant.is_some() && tools().is_some()
                     && !busy && !mask_pending(&Edits::read(ui)));
@@ -2220,7 +2528,7 @@ mod tests {
         value.as_object_mut().unwrap().extend(json!({
             "clip_index":0,"mask_index":-1,"observation_index":-1,"configuration_index":-1,
             "catalog_index":-1,"sync_index":-1,"storage_index":0,"position":0.0,"time_label":"",
-            "region_summary":"","region_authorized":false,"status":"","status_code":"confirm",
+            "region_summary":"","region_authorized":false,"status":"","status_code":"confirm","selected_evidence":null,
             "storage_recoveries":[],"manual_recovery_required":false,"stop_jobs":[],
             "progress_label":"","progress":0.0
         }).as_object().unwrap().clone());
@@ -2261,16 +2569,146 @@ mod tests {
         value
     }
 
+    fn observation_fixture(index: i32) -> Value {
+        let mut value = storage_value(1, &"c".repeat(32));
+        value["status_code"] = json!("ready");
+        value["observations"] = json!([
+            {"title":"c".repeat(32),"detail":"100 ms","status":"suggested"},
+            {"title":"d".repeat(32),"detail":"200 ms","status":"suggested"}
+        ]);
+        value["observation_index"] = json!(index);
+        if index >= 0 {
+            value["selected_evidence"] = json!({"proposal_id":if index == 0 { "c".repeat(32) } else { "d".repeat(32) },
+                "clip_id":"a".repeat(32),"receipt":"e".repeat(64),"description":"Evidence at 100 ms",
+                "can_confirm":true,"can_correct":true});
+        }
+        value
+    }
+
+    fn decoded_fixture() -> (Pending, View, View, Grant) {
+        let mut value = storage_value(1, &"c".repeat(32));
+        value["status_code"] = json!("ready"); value["region_authorized"] = json!(true);
+        value["area_revision"] = json!(7);
+        let old = View::parse(value).unwrap();
+        let mut fresh = old.clone(); fresh.status_code = view::StatusCode::Analyzed;
+        fresh.extra.insert("analysis_counts".into(), json!({"processed":2,"retained":2}));
+        let mut p = pending_review("ingest", true);
+        p.edits = Edits { video_path:"/local/clip.mp4".into(), clip_start:"0".into(), clip_end:"1000".into(),
+            region_left:"0".into(), region_top:"0".into(), region_right:"10".into(), region_bottom:"10".into(),
+            ..Edits::default() };
+        p.job = Some(Job { job_id:"1".repeat(32), game_id:"b".repeat(32), clip_id:"a".repeat(32),
+            clip_sha256:"e".repeat(64), scope_id:"d".repeat(32), authorization_id:"f".repeat(32),
+            rect:[0,0,10,10], masks:vec![], review_budget:2 });
+        p.ingest_times = vec![100, 200];
+        let grant = Grant { context:p.context.clone(), clip:"a".repeat(32), digest:"e".repeat(64),
+            path:"/local/clip.mp4".into() };
+        (p, old, fresh, grant)
+    }
+
+    #[test]
+    fn decoded_proof_requires_the_acknowledged_exact_ingest_scope() {
+        let (mut p, old, fresh, grant) = decoded_fixture();
+        let decoded = decoded_ingest(&p, &old, &fresh, &grant).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded[0].matches(&p.context, 0, &grant, &p.edits, &fresh, 100));
+        assert!(!decoded[0].matches(&p.context, 1, &grant, &p.edits, &fresh, 100));
+        assert!(!decoded[0].matches(&p.context, 0, &grant, &p.edits, &fresh, 101));
+        let mut changed = fresh.clone(); changed.extra.insert("area_revision".into(), json!(8));
+        assert!(decoded_ingest(&p, &old, &changed, &grant).is_none());
+        assert!(!decoded[0].matches(&p.context, 0, &grant, &p.edits, &changed, 100));
+        p.ingest_times = vec![200, 100];
+        assert!(decoded_ingest(&p, &old, &fresh, &grant).is_none());
+        p.ingest_times = vec![100, 100];
+        assert!(decoded_ingest(&p, &old, &fresh, &grant).is_none());
+        p.ingest_times = vec![100, 1000];
+        assert!(decoded_ingest(&p, &old, &fresh, &grant).is_none());
+    }
+
+    #[test]
+    fn manual_proof_requires_one_new_row_at_the_locally_decoded_time() {
+        let (ingest, old, analyzed, grant) = decoded_fixture();
+        let decoded = decoded_ingest(&ingest, &old, &analyzed, &grant).unwrap();
+        let mut save = pending_review("save-annotation", true);
+        save.edits = ingest.edits.clone(); save.edits.annotation_time = "100".into();
+        let mut saved = analyzed.clone(); saved.status_code = view::StatusCode::Saved;
+        saved.observations.push(view::Entry { title:"c".repeat(32), detail:"100 ms · binding".into(), status:"confirmed".into() });
+        let proof = annotation_evidence(&save, &old, &saved, &grant, 0, &decoded).unwrap();
+        assert_eq!(proof.proposal, "c".repeat(32)); assert_eq!(proof.at_ms, 100);
+        assert_eq!(proof.scope_id, "d".repeat(32)); assert_eq!(proof.authorization_id, "f".repeat(32));
+        assert!(annotation_evidence(&save, &old, &saved, &grant, 0, &[]).is_none());
+        assert!(annotation_evidence(&save, &old, &saved, &grant, 1, &decoded).is_none());
+        save.edits.annotation_time = "101".into();
+        assert!(annotation_evidence(&save, &old, &saved, &grant, 0, &decoded).is_none());
+        save.edits.annotation_time = "100".into();
+        saved.observations[0].detail = "200 ms · binding".into();
+        assert!(annotation_evidence(&save, &old, &saved, &grant, 0, &decoded).is_none());
+        saved.observations[0].detail = "100 ms · binding".into();
+        saved.observations.push(view::Entry { title:"d".repeat(32), detail:"100 ms · binding".into(), status:"confirmed".into() });
+        assert!(annotation_evidence(&save, &old, &saved, &grant, 0, &decoded).is_none());
+    }
+
+    #[test]
+    fn observation_receipts_bind_the_visible_row_clip_and_write() {
+        let selected = View::parse(observation_fixture(0)).unwrap();
+        let mut select = pending_review("select-observation", false);
+        select.observation = observation_target(&selected, 0, false);
+        assert!(observation_reply(&select, &selected));
+        let other = View::parse(observation_fixture(1)).unwrap();
+        assert!(!observation_reply(&select, &other));
+        let mut confirm = pending_review("confirm-observation", true);
+        confirm.observation = observation_target(&selected, 0, true);
+        assert!(!VideoHost::write_ack(&confirm, &selected));
+        let mut saved = observation_fixture(-1);
+        saved["status_code"] = json!("saved");
+        let saved_view = View::parse(saved.clone()).unwrap();
+        assert!(VideoHost::write_ack(&confirm, &saved_view));
+        saved["observations"][0]["title"] = json!("d".repeat(32));
+        saved["observations"][1]["title"] = json!("c".repeat(32));
+        assert!(!VideoHost::write_ack(&confirm, &View::parse(saved).unwrap()));
+        confirm.action = "correct-observation".into();
+        confirm.observation.as_mut().unwrap().receipt = None;
+        assert!(!VideoHost::write_ack(&confirm, &saved_view));
+        let clear = pending_review("clear-observation", false);
+        assert!(!observation_reply(&clear, &selected));
+        assert!(observation_reply(&clear, &View::parse(observation_fixture(-1)).unwrap()));
+    }
+
+    #[test]
+    fn provenance_is_pruned_on_source_or_context_change() {
+        let mut v = View::parse(observation_fixture(0)).unwrap();
+        v.region_authorized = true; v.extra.insert("area_revision".into(), json!(7));
+        let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
+        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:"/local/clip.mp4".into() };
+        let proof = ReviewEvidence { context:ctx.clone(), proposal:"c".repeat(32), clip:grant.clip.clone(),
+            digest:grant.digest.clone(), path:grant.path.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![],
+            scope_id:"d".repeat(32), authorization_id:"f".repeat(32), area_revision:7, at_ms:100 };
+        let mut proofs = vec![proof.clone(), ReviewEvidence { proposal:"f".repeat(32), ..proof.clone() }];
+        retain_evidence(&mut proofs, &ctx, Some(&grant), &v);
+        assert_eq!(proofs.len(), 1);
+        let mut rebound = grant.clone(); rebound.path = "/local/other.mp4".into();
+        retain_evidence(&mut proofs, &ctx, Some(&rebound), &v);
+        assert!(proofs.is_empty());
+        proofs.push(proof.clone());
+        let mut other = ctx.clone(); other.game = "d".repeat(32);
+        retain_evidence(&mut proofs, &other, Some(&grant), &v);
+        assert!(proofs.is_empty());
+        proofs.push(proof);
+        retain_evidence(&mut proofs, &ctx, None, &v);
+        assert!(proofs.is_empty());
+    }
+
     #[test]
     fn review_evidence_requires_matching_source_scope_and_live_authority() {
         let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
         let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:"/local/clip.mp4".into() };
         let evidence = ReviewEvidence { context:ctx, proposal:"c".repeat(32), clip:grant.clip.clone(),
-            digest:grant.digest.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![] };
+            digest:grant.digest.clone(), path:grant.path.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![],
+            scope_id:"d".repeat(32), authorization_id:"f".repeat(32), area_revision:7, at_ms:100 };
         let edits = Edits { clip_start:"0".into(), clip_end:"1000".into(), region_left:"0".into(),
             region_top:"0".into(), region_right:"10".into(), region_bottom:"10".into(), ..Edits::default() };
         let mut view = storage_fixture(1, &"c".repeat(32));
         view.region_authorized = true;
+        view.extra.insert("area_revision".into(), json!(7));
         assert!(evidence.matches(&"c".repeat(32), &grant, &edits, &view));
         assert!(!evidence.matches(&"d".repeat(32), &grant, &edits, &view));
         let mut other = grant.clone(); other.clip = "d".repeat(32);
@@ -2445,7 +2883,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![],
         }
     }
 
@@ -2503,7 +2941,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![],
         });
         assert!(!host.revoke_required());
         host.pending = None;

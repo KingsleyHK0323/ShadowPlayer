@@ -77,6 +77,10 @@ export global Studio {
     in-out property <string> v-recovery-id: "";
     in-out property <string> v-recovery-state: "";
     in-out property <bool> v-recovery-manual: false;
+    // Selected evidence and eligibility are supplied by the host.
+    in-out property <string> v-evidence-description: "";
+    in-out property <bool> v-can-confirm: false;
+    in-out property <bool> v-can-correct: false;
     in-out property <string> v-video-path : "";
     in-out property <string> v-clip-start : "";
     in-out property <string> v-clip-end : "";
@@ -495,6 +499,9 @@ export component StudioPanel inherits Rectangle {
                 recovery-id: Studio.v-recovery-id;
                 recovery-state: Studio.v-recovery-state;
                 recovery-manual: Studio.v-recovery-manual;
+                evidence-description: Studio.v-evidence-description;
+                can-confirm: Studio.v-can-confirm;
+                can-correct: Studio.v-can-correct;
                 panel-active: Desk.page == 5 && Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
                 video-path <=> Studio.v-video-path;
                 clip-start <=> Studio.v-clip-start;

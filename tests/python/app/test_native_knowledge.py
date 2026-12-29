@@ -4,6 +4,7 @@ OpenAI-Codex_KnowledgeService53
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_KnowledgeFixR
 OpenAI-Codex_StepsServiceV
+OpenAI-Codex_KnowledgeFixW
 """
 
 import copy
@@ -250,6 +251,13 @@ class NativeKnowledgeTests(unittest.TestCase):
         result = self.confirm(self.call("save", edits={"binding-action": "Second", "strokes": strokes}))
         self.assertEqual(len(result["rows"]), 2)
         self.assertTrue(all(row["conflict_id"] for row in result["rows"]))
+        writes = list(self.repo.writes)
+        target = result["rows"][0]["conflict_id"]
+        located = self.call("locate", target, query="not found", filter_index=2)
+        self.assertEqual((located["selected_id"], located["query"], located["filter"]),
+                         (target, "", 0))
+        self.assertTrue(located["editing"])
+        self.assertEqual(self.repo.writes, writes)
         self.assertEqual(self.call("profiles")["view"], 2)
         profile = self.call("refresh")["rows"][0]["id"]
         self.call("copy-profile", profile)
@@ -667,13 +675,18 @@ class NativeKnowledgeTests(unittest.TestCase):
                 raw = legacy.to_bytes()
             finally:
                 db.close()
-            path = repo._path(game)
-            path.write_bytes(raw)
+            # The namespace path is available only while its guard is held.
+            with repo._guard():
+                path = repo._path(game)
+                path.write_bytes(raw)
             self.assertEqual(raw[60:64], b"\x00\x00\x00\x02")
             self.repo = repo
             self.call("game", game)
             result = self.call("section", "5")
             self.assertEqual(result["steps"][0]["detail"], "Reviewed video · Revision 1")
+            self.assertEqual(repo.document_steps(game, limit=1), {
+                "items": [{"seq": 2, "domain": "video", "revision": 1, "action": "review"}],
+                "has_more": False})
             self.assertEqual(path.read_bytes(), raw)
             repo.write(game, "video", 1, {"synthetic": 2}, "video:add-clip")
             upgraded = path.read_bytes()
@@ -681,8 +694,65 @@ class NativeKnowledgeTests(unittest.TestCase):
             result = self.call("refresh")
             self.assertEqual([row["detail"] for row in result["steps"]],
                              ["Added clip · Revision 2", "Reviewed video · Revision 1"])
+            self.assertEqual([row["id"] for row in result["steps"]], ["3", "2"])
+            self.assertEqual(repo.document_steps(game, before_seq=3, limit=1), {
+                "items": [{"seq": 2, "domain": "video", "revision": 1, "action": "review"}],
+                "has_more": False})
             self.assertEqual(path.read_bytes(), upgraded)
 
+
+    def test_record_pages_locate_hidden_target_and_preserve_drafts(self):
+        game = self.create_game("Paged")
+        revision, value = self.repo.values[game]
+        domain = knowledge._domain(game, value)
+        for i in range(knowledge.MAX_ROWS + 3):
+            ident = f"item{i:03}"
+            domain.manual.create_record(ident, {"name": f"Item {i:03}"}, confirmed=True)
+            domain.steps.append({"number": len(domain.steps) + 1, "action": "save",
+                                 "section": 0, "subject": ident})
+        self.repo.values[game] = (len(domain.steps), domain.data())
+        self.call("refresh")
+        first = self.call("page", "0")
+        self.assertEqual(len(first["rows"]), knowledge.MAX_ROWS)
+        self.assertTrue(first["more"])
+        last = self.call("page", "1")
+        self.assertEqual([r["id"] for r in last["rows"]],
+                         [f"item{i:03}" for i in range(knowledge.MAX_ROWS, knowledge.MAX_ROWS + 3)])
+        self.assertFalse(last["more"])
+        before = copy.deepcopy(self.repo.values)
+        target = f"item{knowledge.MAX_ROWS + 1:03}"
+        found = self.call("locate", target, query="not found", filter_index=2)
+        self.assertEqual((found["page"], found["query"], found["filter"]), (1, "", 0))
+        self.assertEqual(found["selected_id"], target)
+        self.assertTrue(found["editing"])
+        self.call("edit", edits={"name": "Unsaved"})
+        blocked = self.call("locate", "item000")
+        self.assertTrue(blocked["dirty"])
+        self.assertEqual(blocked["selected_id"], target)
+        self.call("discard")
+        rejected = self.call("locate", "missing", query="not found", filter_index=2)
+        self.assertEqual((rejected["query"], rejected["filter"]), ("not found", 2))
+        self.assertEqual(self.repo.values, before)
+        other = self.create_game("Other")
+        self.assertNotEqual(other, game)
+        self.assertEqual(self.call("refresh")["rows"], [])
+        self.call("game", game)
+        history = self.call("section", "4")
+        self.assertTrue(history["steps"])
+        self.assertEqual(history["rows"], [])
+        changes = self.call("section", "5")
+        self.assertEqual(changes["rows"], [])
+
+    def test_hidden_snapshot_never_exposes_rows(self):
+        self.create_game("Private")
+        self.create_record("Private record")
+        self.call("select", self.call("refresh")["rows"][0]["id"])
+        hidden = self.service._snapshot({}, hide=True)
+        for key in ("rows", "fields", "steps", "review_lines"):
+            self.assertEqual(hidden[key], [])
+        self.assertEqual((hidden["game_id"], hidden["selected_id"]), ("", ""))
+        self.assertFalse(hidden["editing"])
+        self.assertFalse(hidden["can_save"])
 
 if __name__ == "__main__":
     unittest.main()

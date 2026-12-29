@@ -8,6 +8,7 @@
 //! OpenAI-Codex_DirectionRevocation
 //! OpenAI-Codex_FrameAnalysis
 //! OpenAI-Codex_LiveStatus
+//! OpenAI-Codex_RateTruthW
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -182,9 +183,40 @@ impl MonitorText {
     }
 }
 
+// A completed live measurement remains current for at most two seconds.
+const RATE_FRESH_NS: u64 = 2_000_000_000;
+
+#[derive(Default)]
+struct RateTruth {
+    completed_ns: Option<u64>,
+}
+
+impl RateTruth {
+    fn record(&mut self, measured: bool, stats: Stats, now_ns: u64) -> bool {
+        let valid = measured && stats.key_count > 0 && stats.full_count > 0
+            && stats.full_count <= stats.key_count && stats.key_count <= stats.received
+            && stats.key_hz.is_finite() && stats.full_hz.is_finite()
+            && stats.key_hz > 0.0 && stats.full_hz > 0.0
+            && stats.key_hz <= f64::from(f32::MAX) && stats.full_hz <= f64::from(f32::MAX);
+        self.completed_ns = valid.then_some(now_ns);
+        valid
+    }
+
+    fn expire(&mut self, now_ns: u64) -> bool {
+        if self.completed_ns.is_some_and(|completed|
+            now_ns.checked_sub(completed).is_none_or(|age| age >= RATE_FRESH_NS))
+        {
+            self.completed_ns = None;
+            return true;
+        }
+        false
+    }
+}
+
 // Reuse the displayed numeric snapshot without advancing the clock or cadence.
 struct ReportInfo {
     stats: Stats,
+    measured: bool,
     rates: Rates,
     key: Cell,
     compared: bool,
@@ -201,11 +233,11 @@ impl ReportInfo {
         } else {
             tr(lang, "Baseline frame", "Baseline frame", "基準幀", "基準幀", "基准帧")
         };
-        let labels = tr(lang, "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
-            "Target key/full; completed analysis key/full; skipped (cadence/source/abandoned); display coalesced",
-            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目標關鍵／完整；已完成分析關鍵／完整；略過（節奏／來源／中止）；合併顯示",
-            "目标关键／完整；已完成分析关键／完整；跳过（节奏／来源／中止）；合并显示");
+        let labels = tr(lang, "Target key/full analysis; completed key/full analysis; skipped (cadence/source/abandoned); display coalesced",
+            "Target key/full analysis; completed key/full analysis; skipped (cadence/source/abandoned); display coalesced",
+            "目標關鍵／完整分析；已完成關鍵／完整分析；略過（節奏／來源／中止）；合併顯示",
+            "目標關鍵／完整分析；已完成關鍵／完整分析；略過（節奏／來源／中止）；合併顯示",
+            "目标关键／完整分析；已完成关键／完整分析；跳过（节奏／来源／中止）；合并显示");
         let summary = tr(lang, "Center changed/visible and difference sum; last full grid changed/visible/difference sum",
             "Centre changed/visible and difference sum; last full grid changed/visible/difference sum",
             "中央變動／可見及差值總和；網格變動／可見／差值總和",
@@ -218,8 +250,14 @@ impl ReportInfo {
             .saturating_sub(self.stats.abandoned).saturating_sub(self.stats.expired);
         let expired = tr(lang, "Expired analysis / previews", "Expired analysis / previews",
             "逾期分析／預覽", "逾期分析／預覽", "过期分析／预览");
-        format!("{}\n{}: {}/{} Hz; {:.1}/{:.1} Hz; {}/{}/{}; {}\n{}: {}/{}\n{}: {}/{} / {}; {}",
-            baseline, labels, self.rates.key, self.rates.full, self.stats.key_hz, self.stats.full_hz,
+        let measurement = if self.measured {
+            format!("{:.1}/{:.1} Hz", self.stats.key_hz, self.stats.full_hz)
+        } else {
+            tr(lang, "No recent rate measurement", "No recent rate measurement",
+                "沒有近期速率量測", "沒有近期速率量測", "没有近期速率测量").to_string()
+        };
+        format!("{}\n{}: {}/{} Hz; {}; {}/{}/{}; {}\n{}: {}/{}\n{}: {}/{} / {}; {}",
+            baseline, labels, self.rates.key, self.rates.full, measurement,
             cadence_skips, self.stats.source_dropped.saturating_add(self.frame_gaps), self.stats.abandoned,
             self.paint_skips, expired, self.stats.expired, self.preview_expired, summary,
             self.key.changed, self.key.pixels, self.key.intensity, grid).into()
@@ -591,6 +629,7 @@ pub struct Monitor {
     analyzer: Analyzer,
     rates: Rates,
     cadence: Cadence,
+    rate_truth: RateTruth,
     origin: Instant,
     generation: u64,
     authorization: AuthorizationGeneration,
@@ -631,7 +670,7 @@ impl Default for Monitor {
         let rates = Rates::default();
         Self {
             worker: Worker::default(), analyzer: Analyzer::default(), rates,
-            cadence: Cadence::new(rates), origin: Instant::now(), generation: 0,
+            cadence: Cadence::new(rates), rate_truth: RateTruth::default(), origin: Instant::now(), generation: 0,
             authorization: AuthorizationGeneration::default(),
             request: None, sources: Vec::new(), index: None, scope: Scope::default(),
             authorized: false, live: false, once: false, details: false,
@@ -669,8 +708,23 @@ impl Monitor {
         self.invalidate_capture(ui, clear_sources);
     }
 
+    fn clear_rate(&mut self, ui: &DeskWindow) {
+        self.rate_truth = RateTruth::default();
+        let desk = ui.global::<Desk>();
+        desk.set_rate_fresh(false);
+        desk.set_actual_key(0.0);
+        desk.set_actual_full(0.0);
+        if matches!(self.info.as_ref(), Some(MonitorInfo::Report(report)) if report.measured) {
+            if self.info.as_ref().is_some_and(|info| info.matches(desk.get_info().as_str())) {
+                desk.set_info("".into());
+            }
+            self.info = None;
+        }
+    }
+
     // A submitted direction owns its worker until the bounded receipt is drained.
     fn invalidate_capture(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.clear_rate(ui);
         self.visual.invalidate(ui);
         self.pending_visual = None;
         self.consumed_still = None;
@@ -761,6 +815,7 @@ impl Monitor {
     // The shell must keep ticking for still-frame expiry without marking the UI busy.
     pub fn needs_tick(&self) -> bool {
         self.busy() || self.displayed_started_ns.is_some() || self.direction_prompt.is_some()
+            || self.rate_truth.completed_ns.is_some()
     }
 
     pub fn stop(&mut self, ui: &DeskWindow) {
@@ -1014,6 +1069,7 @@ impl Monitor {
 
     fn start_capture(&mut self, ui: &DeskWindow, live: bool) {
         if !self.authorized || self.busy() || self.live || self.once { return; }
+        self.clear_rate(ui);
         if live {
             self.consumed_still = None;
             self.visual.invalidate(ui);
@@ -1174,6 +1230,7 @@ impl Monitor {
     }
 
     fn expired_frame(&mut self, ui: &DeskWindow) {
+        self.clear_rate(ui);
         self.previous = None;
         self.previous_started_ns = None;
         self.pending_preview = None;
@@ -1232,13 +1289,17 @@ impl Monitor {
     }
 
     fn report(&mut self, ui: &DeskWindow, stats: Stats, result: &Analysis, measured: bool) {
+        let now = self.now();
+        let measured = self.rate_truth.record(measured, stats, now);
+        if !measured { self.clear_rate(ui); }
         let desk = ui.global::<Desk>();
         if measured {
             desk.set_actual_key(stats.key_hz as f32);
             desk.set_actual_full(stats.full_hz as f32);
         }
+        desk.set_rate_fresh(measured);
         let info = MonitorInfo::Report(ReportInfo {
-            stats, rates: self.rates, key: result.key, compared: result.compared,
+            stats, measured, rates: self.rates, key: result.key, compared: result.compared,
             grid: self.last_grid.clone(), frame_gaps: self.frame_gaps,
             paint_skips: self.paint_skips, preview_expired: self.preview_expired,
         });
@@ -1247,6 +1308,8 @@ impl Monitor {
     }
 
     pub fn tick(&mut self, ui: &DeskWindow) {
+        let now = self.now();
+        if self.rate_truth.expire(now) { self.clear_rate(ui); }
         if let Some((frame, opened)) = self.direction_prompt.as_ref() {
             let current = self.direction_frame(ui);
             let age = Instant::now().checked_duration_since(*opened);
@@ -1451,6 +1514,7 @@ impl Monitor {
             self.displayed_capture_ns = None;
             self.last_preview_ns = None;
             self.preview_expired = self.preview_expired.saturating_add(1);
+            self.clear_rate(ui);
             if self.pending_preview.is_none() {
                 self.previous = None; self.previous_started_ns = None; self.last_grid = None;
             }
@@ -1471,6 +1535,36 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_truth_requires_completed_live_measurements_and_expires_without_resuming() {
+        let stats = Stats { key_count: 60, full_count: 30, received: 60,
+            key_hz: 60.0, full_hz: 30.0, ..Stats::default() };
+        let mut truth = RateTruth::default();
+        assert!(!truth.expire(0));
+        assert!(!truth.record(false, stats, 1));
+        for invalid in [
+            Stats { key_count: 0, ..stats },
+            Stats { full_count: 0, ..stats },
+            Stats { full_count: 61, ..stats },
+            Stats { received: 59, ..stats },
+            Stats { key_hz: f64::NAN, ..stats },
+            Stats { full_hz: f64::INFINITY, ..stats },
+            Stats { full_hz: -1.0, ..stats },
+        ] {
+            assert!(!truth.record(true, invalid, 2));
+            assert!(!truth.expire(3));
+        }
+        assert!(truth.record(true, stats, 10));
+        assert!(!truth.expire(10 + RATE_FRESH_NS - 1));
+        assert!(truth.expire(10 + RATE_FRESH_NS));
+        assert!(!truth.expire(20 + RATE_FRESH_NS));
+        assert!(truth.record(true, stats, 30 + RATE_FRESH_NS));
+        assert!(truth.expire(29 + RATE_FRESH_NS)); // A clock rollback invalidates the sample.
+        assert!(truth.record(true, stats, 40 + RATE_FRESH_NS));
+        truth = RateTruth::default();
+        assert!(!truth.expire(50 + RATE_FRESH_NS));
+    }
 
     #[test]
     fn visual_reply_requires_the_same_frame_and_masks_after_consumption() {

@@ -1100,6 +1100,16 @@ class NativeKnowledge:
         elif action in ("select", "locate"):
             self._guard_navigation()
             subject = _string(value, 80, nonempty=True)
+            if action == "locate":
+                # Resolve the destination before changing any filters or editor state.
+                query, filter_index = self._query, self._filter
+                try:
+                    self._query, self._filter = "", 0
+                    index = next((i for i, row in enumerate(self._rows())
+                                  if row["id"] == subject), None)
+                finally:
+                    self._query, self._filter = query, filter_index
+                _require(index is not None)
             if self._view == "fields":
                 _require(_KEY.fullmatch(subject))
                 self._field_editor(subject)
@@ -1112,6 +1122,9 @@ class NativeKnowledge:
                 self._binding_editor(_binding_id(subject))
             else:
                 raise KnowledgeServiceError("invalid")
+            if action == "locate":
+                # A conflict may be hidden by search, the sample filter or pagination.
+                self._query, self._filter, self._page = "", 0, index // MAX_ROWS
         elif action in ("new-field", "new-profile", "copy-profile", "edit-profile"):
             self._guard_navigation()
             if action == "new-field":
@@ -1261,6 +1274,7 @@ class NativeKnowledge:
                 _row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
                      version=str(s["number"])) for s in
                 list(reversed(domain.steps))[page * MAX_ROWS:(page + 1) * MAX_ROWS]]
+        visible = [] if hide else rows[page * MAX_ROWS:(page + 1) * MAX_ROWS]
         if not hide:
             self._page = page
         review = None if hide else self._review
@@ -1372,3 +1386,4 @@ class NativeKnowledge:
 # OpenAI-Codex_KnowledgeService53
 # OpenAI-Codex_SourceCode03
 # OpenAI-Codex_StepsServiceV
+# OpenAI-Codex_KnowledgeFixW

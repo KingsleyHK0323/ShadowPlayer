@@ -289,6 +289,9 @@ export component VideoLearning inherits Rectangle {
     in property <int> clip-index: -1;
     in property <int> mask-index: -1;
     in property <int> observation-index: -1;
+    in property <string> evidence-description: "";
+    in property <bool> can-confirm: false;
+    in property <bool> can-correct: false;
     in property <int> configuration-index: -1;
     in property <int> catalog-index: -1;
     in property <int> sync-index: -1;
@@ -408,6 +411,69 @@ export component VideoLearning inherits Rectangle {
             root.section = index;
         }
     }
+    // A selection is usable only after the host returns fresh evidence for that row.
+    property <int> evidence-index: -1;
+    property <string> evidence-id: "";
+    property <int> evidence-clip: -1;
+    property <string> evidence-game: "";
+    property <bool> evidence-pending: false;
+    property <bool> correction-open: false;
+    property <bool> evidence-submitted: false;
+    property <bool> evidence-row-matches: (root.evidence-index >= 0 && root.evidence-index < root.observations.length)
+        ? root.observations[root.evidence-index].title == root.evidence-id : false;
+    property <bool> evidence-current: root.panel-active && root.verified && root.draft-current &&
+        !root.evidence-pending && root.evidence-row-matches && root.observation-index == root.evidence-index &&
+        root.evidence-id != "" && root.clip-index >= 0 && root.clip-index < root.clips.length && root.clip-index == root.evidence-clip && root.game-id == root.evidence-game && root.evidence-description != "";
+    function reset-evidence-view() {
+        root.evidence-index = -1;
+        root.evidence-id = "";
+        root.evidence-clip = -1;
+        root.evidence-game = "";
+        root.evidence-pending = false;
+        root.correction-open = false;
+        root.evidence-submitted = false;
+    }
+    function settle-evidence-view() {
+        if (root.evidence-pending && root.evidence-index < 0 &&
+            root.observation-index < 0 && root.evidence-description == "") {
+            root.reset-evidence-view();
+        }
+        // The host publishes the validated index and evidence together.
+        if (root.evidence-pending && root.evidence-row-matches &&
+            root.observation-index == root.evidence-index && root.evidence-description != "") {
+            root.evidence-pending = false;
+        }
+    }
+    function select-evidence(index: int) {
+        if (root.panel-active && root.verified && root.draft-current && !root.busy &&
+            root.clip-index >= 0 && root.clip-index < root.clips.length &&
+            index >= 0 && index < root.observations.length && !root.evidence-submitted && !(root.evidence-current && index == root.evidence-index)) {
+            root.evidence-index = index;
+            root.evidence-id = root.observations[index].title;
+            root.evidence-clip = root.clip-index;
+            root.evidence-game = root.game-id;
+            root.evidence-pending = true;
+            root.correction-open = false;
+            root.send("select-observation", "\{index}");
+        }
+    }
+    function clear-evidence-view() {
+        if (!root.busy) {
+            root.reset-evidence-view();
+            root.evidence-pending = true;
+            root.send("clear-observation", "");
+            root.settle-evidence-view();
+        }
+    }
+    changed evidence-description => {
+        if (root.evidence-description == "" && !root.evidence-pending) { root.reset-evidence-view(); }
+        root.settle-evidence-view();
+    }
+    changed can-correct => { if (!root.can-correct) { root.correction-open = false; } }
+    changed observation-index => {
+        if (root.evidence-pending) { root.settle-evidence-view(); }
+        else if (root.observation-index != root.evidence-index) { root.reset-evidence-view(); }
+    }
     property <bool> area-edited: true;
     property <bool> review-pending: false;
     property <bool> review-invalid: false;
@@ -489,8 +555,8 @@ export component VideoLearning inherits Rectangle {
             root.cancel-review();
         }
     }
-    changed panel-active => { if (!root.panel-active) { root.invalidate-recovery(); } }
-    changed verified => { if (!root.verified) { root.invalidate-recovery(); } }
+    changed panel-active => { if (!root.panel-active) { root.invalidate-recovery(); root.reset-evidence-view(); } }
+    changed verified => { if (!root.verified) { root.invalidate-recovery(); root.reset-evidence-view(); } }
     changed can-discard-draft => { if (root.can-discard-draft) { root.invalidate-recovery(); } }
     changed review-invalid => { if (root.review-invalid) { root.cancel-stale-recovery(); } }
     changed recovery-id => { root.invalidate-recovery(); }
@@ -520,6 +586,7 @@ export component VideoLearning inherits Rectangle {
         }
     }
     changed area-revision => {
+        root.reset-evidence-view();
         root.area-edited = false;
         if (root.mask-add-count >= 0) {
             if (root.draft-current && root.draft-owner == root.mask-add-owner &&
@@ -532,23 +599,27 @@ export component VideoLearning inherits Rectangle {
         }
     }
     changed game-id => {
+        root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
         root.invalidate-recovery();
     }
     changed draft-owner => {
+        root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
         root.invalidate-recovery();
     }
     changed video-path => {
+        root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
     }
     changed region-authorized => {
+        if (!root.region-authorized) { root.reset-evidence-view(); }
         if (!root.region-authorized) {
             root.area-edited = true;
             if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
@@ -559,6 +630,7 @@ export component VideoLearning inherits Rectangle {
     changed region-right => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
     changed region-bottom => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
     changed clip-index => {
+        root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
@@ -883,7 +955,14 @@ export component VideoLearning inherits Rectangle {
                 if root.section == 1 : VerticalLayout {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Review observations", "Review observations", "審閱觀察結果", "檢視觀察結果", "审阅观察结果"); }
-                    VideoCopy { text: Desk.tx("Suggestions remain unconfirmed until you choose a decision.", "Suggestions remain unconfirmed until you choose a decision.", "建議須由你決定後才會確認。", "建議須由你決定後才會確認。", "建议须由你决定后才会确认。"); }
+                    VideoCopy {
+                        text: Desk.tx("Choose a proposal to inspect its evidence. Confirm or reject the value shown. The editor is for new annotations or corrections.",
+                            "Choose a proposal to inspect its evidence. Confirm or reject the value shown. The editor is for new annotations or corrections.",
+                            "選取建議以檢視證據。確認或拒絕顯示的值。編輯區用於新增或改正。",
+                            "選取建議以檢視證據。確認或拒絕顯示的值。編輯區用於新增或改正。",
+                            "选择建议以查看证据。确认或拒绝显示的值。编辑区用于新增或更正。");
+                        wrap: word-wrap;
+                    }
                     if root.has-preview && root.region-authorized && !root.area-edited && !root.mask-draft && root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
@@ -903,63 +982,161 @@ export component VideoLearning inherits Rectangle {
                         time-label: root.time-label;
                         request(name, value) => { root.send(name, value); }
                     }
-                    VideoCopy {
-                        text: Desk.tx("Confirm only with verified evidence for this clip. Imported annotations do not grant access to the original. Actions using the original need separate authorization.",
-                            "Confirm only with verified evidence for this clip. Imported annotations do not grant access to the original. Actions using the original need separate authorisation.",
-                            "僅在此片段有已核實證據時確認。匯入標註不代表可存取原片。使用原片須另行授權。",
-                            "僅在此片段有已核實證據時確認。匯入標註不代表可存取原片。使用原片須另行授權。",
-                            "仅在此片段有已核实证据时确认。导入标注不代表可访问原片。使用原片须另行授权。");
-                        wrap: word-wrap;
-                    }
                     for observation[index] in root.observations : VideoRow {
-                        title: observation.title;
-                        detail: observation.detail;
-                        status: observation.status;
-                        selected: index == root.observation-index;
-                        available: !root.busy;
-                        invoke => { root.send("select-observation", "\{index}"); }
+                        title: "\{index + 1} · \{observation.status}";
+                        detail: Desk.tx("Time / link", "Time / link", "時間／關聯", "時間／關聯", "时间／关联") + ": " + observation.detail + "\n" +
+                            Desk.tx("Proposal ID", "Proposal ID", "建議識別碼", "建議識別碼", "建议标识") + ": " + observation.title;
+                        status: "";
+                        selected: index == root.evidence-index && (root.evidence-pending || root.evidence-current);
+                        available: root.verified && root.panel-active && !root.busy && !Desk.confirming && !root.evidence-submitted && !root.evidence-pending &&
+                            root.clip-index >= 0 && root.clip-index < root.clips.length;
+                        invoke => { root.select-evidence(index); }
                     }
                     if root.observations.length == 0 : VideoCopy {
-                        text: Desk.tx("No observations to review.", "No observations to review.", "尚無可審閱的觀察結果。", "尚無可檢視的觀察結果。", "暂无可审阅的观察结果。");
+                        text: Desk.tx("No proposals for this clip.", "No proposals for this clip.", "此片段沒有建議。", "此片段沒有建議。", "此片段没有建议。");
                     }
-                    VideoField { caption: Desk.tx("Time", "Time", "時間", "時間", "时间"); value <=> root.annotation-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
-                    VideoCopy { text: Desk.tx("Choose a saved configuration or select names below. No ID or JSON is needed.", "Choose a saved configuration or select names below. No ID or JSON is needed.", "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。", "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。", "选择已保存的配置，或在下方选择名称，无需输入 ID 或 JSON。"); }
-                    for entry[index] in root.configurations : VideoRow {
-                        title: entry.title;
-                        detail: "";
-                        status: "";
-                        selected: index == root.configuration-index;
-                        available: root.verified && root.can-edit && !root.busy;
-                        invoke => { root.send("use-configuration", "\{index}"); }
+                    if root.evidence-pending : VideoCopy {
+                        text: Desk.tx("Waiting for the selected evidence. Clear the selection if it is unavailable.",
+                            "Waiting for the selected evidence. Clear the selection if it is unavailable.",
+                            "正在等待所選證據。若無法取得，請取消選取。",
+                            "正在等待所選證據。若無法取得，請取消選取。",
+                            "正在等待所选证据。若无法获取，请取消选择。");
+                        color: #ffce8d;
+                        wrap: word-wrap;
                     }
-                    VideoField { caption: Desk.tx("Time", "Time", "時間", "時間", "时间"); value <=> root.annotation-time; edited-value => { root.send("draft-changed", ""); } available: root.verified && root.can-edit && !root.busy; }
-                    VideoLinkPicker {
-                        entries: root.catalog;
-                        query <=> root.catalog-query;
-                        binding-index: root.binding-index;
-                        object-index: root.object-index;
-                        card-index: root.card-index;
-                        binding-label: root.binding-label;
-                        object-label: root.object-label;
-                        card-label: root.card-label;
-                        available: root.verified && root.can-edit && !root.busy;
-                        request(name, value) => { root.send(name, value); }
+                    if root.observation-index >= 0 || root.evidence-pending : VideoButton {
+                        caption: Desk.tx("Clear selection", "Clear selection", "取消選取", "取消選取", "取消选择");
+                        available: !root.busy && !Desk.confirming;
+                        invoke => { root.clear-evidence-view(); }
                     }
-                    VideoButton {
-                        caption: Desk.tx("Save manual annotation", "Save manual annotation", "儲存手動標註", "儲存手動標註", "保存手动标注");
-                        available: root.verified && root.can-edit && root.can-compose && !root.busy && root.annotation-time != "";
-                        invoke => { root.send("save-annotation", ""); }
+                    if root.evidence-current : VerticalLayout {
+                        spacing: 6px;
+                        VideoHeading { text: Desk.tx("Selected evidence", "Selected evidence", "所選證據", "所選證據", "所选证据"); }
+                        VideoCopy { text: root.evidence-description; color: #eef5fa; wrap: char-wrap; }
+                        if !root.correction-open : VideoButton {
+                            caption: Desk.tx("Confirm displayed value", "Confirm displayed value", "確認顯示的值", "確認顯示的值", "确认显示的值");
+                            primary: true;
+                            available: root.can-confirm && !root.evidence-submitted && !root.busy && !Desk.confirming;
+                            invoke => {
+                                if (root.evidence-current && root.can-confirm && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                    root.evidence-submitted = true;
+                                    root.send("confirm-observation", "\{root.evidence-index}");
+                                }
+                            }
+                        }
+                        if !root.correction-open : VideoButton {
+                            caption: Desk.tx("Reject selected proposal", "Reject selected proposal", "拒絕所選建議", "拒絕所選建議", "拒绝所选建议");
+                            available: !root.evidence-submitted && !root.busy && !Desk.confirming;
+                            invoke => {
+                                if (root.evidence-current && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                    root.evidence-submitted = true;
+                                    root.send("reject-observation", "\{root.evidence-index}");
+                                }
+                            }
+                        }
+                        if !root.correction-open : VideoButton {
+                            caption: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
+                            available: root.can-correct && root.can-edit && !root.evidence-submitted && !root.busy && !Desk.confirming;
+                            invoke => { if (root.evidence-current && root.can-correct && !root.evidence-submitted && !root.busy && !Desk.confirming) { root.correction-open = true; } }
+                        }
+                        if root.evidence-submitted : VideoCopy {
+                            text: Desk.tx("Decision sent. Wait for the updated evidence before continuing.",
+                                "Decision sent. Wait for the updated evidence before continuing.",
+                                "決定已送出。請等待證據更新後再繼續。",
+                                "決定已送出。請等待證據更新後再繼續。",
+                                "决定已发送。请等待证据更新后再继续。");
+                            color: #ffce8d;
+                            wrap: word-wrap;
+                        }
+                        if !root.can-confirm && !root.evidence-submitted : VideoCopy {
+                            text: Desk.tx("Confirmation requires verified evidence and available names. You can still reject this proposal.",
+                                "Confirmation requires verified evidence and available names. You can still reject this proposal.",
+                                "確認需要已核實證據及可用名稱。你仍可拒絕此建議。",
+                                "確認需要已核實證據及可用名稱。你仍可拒絕此建議。",
+                                "确认需要已核实证据和可用名称。你仍可拒绝此建议。");
+                            color: #ffce8d;
+                            wrap: word-wrap;
+                        }
                     }
-                    VideoButton {
-                        caption: Desk.tx("Confirm suggestion", "Confirm suggestion", "確認建議", "確認建議", "确认建议");
-                        primary: true;
-                        available: root.verified && root.can-review && !root.busy && root.clip-index >= 0 && root.clip-index < root.clips.length && root.observation-index >= 0 && root.observation-index < root.observations.length;
-                        invoke => { root.send("confirm-observation", "\{root.observation-index}"); }
-                    }
-                    VideoButton {
-                        caption: Desk.tx("Reject suggestion", "Reject suggestion", "拒絕建議", "拒絕建議", "拒绝建议");
-                        available: root.verified && root.can-review && !root.busy && root.clip-index >= 0 && root.clip-index < root.clips.length && root.observation-index >= 0 && root.observation-index < root.observations.length;
-                        invoke => { root.send("reject-observation", "\{root.observation-index}"); }
+                    if ((root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && !root.evidence-submitted) ||
+                        (root.evidence-current && root.correction-open)) : VerticalLayout {
+                        spacing: 6px;
+                        if root.correction-open : VideoHeading {
+                            text: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
+                        }
+                        if root.correction-open : VideoCopy {
+                            text: Desk.tx("The correction uses the selected evidence time and area. Choose the corrected links below.",
+                                "The correction uses the selected evidence time and area. Choose the corrected links below.",
+                                "改正使用所選證據的時間與範圍。請在下方選取正確關聯。",
+                                "改正使用所選證據的時間與範圍。請在下方選取正確關聯。",
+                                "更正使用所选证据的时间和范围。请在下方选择正确关联。");
+                            wrap: word-wrap;
+                        }
+                        if !root.correction-open : VideoHeading {
+                            text: Desk.tx("Add a new annotation", "Add a new annotation", "新增標註", "新增標註", "新增标注");
+                        }
+                        if !root.correction-open : VideoField {
+                            caption: Desk.tx("Time", "Time", "時間", "時間", "时间");
+                            value <=> root.annotation-time;
+                            edited-value => { root.send("draft-changed", ""); }
+                            available: root.verified && root.can-edit && !root.busy;
+                        }
+                        VideoCopy {
+                            text: Desk.tx("Choose a saved configuration or select names below. No ID or JSON is needed.",
+                                "Choose a saved configuration or select names below. No ID or JSON is needed.",
+                                "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。",
+                                "選擇已儲存的配置，或在下方選取名稱，無須輸入 ID 或 JSON。",
+                                "选择已保存的配置，或在下方选择名称，无需输入 ID 或 JSON。");
+                        }
+                        for entry[index] in root.configurations : VideoRow {
+                            title: entry.title;
+                            detail: "";
+                            status: "";
+                            selected: index == root.configuration-index;
+                            available: root.verified && root.can-edit && !root.busy && (!root.correction-open || root.can-correct);
+                            invoke => { root.send("use-configuration", "\{index}"); }
+                        }
+                        VideoLinkPicker {
+                            entries: root.catalog;
+                            query <=> root.catalog-query;
+                            binding-index: root.binding-index;
+                            object-index: root.object-index;
+                            card-index: root.card-index;
+                            binding-label: root.binding-label;
+                            object-label: root.object-label;
+                            card-label: root.card-label;
+                            available: root.verified && root.can-edit && !root.busy && (!root.correction-open || root.can-correct);
+                            request(name, value) => { root.send(name, value); }
+                        }
+                        if !root.correction-open : VideoButton {
+                            caption: Desk.tx("Add new annotation", "Add new annotation", "新增標註", "新增標註", "新增标注");
+                            available: root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && root.verified &&
+                                root.can-edit && root.can-compose && !root.busy && !Desk.confirming && root.clip-index >= 0 && root.clip-index < root.clips.length && root.annotation-time != "";
+                            invoke => {
+                                if (root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" &&
+                                    !root.evidence-pending && root.verified && root.can-edit && root.can-compose && !root.busy &&
+                                    !Desk.confirming && root.clip-index >= 0 && root.clip-index < root.clips.length && root.annotation-time != "") {
+                                    root.send("save-annotation", "");
+                                }
+                            }
+                        }
+                        if root.correction-open : VideoButton {
+                            caption: Desk.tx("Save correction", "Save correction", "儲存改正", "儲存改正", "保存更正");
+                            primary: true;
+                            available: root.evidence-current && root.can-correct && root.can-edit && root.can-compose && !root.evidence-submitted &&
+                                !root.busy && !Desk.confirming;
+                            invoke => {
+                                if (root.evidence-current && root.can-correct && root.can-compose && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                    root.evidence-submitted = true;
+                                    root.send("correct-observation", "\{root.evidence-index}");
+                                }
+                            }
+                        }
+                        if root.correction-open : VideoButton {
+                            caption: Desk.tx("Cancel correction", "Cancel correction", "取消改正", "取消改正", "取消更正");
+                            available: !root.busy;
+                            invoke => { root.correction-open = false; }
+                        }
                     }
                 }
                 if root.section == 2 : VerticalLayout {

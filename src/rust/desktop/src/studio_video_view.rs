@@ -4,6 +4,7 @@
 //! OpenAI-Codex_PlayerHostU
 //! OpenAI-Codex_HostOnlyU
 //! OpenAI-Codex_RecoveryHostV
+//! OpenAI-Codex_EvidenceHostW
 
 use crate::{Desk, DeskWindow, Studio, VideoClip, VideoEntry, VideoStorageItem};
 use serde::{Deserialize, Serialize};
@@ -63,9 +64,53 @@ pub(super) struct Clip {
     pub title: String, pub path: String, pub start: String, pub end: String, pub status: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry { pub title: String, pub detail: String, pub status: String }
+
+// A receipt stays in the host. Only the description and capabilities reach the UI.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelectedEvidence {
+    pub proposal_id: String, pub clip_id: String, pub receipt: String, pub description: String,
+    pub can_confirm: bool, pub can_correct: bool,
+}
+
+impl SelectedEvidence {
+    fn valid(&self) -> bool {
+        hex(&self.proposal_id, 32) && hex(&self.clip_id, 32) && hex(&self.receipt, 64)
+            && !self.description.is_empty() && self.description.chars().count() <= 4096
+            && self.description.chars().all(|c| c == '\n' || !c.is_control())
+            && (!self.can_correct || self.can_confirm)
+    }
+}
+
+fn required_evidence<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SelectedEvidence>, D::Error> {
+    Option::<SelectedEvidence>::deserialize(d)
+}
+
+#[cfg(test)]
+mod selected_evidence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn evidence_requires_exact_ids_receipt_and_bounded_description() {
+        let base = json!({"proposal_id":"a".repeat(32),"clip_id":"b".repeat(32),
+            "receipt":"c".repeat(64),"description":"Time: 100 ms","can_confirm":true,"can_correct":true});
+        assert!(serde_json::from_value::<SelectedEvidence>(base.clone()).unwrap().valid());
+        for (key, value) in [("receipt", json!("C".repeat(64))), ("clip_id", json!("b".repeat(31))),
+            ("description", json!("x".repeat(4097))), ("description", json!("bad\u{0000}")),
+            ("can_confirm", json!(false))] {
+            let mut bad = base.clone(); bad[key] = value;
+            assert!(!serde_json::from_value::<SelectedEvidence>(bad).unwrap().valid());
+        }
+        let mut bad = base.clone(); bad["can_correct"] = json!(1);
+        assert!(serde_json::from_value::<SelectedEvidence>(bad).is_err());
+        bad = base; bad["path"] = json!("unexpected");
+        assert!(serde_json::from_value::<SelectedEvidence>(bad).is_err());
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +188,8 @@ pub(super) struct StopJob { pub job_id: String, pub kind: StopKind }
 pub(super) struct View {
     pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub configurations: Vec<Entry>,
     pub catalog: Vec<Entry>, pub sync_maps: Vec<Entry>, pub storage_items: Vec<Storage>,
+    #[serde(deserialize_with = "required_evidence")]
+    pub selected_evidence: Option<SelectedEvidence>,
     pub clip_index: i32, pub mask_index: i32, pub observation_index: i32, pub configuration_index: i32,
     pub catalog_index: i32, pub sync_index: i32, pub storage_index: i32,
     pub position: f32, pub time_label: String, pub region_summary: String, pub region_authorized: bool,
@@ -202,10 +249,29 @@ impl View {
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
                 | "review_detail" | "prediction"))
         { return None; }
+        if v.observations.iter().any(|r| !hex(&r.title, 32))
+            || v.observations.iter().enumerate().any(|(i, r)| v.observations[..i].iter().any(|p| p.title == r.title))
+            || !v.evidence_consistent()
+        { return None; }
         if v.extra.get("size_job").is_some_and(|raw|
             !serde_json::from_value::<SizeJob>(raw.clone()).is_ok_and(|j| j.valid()))
         { return None; }
         Some(v)
+    }
+
+    /// A selected receipt must describe the same visible row and selected clip.
+    pub(super) fn evidence_consistent(&self) -> bool {
+        if self.observation_index == -1 { return self.selected_evidence.is_none(); }
+        let Some(row) = usize::try_from(self.observation_index).ok().and_then(|i| self.observations.get(i)) else { return false; };
+        let Some((_, clip)) = self.selected() else { return false; };
+        self.selected_evidence.as_ref().is_some_and(|e|
+            e.valid() && e.proposal_id == row.title && e.clip_id == clip.title)
+    }
+
+    pub(super) fn clear_evidence(ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        s.set_v_observation_index(-1); s.set_v_evidence_description("".into());
+        s.set_v_can_confirm(false); s.set_v_can_correct(false);
     }
 
     /// A recovery is actionable only for the selected, identified clip.
@@ -257,6 +323,8 @@ impl View {
             || fresh.extra.get("review_stage").and_then(Value::as_i64) != Some(0)
             || fresh.can_pause || fresh.can_resume || fresh.can_cancel
             || self.clip_index != fresh.clip_index || self.storage_index != fresh.storage_index
+            || self.observation_index != fresh.observation_index || self.observations != fresh.observations
+            || self.selected_evidence != fresh.selected_evidence
             || selection(self) != selection(fresh)
             || self.region_authorized != fresh.region_authorized
             || self.extra.get("area_revision") != fresh.extra.get("area_revision")
@@ -295,6 +363,10 @@ impl View {
         }).collect::<Vec<_>>())));
         s.set_v_clip_index(self.clip_index); s.set_v_mask_index(self.mask_index);
         s.set_v_observation_index(self.observation_index); s.set_v_configuration_index(self.configuration_index);
+        let evidence = self.selected_evidence.as_ref().filter(|_| self.evidence_consistent());
+        s.set_v_evidence_description(evidence.map_or("", |e| e.description.as_str()).into());
+        s.set_v_can_confirm(evidence.is_some_and(|e| e.can_confirm));
+        s.set_v_can_correct(evidence.is_some_and(|e| e.can_correct));
         s.set_v_catalog_index(self.catalog_index); s.set_v_sync_index(self.sync_index); s.set_v_storage_index(self.storage_index);
         s.set_v_position(self.position); s.set_v_time_label(self.time_label.as_str().into());
         s.set_v_region_summary(self.region_summary.as_str().into()); s.set_v_region_authorized(self.region_authorized);

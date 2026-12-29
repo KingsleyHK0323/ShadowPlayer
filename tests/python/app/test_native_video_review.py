@@ -1,0 +1,214 @@
+"""Synthetic checks for local video evidence projections.
+
+OpenAI-Codex_SourceCode03
+"""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app.native_video_review import (
+    effective_link, review_projection, selected_evidence, visible_proposals,
+)
+from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
+from shadowplayer_worker.workspace.video_evidence import (
+    AuthorizedScope, Evidence, EvidenceBook, InputLink, Proposal,
+)
+
+
+def fixture():
+    book = EvidenceBook()
+    scopes = (
+        AuthorizedScope("scopeA", "clipA", "authA", 100, 1000, (0, 0, 64, 48)),
+        AuthorizedScope("scopeB", "clipB", "authB", 200, 1100, (0, 0, 64, 48)),
+    )
+    for scope in scopes:
+        book.add_scope(scope)
+    original = InputLink("bind1", "obj1", 500, "card1")
+    observed = InputLink(None, "obj1", 500, None)
+    other = InputLink("bind2", "obj2", 700, "card2")
+    book.add_evidence(Evidence("evA", "scopeA", 500, 501, (observed,)))
+    book.add_evidence(Evidence("evB", "scopeB", 700, 701))
+    a = Proposal("propA", "evA", "local_model", original)
+    b = Proposal("propB", "evB", "local_model", other)
+    book.add_proposal(b)
+    book.add_proposal(a)
+    masks = ((0, 0, 8, 8),)
+    features = (
+        FeatureEvidence("evA", "clipA", "a" * 64, "scopeA", masks,
+                        Frame(500, (1,) * 64, 0, None, None)),
+        FeatureEvidence("evB", "clipB", "b" * 64, "scopeB", (),
+                        Frame(700, (2,) * 64, 0, None, None)),
+    )
+    clips = [
+        {"id": s.clip_id, "sha256": sha * 64, "path": "private-source-path",
+         "start": s.start_ms, "end": s.end_ms, "masks": [list(r) for r in m],
+         "area": {"scope_id": s.id, "authorization_id": s.authorization_id, "rect": list(s.rect)}}
+        for s, sha, m in ((scopes[0], "a", masks), (scopes[1], "b", ()))
+    ]
+    state = {"version": 1, "clips": clips, "book": json.loads(book.to_json()),
+             "features": [{"evidence_id": f.evidence_id, "clip_id": f.clip_id,
+                           "clip_sha256": f.clip_sha256, "scope_id": f.scope_id,
+                           "masks": [list(r) for r in f.masks], "frame": f.frame.to_dict()}
+                          for f in features],
+             "configurations": [], "sync": []}
+    knowledge = {"binding_id": {"bind1": "Same", "bind2": "Same"},
+                 "object_id": {"obj1": "Object", "obj2": "Object"},
+                 "card_id": {"card1": "Card", "card2": "Card"}}
+    return book, state, features, a, b, knowledge
+
+
+def select(data, **overrides):
+    book, state, features, a, _b, knowledge = data
+    args = dict(book=book, state=state, features=features, clip=state["clips"][0],
+                proposal=a, knowledge=knowledge, language="en-US", game_id="1" * 32, revision=1)
+    args.update(overrides)
+    return selected_evidence(**args)
+
+
+class VideoReviewProjectionTests(unittest.TestCase):
+    def test_only_selected_clip_in_persisted_order(self):
+        book, state, _features, a, b, _knowledge = fixture()
+        self.assertEqual(visible_proposals(book, state, None), ())
+        self.assertEqual(visible_proposals(book, state, state["clips"][0]), (a,))
+        self.assertEqual(visible_proposals(book, state, state["clips"][1]), (b,))
+        extra = Proposal("propA2", "evA", "local_model", a.link)
+        book.add_proposal(extra)
+        state["book"] = json.loads(book.to_json())
+        self.assertEqual(visible_proposals(book, state, state["clips"][0]), (a, extra))
+        with self.assertRaises(ValueError):
+            visible_proposals(book, state, {**state["clips"][0], "sha256": "c" * 64})
+
+    def test_correction_then_rejection_keeps_link_but_not_truth(self):
+        data = fixture()
+        book, state, _features, a, b, _knowledge = data
+        corrected = InputLink("bind2", "obj2", 500, "card2")
+        book.review(a.id, "user", "correct", 500, corrected)
+        book.review(a.id, "user", "reject", 500)
+        state["book"] = json.loads(book.to_json())
+        self.assertEqual(effective_link(book, a), corrected)
+        links, statuses = review_projection(book, (a, b))
+        self.assertEqual(links[a.id], corrected)
+        self.assertEqual(statuses[a.id], "reject")
+        self.assertEqual(statuses[b.id], "pending")
+        self.assertEqual(book.confirmed_truths(), ())
+        view = select(data)
+        self.assertIn("Same [bind1]", view["description"])
+        self.assertIn("Same [bind2]", view["description"])
+        self.assertIn("Rejected, not training truth", view["description"])
+        self.assertTrue(view["can_confirm"])
+
+    def test_names_are_not_ids_and_missing_names_disable_confirmation(self):
+        data = fixture()
+        view = select(data)
+        self.assertEqual(set(view), {"proposal_id", "clip_id", "receipt", "description",
+                                     "can_confirm", "can_correct"})
+        self.assertRegex(view["receipt"], r"^[0-9a-f]{64}$")
+        self.assertTrue(view["can_confirm"])
+        self.assertTrue(view["can_correct"])
+        self.assertIn("Same [bind1]", view["description"])
+        self.assertIn("Object [obj1]", view["description"])
+        self.assertIn("Card [card1]", view["description"])
+        self.assertNotIn("private-source-path", view["description"])
+        knowledge = deepcopy(data[-1])
+        del knowledge["card_id"]["card1"]
+        missing = select(data, knowledge=knowledge)
+        self.assertFalse(missing["can_confirm"])
+        self.assertFalse(missing["can_correct"])
+        self.assertIn("Name unavailable [card1]", missing["description"])
+        self.assertNotEqual(view["receipt"], missing["receipt"])
+        knowledge["binding_id"]["bind1"] = "C:\\private\\file"
+        self.assertNotIn("C:\\private", select(data, knowledge=knowledge)["description"])
+
+    def test_old_scope_is_displayed_but_cannot_correct_current_scope(self):
+        data = fixture()
+        book, state, _features, _a, _b, _knowledge = data
+        before = select(data)
+        book.add_scope(AuthorizedScope("scopeNew", "clipA", "authNew", 100, 1000, (0, 0, 80, 60)))
+        state["book"] = json.loads(book.to_json())
+        state["clips"][0]["area"] = {"scope_id": "scopeNew", "authorization_id": "authNew",
+                                      "rect": [0, 0, 80, 60]}
+        after = select(data, revision=2)
+        self.assertIn("scopeA", after["description"])
+        self.assertIn("0, 0, 8, 8", after["description"])
+        self.assertTrue(after["can_confirm"])
+        self.assertFalse(after["can_correct"])
+        self.assertNotEqual(before["receipt"], after["receipt"])
+
+    def test_changed_masks_and_absent_area_do_not_allow_correction(self):
+        data = fixture()
+        state = data[1]
+        state["clips"][0]["masks"] = []
+        self.assertFalse(select(data)["can_correct"])
+        state["clips"][0]["area"] = None
+        self.assertFalse(select(data)["can_correct"])
+
+    def test_wrong_clip_revision_state_and_features_are_rejected(self):
+        data = fixture()
+        book, state, features, a, b, _knowledge = data
+        for kwargs in ({"clip": state["clips"][1]}, {"proposal": b}, {"revision": True},
+                       {"game_id": "not-a-game"}, {"features": (features[1],)},
+                       {"language": "unknown"}):
+            with self.subTest(kwargs=tuple(kwargs)), self.assertRaises(ValueError):
+                select(data, **kwargs)
+        altered = deepcopy(state)
+        altered["features"][0]["frame"]["at_ms"] = 501
+        with self.assertRaises(ValueError):
+            select(data, state=altered)
+        book.review(a.id, "user", "confirm", 500)
+        with self.assertRaises(ValueError):
+            select(data)
+        state["book"] = json.loads(book.to_json())
+        self.assertNotEqual(select(data)["receipt"], select(data, revision=2)["receipt"])
+
+    def test_saved_anchors_are_not_authenticated_conversions(self):
+        data = fixture()
+        state = data[1]
+        state["sync"] = [
+            {"id": f"sync{i}", "source": "clipA", "target": "clipB",
+             "source_ms": 500 + i, "target_ms": 600 + i} for i in range(3)
+        ]
+        description = select(data)["description"]
+        self.assertIn("Saved sync anchors (unverified, none selected): 3", description)
+        self.assertNotIn("clipB", description)
+        self.assertIn("No verified time conversion", description)
+        state["sync"][0]["target_ms"] = 1100
+        with self.assertRaises(ValueError):
+            select(data)
+
+    def test_all_languages_are_bounded_and_bind_display(self):
+        data = fixture()
+        languages = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
+        views = [select(data, language=lang) for lang in languages]
+        self.assertEqual(len({v["receipt"] for v in views}), 5)
+        for v in views:
+            self.assertLessEqual(len(v["description"]), 4096)
+            self.assertIn("scopeA", v["description"])
+            self.assertIn("bind1", v["description"])
+            self.assertIs(type(v["can_confirm"]), bool)
+            self.assertIs(type(v["can_correct"]), bool)
+
+    def test_oversized_description_is_rejected_without_truncation(self):
+        data = fixture()
+        book, state, features, a, b, knowledge = data
+        raw = deepcopy(state["book"])
+        observation = {"binding_id": "bind1", "object_id": "obj1",
+                       "card_id": "card1", "input_ms": 500}
+        raw["evidence"][0]["observations"] = [observation.copy() for _ in range(16)]
+        book = EvidenceBook.from_json(json.dumps(raw))
+        state["book"] = json.loads(book.to_json())
+        for table in knowledge.values():
+            for key in table:
+                table[key] = "x" * 128
+        with self.assertRaises(ValueError):
+            select((book, state, features, a, b, knowledge))
+        knowledge["binding_id"]["bind1"] = "x" * 129
+        self.assertFalse(select(fixture(), knowledge=knowledge)["can_confirm"])
+
+
+if __name__ == "__main__":
+    unittest.main()
