@@ -1,0 +1,45 @@
+# Authored by: OpenAI-Codex_FfmpegPreflight52
+name: FFmpeg source preflight
+
+on:
+  push:
+    branches: [Source_Code]
+    paths:
+      - .github/workflows/video-tools.yml
+      - .github/ci/build_video_tools.py
+      - .github/ci/test_build_video_tools.py
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: ${{ !github.event.repository.private && github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' && github.event_name == 'push' }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            python: python
+          - os: ubuntu-24.04
+            python: python
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14.11'
+      - name: Run offline contract tests
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'GitHub-hosted x64 required.' }
+          ${{ matrix.python }} -B -m unittest discover -s .github/ci -p test_build_video_tools.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify official source signature and report SHA-256
+        shell: pwsh
+        run: |
+          ${{ matrix.python }} -B .github/ci/build_video_tools.py --preflight
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
