@@ -2,6 +2,10 @@
 
 ## Snapshot 1.1.1 — Unpublished source-development candidate <!-- OpenAI-Codex_native111_docs_k -->
 
+- Add unpublished data-layer candidates for per-game bindings, manual knowledge, reviewed video evidence, numerical models and versioned repository storage. Desktop integration and original-recording removal remain unverified and unimplemented. <!-- OpenAI-Codex_records_q -->
+- Describe the synthetic cross-platform Studio exchange and hosted FFmpeg source preflight. The source SHA-256 remains unpinned and no decoder is connected. Hosted execution and acceptance remain pending. <!-- OpenAI-Codex_records_q -->
+
+
 - Add candidate workspace controls for creating relative folders and renaming or moving selected JSON and JSONL files within the game root. Require confirmation and recheck the source and destination. Keep renaming and moving SQLite files or folders unavailable. Record completed changes in Steps without adding entries for cancelled, rejected or unchanged actions. <!-- OpenAI-Codex_native_docs_o -->
 - Refine the Linux installed-window check for standard 24- and 32-bit X11 TrueColor layouts with 32-bit storage. Ignore unused or alpha bytes in bounded client samples. Restrict native journey diagnostics to one fixed child failure code. Hosted verification of these changes remains pending. <!-- OpenAI-Codex_native_docs_o -->
 

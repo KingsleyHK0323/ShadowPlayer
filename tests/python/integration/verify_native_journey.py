@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import math
+import ntpath
 import os
 from pathlib import Path
 import platform
@@ -22,6 +23,7 @@ import time
 import zipfile
 
 # OpenAI-Codex_JourneyDiagnosis
+# OpenAI-Codex_windows_journey_audit
 
 if __package__:
     from . import verify_native_desktop as qa
@@ -125,6 +127,11 @@ def owned_directory(path, system):
     initialize = bind(security, "InitializeSecurityDescriptor", [pointer, w.DWORD], w.BOOL)
     set_owner = bind(security, "SetSecurityDescriptorOwner", [pointer, pointer, w.BOOL], w.BOOL)
     create = bind(kernel, "CreateDirectoryW", [w.LPCWSTR, ctypes.POINTER(Attributes)], w.BOOL)
+    get_security = bind(security, "GetNamedSecurityInfoW",
+                        [w.LPCWSTR, ctypes.c_int, w.DWORD, ctypes.POINTER(pointer),
+                         pointer, pointer, pointer, ctypes.POINTER(pointer)], w.DWORD)
+    equal_sid = bind(security, "EqualSid", [pointer, pointer], w.BOOL)
+    local_free = bind(kernel, "LocalFree", [pointer], pointer)
     token, size = w.HANDLE(), w.DWORD()
     qa.require(bool(open_token(current(), 0x0008, ctypes.byref(token))), "sandbox_owner")
     try:
@@ -138,6 +145,15 @@ def owned_directory(path, system):
                    and bool(set_owner(ctypes.byref(descriptor), sid, False)), "sandbox_owner")
         attributes = Attributes(ctypes.sizeof(Attributes), ctypes.cast(ctypes.byref(descriptor), pointer), False)
         qa.require(bool(create(str(path), ctypes.byref(attributes))), "sandbox_owner")
+        # Verify the created object, including its ancestors, before using it.
+        qa.regular_path(path, directory=True)
+        owner, security_descriptor = pointer(), pointer()
+        qa.require(get_security(str(path), 1, 1, ctypes.byref(owner), None, None, None,
+                                ctypes.byref(security_descriptor)) == 0, "sandbox_owner")
+        try:
+            qa.require(bool(owner.value) and bool(equal_sid(owner, sid)), "sandbox_owner")
+        finally:
+            local_free(security_descriptor)
     finally:
         close(token)
 
@@ -147,9 +163,28 @@ def child_environment(env, home, system):
     owned_directory(home, system)
     for name in ("tmp", "appdata", "localappdata", "config", "cache", "data", "state", "runtime"):
         owned_directory(home / name, system)
-    child = {key: env[key] for key in ("SystemRoot", "WINDIR", "DISPLAY", "XAUTHORITY") if key in env}
+    child = {} if system == "win32" else {
+        key: env[key] for key in ("DISPLAY", "XAUTHORITY") if key in env
+    }
     if system == "win32":
-        qa.require(bool(child.get("SystemRoot")), "invalid_system_root")
+        # Match the installed GUI fixture's minimal system environment. Never
+        # inherit user profile paths, credentials or an arbitrary executable PATH.
+        root = env.get("SystemRoot") or env.get("SYSTEMROOT")
+        drive, tail = ntpath.splitdrive(root or "")
+        qa.require(len(drive) == 2 and drive[0].isascii() and drive[0].isalpha()
+                   and drive[1] == ":" and tail.startswith("\\")
+                   and ntpath.normpath(root) == root, "invalid_system_root")
+        for key in ("OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+                    "ProgramData", "ALLUSERSPROFILE", "ProgramFiles", "ProgramFiles(x86)"):
+            value = env.get(key) or env.get(key.upper())
+            if value:
+                child[key] = value
+        home_drive, home_path = ntpath.splitdrive(str(home))
+        qa.require(len(home_drive) == 2 and home_path.startswith("\\"), "sandbox_owner")
+        system_dir = ntpath.join(root, "System32")
+        child.update(SystemRoot=root, WINDIR=root, SystemDrive=drive,
+                     PATH=system_dir + ";" + root, COMSPEC=ntpath.join(system_dir, "cmd.exe"),
+                     PATHEXT=".COM;.EXE;.BAT;.CMD", HOMEDRIVE=home_drive, HOMEPATH=home_path)
     else:
         qa.require(bool(child.get("DISPLAY")), "invalid_display")
     child.update(HOME=str(home), USERPROFILE=str(home), TEMP=str(home / "tmp"), TMP=str(home / "tmp"),
@@ -299,7 +334,7 @@ profile teach_start readiness teach_input pause training training_language imita
 export export_language load exit path_encoding profile_state consent_state
 keyboard_selection teach_interrupted pause_state pause_key pause_samples resume_samples
 sample_count imitate_interrupted export_exists export_early cancel_wrote
-load_state load_confirmation
+load_state load_confirmation profile_ui_error profile_busy profile_not_ready profile_notice profile_unverified
 """.split())
 FAILURE_LINES = {
     b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending: code
@@ -347,6 +382,54 @@ class JourneyChild(qa.Child):
         self.stderr_thread.join(timeout=self.remaining())
         qa.require(not self.stderr_thread.is_alive(), "process_output")
         super().finish()
+
+
+def profile_exchange(child, identifier, operation):
+    """Exchange one fixed, bounded engine request without exposing response data."""
+    qa.require((identifier, operation) in ((1, "profile_check"), (2, "stop")),
+               "profile_engine_request")
+    request = {"id": identifier, "op": operation, "params": {}}
+    try:
+        child.send(json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n")
+        line = child.line()
+    except qa.Failure:
+        raise qa.Failure("profile_engine_io") from None
+    qa.require(0 < len(line) <= 4096 and line.endswith(b"\n"), "profile_engine_response")
+    try:
+        response = qa.decode(line)
+    except qa.Failure:
+        raise qa.Failure("profile_engine_response") from None
+    qa.require(type(response) is dict and type(response.get("id")) is int
+               and response["id"] == identifier and type(response.get("ok")) is bool,
+               "profile_engine_response")
+    if response["ok"] is False:
+        qa.require(set(response) == {"id", "ok", "error"}, "profile_engine_response")
+        code = "profile_engine_delegate" if response["error"] == "delegate_error" else "profile_engine_rejected"
+        raise qa.Failure(code)
+    qa.require(set(response) == {"id", "ok", "result"} and type(response["result"]) is dict,
+               "profile_engine_response")
+    return response["result"]
+
+
+def verify_engine_profile(engine, env, system, deadline, child_factory=None):
+    """Inspect the copied engine's fresh profile without accepting or writing it."""
+    within_budget(deadline)
+    factory = child_factory or JourneyChild
+    with factory(engine, "--native-engine", env, system) as child:
+        child.deadline = min(deadline, time.monotonic() + 40)
+        result = profile_exchange(child, 1, "profile_check")
+        qa.require(set(result) == {"reset", "accepted", "updates", "lang", "remember", "stamp"}
+                   and result["reset"] is False and result["accepted"] is False
+                   and result["updates"] is False and result["remember"] is False
+                   and type(result["lang"]) is int and result["lang"] == 0
+                   and type(result["stamp"]) is str
+                   and re.fullmatch(r"[0-9a-f]{64}", result["stamp"]) is not None,
+                   "profile_engine_state")
+        qa.require(profile_exchange(child, 2, "stop") == {}, "profile_engine_response")
+        qa.require(child.line() == b"", "profile_engine_output")
+        child.finish()
+        qa.require(not getattr(child, "stderr_seen", False), "profile_engine_output")
+    within_budget(deadline)
 
 
 def run_phase(probe, phase, env, system, deadline, child_factory=None):
@@ -458,6 +541,10 @@ def verify(executable):
     child_env = child_environment(env, home, system)
     archive = home / "journey.zip"
     qa.require(not os.path.lexists(archive), "archive_exists")
+    # The preflight must leave the same synthetic home unchanged for Teach.
+    home_before = tree_manifest(home, deadline)
+    verify_engine_profile(sandbox_engine, child_env, system, deadline)
+    qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
     run_phase(sandbox_probe, "teach", child_env, system, deadline)
     archive_hash = archive_digest(archive)
     run_phase(sandbox_probe, "replay", child_env, system, deadline)

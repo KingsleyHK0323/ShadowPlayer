@@ -152,6 +152,15 @@ Update actions recheck the current local permission and profile identity before 
 
 These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f --> <!-- OpenAI-Codex_native111_docs_k -->
 
+### Unpublished data-layer candidate
+
+The 1.1.1 candidate adds separate local data components for per-game input binding profiles, manual game knowledge, authorized video evidence and reviewed labels. A versioned single-game store and a registered-root repository provide bounded storage, revision checks and snapshot publication. The numerical video model uses caller-supplied features and reviewed evidence; imported authorization and review references require independent trust checks.
+
+These components are not yet connected to the desktop workflow. They do not capture or decode video, dispatch input, establish authorization, or remove original recordings. No original-video removal or end-to-end desktop acceptance has been demonstrated.
+
+The candidate Studio exchange workflow describes a synthetic Linux-to-Windows-to-Linux round trip with six bounded files. Its hosted result is not yet established. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_records_q -->
+
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

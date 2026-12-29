@@ -258,6 +258,105 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         window.configure.assert_not_called()
         window.send_event.assert_not_called()
 
+    # OpenAI-Codex_linux_title_o
+    def _wait_synthetic_client(self, clients, titles, *, title=verifier.EXPECTED_HOME_TITLE,
+                               allow_notice_transition=False, image_check=None):
+        process = Mock(pid=777)
+        with (
+            patch.object(verifier, "time", HomeClock()),
+            patch.object(verifier, "_require_running_image", side_effect=image_check) as identity,
+            patch.object(verifier, "_installed_clients", side_effect=clients),
+            patch.object(verifier, "_window_title", side_effect=titles),
+        ):
+            result = verifier._wait_installed_client(
+                process, (1,), self.connection, self.root, X=X, Xatom=Xatom,
+                client_list_atom=CLIENT_LIST, title=title,
+                allow_notice_transition=allow_notice_transition,
+            )
+        return result, identity
+
+    def test_returning_notice_to_home_requires_same_client_and_exact_final_title(self):
+        window = Mock()
+        notice, home = verifier.EXPECTED_NOTICE_TITLE, verifier.EXPECTED_HOME_TITLE
+        result, identity = self._wait_synthetic_client(
+            [[(901, window)]] * 3, [notice, notice, home, home], allow_notice_transition=True,
+        )
+        self.assertEqual(result, (901, window))
+        self.assertEqual(identity.call_count, 4)
+        direct, _ = self._wait_synthetic_client(
+            [[(901, window)]], [home, home], allow_notice_transition=True,
+        )
+        self.assertEqual(direct, (901, window))
+        first_run, _ = self._wait_synthetic_client(
+            [[(901, window)]], [notice, notice], title=notice,
+        )
+        self.assertEqual(first_run, (901, window))
+
+    def test_notice_transition_never_accepts_other_titles_or_first_run_home(self):
+        window = Mock()
+        notice, home = verifier.EXPECTED_NOTICE_TITLE, verifier.EXPECTED_HOME_TITLE
+        for observed, allowed in (
+            ("ShadowPlayer Practice", True),
+            ("ShadowPlayer Snapshot v1.1.1 — Reset terms, privacy and data use", True),
+            ("", True),
+            (notice, False),
+        ):
+            with self.subTest(observed=observed, allowed=allowed):
+                with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_title$"):
+                    self._wait_synthetic_client([[(901, window)]], [observed],
+                                               allow_notice_transition=allowed)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_title$"):
+            self._wait_synthetic_client([[(901, window)]], [home], title=notice)
+        # A second title read must still match the final exact title.
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_title$"):
+            self._wait_synthetic_client([[(901, window)]], [home, notice],
+                                       allow_notice_transition=True)
+
+    def test_notice_transition_rejects_changed_missing_ambiguous_and_unverified_clients(self):
+        window, other = Mock(), Mock()
+        notice = verifier.EXPECTED_NOTICE_TITLE
+        for following, code in (
+            ([(902, other)], "gui_window_changed"),
+            ([], "gui_window_changed"),
+            ([(901, window), (902, other)], "gui_window_ambiguous"),
+        ):
+            with self.subTest(code=code, count=len(following)):
+                with self.assertRaisesRegex(verifier.AcceptanceFailure, "^" + code + "$"):
+                    self._wait_synthetic_client([[(901, window)], following], [notice],
+                                               allow_notice_transition=True)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_image_identity$"):
+            self._wait_synthetic_client(
+                [[(901, window)]], [notice], allow_notice_transition=True,
+                image_check=[None, verifier.AcceptanceFailure("gui_image_identity")],
+            )
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_title$"):
+            self._wait_synthetic_client([[(901, window)]] * 2, [notice, "ShadowPlayer Practice"],
+                                       allow_notice_transition=True)
+        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_title_unavailable$"):
+            self._wait_synthetic_client([[(901, window)]] * 2, [notice, None],
+                                       allow_notice_transition=True)
+
+    def test_installed_client_timeout_has_fixed_non_sensitive_categories(self):
+        process, window = Mock(pid=777), Mock()
+        for clients, title, code in (
+            ([], None, "owned_window_timeout"),
+            ([(901, window)], None, "gui_window_title_unavailable"),
+            ([(901, window)], verifier.EXPECTED_NOTICE_TITLE, "gui_home_notice_timeout"),
+        ):
+            with self.subTest(code=code):
+                with (
+                    patch.object(verifier, "time", HomeClock()),
+                    patch.object(verifier, "_require_running_image"),
+                    patch.object(verifier, "_installed_clients", return_value=clients),
+                    patch.object(verifier, "_window_title", return_value=title),
+                ):
+                    with self.assertRaisesRegex(verifier.AcceptanceFailure, "^" + code + "$"):
+                        verifier._wait_installed_client(
+                            process, (1,), self.connection, self.root, X=X, Xatom=Xatom,
+                            client_list_atom=CLIENT_LIST, title=verifier.EXPECTED_HOME_TITLE,
+                            allow_notice_transition=True,
+                        )
+
     def test_surface_signature_rejects_empty_or_uniform_clients(self):
         width, height = 128, 96
         solid = bytes((20, 20, 20, 0)) * (width * height)
@@ -409,6 +508,7 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.assertIsNotNone(sample[0])
         self.assertIsNotNone(sample[3])
         self.assertEqual(wait.call_args.kwargs["title"], "ShadowPlayer")
+        self.assertIs(wait.call_args.kwargs["allow_notice_transition"], True)
         self.assertEqual(window.configure.call_args_list, [
             call(width=1240, onerror=ANY), call(width=1400, onerror=ANY),
         ])

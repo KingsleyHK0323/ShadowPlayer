@@ -864,21 +864,44 @@ def _require_app_client(connection, window, title: str, *, Xatom) -> None:
     _require(_window_title(window, connection, Xatom) == title, "gui_window_title")
 
 
+# OpenAI-Codex_linux_title_o
 def _wait_installed_client(process, image, connection, root, *, X, Xatom,
-                           client_list_atom, title):
+                           client_list_atom, title, allow_notice_transition=False):
+    # Only returning-home startup may move from the exact notice title to home.
+    _require(not allow_notice_transition or title == EXPECTED_HOME_TITLE, "gui_window_contract")
     deadline = time.monotonic() + 20.0
+    window_id = None
+    saw_notice = False
     while time.monotonic() < deadline:
         _require_running_image(process, image)
         clients = _installed_clients(
             connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
         )
         _require(len(clients) <= 1, "gui_window_ambiguous")
-        if clients:
-            window_id, window = clients[0]
-            if _window_title(window, connection, Xatom) is not None:
+        if not clients:
+            _require(window_id is None, "gui_window_changed")
+        else:
+            current_id, window = clients[0]
+            if window_id is None:
+                window_id = current_id
+            _require(current_id == window_id, "gui_window_changed")
+            observed = _window_title(window, connection, Xatom)
+            if observed == title:
+                # Recheck the exact final title and executable identity before use.
                 _require_app_client(connection, window, title, Xatom=Xatom)
+                _require_running_image(process, image)
                 return window_id, window
+            if observed is None:
+                _require(not saw_notice, "gui_window_title_unavailable")
+            elif allow_notice_transition and observed == EXPECTED_NOTICE_TITLE:
+                saw_notice = True
+            else:
+                raise AcceptanceFailure("gui_window_title")
         time.sleep(0.1)
+    if saw_notice:
+        raise AcceptanceFailure("gui_home_notice_timeout")
+    if window_id is not None:
+        raise AcceptanceFailure("gui_window_title_unavailable")
     raise AcceptanceFailure("owned_window_timeout")
 
 
@@ -1167,6 +1190,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         window_id, _window = _wait_installed_client(
             process, image, connection, root, X=X, Xatom=Xatom,
             client_list_atom=client_list_atom, title=EXPECTED_HOME_TITLE,
+            allow_notice_transition=True,
         )
         region = None
 

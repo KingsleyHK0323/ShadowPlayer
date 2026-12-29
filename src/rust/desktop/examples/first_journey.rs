@@ -3,6 +3,7 @@
 //! OpenAI-Codex_JourneyKeys
 //! OpenAI-Codex_JourneyLanguage
 //! OpenAI-Codex_JourneyReadiness
+//! OpenAI-Codex_windows_journey_audit
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -334,6 +335,19 @@ fn check_readiness_boundary() -> Result<(), &'static str> {
     Ok(())
 }
 
+// Report only fixed state categories. The probe never prints profile contents or paths.
+fn profile_wait_code(ui: &DeskWindow) -> &'static str {
+    let desk = ui.global::<Desk>();
+    if desk.get_error() { "profile_ui_error" }
+    else if desk.get_busy() { "profile_busy" }
+    else if !desk.get_profile_ready()
+        && desk.get_status() == messages::profile_status(desk.get_lang(), messages::ProfileMessage::Unverified)
+    { "profile_unverified" }
+    else if !desk.get_profile_ready() { "profile_not_ready" }
+    else if desk.get_notice_text().is_empty() { "profile_notice" }
+    else { "profile_state" }
+}
+
 struct Journey {
     mode: Mode,
     phase: Phase,
@@ -412,7 +426,8 @@ impl Journey {
     fn step(&mut self, ui: &DeskWindow) {
         if self.phase == Phase::Exiting { return; }
         if self.started.elapsed() > Duration::from_secs(120) || self.entered.elapsed() > self.phase.timeout() {
-            self.fail(ui, self.phase.code());
+            let code = if self.phase == Phase::Profile { profile_wait_code(ui) } else { self.phase.code() };
+            self.fail(ui, code);
             return;
         }
         let desk = ui.global::<Desk>();
@@ -422,10 +437,11 @@ impl Journey {
         };
         match self.phase {
             Phase::Profile => {
+                if desk.get_error() { self.fail(ui, "profile_ui_error"); return; }
                 if !desk.get_profile_ready() || desk.get_busy() { return; }
-                if desk.get_consented() || desk.get_trained() || desk.get_samples() != 0
+                if desk.get_notice_text().is_empty() { self.fail(ui, "profile_notice"); return; }
+                if desk.get_consented() || desk.get_reset_required() || desk.get_trained() || desk.get_samples() != 0
                     || desk.get_remember_preferences() || desk.get_check_updates()
-                    || desk.get_notice_text().is_empty() || desk.get_error()
                 { self.fail(ui, "profile_state"); return; }
                 self.go(if self.mode == Mode::Teach { Phase::TeachPage } else { Phase::LoadPrompt });
                 action(ui, "accept", r#"{"remember":false,"lang":0}"#);

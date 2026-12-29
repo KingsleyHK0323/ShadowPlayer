@@ -1,0 +1,465 @@
+# Authored by: OpenAI-Codex_GitHubREPOManager01
+name: Studio data exchange
+
+on:
+  push:
+    branches:
+      - Source_Code
+    paths:
+      - .github/workflows/studio-exchange.yml
+      - tests/python/integration/verify_studio_exchange.py
+      - tests/python/**
+      - src/python/shadowplayer_worker/workspace/**
+      - src/python/shadowplayer_worker/learning/**
+      - src/python/shadowplayer_worker/teaching/**
+      - src/python/shadowplayer_worker/app/native*
+      - src/python/shadowplayer_worker/app/learning*
+      - src/python/shadowplayer_worker/privacy/**
+
+permissions:
+  contents: read
+
+jobs:
+  studio_export_linux:
+    if: github.repository == 'KingsleyHK0323/ShadowPlayer' && github.ref == 'refs/heads/Source_Code' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: ${{ github.workspace }}/src/python
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: 3.14.11
+          architecture: x64
+      - name: Bind the source, workflow and hosted image identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedWorkflow = 'KingsleyHK0323/ShadowPlayer/.github/workflows/studio-exchange.yml@refs/heads/Source_Code'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A hosted x64 runner is required.' }
+          if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_WORKFLOW_REF -cne $expectedWorkflow) { throw 'Unexpected workflow identity.' }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[0-9]+$' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Invalid run identity.' }
+          if ($env:RUNNER_OS -ceq 'Linux') {
+            if ($env:ImageOS -cne 'ubuntu24') { throw 'Unexpected Linux image.' }
+          } elseif ($env:RUNNER_OS -ceq 'Windows') {
+            if ($env:ImageOS -cnotin @('win25', 'win25-vs2026')) { throw 'Unexpected Windows image.' }
+          } else { throw 'Unexpected runner OS.' }
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout SHA mismatch.' }
+          # Hash sorted tracked Python source paths and LF-normalized bytes.
+          $code = @'
+          import hashlib
+          import pathlib
+          import subprocess
+          import sys
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+          verifier = b"tests/python/integration/verify_studio_exchange.py"
+          listed = subprocess.check_output([
+              "git", "ls-files", "-z", "--",
+              "src/python/shadowplayer_worker", verifier.decode("ascii"),
+          ]).split(b"\0")
+          paths = sorted(p for p in listed if p.endswith(b".py"))
+          if verifier not in paths or len(paths) < 2 or len(paths) != len(set(paths)):
+              raise SystemExit("Invalid source list")
+          digest = hashlib.sha256()
+          for raw in paths:
+              path = pathlib.Path(raw.decode("utf-8"))
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit("Unsafe source file")
+              if path.stat().st_size > 8 * 1024 * 1024:
+                  raise SystemExit("Source file exceeds the receipt limit")
+              data = path.read_bytes()
+              data.decode("utf-8", "strict")
+              data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              if b"\0" in data:
+                  raise SystemExit("Invalid source content")
+              digest.update(raw + b"\0" + data + b"\0")
+          print(digest.hexdigest())
+          '@
+          $sourceHash = (& python -B -c $code).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sourceHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Source digest calculation failed.' }
+          "STUDIO_EXCHANGE_SOURCE_SHA256=$sourceHash" >> $env:GITHUB_ENV
+      - name: Verify the hosted source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          [[ "$GITHUB_REPOSITORY" == KingsleyHK0323/ShadowPlayer && "$GITHUB_REF" == refs/heads/Source_Code ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -f tests/python/integration/verify_studio_exchange.py && ! -L tests/python/integration/verify_studio_exchange.py ]]
+      - name: Run bounded offline studio and workspace unit tests
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONUTF8: '1'
+          PIP_NO_INDEX: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $code = @'
+          import importlib
+          import sys
+          import unittest
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+
+          def offline(event, args):
+              if event.startswith("socket.") or event == "urllib.Request":
+                  raise RuntimeError("Network access is disabled for synthetic tests")
+
+          sys.addaudithook(offline)
+          importlib.import_module("tests.python.integration.verify_studio_exchange")
+          modules = [
+              "tests.python.integration.test_verify_studio_exchange",
+              "tests.python.workspace.test_game_bindings",
+              "tests.python.workspace.test_learning_store_v2",
+              "tests.python.workspace.test_studio_repository",
+              "tests.python.workspace.test_video_evidence",
+              "tests.python.workspace.test_game_knowledge",
+              "tests.python.learning.test_video_learning",
+          ]
+          unittest.main(module=None, argv=["unittest", "-v", *modules])
+          '@
+          & python -B -c $code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Export and check synthetic studio data
+        shell: bash
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-linux-output-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
+          python -B tests/python/integration/verify_studio_exchange.py export "$EXCHANGE_DIR"
+          [[ -d "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
+          mapfile -d '' files < <(find "$EXCHANGE_DIR" -mindepth 1 -maxdepth 1 -print0)
+          [[ "${#files[@]}" -eq 6 ]]
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            case "${file##*/}" in
+              studio-v2.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
+              *) exit 1 ;;
+            esac
+          done
+      - name: Upload the six synthetic linux files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: shadowplayer-studio-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-studio-linux-output-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+
+  studio_exchange_windows:
+    needs: studio_export_linux
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: ${{ github.workspace }}/src/python
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: 3.14.11
+          architecture: x64
+      - name: Bind the source, workflow and hosted image identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedWorkflow = 'KingsleyHK0323/ShadowPlayer/.github/workflows/studio-exchange.yml@refs/heads/Source_Code'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A hosted x64 runner is required.' }
+          if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_WORKFLOW_REF -cne $expectedWorkflow) { throw 'Unexpected workflow identity.' }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[0-9]+$' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Invalid run identity.' }
+          if ($env:RUNNER_OS -ceq 'Linux') {
+            if ($env:ImageOS -cne 'ubuntu24') { throw 'Unexpected Linux image.' }
+          } elseif ($env:RUNNER_OS -ceq 'Windows') {
+            if ($env:ImageOS -cnotin @('win25', 'win25-vs2026')) { throw 'Unexpected Windows image.' }
+          } else { throw 'Unexpected runner OS.' }
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout SHA mismatch.' }
+          # Hash sorted tracked Python source paths and LF-normalized bytes.
+          $code = @'
+          import hashlib
+          import pathlib
+          import subprocess
+          import sys
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+          verifier = b"tests/python/integration/verify_studio_exchange.py"
+          listed = subprocess.check_output([
+              "git", "ls-files", "-z", "--",
+              "src/python/shadowplayer_worker", verifier.decode("ascii"),
+          ]).split(b"\0")
+          paths = sorted(p for p in listed if p.endswith(b".py"))
+          if verifier not in paths or len(paths) < 2 or len(paths) != len(set(paths)):
+              raise SystemExit("Invalid source list")
+          digest = hashlib.sha256()
+          for raw in paths:
+              path = pathlib.Path(raw.decode("utf-8"))
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit("Unsafe source file")
+              if path.stat().st_size > 8 * 1024 * 1024:
+                  raise SystemExit("Source file exceeds the receipt limit")
+              data = path.read_bytes()
+              data.decode("utf-8", "strict")
+              data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              if b"\0" in data:
+                  raise SystemExit("Invalid source content")
+              digest.update(raw + b"\0" + data + b"\0")
+          print(digest.hexdigest())
+          '@
+          $sourceHash = (& python -B -c $code).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sourceHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Source digest calculation failed.' }
+          "STUDIO_EXCHANGE_SOURCE_SHA256=$sourceHash" >> $env:GITHUB_ENV
+      - name: Verify the hosted source identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A hosted x64 Windows runner is required.' }
+          if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Unexpected source identity.' }
+          $sha = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA) { throw 'Checkout SHA mismatch.' }
+          $script = Get-Item -LiteralPath 'tests/python/integration/verify_studio_exchange.py' -Force
+          if ($script.PSIsContainer -or ($script.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $script.Length -le 0) { throw 'Unsafe verifier.' }
+      - name: Run bounded offline studio and workspace unit tests
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONUTF8: '1'
+          PIP_NO_INDEX: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $code = @'
+          import importlib
+          import sys
+          import unittest
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+
+          def offline(event, args):
+              if event.startswith("socket.") or event == "urllib.Request":
+                  raise RuntimeError("Network access is disabled for synthetic tests")
+
+          sys.addaudithook(offline)
+          importlib.import_module("tests.python.integration.verify_studio_exchange")
+          modules = [
+              "tests.python.integration.test_verify_studio_exchange",
+              "tests.python.workspace.test_game_bindings",
+              "tests.python.workspace.test_learning_store_v2",
+              "tests.python.workspace.test_studio_repository",
+              "tests.python.workspace.test_video_evidence",
+              "tests.python.workspace.test_game_knowledge",
+              "tests.python.learning.test_video_learning",
+          ]
+          unittest.main(module=None, argv=["unittest", "-v", *modules])
+          '@
+          & python -B -c $code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Require a new linux input directory
+        shell: pwsh
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-linux-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:EXCHANGE_DIR) { throw 'Input directory must be new.' }
+      - name: Download the linux files from this run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: shadowplayer-studio-linux-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-studio-linux-input-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify the Ubuntu studio data
+        shell: pwsh
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-linux-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Get-Item -LiteralPath $env:EXCHANGE_DIR -Force
+          if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unsafe exchange directory.' }
+          $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIR -Force)
+          $expected = [string[]]@('studio-v2.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'receipt.json')
+          $actual = [string[]]@($files | ForEach-Object { $_.Name })
+          [Array]::Sort($expected, [StringComparer]::Ordinal)
+          [Array]::Sort($actual, [StringComparer]::Ordinal)
+          if ($files.Count -ne 6 -or @($files | Where-Object { $_.PSIsContainer -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
+          & python -B tests/python/integration/verify_studio_exchange.py verify $env:EXCHANGE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Export and check synthetic Windows studio data
+        shell: pwsh
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-output-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath $env:EXCHANGE_DIR) { throw 'Output directory must be new.' }
+          & python -B tests/python/integration/verify_studio_exchange.py export $env:EXCHANGE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Get-Item -LiteralPath $env:EXCHANGE_DIR -Force
+          if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unsafe exchange directory.' }
+          $files = @(Get-ChildItem -LiteralPath $env:EXCHANGE_DIR -Force)
+          $expected = [string[]]@('studio-v2.sqlite3', 'manual.json', 'bindings.json', 'evidence.json', 'model.spvideo', 'receipt.json')
+          $actual = [string[]]@($files | ForEach-Object { $_.Name })
+          [Array]::Sort($expected, [StringComparer]::Ordinal)
+          [Array]::Sort($actual, [StringComparer]::Ordinal)
+          if ($files.Count -ne 6 -or @($files | Where-Object { $_.PSIsContainer -or $_.Length -le 0 -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0 -or ($actual -join '|') -cne ($expected -join '|')) { throw 'Unexpected exchange files.' }
+      - name: Upload the six synthetic windows files
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: shadowplayer-studio-windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-studio-windows-output-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+
+  studio_verify_linux:
+    needs: studio_exchange_windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: ${{ github.workspace }}/src/python
+    steps:
+      - name: Check out the exact source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python 3.14.11 x64
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: 3.14.11
+          architecture: x64
+      - name: Bind the source, workflow and hosted image identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedWorkflow = 'KingsleyHK0323/ShadowPlayer/.github/workflows/studio-exchange.yml@refs/heads/Source_Code'
+          if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A hosted x64 runner is required.' }
+          if ($env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_WORKFLOW_REF -cne $expectedWorkflow) { throw 'Unexpected workflow identity.' }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[0-9]+$' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Invalid run identity.' }
+          if ($env:RUNNER_OS -ceq 'Linux') {
+            if ($env:ImageOS -cne 'ubuntu24') { throw 'Unexpected Linux image.' }
+          } elseif ($env:RUNNER_OS -ceq 'Windows') {
+            if ($env:ImageOS -cnotin @('win25', 'win25-vs2026')) { throw 'Unexpected Windows image.' }
+          } else { throw 'Unexpected runner OS.' }
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout SHA mismatch.' }
+          # Hash sorted tracked Python source paths and LF-normalized bytes.
+          $code = @'
+          import hashlib
+          import pathlib
+          import subprocess
+          import sys
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+          verifier = b"tests/python/integration/verify_studio_exchange.py"
+          listed = subprocess.check_output([
+              "git", "ls-files", "-z", "--",
+              "src/python/shadowplayer_worker", verifier.decode("ascii"),
+          ]).split(b"\0")
+          paths = sorted(p for p in listed if p.endswith(b".py"))
+          if verifier not in paths or len(paths) < 2 or len(paths) != len(set(paths)):
+              raise SystemExit("Invalid source list")
+          digest = hashlib.sha256()
+          for raw in paths:
+              path = pathlib.Path(raw.decode("utf-8"))
+              if path.is_symlink() or not path.is_file():
+                  raise SystemExit("Unsafe source file")
+              if path.stat().st_size > 8 * 1024 * 1024:
+                  raise SystemExit("Source file exceeds the receipt limit")
+              data = path.read_bytes()
+              data.decode("utf-8", "strict")
+              data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              if b"\0" in data:
+                  raise SystemExit("Invalid source content")
+              digest.update(raw + b"\0" + data + b"\0")
+          print(digest.hexdigest())
+          '@
+          $sourceHash = (& python -B -c $code).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sourceHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Source digest calculation failed.' }
+          "STUDIO_EXCHANGE_SOURCE_SHA256=$sourceHash" >> $env:GITHUB_ENV
+      - name: Verify the hosted source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          [[ "$GITHUB_REPOSITORY" == KingsleyHK0323/ShadowPlayer && "$GITHUB_REF" == refs/heads/Source_Code ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -f tests/python/integration/verify_studio_exchange.py && ! -L tests/python/integration/verify_studio_exchange.py ]]
+      - name: Run bounded offline studio exchange unit tests
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONUTF8: '1'
+          PIP_NO_INDEX: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $code = @'
+          import importlib
+          import sys
+          import unittest
+
+          if sys.version_info[:3] != (3, 14, 11):
+              raise SystemExit("Unexpected Python version")
+
+          def offline(event, args):
+              if event.startswith("socket.") or event == "urllib.Request":
+                  raise RuntimeError("Network access is disabled for synthetic tests")
+
+          sys.addaudithook(offline)
+          importlib.import_module("tests.python.integration.verify_studio_exchange")
+          modules = [
+              "tests.python.integration.test_verify_studio_exchange",
+          ]
+          unittest.main(module=None, argv=["unittest", "-v", *modules])
+          '@
+          & python -B -c $code
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Require a new windows input directory
+        shell: bash
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ ! -e "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
+      - name: Download the windows files from this run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: shadowplayer-studio-windows-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify the Windows studio data
+        shell: bash
+        env:
+          EXCHANGE_DIR: ${{ runner.temp }}/shadowplayer-studio-windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ -d "$EXCHANGE_DIR" && ! -L "$EXCHANGE_DIR" ]]
+          mapfile -d '' files < <(find "$EXCHANGE_DIR" -mindepth 1 -maxdepth 1 -print0)
+          [[ "${#files[@]}" -eq 6 ]]
+          for file in "${files[@]}"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            case "${file##*/}" in
+              studio-v2.sqlite3|manual.json|bindings.json|evidence.json|model.spvideo|receipt.json) ;;
+              *) exit 1 ;;
+            esac
+          done
+          python -B tests/python/integration/verify_studio_exchange.py verify "$EXCHANGE_DIR"

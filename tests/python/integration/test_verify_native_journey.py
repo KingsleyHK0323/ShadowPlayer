@@ -1,7 +1,8 @@
 """Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
+# OpenAI-Codex_windows_journey_audit
 
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import hashlib
 import io
@@ -52,6 +53,23 @@ class FakeChild:
     def finish(self):
         journey.qa.require(self.exit_ok, "process_exit")
         self.finished = True
+
+
+class FakeEngine(FakeChild):
+    def __init__(self, lines, *, stderr_seen=False):
+        super().__init__(lines)
+        self.requests = []
+        self.stderr_seen = stderr_seen
+
+    def send(self, data):
+        self.requests.append(json.loads(data))
+
+
+def profile_response(**changes):
+    result = {"reset": False, "accepted": False, "updates": False,
+              "lang": 0, "remember": False, "stamp": "a" * 64}
+    result.update(changes)
+    return json.dumps({"id": 1, "ok": True, "result": result}).encode() + b"\n"
 
 
 def write_archive(path, version=4, value=1):
@@ -125,17 +143,59 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                         journey.approved_target(installed, dict(fresh, **{key: value}), "win32", "AMD64")
 
     def test_journey_child_environment_excludes_hosted_and_upgrade_fields(self):
-        env = {"SystemRoot": "system", "WINDIR": "system", "GITHUB_JOB": "installed-fresh",
-               "GITHUB_SHA": "a" * 40, "CANDIDATE_KIND": "exe", "UPGRADE_BASELINE_MODE": "archive",
+        env = {"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows", "PATH": "untrusted",
+               "GITHUB_JOB": "installed-fresh", "GITHUB_SHA": "a" * 40,
+               "CANDIDATE_KIND": "exe", "UPGRADE_BASELINE_MODE": "archive",
                "SHADOWPLAYER_JOURNEY_PROBE": "hosted", "SHADOWPLAYER_JOURNEY_SHA256": "a" * 64}
-        home = Path("synthetic-home").absolute()
+        home = PureWindowsPath(r"C:\synthetic-home")
         with patch.object(journey, "owned_directory"):
             child = journey.child_environment(env, home, "win32")
         self.assertEqual(child["HOME"], str(home))
         self.assertEqual(child["LOCALAPPDATA"], str(home / "localappdata"))
+        self.assertEqual(child["SystemRoot"], r"C:\Windows")
+        self.assertEqual(child["PATH"], r"C:\Windows\System32;C:\Windows")
+        self.assertEqual(child["HOMEDRIVE"], "C:")
+        self.assertEqual(child["HOMEPATH"], r"\synthetic-home")
         for key in ("GITHUB_JOB", "GITHUB_SHA", "CANDIDATE_KIND", "UPGRADE_BASELINE_MODE",
                     "SHADOWPLAYER_JOURNEY_PROBE", "SHADOWPLAYER_JOURNEY_SHA256"):
             self.assertNotIn(key, child)
+
+    def test_engine_profile_preflight_only_checks_and_stops(self):
+        stop = b'{"id":2,"ok":true,"result":{}}\n'
+        child = FakeEngine([profile_response(), stop, b""])
+        journey.verify_engine_profile(None, {}, "win32", time.monotonic() + 30, lambda *_: child)
+        self.assertEqual(child.requests, [
+            {"id": 1, "op": "profile_check", "params": {}},
+            {"id": 2, "op": "stop", "params": {}},
+        ])
+        self.assertTrue(child.finished)
+        self.assertTrue(child.closed)
+
+    def test_engine_profile_preflight_rejects_unverified_state(self):
+        for line, code in (
+            (profile_response(accepted=True), "profile_engine_state"),
+            (profile_response(remember=True), "profile_engine_state"),
+            (profile_response(lang=False), "profile_engine_state"),
+            (profile_response(stamp="private"), "profile_engine_state"),
+            (b'{"id":1,"ok":false,"error":"delegate_error"}\n', "profile_engine_delegate"),
+            (b'{"id":1,"ok":true,"result":{},"result":{}}\n', "profile_engine_response"),
+            (b"", "profile_engine_response"),
+        ):
+            child = FakeEngine([line])
+            with self.subTest(code=code), self.assertRaises(journey.qa.Failure) as failure:
+                journey.verify_engine_profile(None, {}, "win32", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(failure.exception.code, code)
+            self.assertEqual(len(child.requests), 1)
+            self.assertTrue(child.closed)
+
+    def test_engine_profile_preflight_rejects_extra_output(self):
+        stop = b'{"id":2,"ok":true,"result":{}}\n'
+        for lines, stderr in (([profile_response(), stop, b"extra\n"], False),
+                              ([profile_response(), stop, b""], True)):
+            child = FakeEngine(lines, stderr_seen=stderr)
+            with self.assertRaises(journey.qa.Failure) as failure:
+                journey.verify_engine_profile(None, {}, "win32", time.monotonic() + 30, lambda *_: child)
+            self.assertEqual(failure.exception.code, "profile_engine_output")
 
     def test_linux_install_requires_exact_run_and_attempt(self):
         temp = Path(tempfile.gettempdir()).resolve()

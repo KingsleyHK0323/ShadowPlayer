@@ -31,7 +31,8 @@ _MAX_RECOVERY_DEPTH = 64
 MAX_STATS_FILES = 500
 MAX_STATS_BYTES = 16 * 1024 * 1024
 MAX_PACKAGE_BYTES = 2 * 1024 * 1024
-INTERNAL_DIRECTORIES = {".shadowplayer-backups", ".shadowplayer-trash"}
+# OpenAI-Codex_StudioReserve56: Studio storage is owned by its repository.
+INTERNAL_DIRECTORIES = {".shadowplayer-backups", ".shadowplayer-trash", ".shadowplayer-studio"}
 EDITABLE_SUFFIXES = {".json", ".jsonl"}
 TRANSFER_SUFFIXES = EDITABLE_SUFFIXES | {".zip", ".sqlite3"}
 TRASH_SCHEMA = "shadowplayer-workspace-trash/1"
@@ -164,6 +165,7 @@ def normalize_root(path: str | os.PathLike[str]) -> Path:
     """Resolve an explicitly selected existing directory."""
     try:
         selected = Path(path).expanduser()
+        _reject_internal(selected)
         if sys.platform.startswith("linux"):
             from shadowplayer_worker.privacy.linux_storage import require_local_path
 
@@ -171,6 +173,7 @@ def normalize_root(path: str | os.PathLike[str]) -> Path:
                 raise ValueError("Parent traversal is not allowed in a workspace root")
             require_local_path(Path(os.path.abspath(selected)))
         root = selected.resolve(strict=True)
+        _reject_internal(root)
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         raise WorkspaceError("Select an existing local workspace folder") from error
     if not root.is_dir():
@@ -761,6 +764,7 @@ def _assert_not_sqlite_sidecar(path: Path) -> None:
 
 
 def _assert_tree_has_no_links(path: Path) -> None:
+    _reject_internal(Path(path.name))
     if _is_reparse_point(path):
         raise WorkspaceError("Folders containing symbolic links or junctions cannot be moved")
     _reject_sensitive_name(path.name)
@@ -771,6 +775,7 @@ def _assert_tree_has_no_links(path: Path) -> None:
                 child = Path(entry.path)
                 if _is_reparse_point(child):
                     raise WorkspaceError("Folders containing symbolic links or junctions cannot be moved")
+                _reject_internal(Path(child.name))
                 _reject_sensitive_name(child.name)
                 _assert_not_sqlite_sidecar(child)
                 if entry.is_dir(follow_symlinks=False):
@@ -833,6 +838,7 @@ def _rollback_tree(
         if relative in mounts:
             raise WorkspaceConflict("A transaction tree crosses a nested mount")
         entry = path / relative
+        _reject_internal(Path(entry.name))
         _reject_sensitive_name(entry.name)
         before = _transaction_stamp(entry)
         if before[0] != root_stamp[0]:
@@ -1145,6 +1151,7 @@ def _external_file(path: str | os.PathLike[str]) -> Path:
     if not candidate.is_absolute():
         raise WorkspaceError("Choose an absolute local file path")
     absolute = Path(os.path.abspath(candidate))
+    _reject_internal(absolute)
     current = Path(absolute.anchor)
     for part in absolute.parts[1:]:
         current = current / part
@@ -1159,6 +1166,7 @@ def _external_directory(path: str | os.PathLike[str]) -> Path:
     if not candidate.is_absolute():
         raise WorkspaceError("Choose an absolute local folder path")
     absolute = Path(os.path.abspath(candidate))
+    _reject_internal(absolute)
     current = Path(absolute.anchor)
     for part in absolute.parts[1:]:
         current = current / part
@@ -2694,3 +2702,5 @@ def summarize_workspace(
 
 # Signature: OpenAI-Codex_LinuxData
 # Signature: OpenAI-Codex_LinuxCore
+
+# OpenAI-Codex_StudioReserve56

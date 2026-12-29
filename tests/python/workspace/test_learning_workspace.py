@@ -3012,6 +3012,53 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertTrue(methods)
 
 
+# OpenAI-Codex_StudioReserve56: The studio namespace is private to its repository.
+class StudioReservedNamespaceTests(unittest.TestCase):
+    def test_reserved_namespace_is_not_an_editable_or_transferable_workspace(self):
+        from shadowplayer_worker.workspace import learning_workspace as workspace
+        from shadowplayer_worker.workspace import learning_workspace_store as store
+
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            root, outside = parent / "game", parent / "outside"
+            root.mkdir()
+            outside.mkdir()
+            protected = root / ".shadowplayer-studio"
+            protected.mkdir()
+            child = protected / "child"
+            child.mkdir()
+            data = child / "data.json"
+            original = b'{"n":1}'
+            data.write_bytes(original)
+            outer = root / "outer"
+            outer.mkdir()
+            nested = outer / ".shadowplayer-studio"
+            nested.mkdir()
+            (nested / "data.json").write_bytes(original)
+            for operation in (
+                lambda: workspace.normalize_root(child),
+                lambda: store.register_game_root(child),
+                lambda: workspace.open_document(root, data),
+                lambda: workspace.create_file(root, child, "new.json", "{}"),
+                lambda: workspace.create_folder(root, child, "new"),
+                lambda: workspace.rename_entry(root, data, "renamed.json"),
+                lambda: workspace.move_entry(root, data, root),
+                lambda: workspace.trash_entries(root, (data,)),
+                lambda: workspace.plan_export_entries(root, (data,), outside),
+                lambda: workspace.plan_import_entries(root, (data,), root),
+                lambda: workspace.rename_entry(root, outer, "renamed"),
+                lambda: workspace.plan_export_entries(root, (outer,), outside),
+            ):
+                with self.subTest(operation=operation), self.assertRaises((ValueError, OSError)):
+                    operation()
+            listing = workspace.scan_workspace(root)
+            self.assertTrue(all(".shadowplayer-studio" not in entry.relative.casefold()
+                                for entry in listing.entries))
+            self.assertEqual(data.read_bytes(), original)
+            self.assertEqual((nested / "data.json").read_bytes(), original)
+            self.assertEqual(list(outside.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 # Layout: OpenAI-Codex_layout_architect
