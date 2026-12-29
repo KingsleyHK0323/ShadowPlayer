@@ -8,7 +8,9 @@ OpenAI-Codex_JourneyReceiptAG
 from __future__ import annotations
 # OpenAI-Codex_editor_wire_v
 
+from contextlib import contextmanager
 import ctypes
+import errno
 import hashlib
 import io
 import json
@@ -212,6 +214,9 @@ def child_environment(env, home, system):
                  XDG_DATA_HOME=str(home / "data"), XDG_STATE_HOME=str(home / "state"),
                  XDG_RUNTIME_DIR=str(home / "runtime"), SLINT_BACKEND="winit-software",
                  SHADOWPLAYER_JOURNEY="1", PYTHONDONTWRITEBYTECODE="1")
+    # OpenAI-Codex_JourneyEnvAL: Do not inherit host locale or desktop services.
+    if system == "linux":
+        child.update(LANG="C.UTF-8", LC_ALL="C.UTF-8")
     return child
 
 
@@ -380,28 +385,69 @@ FAILURE_LINES = {
 }
 
 
-# OpenAI-Codex_JourneySignalAK: Prefixes classify failures only; none authorize output.
+# OpenAI-Codex_JourneyEnvAL: Fixed diagnostic hints never authorize stream output.
 OUTPUT_PREFIXES = (
     ("slint_binding", (b"Binding loop detected", b"Slint: Binding loop detected")),
+    ("slint_window", (b"Slint winit backend: a window was hidden",)),
+    ("slint_callback", (b"Slint: long callback/instantiation chain detected",)),
+    ("slint_svg", (b"Error rendering SVG:",)),
+    ("slint_surface", (b"Error adjusting the surface transparency:",)),
+    ("slint_settings", (b"Error watching for xdg desktop settings:",)),
+    ("slint_renderer", (b"slint winit: unrecognized renderer",
+                        b"Could not load rendering backend")),
     ("fontconfig", (b"Fontconfig error:", b"Fontconfig warning:")),
     ("xdg_runtime", (b"error: XDG_RUNTIME_DIR", b"XDG_RUNTIME_DIR is invalid")),
     ("x11", (b"X11 error:", b"X11 connection", b"X Error of failed request:",
              b"Failed to initialize X11", b"Xlib:")),
     ("xkb", (b"xkbcommon:",)),
-    ("graphics", (b"libEGL warning:", b"MESA:", b"libGL error:")),
+    ("xim", (b"XOpenIM() failed", b"Failed to open XIM",
+             b"Warning: X locale modifiers not supported", b"X locale modifiers")),
+    ("locale", (b"Warning: locale not supported by C library",)),
+    ("graphics", (b"libEGL warning:", b"libEGL error:", b"MESA:", b"MESA-LOADER:",
+                  b"libGL error:")),
     ("gtk", (b"Gtk-WARNING **:", b"Gtk-WARNING:")),
+    ("dbus", (b"Failed to connect to bus:", b"Error connecting to D-Bus:",
+              b"Cannot autolaunch D-Bus")),
+    ("accessibility", (b"AT-SPI:", b"accesskit:", b"AccessKit:",
+                       b"Failed to initialize accessibility:")),
+    ("dconf", (b"dconf-WARNING **:", b"dconf-WARNING:")),
+    ("qt", (b"qt.qpa.xcb:", b"qt.qpa.plugin:", b"QXcbConnection:", b"QObject::")),
     ("panic", (b"thread 'main' panicked at ", b"panicked at ")),
 )
-OUTPUT_CATEGORIES = frozenset(("other", "mixed", *(name for name, _ in OUTPUT_PREFIXES)))
-
+# OpenAI-Codex_JourneyEnvAL: Reject suffixes attached to complete diagnostic words.
+OUTPUT_WORD_END = frozenset((
+    b"Binding loop detected", b"Slint: Binding loop detected",
+    b"Slint winit backend: a window was hidden", b"slint winit: unrecognized renderer",
+    b"Could not load rendering backend", b"Warning: locale not supported by C library",
+    b"Slint: long callback/instantiation chain detected",
+    b"XOpenIM() failed", b"Failed to open XIM",
+))
+# OpenAI-Codex_JourneyEnvAL: Match only bounded, anchored native message envelopes.
+OUTPUT_PATTERNS = (
+    ("dbus", re.compile(rb"\Adbus-daemon\[[0-9]{1,10}\]:")),
+    ("dconf", re.compile(rb"\A\(first_journey:[0-9]{1,10}\): dconf-WARNING(?: \*\*|):")),
+    ("loader", re.compile(rb"\A[A-Za-z0-9_./+-]{1,96}: (?:error while loading shared libraries|symbol lookup error):")),
+    ("gtk", re.compile(rb"\A\(first_journey:[0-9]{1,10}\): Gtk-WARNING(?: \*\*|):")),
+    ("glib", re.compile(rb"\A\(first_journey:[0-9]{1,10}\): GLib(?:-GIO)?-(?:WARNING|CRITICAL) \*\*:")),
+)
+OUTPUT_CATEGORIES = frozenset(("other", "mixed", *(name for name, _ in OUTPUT_PREFIXES),
+                               *(name for name, _ in OUTPUT_PATTERNS)))
 
 def output_category(line):
     if type(line) is bytes:
         for category, prefixes in OUTPUT_PREFIXES:
-            if line.startswith(prefixes):
+            for prefix in prefixes:
+                if not line.startswith(prefix):
+                    continue
+                if prefix in OUTPUT_WORD_END:
+                    following = line[len(prefix):len(prefix) + 1]
+                    if following and following not in b" \t\r\n:., ":
+                        continue
+                return category
+        for category, pattern in OUTPUT_PATTERNS:
+            if pattern.match(line[:128]):
                 return category
     return "other"
-
 
 def output_failure(phase, stream, category):
     # Only these constants may enter the public failure code.
@@ -459,8 +505,11 @@ class JourneyChild(qa.Child):
             self.failed.set()
 
     def finish(self):
-        # Drain stderr before the base class closes its streams.
-        self.process.stdin.close()
+        # OpenAI-Codex_JourneyEnvAL: A pipe close can fail while flushing.
+        try:
+            self.process.stdin.close()
+        except (OSError, ValueError):
+            raise qa.Failure("process_io") from None
         while self.process.poll() is None:
             self.remaining()
             time.sleep(0.02)
@@ -770,6 +819,56 @@ def verify_studio(home, deadline):
     within_budget(deadline)
 
 
+# OpenAI-Codex_JourneyEnvAL: Exception details never enter public failure codes.
+DIAGNOSTIC_PHASES = frozenset((
+    "preflight", "copy", "profile", "teach", "replay", "studio",
+    "video_prepare", "video", "video_verify", "editor_prepare", "editor",
+    "editor_verify", "archive", "final", "unknown",
+))
+
+
+def unexpected_code(phase, error):
+    if type(phase) is not str or phase not in DIAGNOSTIC_PHASES:
+        phase = "unknown"
+    if isinstance(error, UnicodeError):
+        category = "encoding"
+    elif isinstance(error, TimeoutError):
+        category = "timeout"
+    elif isinstance(error, FileNotFoundError):
+        category = "missing"
+    elif isinstance(error, OSError):
+        if (isinstance(error, BlockingIOError) or getattr(error, "winerror", None) in (32, 33)
+                or error.errno in (errno.EBUSY, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN))):
+            category = "busy"
+        elif isinstance(error, PermissionError):
+            category = "access"
+        else:
+            category = "io"
+    elif isinstance(error, NameError):
+        category = "name"
+    elif isinstance(error, AttributeError):
+        category = "attribute"
+    elif isinstance(error, LookupError):
+        category = "lookup"
+    elif isinstance(error, TypeError):
+        category = "type"
+    elif isinstance(error, ValueError):
+        category = "value"
+    else:
+        category = "other"
+    return "verification_" + phase + "_" + category
+
+
+@contextmanager
+def diagnostic_phase(phase):
+    try:
+        yield
+    except qa.Failure:
+        raise
+    except Exception as error:
+        raise qa.Failure(unexpected_code(phase, error)) from None
+
+
 # OpenAI-Codex_JourneyOrderAI: Keep the Studio probe bound to the original replay archive.
 def verify_hosted_studio(home, child_env, system, deadline, probe, archive_hash):
     within_budget(deadline)
@@ -785,17 +884,23 @@ def verify_hosted_studio(home, child_env, system, deadline, probe, archive_hash)
 def verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, probe):
     """Prepare the fixed fixture, exercise the hosted UI, and verify its persisted result."""
     journey = sys.modules[__name__]
-    evidence = media.prepare_media(executable, bundle, home, child_env, env, system, deadline, journey)
-    run_phase(probe, "video", studio_environment(child_env, system), system, deadline)
-    media.verify_media(home, evidence, deadline, journey)
+    with diagnostic_phase("video_prepare"):
+        evidence = media.prepare_media(executable, bundle, home, child_env, env, system, deadline, journey)
+    with diagnostic_phase("video"):
+        run_phase(probe, "video", studio_environment(child_env, system), system, deadline)
+    with diagnostic_phase("video_verify"):
+        media.verify_media(home, evidence, deadline, journey)
 
 
 def verify_hosted_editor(home, child_env, system, deadline, probe):
     """Prepare and verify only the fixed synthetic editor fixture."""
     journey = sys.modules[__name__]
-    evidence = editor.prepare_editor(home, deadline, journey)
-    run_phase(probe, "editor", studio_environment(child_env, system), system, deadline)
-    editor.verify_editor(home, evidence, deadline, journey)
+    with diagnostic_phase("editor_prepare"):
+        evidence = editor.prepare_editor(home, deadline, journey)
+    with diagnostic_phase("editor"):
+        run_phase(probe, "editor", studio_environment(child_env, system), system, deadline)
+    with diagnostic_phase("editor_verify"):
+        editor.verify_editor(home, evidence, deadline, journey)
 
 def verify_hosted_windows_profile(system, child_env, home, deadline):
     """Run the separate Windows diagnosis only after the hosted target is approved."""
@@ -807,56 +912,67 @@ def verify(executable):
     started = time.monotonic()
     # Leave time for owned process-tree cleanup within the overall budget.
     deadline = started + TOTAL_SECONDS - 10
-    env, system = os.environ, sys.platform
-    temp, sha = approved_target(executable, env, system, platform.machine())
-    engine = qa.installation_files(executable, sha, system)
-    probe, expected_probe_hash = approved_probe(temp, env, system)
-    verify_probe(probe, expected_probe_hash, deadline)
-    original_main = file_copy_or_hash(executable, deadline)
-    work = Path(tempfile.mkdtemp(prefix="shadowplayer-journey-", dir=temp))
-    bundle = work / "bundle"
-    owned_directory(bundle, system)
-    suffix = ".exe" if system == "win32" else ""
-    sandbox_engine = bundle / ("ShadowPlayerEngine" + suffix)
-    sandbox_probe = bundle / ("first_journey" + suffix)
-    engine_hash = file_copy_or_hash(engine, deadline, sandbox_engine)
-    probe_hash = file_copy_or_hash(probe, deadline, sandbox_probe)
-    qa.require(probe_hash[1] == expected_probe_hash, "probe_hash_mismatch")
-    qa.require(file_copy_or_hash(sandbox_engine, deadline) == engine_hash
-               and file_copy_or_hash(sandbox_probe, deadline) == probe_hash, "copy_mismatch")
-    internal = executable.parent / "_internal"
-    original_tree = tree_manifest(internal, deadline)
-    copied_tree = tree_manifest(internal, deadline, bundle / "_internal")
-    qa.require(original_tree == copied_tree
-               and tree_manifest(bundle / "_internal", deadline) == original_tree, "copy_mismatch")
-    home = work / "home"
-    child_env = child_environment(env, home, system)
-    archive = home / "journey.zip"
-    qa.require(not os.path.lexists(archive), "archive_exists")
-    # The preflight must leave the same synthetic home unchanged for Teach.
-    home_before = tree_manifest(home, deadline)
-    verify_hosted_windows_profile(system, child_env, home, deadline)
-    qa.require(tree_manifest(home, deadline) == home_before, "windows_profile_modified")
-    verify_engine_profile(sandbox_engine, child_env, system, deadline)
-    qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
-    qa.require(not os.path.lexists(archive), "archive_exists")
-    run_phase(sandbox_probe, "teach", child_env, system, deadline)
-    archive_hash = archive_digest(archive)
-    run_phase(sandbox_probe, "replay", child_env, system, deadline)
-    require_archive_unchanged(archive, archive_hash)
-    verify_hosted_studio(home, child_env, system, deadline, sandbox_probe, archive_hash)
-    verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
-    verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
-    require_archive_unchanged(archive, archive_hash)
-    qa.require(file_copy_or_hash(executable, deadline) == original_main
-               and file_copy_or_hash(engine, deadline) == engine_hash
-               and file_copy_or_hash(probe, deadline) == probe_hash
-               and file_copy_or_hash(sandbox_engine, deadline) == engine_hash
-               and file_copy_or_hash(sandbox_probe, deadline) == probe_hash
-               and tree_manifest(bundle / "_internal", deadline) == original_tree
-               and tree_manifest(internal, deadline) == original_tree, "installation_changed")
-    within_budget(deadline)
-    return int((time.monotonic() - started) * 1000)
+    with diagnostic_phase("preflight"):
+        env, system = os.environ, sys.platform
+        temp, sha = approved_target(executable, env, system, platform.machine())
+        engine = qa.installation_files(executable, sha, system)
+        probe, expected_probe_hash = approved_probe(temp, env, system)
+        verify_probe(probe, expected_probe_hash, deadline)
+    with diagnostic_phase("copy"):
+        original_main = file_copy_or_hash(executable, deadline)
+        work = Path(tempfile.mkdtemp(prefix="shadowplayer-journey-", dir=temp))
+        bundle = work / "bundle"
+        owned_directory(bundle, system)
+        suffix = ".exe" if system == "win32" else ""
+        sandbox_engine = bundle / ("ShadowPlayerEngine" + suffix)
+        sandbox_probe = bundle / ("first_journey" + suffix)
+        engine_hash = file_copy_or_hash(engine, deadline, sandbox_engine)
+        probe_hash = file_copy_or_hash(probe, deadline, sandbox_probe)
+        qa.require(probe_hash[1] == expected_probe_hash, "probe_hash_mismatch")
+        qa.require(file_copy_or_hash(sandbox_engine, deadline) == engine_hash
+                   and file_copy_or_hash(sandbox_probe, deadline) == probe_hash, "copy_mismatch")
+        internal = executable.parent / "_internal"
+        original_tree = tree_manifest(internal, deadline)
+        copied_tree = tree_manifest(internal, deadline, bundle / "_internal")
+        qa.require(original_tree == copied_tree
+                   and tree_manifest(bundle / "_internal", deadline) == original_tree, "copy_mismatch")
+        home = work / "home"
+        child_env = child_environment(env, home, system)
+        archive = home / "journey.zip"
+        qa.require(not os.path.lexists(archive), "archive_exists")
+        home_before = tree_manifest(home, deadline)
+    with diagnostic_phase("profile"):
+        verify_hosted_windows_profile(system, child_env, home, deadline)
+        qa.require(tree_manifest(home, deadline) == home_before, "windows_profile_modified")
+        verify_engine_profile(sandbox_engine, child_env, system, deadline)
+        qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
+        qa.require(not os.path.lexists(archive), "archive_exists")
+    with diagnostic_phase("teach"):
+        run_phase(sandbox_probe, "teach", child_env, system, deadline)
+    with diagnostic_phase("archive"):
+        archive_hash = archive_digest(archive)
+    with diagnostic_phase("replay"):
+        run_phase(sandbox_probe, "replay", child_env, system, deadline)
+    with diagnostic_phase("archive"):
+        require_archive_unchanged(archive, archive_hash)
+    with diagnostic_phase("studio"):
+        verify_hosted_studio(home, child_env, system, deadline, sandbox_probe, archive_hash)
+    with diagnostic_phase("video"):
+        verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
+    with diagnostic_phase("editor"):
+        verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
+    with diagnostic_phase("archive"):
+        require_archive_unchanged(archive, archive_hash)
+    with diagnostic_phase("final"):
+        qa.require(file_copy_or_hash(executable, deadline) == original_main
+                   and file_copy_or_hash(engine, deadline) == engine_hash
+                   and file_copy_or_hash(probe, deadline) == probe_hash
+                   and file_copy_or_hash(sandbox_engine, deadline) == engine_hash
+                   and file_copy_or_hash(sandbox_probe, deadline) == probe_hash
+                   and tree_manifest(bundle / "_internal", deadline) == original_tree
+                   and tree_manifest(internal, deadline) == original_tree, "installation_changed")
+        within_budget(deadline)
+        return int((time.monotonic() - started) * 1000)
 
 
 def main(argv=None):
@@ -867,8 +983,8 @@ def main(argv=None):
     except qa.Failure as error:
         print("NATIVE_JOURNEY_FAIL:" + error.code, file=sys.stderr)
         return 1
-    except Exception:
-        print("NATIVE_JOURNEY_FAIL:verification_error", file=sys.stderr)
+    except Exception as error:
+        print("NATIVE_JOURNEY_FAIL:" + unexpected_code("unknown", error), file=sys.stderr)
         return 1
     print(f"NATIVE_JOURNEY_OK elapsed_ms={elapsed}")
     return 0

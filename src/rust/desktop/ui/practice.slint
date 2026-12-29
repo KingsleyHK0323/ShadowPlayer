@@ -154,7 +154,8 @@ component DeviceToggle inherits FocusScope {
     in property <bool> available: true;
     callback toggle();
     enabled: root.available;
-    min-height: 52px;
+    in property <bool> fit-label: false;
+    min-height: root.fit-label ? max(52px, caption.preferred-height + 12px) : 52px;
     accessible-role: button;
     accessible-label: root.label;
     accessible-description: root.checked
@@ -678,7 +679,10 @@ export component PracticePage inherits Rectangle {
     // Pause and resume use fixed intents in their respective controls. OpenAI-Codex_ManualDirectionsAC
     // OpenAI-Codex_PracticeFitAI: Keep the device list visible in short windows.
     // OpenAI-Codex_PracticeSizeAK: Use the spare width in short windows.
-    property <bool> side-by-side: !root.inputs-open && root.width >= 624px && root.height < 520px;
+    // OpenAI-Codex_CompactInputAL: Keep the idle field beside device settings in very short windows.
+    property <bool> side-by-side: root.width >= 624px && root.height < 520px &&
+        (!root.inputs-open || root.height < 360px);
+    property <bool> compact-setup: root.side-by-side && root.inputs-open;
     property <bool> show-directions: root.input-enabled && (root.selected(0) || root.selected(1) || root.selected(2) || root.selected(3));
     property <bool> compact-inputs: root.inputs-open && root.height < 520px;
     // OpenAI-Codex_PracticeFitAI: Reserve a full device control in short active views.
@@ -749,10 +753,12 @@ export component PracticePage inherits Rectangle {
             spacing: 6px;
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
                 primary: !Desk.training-ready;
-                label: root.input-setup-needed
-                    ? Desk.tx("Set up input", "Set up input", "設定輸入", "設定輸入", "设置输入")
-                    : Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
-                available: !Desk.busy && !Desk.confirming;
+                label: root.compact-setup
+                    ? Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范")
+                    : root.input-setup-needed
+                        ? Desk.tx("Set up input", "Set up input", "設定輸入", "設定輸入", "设置输入")
+                        : Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范");
+                available: !Desk.busy && !Desk.confirming && (!root.compact-setup || !root.input-setup-needed);
                 invoke => {
                     if (root.input-setup-needed) { root.open-input-setup(); }
                     else { root.begin-teaching(); }
@@ -825,7 +831,7 @@ export component PracticePage inherits Rectangle {
         }
         play-region := Rectangle {
             vertical-stretch: 1;
-            min-height: root.inputs-open ? 176px : 96px;
+            min-height: root.inputs-open && !root.side-by-side ? 176px : 96px;
             direction-slot := Rectangle {
                 x: root.side-by-side ? arena-focus.width + 8px : 0px;
                 y: root.side-by-side ? 0px : arena-focus.height + (root.show-directions ? 4px : 0px);
@@ -864,11 +870,13 @@ export component PracticePage inherits Rectangle {
                 }
             }
         arena-focus := FocusScope {
+            enabled: !root.compact-setup;
             accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
             accessible-role: text;
             x: 0px;
             y: 0px;
-            width: root.side-by-side ? min(max(0px, (parent.width - 8px) * 0.62), max(0px, parent.width - 224px)) : parent.width;
+            width: root.side-by-side ? min(max(0px, (parent.width - 8px) * 0.62),
+                max(0px, parent.width - (root.compact-setup ? 272px : 224px))) : parent.width;
             height: root.side-by-side ? parent.height : root.inputs-open
                 ? min(48px, max(0px, parent.height - 124px - (root.show-directions ? 56px : 0px)))
                 : min(min(parent.width * 0.50, 400px), max(0px, parent.height - (root.show-directions ? 56px : 0px)
@@ -1029,6 +1037,7 @@ export component PracticePage inherits Rectangle {
                                 width: max(1px, input-scroll.width - 32px);
                                 spacing: 4px;
                                 for device[index] in Desk.devices : DeviceToggle {
+                                    fit-label: root.compact-setup;
                                     focus-request: root.setup-focus-pending && index == 0;
                                     focus-claimed => { root.setup-focus-pending = false; }
                                     label: device + (root.selected(index)
@@ -1045,7 +1054,10 @@ export component PracticePage inherits Rectangle {
                             }
                         }
                         if root.compact-inputs || root.side-by-side : Text {
-                            text: root.practice-status;
+                            text: root.compact-setup
+                                ? Desk.tx("Select devices, apply changes, then start teaching.", "Select devices, apply changes, then start teaching.",
+                                    "選擇裝置、套用變更，再開始示範。", "選擇裝置、套用變更，再開始示範。", "选择设备、应用更改，再开始示范。")
+                                : root.practice-status;
                             color: Desk.paused ? #ffce8d : #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;

@@ -445,6 +445,8 @@ def _state(raw, *, read_legacy_sync=False):
         _need(row["source"] in clips and row["target"] in clips and row["source"] != row["target"])
         if not read_legacy_sync:
             _need(_sync_times(row, clips) is not None)
+    if not read_legacy_sync:
+        _need(not _duplicate_sync_ids(s["sync"]))
     return s
 
 
@@ -501,72 +503,86 @@ def _sync_times(row, clips):
     return times if source["start"] <= a < source["end"] and target["start"] <= b < target["end"] else None
 
 
+def _duplicate_sync_ids(rows):
+    # OpenAI-Codex_SyncDataAL: Ambiguous IDs can be displayed but never edited.
+    seen, duplicates = set(), set()
+    for row in rows:
+        if row["id"] in seen:
+            duplicates.add(row["id"])
+        seen.add(row["id"])
+    return duplicates
+
+
 def _invalid_sync(state):
     clips = {clip["id"]: clip for clip in state["clips"]}
-    return any(_sync_times(row, clips) is None for row in state["sync"])
+    return (bool(_duplicate_sync_ids(state["sync"]))
+            or any(_sync_times(row, clips) is None for row in state["sync"]))
 
 
-def _sync_maps(clips, rows, language, selected=None):
-    # Project only stored anchors and clip bounds. No source is opened or authorized.
+# OpenAI-Codex_SyncDataAL: Project stored, validated anchors without granting access.
+def _sync_display(clips, rows, language, selected=None):
     def word(key):
         return _SYNC_WORDS[key][_LANG.index(language)]
 
     clip_by_id = {clip["id"]: (i + 1, clip) for i, clip in enumerate(clips)}
     clips_by_id = {clip["id"]: clip for clip in clips}
+    duplicates = _duplicate_sync_ids(rows)
     pairs = {}
     for row in rows:
         source, target = row["source"], row["target"]
         pair = tuple(sorted((source, target)))
         offsets, invalid = pairs.setdefault(pair, (set(), set()))
-        times = _sync_times(row, clips_by_id)
-        src, dst = clip_by_id[source][1], clip_by_id[target][1]
+        times = None if row["id"] in duplicates else _sync_times(row, clips_by_id)
         if times is None:
             invalid.add(True)
         else:
             a, b = times
-            if not (src["start"] <= a < src["end"] and dst["start"] <= b < dst["end"]):
-                invalid.add(True)
-            else:
-                offsets.add(b - a if source == pair[0] else a - b)
+            offsets.add(b - a if source == pair[0] else a - b)
 
-    result = []
+    result, projection = [], []
     for row in rows:
         source, target = row["source"], row["target"]
         si, src = clip_by_id[source]
         ti, dst = clip_by_id[target]
-        pair = tuple(sorted((source, target)))
-        offsets, invalid = pairs[pair]
-        times = _sync_times(row, clips_by_id)
-        title = row["id"]
-        location = (f"{word('source')} {si} ({source}) → "
-                    f"{word('target')} {ti} ({target})")
-        detail = location
-        delta = 0
+        offsets, invalid = pairs[tuple(sorted((source, target)))]
+        times = None if row["id"] in duplicates else _sync_times(row, clips_by_id)
+        location = f"{word('source')} {si} ({source}) → {word('target')} {ti} ({target})"
+        detail, delta = location, 0
+        interval = frame = None
         if times is not None:
             a, b = times
             delta = b - a
             detail += (f"\n{word('source')} {word('anchor')}: {a} ms · "
                        f"{word('target')} {word('anchor')}: {b} ms · {word('offset')}: {delta:+d} ms")
-        status = (word("read_only") if _sync_values(row) is None else word("invalid") if invalid
-                  else word("conflict") if len(offsets) != 1 else "")
-        if not status:
-            # Translate both half-open intervals into source time before intersecting.
+        kind = ("read_only" if row["id"] in duplicates or _sync_values(row) is None else "invalid" if invalid
+                else "conflict" if len(offsets) != 1 else "estimate")
+        if kind == "estimate":
             lo = max(src["start"], dst["start"] - delta)
             hi = min(src["end"], dst["end"] - delta)
             if lo >= hi:
-                status = word("invalid")
+                kind = "invalid"
             else:
+                interval = [lo, hi]
                 detail += (f"\n{word('source')} {word('range')}: [{lo}, {hi}) ms ↔ "
                            f"{word('target')} {word('range')}: [{lo + delta}, {hi + delta}) ms")
-                status = word("estimate")
                 if selected is not None and selected[0] in (source, target):
                     selected_id, at = selected
                     source_at = at if selected_id == source else at - delta
                     if lo <= source_at < hi:
+                        frame = source_at
                         detail += (f"\n{word('frame_estimate')}: {word('source')} {source_at} ms ↔ "
                                    f"{word('target')} {source_at + delta} ms")
-        result.append({"title": title, "detail": detail, "status": status})
-    return result
+        status = word({"read_only": "read_only", "invalid": "invalid",
+                       "conflict": "conflict", "estimate": "estimate"}[kind])
+        result.append({"title": row["id"], "detail": detail, "status": status})
+        projection.append({"id": row["id"], "source": source, "target": target, "kind": kind,
+                           "anchors": list(times) if times is not None else None,
+                           "interval": interval, "frame": frame})
+    return result, projection
+
+
+def _sync_maps(clips, rows, language, selected=None):
+    return _sync_display(clips, rows, language, selected)[0]
 
 
 def _portable(state):
@@ -596,6 +612,7 @@ class NativeVideo:
         self._game_id = None
         self._revision = None
         self._selected = {k: -1 for k in ("clip", "mask", "observation", "configuration", "catalog", "sync", "storage")}
+        self._sync_selection = None
         self._job = None
         self._pending = None
         self._permit = None
@@ -915,6 +932,7 @@ class NativeVideo:
         return view
 
     def _revoke(self):
+        self._sync_selection = None
         self._recheck = None
         self._clear_reference_checks()
         self._cancel_storage()
@@ -1058,6 +1076,9 @@ class NativeVideo:
             self._cancel_storage()
         if self._evidence_selection and now >= self._evidence_selection["deadline"]:
             self._clear_observation()
+        sync_expired = bool(self._sync_selection and now >= self._sync_selection[5])
+        if sync_expired:
+            self._sync_selection = None
         if self._pending and now >= self._pending[4]:
             self._pending = None
             self._review_path = ""
@@ -1068,6 +1089,7 @@ class NativeVideo:
                 use["cancelled"] = True
             self._job = None
             self._status = "expired"
+        return sync_expired
 
     def _confirm(self, kind, detail, revision, payload, apply):
         # Validate the exact preview before issuing or consuming a ticket.
@@ -1184,11 +1206,12 @@ class NativeVideo:
                     locally_verified=lambda f: self._moment_verified(self._game_id, book, clip, f))
             except (ValueError, KeyError, TypeError):
                 moments = []  # Ambiguous or invalid evidence never becomes a selectable moment.
+        sync_maps, sync_projection = _sync_display(state["clips"], state["sync"], language, sync_frame)
         view = {"clips": clips, "masks": masks, "observations": observations, "moments": moments,
                 "selected_evidence": selected_evidence_view,
                 "configurations": [{"title": c["name"], "detail": c["id"], "status": ""}
                                    for c in state["configurations"]],
-                "catalog": catalog, "sync_maps": _sync_maps(state["clips"], state["sync"], language, sync_frame),
+                "catalog": catalog, "sync_maps": sync_maps,
                 "storage_items": [],  # Populated from verified storage information below.
                 "clip_index": self._selected["clip"], "mask_index": self._selected["mask"],
                 "observation_index": self._selected["observation"],
@@ -1233,6 +1256,8 @@ class NativeVideo:
                 "can_cancel": job_busy, "can_review": bool(observations and not busy),
                 "can_configure": not busy, "can_transfer": not busy, "can_relink": not busy,
                 "can_unlink": not busy, "can_clear_cache": not busy, "can_delete_original": False}
+        if sync_projection:
+            view["sync_projection"] = sync_projection
         if extra:
             view.update(extra)
         if (not busy and not self._pending and not self._storage_pending and not self._evidence_selection
@@ -1292,6 +1317,10 @@ class NativeVideo:
                 self._job = None
             # A join acknowledgement never returns a view or changes the active game.
             return {"released": True}
+        sync_blocked = bool(self._pending or self._storage_pending or self._job or self._uses
+                            or self._size_job)
+        if requested_action not in ("refresh", "correct-sync"):
+            self._sync_selection = None
         recheck_blocked = bool(self._pending or self._storage_pending or self._job or self._uses
                                or self._size_job or self._evidence_selection)
         reference_blocked = bool(self._pending or self._storage_pending or self._job
@@ -1300,7 +1329,7 @@ class NativeVideo:
             self._clear_reference_checks()
             raise ValueError("changed")
         self._switch(game)
-        self._expire()
+        sync_expired = self._expire()
         if self._recheck and self._recheck["repository"] is not repository:
             self._recheck = None
         if self._evidence_selection and self._evidence_selection["repository"] is not repository:
@@ -1385,7 +1414,8 @@ class NativeVideo:
                 self._revoke()
         knowledge = self._knowledge(repository, game)
         extra = {}
-        self._status = "confirm" if self._pending or self._storage_pending else "ready"
+        self._status = ("confirm" if self._pending or self._storage_pending else
+                        "changed" if sync_expired and requested_action == "refresh" else "ready")
 
         write_started = False
         write_verified = False
@@ -1397,6 +1427,8 @@ class NativeVideo:
             key = "analyze" if action == "ingest" else action
             if key == "correct-observation":
                 key = "save-annotation"
+            if key == "correct-sync":
+                key = "save-sync"
             _need(key in ("add-clip", "add-clips", "review-area", "add-mask", "remove-mask",
                           "analyze", "save-annotation", "confirm-observation", "reject-observation",
                           "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
@@ -1640,6 +1672,10 @@ class NativeVideo:
                     if group == "storage" and selected_index != self._selected[group]:
                         self._clear_reference_checks()
                     self._selected[group] = selected_index
+                    if group == "sync" and not sync_blocked and not _invalid_sync(state):
+                        row = state["sync"][selected_index]
+                        # OpenAI-Codex_SyncDataAL: Selection expires without renewing on refresh.
+                        self._sync_selection = (repository, game, revision, row["id"], _digest(row), self._clock() + 120)
                     if group == "clip":
                         self._selected["mask"] = -1
                         self._selected["observation"] = -1
@@ -1895,6 +1931,32 @@ class NativeVideo:
                     self._link(values, 0, knowledge)
                     state["configurations"].append({"id": _new_id(), "name": name, **values})
                     save()
+                elif action == "correct-sync":
+                    no_payload()
+                    _need(not sync_blocked and self._pending is None and self._storage_pending is None
+                          and self._job is None and not self._uses and self._size_job is None, "changed")
+                    _id(value)
+                    i = self._selected["sync"]
+                    _need(0 <= i < len(state["sync"]) and self._sync_selection is not None, "changed")
+                    row = state["sync"][i]
+                    owner, selected_game, selected_revision, selected_id, selected_digest, deadline = self._sync_selection
+                    _need(self._clock() < deadline and owner is repository and selected_game == game and selected_revision == revision
+                          and selected_id == value == row["id"] and selected_digest == _digest(row)
+                          and sum(r["id"] == value for r in state["sync"]) == 1, "changed")
+                    source, target = (edits.get("sync_" + k + "_clip", "") for k in ("source", "target"))
+                    _need((source, target) == (row["source"], row["target"]), "changed")
+                    a, b = (_time(edits.get("sync_" + k + "_time", "")) for k in ("source", "target"))
+                    clips = {c["id"]: c for c in state["clips"]}
+                    updated = {**row, "source_ms": a, "target_ms": b}
+                    _need(_sync_times(updated, clips) is not None)
+                    _need((a, b) != (row["source_ms"], row["target_ms"]))
+                    _need(self._clock() < deadline, "changed")
+                    self._sync_selection = None
+                    state["sync"][i] = updated
+                    save()
+                    # A verified write may retain the selection only until its original deadline.
+                    if self._clock() < deadline:
+                        self._sync_selection = (repository, game, revision, value, _digest(updated), deadline)
                 elif action == "save-sync":
                     no_payload()
                     source, target = (edits.get("sync_" + k + "_clip", "") for k in ("source", "target"))
@@ -2020,6 +2082,8 @@ class NativeVideo:
                                 else "invalid" if isinstance(exc, (ValueError, TypeError, KeyError,
                                     IndexError, OverflowError, UnicodeError, RecursionError)) else "changed")
             self._pending = None
+            if requested_action == "correct-sync":
+                self._sync_selection = None
             if action in ("select-observation", "confirm-observation", "reject-observation", "correct-observation"):
                 self._clear_observation()
             extra = {}

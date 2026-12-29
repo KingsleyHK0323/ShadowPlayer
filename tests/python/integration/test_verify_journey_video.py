@@ -295,4 +295,56 @@ class JourneyVideoTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "media_baseline")
 
 
+    def test_export_reloads_real_model_and_rejects_changed_evidence(self):
+        import hashlib
+        import sys
+
+        source = Path(__file__).resolve().parents[3] / "src" / "python"
+        with patch.object(sys, "path", [str(source), *sys.path]):
+            from shadowplayer_worker.app import native_video as video
+
+        ev = evidence()
+        state = state_for(ev)
+
+        def envelope(body):
+            return video._canonical({"body": body, "sha256": video._digest(body)})
+
+        def export(current):
+            portable = video._portable(current)
+            _, _, model = video._model(portable)
+            return envelope({"format": "shadowplayer-video-v1", "game_id": ev.game_id,
+                             "state": portable, "model_sha256": hashlib.sha256(model.to_bytes()).hexdigest()})
+
+        data = export(state)
+        media._check_export(data, state, ev, JOURNEY, video)
+        body = video._json(data)["body"]
+        for key, value in (("game_id", "f" * 32), ("format", "other"), ("model_sha256", "0" * 64)):
+            altered = copy.deepcopy(body)
+            altered[key] = value
+            with self.subTest(key=key), self.assertRaises(Failure) as caught:
+                media._check_export(envelope(altered), state, ev, JOURNEY, video)
+            self.assertEqual(caught.exception.code, "media_export")
+
+        outer = video._json(data)
+        outer["sha256"] = "0" * 64
+        with self.assertRaises(Failure) as caught:
+            media._check_export(video._canonical(outer), state, ev, JOURNEY, video)
+        self.assertEqual(caught.exception.code, "media_export")
+
+        # A correctly rehashed export still needs two current, matching human truths.
+        rejected = copy.deepcopy(state)
+        rejected["book"]["reviews"][-1].update(decision="reject", replacement=None)
+        with self.assertRaises(Failure) as caught:
+            media._check_export(export(rejected), rejected, ev, JOURNEY, video)
+        self.assertEqual(caught.exception.code, "media_export")
+
+        invalid = copy.deepcopy(state)
+        invalid["features"][0]["scope_id"] = "other"
+        altered = copy.deepcopy(body)
+        altered["state"] = video._portable(invalid)
+        with self.assertRaises(ValueError):
+            media._check_export(envelope(altered), invalid, ev, JOURNEY, video)
+
+
 # OpenAI-Codex_journey_fixture_u
+# OpenAI-Codex_JourneyExportAL

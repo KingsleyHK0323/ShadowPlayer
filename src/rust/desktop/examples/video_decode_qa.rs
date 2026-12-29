@@ -3,6 +3,8 @@
 //! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_ClipBoundAL
+//! OpenAI-Codex_ClipBoundAL_Timebase
 //!
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
@@ -340,6 +342,21 @@ fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<
     check_crop(&full, &plain)?;
     check_masked(&plain, &masked)?;
     let clip = completed(run(root, hashes, request(file, hash, 500, 1000, false, vec![MASK]), false)?)?;
+    // A non-frame-aligned end is valid when the last video frame covers it.
+    let partial = completed(run(root, hashes, request(file, hash, 0, 750, false, vec![]), false)?)?;
+    let tail = completed(run(root, hashes, request(file, hash, 500, 750, false, vec![]), false)?)?;
+    if partial.len() != 2 || tail.len() != 1 { return Err("clip"); }
+    check_feature(&tail[0].feature, 500)?;
+    // Failure may follow provisional frames. Never treat them as completed.
+    for (end, previews) in [(1001, false), (1500, true)] {
+        if !matches!(run(root, hashes, request(file, hash, 0, end, previews, vec![]), false)?,
+            Outcome::Failed("timestamp", _)) { return Err("clip"); }
+    }
+    let overrun_seek = VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 500, 1001, true, vec![MASK]), 0).map_err(|_| "seek_start")?;
+    if !matches!(collect(overrun_seek, false)?, Outcome::Failed("timestamp", _)) {
+        return Err("seek_scope");
+    }
     if clip.len() != 1 || clip[0].preview.is_some() { return Err("clip"); }
     check_feature(&clip[0].feature, 500)?;
     // The clip starts a new feature sequence, so its first change is unknown.
@@ -349,6 +366,15 @@ fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<
     {
         return Err("clip");
     }
+    // Half-open non-aligned boundaries must not publish the frame at 0 ms.
+    let aligned = completed(run(root, hashes, request(file, hash, 113, 587, false, vec![MASK]), false)?)?;
+    if aligned.len() != 1 || aligned[0].feature != clip[0].feature { return Err("clip"); }
+    let empty = run(root, hashes, request(file, hash, 113, 390, false, vec![]), false)?;
+    if !matches!(empty, Outcome::Failed("empty_clip", _)) { return Err("clip"); }
+    let warm = VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 113, 587, true, vec![MASK]), 0).map_err(|_| "seek_start")?;
+    let warm = completed(collect(warm, false)?)?;
+    if warm.len() != 1 || warm[0].feature != masked[1].feature { return Err("seek_feature"); }
     // A seek with authorized history must match the same continuous frame.
     let seek = VideoDecoder::start_preview(tools(root, hashes),
         request(file, hash, 500, 1000, true, vec![MASK]), 0).map_err(|_| "seek_start")?;

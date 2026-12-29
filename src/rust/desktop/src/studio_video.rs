@@ -72,7 +72,8 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "r_clear-cache" => ["Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"],
         "s_delete_source" => ["Delete original", "Delete original", "刪除原片", "刪除原始影片", "删除原始视频"],
         "s_unlink_reference" => ["Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"],
-        "s_clear_cache" => ["Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"],
+        "s_clear_cache" => ["Clear in-memory cache", "Clear in-memory cache", "清除記憶體快取", "清除記憶體快取", "清除内存缓存"],
+        "s_clear_cache_effect" => ["This only clears session memory. It does not free disk space or delete the original video.", "This only clears session memory. It does not free disk space or delete the original video.", "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原片。", "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原始影片。", "此操作只清除会话内存，不会释放磁盘空间或删除原始视频。"],
         "s_recovery" => ["Restore pending operation", "Restore pending operation", "還原未完成操作", "還原未完成操作", "恢复未完成操作"],
         "s_bytes" => ["Bytes", "Bytes", "位元組", "位元組", "字节"],
         "s_references" => ["References", "References", "參照數", "參照數", "引用数"],
@@ -107,6 +108,21 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "m_export_portable" => ["Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。", "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。"],
         "m_export_unbound" => ["Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。", "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。"],
         "m_unbound" => ["Changes were saved, but storage could not be verified. Relink the source before managing it.", "Changes were saved, but storage could not be verified. Relink the source before managing it.", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "更改已保存，但无法核实存储来源。管理前请重新关联来源。"],
+        "local_moment_selected" => ["Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
+            "Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
+            "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
+            "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
+            "已选择画面帧。如知道实际输入时间，请填写。新增时留空会采用帧时间。输入早于画面为负偏移，晚于画面为正偏移。"],
+        "local_retained_moment" => ["The exact retained frame cannot be verified. Select a retained moment in the current authorized clip or analyze it again.",
+            "The exact retained frame cannot be verified. Select a retained moment in the current authorised clip or analyse it again.",
+            "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
+            "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
+            "无法核实所选的确切保留帧。请在当前已授权片段中选择保留时刻，或重新分析。"],
+        "local_sync_correct" => ["The selected mapping cannot be corrected with these values. Check its original direction, both times and the current draft. No correction was submitted.",
+            "The selected mapping cannot be corrected with these values. Check its original direction, both times and the current draft. No correction was submitted.",
+            "無法用這些值更正所選對映。請核對原方向、兩個時間及目前草稿。尚未送出更正。",
+            "無法用這些值更正所選對映。請核對原方向、兩個時間及目前草稿。尚未送出更正。",
+            "无法用这些值更正所选映射。请核对原方向、两个时间及当前草稿。尚未提交更正。"],
         "local_annotation_draft" => ["Save or clear the manually edited annotation times before selecting another frame.", "Save or clear the manually edited annotation times before selecting another frame.", "選取其他影格前，請先儲存或清除手動編輯的標註時間。", "選取其他影格前，請先儲存或清除手動編輯的標註時間。", "选择其他帧前，请先保存或清除手动编辑的标注时间。"],
         "local_error" => ["The video operation could not be verified. Review the selection again.", "The video operation could not be verified. Review the selection again.", "無法核實影片操作，請重新檢視選取項目。", "無法核實影片操作，請重新檢視選取項目。", "无法核实视频操作，请重新查看所选项目。"],
         "local_add_unknown" => ["The save could not be verified. Check the workspace before adding files again.", "The save could not be verified. Check the workspace before adding files again.", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "无法核实保存结果。再次添加文件前请先检查工作区。"],
@@ -356,22 +372,12 @@ fn input_in_window(text: &str, moment: &view::Moment) -> bool {
     text.is_empty() || annotation_ms(text).is_some_and(|t| moment.start_ms <= t && t < moment.end_ms)
 }
 
-fn moment_notice(ui: &DeskWindow) {
-    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
-        "Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
-        "Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
-        "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
-        "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
-        "已选择画面帧。如知道实际输入时间，请填写。新增时留空会采用帧时间。输入早于画面为负偏移，晚于画面为正偏移。"));
+fn moment_notice(ui: &DeskWindow) -> StatusDisplay {
+    StatusDisplay::local(ui, "local_moment_selected")
 }
 
-fn retained_moment_notice(ui: &DeskWindow) {
-    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
-        "The exact retained frame cannot be verified. Select a retained moment in the current authorized clip or analyze it again.",
-        "The exact retained frame cannot be verified. Select a retained moment in the current authorised clip or analyse it again.",
-        "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
-        "無法核實所選的確切保留影格。請在目前已授權片段選取保留時刻，或重新分析。",
-        "无法核实所选的确切保留帧。请在当前已授权片段中选择保留时刻，或重新分析。"));
+fn retained_moment_notice(ui: &DeskWindow) -> StatusDisplay {
+    StatusDisplay::local(ui, "local_retained_moment")
 }
 
 fn interval_error(ui: &DeskWindow) -> StatusDisplay {
@@ -514,6 +520,70 @@ fn export_ack(v: &View, lang: i32) -> bool {
             .is_some_and(|d| matches!(d.key, "m_saved" | "m_export_portable"))
 }
 
+// OpenAI-Codex_SyncViewAL: A correction changes exactly one existing mapping.
+fn same_other_sync_draft(base: &Edits, current: &Edits) -> bool {
+    let mut other = current.clone();
+    other.sync_source_clip.clone_from(&base.sync_source_clip);
+    other.sync_target_clip.clone_from(&base.sync_target_clip);
+    other.sync_source_time.clone_from(&base.sync_source_time);
+    other.sync_target_time.clone_from(&base.sync_target_time);
+    same_draft(base, &other)
+}
+
+fn same_sync_fields(a: &Edits, b: &Edits) -> bool {
+    a.sync_source_clip == b.sync_source_clip && a.sync_target_clip == b.sync_target_clip
+        && a.sync_source_time == b.sync_source_time && a.sync_target_time == b.sync_target_time
+}
+
+fn sync_time_text(ms: u64) -> Option<String> {
+    if ms <= 999_999_999_999 { return Some(ms.to_string()); }
+    let hours = ms / 3_600_000;
+    (hours <= 999_999).then(|| format!("{hours}:{:02}:{:02}.{:03}", ms / 60_000 % 60, ms / 1000 % 60, ms % 1000))
+}
+
+fn sync_correct_target<'a>(v: &'a View, base: &Edits, edits: &Edits, id: &str) -> Option<&'a view::SyncProjection> {
+    if !view::sync_id(id) || !v.verified || v.mapping_read_only() || !v.can_configure
+        || v.busy || v.paused || !v.stop_jobs.is_empty() || v.extra.contains_key("confirmation")
+        || v.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+        || !matches!(v.status_code, view::StatusCode::Ready | view::StatusCode::Saved
+            | view::StatusCode::Analyzed | view::StatusCode::Invalid)
+        || !same_other_sync_draft(base, edits)
+    { return None; }
+    let i = usize::try_from(v.sync_index).ok()?;
+    let rows = v.sync_projection.as_ref()?;
+    let row = rows.get(i)?;
+    if row.id != id || rows.iter().filter(|r| r.id == id).count() != 1
+        || !matches!(row.kind, view::SyncKind::Estimate | view::SyncKind::Conflict)
+        || edits.sync_source_clip != row.source || edits.sync_target_clip != row.target
+    { return None; }
+    let [old_a, old_b] = row.anchors?;
+    let (a, b) = (annotation_ms(&edits.sync_source_time)?, annotation_ms(&edits.sync_target_time)?);
+    let (src, dst) = (v.sync_clip_bounds(&row.source)?, v.sync_clip_bounds(&row.target)?);
+    (src.0 <= a && a < src.1 && dst.0 <= b && b < dst.1 && (a, b) != (old_a, old_b)).then_some(row)
+}
+
+fn sync_correction_ack(p: &Pending, v: &View) -> bool {
+    if v.status_code != view::StatusCode::Saved || !v.verified || v.busy || v.paused || !v.stop_jobs.is_empty()
+        || v.extra.contains_key("confirmation") || v.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+        || !StatusDisplay::from_view(v, p.lang, "correct-sync").is_some_and(|d| d.key == "m_saved")
+    { return false; }
+    let (Some(old), Some(new)) = (&p.sync_before, &v.sync_projection) else { return false; };
+    let Some(i) = usize::try_from(v.sync_index).ok() else { return false; };
+    let (Some(before), Some(after)) = (old.get(i), new.get(i)) else { return false; };
+    let times = annotation_ms(&p.edits.sync_source_time).zip(annotation_ms(&p.edits.sync_target_time));
+    if old.len() != new.len() || before.id != p.value || after.id != p.value
+        || before.source != p.edits.sync_source_clip || before.target != p.edits.sync_target_clip
+        || times.map(|(a,b)| [a,b]) != after.anchors || before.anchors == after.anchors
+    { return false; }
+    old.iter().zip(new).enumerate().all(|(j, (a,b))| {
+        a.id == b.id && a.source == b.source && a.target == b.target
+            && (j == i || (a.anchors == b.anchors
+                && ((a.source == before.source && a.target == before.target)
+                    || (a.source == before.target && a.target == before.source)
+                    || (a.kind == b.kind && a.interval == b.interval))))
+    })
+}
+
 fn same_export_draft(base: &Edits, current: &Edits) -> bool {
     let mut comparable = current.clone();
     comparable.transfer_path.clone_from(&base.transfer_path);
@@ -586,8 +656,26 @@ fn recovery_paths(source: &str, staging: &str) -> bool {
     same_batch_path(ap, bp) && !same_batch_path(source, staging)
 }
 
+// OpenAI-Codex_SyncViewAL: Reject path spellings that could forge or redirect a review.
+fn review_path_valid(path: &str) -> bool {
+    local_path(path).is_some() && path.chars().count() <= 4096
+        && !path.split(['/', '\\']).any(|part| part == "." || part == "..")
+        && !path.chars().any(|c| c.is_control() || matches!(c,
+            '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}' | '\u{070f}'
+            | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'))
+        && {
+            #[cfg(windows)]
+            { let b = path.as_bytes(); b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && !path[2..].contains(':') }
+            #[cfg(not(windows))]
+            { true }
+        }
+}
+
 // Reconstruct only exact service renderings from already checked structured fields.
-// A mismatch keeps the original warning visible and cannot change the review receipt.
+// A mismatch withdraws the review rather than displaying unverified text.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AreaDisplay {
@@ -608,6 +696,7 @@ struct ReviewDisplay { body: ReviewBody, shown: String }
 
 impl ReviewDisplay {
     fn wire(&self, lang: i32) -> Option<String> {
+        if !(0..5).contains(&lang) { return None; }
         let word = |key: &str| video_word(lang, key);
         let line = |key: &str, value: String| Some(format!("{}: {}", word(key)?, value));
         let bounds = |r: [u32; 4]| format!("({}, {}, {}, {})", r[0], r[1],
@@ -631,6 +720,7 @@ impl ReviewDisplay {
                 let mut lines = vec![word(key)?.into(), line("s_stage", stage.to_string())?,
                     line("r_source", path.clone())?, format!("SHA-256: {sha}"),
                     line("s_bytes", number(*bytes)?)?, line("s_references", number(*references)?)?];
+                if *key == "s_clear_cache" { lines.push(word("s_clear_cache_effect")?.into()); }
                 if let Some(proof) = recovery {
                     lines.push(line("s_staging", proof.staging.clone())?);
                     lines.push(word(match proof.state {
@@ -647,9 +737,25 @@ impl ReviewDisplay {
     }
 
     fn from_view(v: &View, lang: i32, storage: Option<&StorageReview>) -> Option<Self> {
+        if !(0..5).contains(&lang) || v.status_code != view::StatusCode::Confirm { return None; }
         let confirmation = v.extra.get("confirmation")?;
         let kind = confirmation.get("kind")?.as_str()?;
+        let token = confirmation.get("token")?.as_str()?;
+        let path = confirmation.get("details")?.get("path")?.as_str()?;
+        // OpenAI-Codex_SyncViewAL: A receipt is displayed only with its exact challenge.
+        if !view::hex(token, 32) || !review_path_valid(path)
+            || v.extra.get("review_token").and_then(Value::as_str) != Some(token)
+            || v.extra.get("review_path").and_then(Value::as_str) != Some(path)
+        { return None; }
         let body = if let Some(st) = storage {
+            let mapped = match st.kind.as_str() {
+                "review-delete" => "delete_source", "review-unlink" => "unlink_reference",
+                "review-clear-cache" => "clear_cache", "review-recovery" => "recovery", _ => return None,
+            };
+            if confirmation.as_object()?.len() != 3 || kind != st.kind || token != st.token || path != st.path
+                || v.extra.get("review_kind").and_then(Value::as_str) != Some(mapped)
+                || v.extra.get("review_stage").and_then(Value::as_u64) != Some(u64::from(st.stage))
+            { return None; }
             let row = v.storage_items.get(st.index)?;
             let key = match st.kind.as_str() {
                 "review-delete" => "s_delete_source", "review-unlink" => "s_unlink_reference",
@@ -660,10 +766,38 @@ impl ReviewDisplay {
             ReviewBody::Storage { key, stage:st.stage, path:st.path.clone(), sha:st.digest.clone(),
                 bytes:count(&row.size), references:count(&row.references), recovery:st.recovery.clone() }
         } else {
+            let mapped = match kind { "review-area" => "area", "reload" => "reload", "merge" => "merge", _ => return None };
+            let fields = confirmation.as_object()?;
+            let import = matches!(kind, "reload" | "merge");
+            if v.extra.get("review_kind").and_then(Value::as_str) != Some(mapped)
+                || v.extra.get("review_stage").and_then(Value::as_u64) != Some(1)
+                || fields.len() != (if import { 5 } else { 3 })
+                || (import && (confirmation.get("requires_trust_reviews").and_then(Value::as_bool) != Some(true)
+                    || confirmation.get("trusted_sha256") != confirmation.get("details").and_then(|d| d.get("sha256"))))
+            { return None; }
             let detail = confirmation.get("details")?.clone();
             match kind {
-                "review-area" => ReviewBody::Area(serde_json::from_value(detail).ok()?),
-                "reload" | "merge" => ReviewBody::Import(serde_json::from_value(detail).ok()?),
+                "review-area" => {
+                    let a: AreaDisplay = serde_json::from_value(detail).ok()?;
+                    let valid_rect = |r: [u32;4]| r[2] > 0 && r[3] > 0
+                        && r[0].checked_add(r[2]).is_some_and(|n| n <= 65535)
+                        && r[1].checked_add(r[3]).is_some_and(|n| n <= 65535);
+                    let [x,y,w,h] = a.rect;
+                    if !view::hex(&a.game_id,32) || !view::hex(&a.clip_id,32) || !view::hex(&a.clip_sha256,64)
+                        || !review_path_valid(&a.path) || a.start_ms >= a.end_ms || a.end_ms > i64::MAX as u64 || !valid_rect(a.rect)
+                        || a.masks.len() > 64 || a.masks.iter().enumerate().any(|(i,r)|
+                            !valid_rect(*r) || a.masks[..i].contains(r) || r[0] < x || r[1] < y
+                                || u64::from(r[0])+u64::from(r[2]) > u64::from(x)+u64::from(w)
+                                || u64::from(r[1])+u64::from(r[3]) > u64::from(y)+u64::from(h))
+                    { return None; }
+                    ReviewBody::Area(a)
+                }
+                "reload" | "merge" => {
+                    let a: ImportDisplay = serde_json::from_value(detail).ok()?;
+                    if !view::hex(&a.game_id,32) || !view::hex(&a.sha256,64) || !review_path_valid(&a.path)
+                    { return None; }
+                    ReviewBody::Import(a)
+                }
                 _ => return None,
             }
         };
@@ -823,6 +957,7 @@ struct Pending {
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
     batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
     recheck: Option<u64>, ingest_wire: Option<(u64, Value)>, visual_focus: Option<u64>,
+    sync_before: Option<Vec<view::SyncProjection>>,
 }
 // Only a successfully acknowledged ingest may publish these local frame times.
 // No source pixels or user-entered values are retained here.
@@ -1096,6 +1231,26 @@ struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
     trusted_sha: Option<String>, storage: Option<StorageReview>, display: Option<ReviewDisplay>,
 }
+impl Review {
+    // OpenAI-Codex_SyncViewAL: The visible controls must still describe the bound receipt.
+    fn controls_match(&self, ui: &DeskWindow) -> bool {
+        let Some(display) = self.display.as_ref() else { return false; };
+        let path = match &display.body {
+            ReviewBody::Area(a) => a.path.as_str(), ReviewBody::Import(a) => a.path.as_str(),
+            ReviewBody::Storage { path, .. } => path.as_str(),
+        };
+        let kind = match self.kind.as_str() {
+            "review-area" => "area", "reload" => "reload", "merge" => "merge",
+            "review-delete" => "delete_source", "review-unlink" => "unlink_reference",
+            "review-clear-cache" => "clear_cache", "review-recovery" => "recovery", _ => return false,
+        };
+        let s = ui.global::<Studio>();
+        !display.shown.is_empty() && s.get_v_review_detail().as_str() == display.shown
+            && s.get_v_review_token().as_str() == self.token && s.get_v_review_kind().as_str() == kind
+            && s.get_v_review_path().as_str() == path
+            && s.get_v_review_stage() == self.storage.as_ref().map_or(1, |st| i32::from(st.stage))
+    }
+}
 // OpenAI-Codex_ProgressHostAD: Position is derived only from accepted sampler frames.
 struct AnalysisProgress {
     start: u64,
@@ -1211,6 +1366,7 @@ pub(super) struct VideoHost {
     invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
     locale_lang: Option<i32>, recheck_basis: Option<RecheckBasis>, recheck_serial: u64,
+    sync_paint_key: Option<(i32, Option<u64>)>, published_sync_enabled: Option<bool>,
     shown_moment: Option<MomentProof>, moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
@@ -1228,6 +1384,23 @@ pub(super) struct VideoHost {
 }
 
 impl VideoHost {
+    // OpenAI-Codex_SyncViewAL: Direction labels are display only and never authorize a write.
+    fn publish_sync_selection(&self, ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        let focused = ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+        let pair = if focused && !self.busy() && !self.paused && !self.faulted && !self.revoke_needed && self.review.is_none() {
+            self.view.as_ref().and_then(View::selected_sync_pair)
+        } else { None };
+        let (source, target) = pair.unwrap_or(("", ""));
+        if s.get_v_sync_selected_source().as_str() != source { s.set_v_sync_selected_source(source.into()); }
+        if s.get_v_sync_selected_target().as_str() != target { s.set_v_sync_selected_target(target.into()); }
+    }
+
+    fn clear_sync_selection(ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        s.set_v_sync_selected_source("".into()); s.set_v_sync_selected_target("".into());
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.needs_enter || self.revoke_needed || !self.releases.is_empty() || self.pending.is_some()
             || self.fingerprint.is_some() || self.batch.is_some() || self.decode.is_some() || !self.retiring.is_empty()
@@ -1312,6 +1485,7 @@ impl VideoHost {
     }
 
     fn invalidate_observation(&mut self, ui: &DeskWindow) {
+        self.clear_sync_frame(ui);
         if self.observation_scope.is_some() {
             if let Some(expected) = self.baseline.as_ref().map(|b| b.annotation_time.clone()) {
                 self.clear_annotation_projection(ui, &expected);
@@ -1323,6 +1497,17 @@ impl VideoHost {
         }
         self.observation_scope = None; self.observation_lang = None;
         View::clear_evidence(ui);
+    }
+
+    fn sync_selection_matches(&self, ui: &DeskWindow, p: &Pending, fresh: &View) -> bool {
+        let Some(old) = self.view.as_ref() else { return false; };
+        if old.same_sync_content(fresh) { return true; }
+        // Only an expired, locally bound receipt may disappear on a read-only selection.
+        p.action == "select-sync" && p.edits == Edits::read(ui)
+            && p.lang == ui.global::<Desk>().get_lang() && self.observation_lang == Some(p.lang)
+            && self.observation_scope.as_ref().is_some_and(|e| same_observation_scope(e, &p.edits))
+            && old.selected_evidence.as_ref().is_some_and(|e| self.observation_proven(ui, old, &e.proposal_id))
+            && old.sync_evidence_dropped(fresh)
     }
 
     fn observation_proven(&self, ui: &DeskWindow, v: &View, proposal: &str) -> bool {
@@ -1354,7 +1539,21 @@ impl VideoHost {
         }
     }
 
+    // OpenAI-Codex_SyncViewAL: Restore the ordinary timeline label when a retained frame is cleared.
+    fn clear_shown_moment(&mut self, ui: &DeskWindow) {
+        if self.shown_moment.take().is_some() {
+            self.last_frame = None;
+            Self::clear_preview(ui);
+            if self.playback.is_none() {
+                if let Some(v) = self.view.as_ref() {
+                    ui.global::<Studio>().set_v_time_label(v.time_label.as_str().into());
+                }
+            }
+        }
+    }
+
     fn clear_moment(&mut self, ui: &DeskWindow) {
+        self.clear_shown_moment(ui);
         if let Some(choice) = self.moment_choice.take() {
             self.clear_annotation_projection(ui, &choice.moment.frame_ms.to_string());
         }
@@ -1446,6 +1645,7 @@ impl VideoHost {
             if let (Some((decoded, reviews)), Some(v)) = (result, fresh) {
                 self.decoded_evidence = decoded; self.review_evidence = reviews;
                 self.view = Some(v.clone());
+                self.sync_paint_key = None; self.published_sync_enabled = None;
                 self.render_moments(ui);
                 return;
             }
@@ -1475,6 +1675,7 @@ impl VideoHost {
     }
 
     fn clear_visual_cues(&mut self, ui: &DeskWindow) {
+        self.clear_sync_frame(ui);
         self.cue_session = None;
         for d in &mut self.decoded_evidence { d.cue = None; d.patches = PatchCues::default(); }
         self.published_cues.clear(); self.published_moments.clear(); self.moment_lang = None;
@@ -1515,9 +1716,19 @@ impl VideoHost {
         let rows = self.available_moments(ui);
         let cues: Vec<_> = rows.iter().map(|(_, m)| self.local_cue(ui, m)).collect();
         let lang = ui.global::<Desk>().get_lang();
-        if self.published_moments != rows || self.published_cues != cues || self.moment_lang != Some(lang) {
-            View::paint_moments_with_cues(ui, &rows.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), &cues);
+        let sync_enabled = !self.busy() && !self.paused && self.review.is_none()
+            && self.view.as_ref().is_some_and(|v| !v.busy && !v.paused && !v.mapping_read_only())
+            && self.baseline.as_ref().is_some_and(|base| same_sync_fields(base, &Edits::read(ui)));
+        if self.published_moments != rows || self.published_cues != cues || self.moment_lang != Some(lang)
+            || self.published_sync_enabled != Some(sync_enabled)
+        {
+            let details = if sync_enabled {
+                self.view.as_ref().zip(self.grant.as_ref()).map(|(v,g)| rows.iter()
+                    .map(|(_, m)| v.sync_estimate_lines(&g.clip, m.frame_ms, lang)).collect::<Vec<_>>()).unwrap_or_default()
+            } else { Vec::new() };
+            View::paint_moments_with_sync(ui, &rows.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), &cues, &details);
             self.published_moments = rows; self.published_cues = cues; self.moment_lang = Some(lang);
+            self.published_sync_enabled = Some(sync_enabled);
         }
         if self.moment_choice.as_ref().is_some_and(|c|
             self.grant.as_ref() != Some(&c.grant) || self.epoch != c.epoch
@@ -1525,6 +1736,33 @@ impl VideoHost {
                 || !self.published_moments.iter().any(|(_, m)| *m == c.moment)
                 || Edits::read(ui).annotation_time != c.moment.frame_ms.to_string()) {
             self.clear_moment(ui);
+        }
+    }
+
+    // OpenAI-Codex_SyncViewAL: Remove frame estimates immediately when their proof is cleared.
+    fn clear_sync_frame(&mut self, ui: &DeskWindow) {
+        if self.sync_paint_key.is_some_and(|(_, at)| at.is_some()) {
+            if let Some(v) = self.view.as_ref() { v.paint_sync(ui, None); }
+        }
+        self.sync_paint_key = None;
+    }
+
+    fn render_sync(&mut self, ui: &DeskWindow) {
+        let Some(v) = self.view.as_ref() else { self.sync_paint_key = None; return; };
+        let lang = ui.global::<Desk>().get_lang();
+        let has_frame = v.sync_projection.as_ref().is_some_and(|rows| rows.iter().any(|r| r.frame.is_some()));
+        let focused = ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+        let proof = v.selected_evidence.as_ref().filter(|_| has_frame && focused && !self.paused).and_then(|selected| {
+            if !self.review_current(ui, v, &selected.proposal_id) { return None; }
+            let grant = self.grant.as_ref()?;
+            let edits = Edits::read(ui);
+            self.review_evidence.iter().find(|e| e.matches(&selected.proposal_id, grant, &edits, v))
+                .map(|e| (e.clip.as_str(), e.at_ms))
+        });
+        let key = (lang, proof.map(|(_, at)| at));
+        if self.sync_paint_key != Some(key) {
+            v.paint_sync(ui, proof);
+            self.sync_paint_key = Some(key);
         }
     }
 
@@ -1580,7 +1818,7 @@ impl VideoHost {
         let time = moment.frame_ms.to_string();
         s.set_v_annotation_time(time.as_str().into());
         if let Some(base) = self.baseline.as_mut() { base.annotation_time = time; }
-        moment_notice(ui);
+        self.status_display = Some(moment_notice(ui));
     }
 
     fn annotation_allowed(&self, ui: &DeskWindow, correction: bool) -> bool {
@@ -1799,6 +2037,7 @@ impl VideoHost {
     }
 
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        Self::clear_sync_selection(ui);
         self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
@@ -1938,6 +2177,7 @@ impl VideoHost {
     }
 
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
+        Self::clear_sync_selection(ui);
         self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
@@ -2016,6 +2256,7 @@ impl VideoHost {
     }
 
     fn write_ack(p: &Pending, v: &View) -> bool {
+        if p.action == "correct-sync" { return sync_correction_ack(p, v); }
         if matches!(p.action.as_str(), "confirm-observation" | "reject-observation" | "correct-observation") {
             return observation_reply(p, v);
         }
@@ -2081,7 +2322,7 @@ impl VideoHost {
                 base.configuration_name.clone_from(&e.configuration_name);
                 base.configuration_value.clone_from(&e.configuration_value);
             }
-            "save-sync" => {
+            "save-sync" | "correct-sync" => {
                 base.sync_source_clip.clone_from(&e.sync_source_clip); base.sync_target_clip.clone_from(&e.sync_target_clip);
                 base.sync_source_time.clone_from(&e.sync_source_time); base.sync_target_time.clone_from(&e.sync_target_time);
             }
@@ -2230,6 +2471,7 @@ impl VideoHost {
     }
 
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        Self::clear_sync_selection(ui);
         // OpenAI-Codex_RecheckHostAH: Invalidate every in-flight reread on blur.
         self.invalidate_recheck_serial();
         ui.global::<Studio>().set_v_can_recheck(false);
@@ -2241,7 +2483,8 @@ impl VideoHost {
         }
         self.clear_visual_cues(ui);
         self.decoded_evidence.clear(); self.review_evidence.clear();
-        self.last_frame = None; self.preview_result = None; self.shown_moment = None;
+        self.clear_shown_moment(ui);
+        self.last_frame = None; self.preview_result = None;
         Self::clear_preview(ui);
         let s = ui.global::<Studio>();
         s.set_v_prediction_current(false); s.set_v_prediction_status("".into());
@@ -2279,6 +2522,7 @@ impl VideoHost {
     }
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
+        Self::clear_sync_selection(ui);
         self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
@@ -2357,7 +2601,8 @@ impl VideoHost {
             self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         }
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
+            sync_before: if action == "correct-sync" { self.view.as_ref().and_then(|v| v.sync_projection.clone()) } else { None } });
         // Capture focus at submission, never at reply time.
         if matches!(action, "analyze" | "seek" | "select-clip")
             && self.visual_current(ui, Some(self.recheck_serial)) {
@@ -2544,7 +2789,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None, sync_before:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -2577,7 +2822,7 @@ impl VideoHost {
         let Some(r) = self.preview_result.take() else { return; };
         if r.moment.as_ref().is_some_and(|p|
             r.feature.at_ms != p.moment.frame_ms || !self.moment_preview_current(ui, p)) {
-            retained_moment_notice(ui); return;
+            self.status_display = Some(retained_moment_notice(ui)); return;
         }
         if !self.visual_current(ui, r.visual_focus)
             || self.context.as_ref() != Some(&r.context) || Context::read(ui).as_ref() != Some(&r.context)
@@ -2590,6 +2835,7 @@ impl VideoHost {
         pixels.make_mut_bytes().copy_from_slice(&r.image.rgb);
         let s = ui.global::<Studio>();
         s.set_v_preview(slint::Image::from_rgb8(pixels)); s.set_v_has_preview(true);
+        if r.moment.is_some() { s.set_v_time_label(format!("{} ms", r.feature.at_ms).into()); }
         self.shown_moment = r.moment;
         self.last_frame = Some((r.job, r.feature, r.edits));
     }
@@ -2772,7 +3018,10 @@ impl VideoHost {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); self.status_display = Some(interval_error(ui)); return true;
             }
-            let valid = matches!(r.kind.as_str(), "review-area" | "reload" | "merge" |
+            // A changed language or altered detail cannot confirm an earlier rendering.
+            let displayed = r.controls_match(ui) && r.display.as_ref().is_some_and(|d|
+                d.present(ui, r.storage.as_ref()).as_deref() == Some(d.shown.as_str()));
+            let valid = displayed && matches!(r.kind.as_str(), "review-area" | "reload" | "merge" |
                 "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery")
                 && r.token == value && r.epoch == self.epoch && self.context.as_ref() == Some(&r.context)
                 && r.edits == Edits::read(ui)
@@ -2853,15 +3102,16 @@ impl VideoHost {
                 let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
             }
             "preview-moment" => {
-                if !value.is_empty() { retained_moment_notice(ui); return true; }
-                let Some(proof) = self.retained_moment(ui) else { retained_moment_notice(ui); return true; };
+                if !value.is_empty() { self.status_display = Some(retained_moment_notice(ui)); return true; }
+                let Some(proof) = self.retained_moment(ui) else { self.status_display = Some(retained_moment_notice(ui)); return true; };
                 let Some(position) = moment_position(proof.evidence.interval, proof.moment.frame_ms)
-                    else { retained_moment_notice(ui); return true; };
+                    else { self.status_display = Some(retained_moment_notice(ui)); return true; };
                 if self.submit(ui, worker, "seek", &position.to_string(), json!({}), false, None, None) {
                     self.seek = Some(Seek { position, playback:false, cancelled:false, moment:Some(proof) });
-                    self.last_frame = None; self.shown_moment = None; Self::clear_preview(ui);
+                    self.clear_shown_moment(ui);
+                    self.last_frame = None; Self::clear_preview(ui);
                     ui.global::<Studio>().set_v_prediction_current(false);
-                } else { retained_moment_notice(ui); }
+                } else { self.status_display = Some(retained_moment_notice(ui)); }
             }
             "seek" => {
                 let Some(position) = value.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
@@ -2961,6 +3211,15 @@ impl VideoHost {
                 ui.global::<Studio>().set_v_prediction_current(false); Self::clear_preview(ui);
                 let _ = self.submit(ui, worker, action, "", json!({}), false, None, None);
             }
+            "correct-sync" => {
+                let edits = Edits::read(ui);
+                let allowed = !self.busy() && self.review.is_none()
+                    && self.view.as_ref().zip(self.baseline.as_ref())
+                        .is_some_and(|(v, base)| sync_correct_target(v, base, &edits, value).is_some());
+                if allowed {
+                    let _ = self.submit(ui, worker, action, value, json!({}), true, None, None);
+                } else { self.status_display = Some(StatusDisplay::local(ui, "local_sync_correct")); }
+            }
             "reload" | "merge" | "analyze" | "add-mask" | "remove-mask" |
             "save-annotation" | "save-configuration" | "save-sync" => {
                 if matches!(action, "reload" | "merge") && (!ui.global::<Studio>().get_v_trust_import()
@@ -3023,11 +3282,49 @@ impl VideoHost {
     fn accept_view(&mut self, ui: &DeskWindow, v: &View, p: &Pending) {
         let s = ui.global::<Studio>();
         v.paint(ui);
+        if let Some(proof) = self.shown_moment.as_ref() {
+            let current = self.moment_preview_current(ui, proof)
+                && self.media_scope(ui).is_some_and(|m|
+                    proof.evidence.matches(&m.grant.context, m.epoch, &m.grant, &m.edits, v, proof.moment.frame_ms)
+                        && moment_proven(&proof.moment, &m.grant.context, m.epoch, &m.grant, &m.edits, v, &self.decoded_evidence))
+                && self.last_frame.as_ref().is_some_and(|(_, f, _)| f.at_ms == proof.moment.frame_ms);
+            if current {
+                s.set_v_time_label(format!("{} ms", proof.moment.frame_ms).into());
+            } else {
+                self.clear_shown_moment(ui);
+                if self.playback.is_none() { s.set_v_time_label(v.time_label.as_str().into()); }
+            }
+        }
+        if p.action == "select-sync" && self.view.as_ref().is_some_and(|old| old.sync_evidence_dropped(v)) {
+            self.invalidate_observation(ui);
+            self.observation_clear_needed = false;
+            self.review_evidence.clear();
+        }
+        v.paint_sync(ui, None);
+        self.sync_paint_key = None;
+        self.published_sync_enabled = None;
         self.locale_lang = Some(ui.global::<Desk>().get_lang());
         self.status_display = StatusDisplay::from_view(v, p.lang, &p.action);
         self.progress_display = StatusDisplay::progress(v, p.lang);
         self.reconcile_links(ui, v);
         if v.mapping_read_only() { s.set_v_can_compose(false); }
+        // Populate only an untouched sync editor after the selected row is acknowledged.
+        if p.action == "select-sync" && !v.mapping_read_only() && Edits::read(ui) == p.edits
+            && self.baseline.as_ref().is_some_and(|base| same_sync_fields(base, &p.edits))
+            && p.value.parse::<i32>().ok() == Some(v.sync_index) && p.value == v.sync_index.to_string()
+        {
+            let row = usize::try_from(v.sync_index).ok().and_then(|i| v.sync_projection.as_ref()?.get(i));
+            if let Some(row) = row.filter(|r| matches!(r.kind, view::SyncKind::Estimate | view::SyncKind::Conflict)) {
+                if let Some((a,b)) = row.anchors.and_then(|[a,b]| sync_time_text(a).zip(sync_time_text(b))) {
+                    s.set_v_sync_source_clip(row.source.as_str().into()); s.set_v_sync_target_clip(row.target.as_str().into());
+                    s.set_v_sync_source_time(a.as_str().into()); s.set_v_sync_target_time(b.as_str().into());
+                    if let Some(base) = self.baseline.as_mut() {
+                        base.sync_source_clip.clone_from(&row.source); base.sync_target_clip.clone_from(&row.target);
+                        base.sync_source_time = a; base.sync_target_time = b;
+                    }
+                }
+            }
+        }
         if !v.mapping_read_only() && matches!(p.action.as_str(), "leave" | "select-clip" | "add-clip")
             && Edits::read(ui) == p.edits {
             if let Some((clip, _)) = v.selected() {
@@ -3050,32 +3347,28 @@ impl VideoHost {
         }
         s.set_v_can_pause(false); s.set_v_can_resume(false); s.set_v_can_cancel(false); s.set_v_busy(false);
         if let Some(c) = v.extra.get("confirmation") {
-            let Some(ctx) = self.context.clone() else { self.revoke_needed = true; return; };
+            let Some(ctx) = self.context.clone() else { self.reject_review(ui, p, v); return; };
             let kind = c.get("kind").and_then(Value::as_str).unwrap_or("");
             let token = c.get("token").and_then(Value::as_str).unwrap_or("");
             if matches!(kind, "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery") {
                 if let Some(st) = Self::storage_challenge(v, &ctx, &p.action, &p.value, p.storage_review.as_ref()) {
+                    let Some(mut display) = ReviewDisplay::from_view(v, p.lang, Some(&st)) else {
+                        self.reject_review(ui, p, v); return;
+                    };
+                    let Some(detail) = display.present(ui, Some(&st)).filter(|s| !s.is_empty()) else {
+                        self.reject_review(ui, p, v); return;
+                    };
+                    display.shown = detail.clone();
                     let mapped = match kind { "review-delete" => "delete_source", "review-unlink" => "unlink_reference",
                         "review-recovery" => "recovery", _ => "clear_cache" };
                     s.set_v_review_kind(mapped.into()); s.set_v_review_token(st.token.as_str().into());
-                    // The panel requires a nonempty review path but displays recovery paths only in the detail.
                     s.set_v_review_path(st.path.as_str().into());
                     s.set_v_review_stage(i32::from(st.stage));
-                    let mut display = ReviewDisplay::from_view(v, p.lang, Some(&st));
-                    let raw = v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("");
-                    let recovery = if kind == "review-recovery" {
-                        let Some(note) = recovery_detail(ui, &st) else { self.revoke_needed = true; return; };
-                        Some(note)
-                    } else { None };
-                    let detail = display.as_ref().and_then(|d| d.present(ui, Some(&st))).unwrap_or_else(|| {
-                        if let Some(note) = recovery { format!("{raw}\n{note}") } else { raw.to_owned() }
-                    });
-                    if let Some(d) = display.as_mut() { d.shown = detail.clone(); }
                     s.set_v_review_detail(detail.into());
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
                     self.review = Some(Review { token:st.token.clone(), kind:st.kind.clone(), edits:Edits::read(ui),
-                        context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st), display });
-                } else { self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                        context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st), display:Some(display) });
+                } else { self.reject_review(ui, p, v); }
             } else {
                 let mapped = match kind { "review-area" => "area", "reload" => "reload", "merge" => "merge", _ => "" };
                 let trusted_sha = if matches!(kind, "reload" | "merge") {
@@ -3104,22 +3397,31 @@ impl VideoHost {
                 };
                 if v.status_code == view::StatusCode::Confirm && view::hex(token,32) && !mapped.is_empty() && kind == p.action && bound
                     && (!matches!(kind, "reload" | "merge") || trusted_sha.is_some()) {
-                    let mut display = ReviewDisplay::from_view(v, p.lang, None);
-                    if let Some(d) = display.as_mut() {
-                        if let Some(text) = d.present(ui, None) { d.shown = text; }
-                    }
-                    let detail = display.as_ref().map(|d| d.shown.as_str())
-                        .unwrap_or_else(|| v.extra.get("review_detail").and_then(Value::as_str).unwrap_or(""));
+                    let Some(mut display) = ReviewDisplay::from_view(v, p.lang, None) else {
+                        self.reject_review(ui, p, v); return;
+                    };
+                    let Some(detail) = display.present(ui, None).filter(|s| !s.is_empty()) else {
+                        self.reject_review(ui, p, v); return;
+                    };
+                    display.shown = detail.clone();
                     s.set_v_review_detail(detail.into());
                     self.review = Some(Review { token:token.into(), kind:kind.into(), edits,
-                        context:ctx, epoch:self.epoch, trusted_sha, storage:None, display });
+                        context:ctx, epoch:self.epoch, trusted_sha, storage:None, display:Some(display) });
                     s.set_v_review_kind(mapped.into()); s.set_v_review_token(token.into());
                     s.set_v_review_path(details.and_then(|d| d.get("path")).and_then(Value::as_str).unwrap_or("").into());
 
                     s.set_v_review_stage(1);
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
-                } else { self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                } else { self.reject_review(ui, p, v); }
             }
+        } else if v.status_code == view::StatusCode::Confirm
+            || v.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || ["review_kind", "review_token", "review_path", "review_detail"].iter()
+                .any(|key| v.extra.get(*key).and_then(Value::as_str) != Some(""))
+        {
+            self.reject_review(ui, p, v);
+            if !v.extra.contains_key("confirmation") { self.revoke_needed = true; }
+            return;
         } else { self.clear_review(ui); }
         // A receipt is never carried through a different operation or source.
         // A language refresh may change its description and receipt, but not its identity.
@@ -3186,6 +3488,13 @@ impl VideoHost {
             self.baseline = Some(Edits::read(ui));
         }
         self.dirty = self.baseline.as_ref().is_some_and(|base| !same_draft(base, &Edits::read(ui)));
+    }
+
+    // OpenAI-Codex_SyncViewAL: Never publish a challenge whose complete display failed validation.
+    fn reject_review(&mut self, ui: &DeskWindow, p: &Pending, v: &View) {
+        self.clear_review(ui);
+        self.abandon_reply(p, Some(v));
+        self.status_display = Some(StatusDisplay::local(ui, "local_error"));
     }
 
     fn abandon_reply(&mut self, p: &Pending, v: Option<&View>) {
@@ -3291,7 +3600,7 @@ impl VideoHost {
                     || p.edits != Edits::read(ui) || invalid_review || invalid_prediction || availability_reply || self.busy() || self.review.is_some() || self.faulted || self.revoke_needed
                     || !v.as_ref().is_some_and(|v| mapping_reply_allowed(v, &p.action, &p.value, p.lang))
                     || (p.action == "select-sync" && !self.view.as_ref().is_some_and(|old|
-                        v.as_ref().is_some_and(|fresh| old.sync_maps == fresh.sync_maps))));
+                        v.as_ref().is_some_and(|fresh| old.same_sync_content(fresh)))));
                 let mapping_lost = was_mapping && !mapping_reply && !released;
                 if mapping_reply && !mapping_leave && !mapping_rejected && !was_mapping {
                     self.recheck_basis = None; self.grant = None; self.bound.clear(); self.last_frame = None;
@@ -3422,6 +3731,10 @@ impl VideoHost {
                         || !p.reference.as_ref().is_some_and(|t| self.reference_current(ui, t)
                             && self.view.as_ref().is_some_and(|old| reference_reply(old, &v, t)))) {
                         self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
+                    } else if p.action == "select-sync" && (!edits_match
+                        || p.value != v.sync_index.to_string()
+                        || !self.sync_selection_matches(ui, &p, &v)) {
+                        self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                     } else if matches!(p.action.as_str(), "select-observation" | "clear-observation")
                         && !observation_reply(&p, &v) {
                         self.invalidate_observation(ui); self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
@@ -3522,13 +3835,13 @@ impl VideoHost {
                                         if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id); }
                                         else { self.revoke_needed = true; }
                                         if seek.playback { self.play_state = if self.play_cancelled { 0 } else { 5 }; }
-                                        if !seek.cancelled && moment_request { retained_moment_notice(ui); }
+                                        if !seek.cancelled && moment_request { self.status_display = Some(retained_moment_notice(ui)); }
                                         else if !seek.cancelled && (!seek.playback || !self.play_cancelled) { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                                     }
                                 } else {
                                     if seek.playback { self.play_state = 5; self.revoke_needed = true; }
                                     else if v.extra.contains_key("preview_at_ms") { self.revoke_needed = true; }
-                                    if seek.moment.is_some() && !seek.cancelled { retained_moment_notice(ui); }
+                                    if seek.moment.is_some() && !seek.cancelled { self.status_display = Some(retained_moment_notice(ui)); }
                                 }
                             } else {
                                 self.abandon_reply(&p, Some(&v));
@@ -3560,7 +3873,7 @@ impl VideoHost {
                 let Some(d) = self.decode.as_ref() else { break; };
                 if d.moment_preview.as_ref().is_some_and(|p| !self.moment_preview_current(ui, p)) {
                     self.retire(); self.last_frame = None; Self::clear_preview(ui);
-                    retained_moment_notice(ui); break;
+                    self.status_display = Some(retained_moment_notice(ui)); break;
                 }
                 if d.epoch != self.epoch || active.as_ref() != Some(&d.context) || d.edits != Edits::read(ui) {
                     self.retire(); self.last_frame = None; Self::clear_preview(ui); self.status_display = Some(StatusDisplay::local(ui, "local_error")); break;
@@ -3570,7 +3883,7 @@ impl VideoHost {
                         if self.decode.as_ref().is_some_and(|d| d.preview.is_none()
                             && d.moment_preview.as_ref().is_some_and(|p| frame.feature.at_ms != p.moment.frame_ms)) {
                             self.retire(); self.last_frame = None; Self::clear_preview(ui);
-                            retained_moment_notice(ui); break;
+                            self.status_display = Some(retained_moment_notice(ui)); break;
                         }
                         let d = self.decode.as_mut().unwrap();
                         if let Some(sampler) = d.sampler.as_mut() {
@@ -3632,7 +3945,7 @@ impl VideoHost {
                                 (d.job.take(), d.feature.take(), d.preview.take(), id.as_ref()) {
                                 self.preview_result = Some(PreviewResult { context:d.context.clone(), epoch:d.epoch,
                                     edits:d.edits.clone(), job, feature, image, moment:d.moment_preview.take(), visual_focus:d.visual_focus });
-                            } else if moment_request { retained_moment_notice(ui); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                            } else if moment_request { self.status_display = Some(retained_moment_notice(ui)); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                             if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
                             else { self.revoke_needed = true; }
                         }
@@ -3646,7 +3959,7 @@ impl VideoHost {
                         self.last_frame = None; Self::clear_preview(ui);
                         if analysis && matches!(reason, "timeout" | "decode_limit") {
                             self.status_display = Some(StatusDisplay::limit(ui, reason == "timeout"));
-                        } else if moment_request { retained_moment_notice(ui); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                        } else if moment_request { self.status_display = Some(retained_moment_notice(ui)); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                         break;
                     }
                     None => break,
@@ -3716,10 +4029,12 @@ impl VideoHost {
             }
             self.render_batch(ui);
             self.render_moments(ui);
+            self.render_sync(ui);
             self.render_recheck(ui, worker.busy());
             if let Some(base) = &self.baseline {
                 self.dirty = !same_draft(base, &Edits::read(ui)) || !batch_draft(ui).is_empty();
             }
+            self.publish_sync_selection(ui);
             s.set_v_busy(self.busy()); s.set_v_paused(self.paused);
             s.set_v_can_pause(self.decode.as_ref().is_some_and(|d| d.sampler.is_some()) && !self.paused && self.pending.is_none());
             s.set_v_can_resume(self.decode.as_ref().is_some_and(|d| d.sampler.is_some()) && self.paused && self.pending.is_none());
@@ -3747,9 +4062,8 @@ impl VideoHost {
                 if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
                 self.clear_review(ui);
             }
-            if self.last_frame.is_none() { self.shown_moment = None; }
-            if self.shown_moment.as_ref().is_some_and(|p| !self.moment_preview_current(ui, p)) {
-                self.shown_moment = None; self.last_frame = None; Self::clear_preview(ui);
+            if self.last_frame.is_none() || self.shown_moment.as_ref().is_some_and(|p| !self.moment_preview_current(ui, p)) {
+                self.clear_shown_moment(ui);
                 s.set_v_prediction_current(false);
             }
             if self.last_frame.as_ref().is_some_and(|(_,_,e)| *e != current) {
@@ -3769,15 +4083,24 @@ impl VideoHost {
             }
             self.render_media(ui);
             let lang = ui.global::<Desk>().get_lang();
-            if let Some(r) = self.review.as_mut().filter(|r| r.epoch == self.epoch
-                && self.context.as_ref() == Some(&r.context) && Context::read(ui).as_ref() == Some(&r.context)
-                && r.edits == current && s.get_v_review_token().as_str() == r.token) {
-                if let Some(d) = r.display.as_mut() {
-                    if s.get_v_review_detail().as_str() == d.shown {
-                        if let Some(text) = d.present(ui, r.storage.as_ref()) {
-                            if text != d.shown { s.set_v_review_detail(text.as_str().into()); d.shown = text; }
-                        }
-                    }
+            let review_render = self.review.as_ref().and_then(|r| {
+                if r.epoch != self.epoch || self.context.as_ref() != Some(&r.context)
+                    || Context::read(ui).as_ref() != Some(&r.context) || r.edits != current
+                    || !r.controls_match(ui) { return None; }
+                let d = r.display.as_ref()?;
+                d.present(ui, r.storage.as_ref()).filter(|text| !text.is_empty())
+            });
+            if self.review.is_some() && review_render.is_none() {
+                if let Some(r) = self.review.take() {
+                    if view::hex(&r.token, 32) {
+                        self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
+                    } else { self.revoke_needed = true; }
+                }
+                self.clear_review(ui);
+                self.status_display = Some(StatusDisplay::local(ui, "local_error"));
+            } else if let Some(text) = review_render {
+                if let Some(d) = self.review.as_mut().and_then(|r| r.display.as_mut()) {
+                    if text != d.shown { s.set_v_review_detail(text.as_str().into()); d.shown = text; }
                 }
             }
             if !self.progress_presented {
@@ -3972,19 +4295,214 @@ mod tests {
     }
 
     #[test]
+    fn select_sync_allows_only_loss_of_the_bound_frame() {
+        let observed = View::parse(observation_fixture(0)).unwrap();
+        let mut old = sync_fixture(0, false);
+        old.observations = observed.observations;
+        old.observation_index = 0; old.selected_evidence = observed.selected_evidence;
+        old.sync_projection.as_mut().unwrap()[0].frame = Some(200);
+        old.sync_maps = old.sync_rows(0, true);
+        assert!(old.sync_projection_valid());
+        let mut fresh = old.clone();
+        fresh.observation_index = -1; fresh.selected_evidence = None;
+        fresh.sync_projection.as_mut().unwrap()[0].frame = None;
+        fresh.sync_maps = fresh.sync_rows(0, true);
+        assert!(old.sync_evidence_dropped(&fresh));
+        assert!(!old.same_sync_content(&fresh));
+        let mut wrong = fresh.clone(); wrong.sync_projection.as_mut().unwrap()[0].frame = Some(201);
+        assert!(!old.sync_evidence_dropped(&wrong));
+        let mut wrong = fresh.clone(); wrong.sync_projection.as_mut().unwrap()[0].anchors = Some([201,300]);
+        assert!(!old.sync_evidence_dropped(&wrong));
+        let mut wrong = fresh.clone(); wrong.sync_projection.as_mut().unwrap()[0].source = "f".repeat(32);
+        assert!(!old.sync_evidence_dropped(&wrong));
+        let mut wrong = fresh; wrong.can_configure = false;
+        assert!(!old.sync_evidence_dropped(&wrong));
+    }
+
+    // OpenAI-Codex_SyncViewAL: Duplicate legacy IDs remain inspectable only without capabilities.
+    #[test]
+    fn duplicate_sync_ids_are_read_only_and_never_estimated() {
+        let mut v = sync_fixture(0, true);
+        v.status_code = view::StatusCode::MappingReadOnly;
+        v.status = view::MAPPING_READ_ONLY_WORDS[0].into();
+        v.can_configure = false;
+        for row in v.sync_projection.as_mut().unwrap() {
+            row.id = "Legacy_Sync".into(); row.kind = view::SyncKind::ReadOnly;
+            row.anchors = None; row.interval = None; row.frame = None;
+        }
+        v.sync_maps = v.sync_rows(0, true);
+        assert!(v.sync_projection_valid());
+        assert!(v.mapping_action("select-sync", "1"));
+        assert!(!v.mapping_action("correct-sync", "Legacy_Sync"));
+        let mut wrong = v.clone(); wrong.can_configure = true;
+        assert!(!wrong.sync_projection_valid());
+        let mut wrong = v.clone(); wrong.sync_projection.as_mut().unwrap()[1].anchors = Some([200,300]);
+        assert!(!wrong.sync_projection_valid());
+        let mut wrong = v; wrong.sync_projection.as_mut().unwrap()[1].source = "Clip-A".into();
+        assert!(!wrong.sync_projection_valid());
+    }
+
+    #[test]
+    fn area_review_rejects_changed_shape_and_preserves_localized_values() {
+        let path = if cfg!(windows) { r"C:\local\clip.mp4" } else { "/local/clip.mp4" };
+        let game = "b".repeat(32); let clip = "a".repeat(32); let sha = "e".repeat(64); let token = "c".repeat(32);
+        let games = ["Game", "Game", "遊戲", "遊戲", "游戏"];
+        let clips = ["Clip", "Clip", "片段", "片段", "片段"];
+        let sources = ["Source path", "Source path", "來源路徑", "來源路徑", "来源路径"];
+        let starts = ["Start (ms)", "Start (ms)", "開始（毫秒）", "開始（毫秒）", "开始（毫秒）"];
+        let ends = ["End (ms)", "End (ms)", "結束（毫秒）", "結束（毫秒）", "结束（毫秒）"];
+        let regions = ["Region (left, top, right, bottom)", "Region (left, top, right, bottom)",
+            "區域（左、上、右、下）", "區域（左、上、右、下）", "区域（左、上、右、下）"];
+        let masks = ["Masks (left, top, right, bottom)", "Masks (left, top, right, bottom)",
+            "遮罩（左、上、右、下）", "遮罩（左、上、右、下）", "遮罩（左、上、右、下）"];
+        for lang in 0..5 {
+            let i = lang as usize;
+            let mut v = storage_fixture(1, &token);
+            v.extra.insert("confirmation".into(), json!({"kind":"review-area","token":token,
+                "details":{"game_id":game,"clip_id":clip,"clip_sha256":sha,"path":path,
+                    "start_ms":0,"end_ms":1000,"rect":[1,2,30,40],"masks":[[3,4,5,6]]}}));
+            v.extra.insert("review_kind".into(), json!("area"));
+            v.extra.insert("review_path".into(), json!(path));
+            let raw = format!("{}: {game}\n{}: {clip}\n{}: {path}\nSHA-256: {sha}\n{}: 0\n{}: 1000\n{}: (1, 2, 31, 42)\n{}: 1\n1. (3, 4, 8, 10)",
+                games[i], clips[i], sources[i], starts[i], ends[i], regions[i], masks[i]);
+            v.extra.insert("review_detail".into(), json!(raw));
+            let display = ReviewDisplay::from_view(&v, lang, None).unwrap();
+            assert_eq!(display.wire(lang).as_deref(), Some(raw.as_str()));
+            let mut wrong = v.clone();
+            wrong.extra.get_mut("confirmation").unwrap()["details"]["masks"] = json!([[0,0,5,6]]);
+            assert!(ReviewDisplay::from_view(&wrong, lang, None).is_none());
+            let mut wrong = v; wrong.extra.insert("review_detail".into(), json!(format!("{raw}\nextra")));
+            assert!(ReviewDisplay::from_view(&wrong, lang, None).is_none());
+        }
+    }
+
+    // OpenAI-Codex_SyncViewAL: Check service wire text independently for all five locales.
+    #[test]
+    fn cache_review_requires_exact_localized_details_and_metadata() {
+        let heads = ["Clear in-memory cache", "Clear in-memory cache", "清除記憶體快取", "清除記憶體快取", "清除内存缓存"];
+        let stages = ["Confirmation stage", "Confirmation stage", "確認階段", "確認階段", "确认阶段"];
+        let sources = ["Source path", "Source path", "來源路徑", "來源路徑", "来源路径"];
+        let bytes = ["Bytes", "Bytes", "位元組", "位元組", "字节"];
+        let refs = ["References", "References", "參照數", "參照數", "引用数"];
+        let effects = [
+            "This only clears session memory. It does not free disk space or delete the original video.",
+            "This only clears session memory. It does not free disk space or delete the original video.",
+            "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原片。",
+            "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原始影片。",
+            "此操作只清除会话内存，不会释放磁盘空间或删除原始视频。"];
+        let token = "c".repeat(32);
+        let st = StorageReview { kind:"review-clear-cache".into(), clip:"a".repeat(32),
+            path:fixture_clip_path().into(), digest:"e".repeat(64), index:0, stage:1,
+            token:token.clone(), recovery:None };
+        for lang in 0..5 {
+            let i = lang as usize;
+            let mut v = storage_fixture(1, &token);
+            let confirmation = v.extra.get_mut("confirmation").unwrap();
+            confirmation["kind"] = json!("review-clear-cache");
+            v.extra.insert("review_kind".into(), json!("clear_cache"));
+            let raw = format!("{}\n{}: 1\n{}: {}\nSHA-256: {}\n{}: 42\n{}: 1\n{}",
+                heads[i], stages[i], sources[i], st.path, st.digest, bytes[i], refs[i], effects[i]);
+            v.extra.insert("review_detail".into(), json!(raw));
+            let display = ReviewDisplay::from_view(&v, lang, Some(&st)).unwrap();
+            assert_eq!(display.wire(lang).as_deref(), Some(raw.as_str()));
+            for key in ["review_detail", "review_token", "review_path", "review_kind", "review_stage"] {
+                let mut missing = v.clone(); missing.extra.remove(key);
+                assert!(ReviewDisplay::from_view(&missing, lang, Some(&st)).is_none(), "{key}");
+                let mut changed = v.clone(); changed.extra.insert(key.into(), json!("tampered"));
+                assert!(ReviewDisplay::from_view(&changed, lang, Some(&st)).is_none(), "{key}");
+            }
+            assert!(ReviewDisplay::from_view(&v, 5, Some(&st)).is_none());
+            v.extra.insert("review_detail".into(), json!(""));
+            assert!(ReviewDisplay::from_view(&v, lang, Some(&st)).is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_review_preserves_stage_paths_and_unknown_counts_in_each_language() {
+        let stages = ["Confirmation stage", "Confirmation stage", "確認階段", "確認階段", "确认阶段"];
+        let sources = ["Source path", "Source path", "來源路徑", "來源路徑", "来源路径"];
+        let bytes = ["Bytes", "Bytes", "位元組", "位元組", "字节"];
+        let refs = ["References", "References", "參照數", "參照數", "引用数"];
+        let unknown = ["Unknown", "Unknown", "未知", "未知", "未知"];
+        let heads = ["Restore pending operation", "Restore pending operation", "還原未完成操作", "還原未完成操作", "恢复未完成操作"];
+        let staging = ["Staging path", "Staging path", "暫存路徑", "暫存路徑", "暂存路径"];
+        let prepared = ["Prepared", "Prepared", "已準備", "已準備", "已准备"];
+        let staged = ["Staged", "Staged", "已暫存", "已暫存", "已暂存"];
+        let effects = [
+            "This may cancel a prepared operation or restore a staged original. No file will be deleted.",
+            "This may cancel a prepared operation or restore a staged original. No file will be deleted.",
+            "這可能會取消已準備的操作或還原已暫存的原片，不會刪除檔案。",
+            "這可能會取消已準備的操作或還原已暫存的原始影片，不會刪除檔案。",
+            "这可能会取消已准备的操作或恢复已暂存的原始视频，不会删除文件。"];
+        for (state, proof_state) in [("prepared", view::RecoveryState::Prepared), ("staged", view::RecoveryState::Staged)] {
+            for lang in 0..5 {
+                let i = lang as usize;
+                let mut raw = recovery_fixture();
+                raw["storage_recoveries"][0]["state"] = json!(state);
+                raw["confirmation"]["details"]["intent_state"] = json!(state);
+                let path = raw["review_path"].as_str().unwrap().to_owned();
+                let stage_path = raw["confirmation"]["details"]["staging_path"].as_str().unwrap().to_owned();
+                let st = StorageReview { kind:"review-recovery".into(), clip:"a".repeat(32),
+                    path:path.clone(), digest:"e".repeat(64), index:0, stage:1, token:"c".repeat(32),
+                    recovery:Some(RecoveryProof { id:"d".repeat(32), state:proof_state, staging:stage_path.clone() }) };
+                let label = if state == "prepared" { prepared[i] } else { staged[i] };
+                let text = format!("{}\n{}: 1\n{}: {path}\nSHA-256: {}\n{}: {}\n{}: {}\n{}: {stage_path}\n{label}\n{}",
+                    heads[i], stages[i], sources[i], st.digest, bytes[i], unknown[i], refs[i], unknown[i], staging[i], effects[i]);
+                raw["review_detail"] = json!(text);
+                let v = View::parse(raw).unwrap();
+                assert_eq!(ReviewDisplay::from_view(&v, lang, Some(&st)).unwrap().wire(lang).as_deref(), Some(text.as_str()));
+                let mut wrong = v; wrong.extra.insert("review_detail".into(), json!(format!("{text}\nextra")));
+                assert!(ReviewDisplay::from_view(&wrong, lang, Some(&st)).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn review_paths_reject_control_and_traversal() {
+        assert!(review_path_valid(fixture_clip_path()));
+        assert!(!review_path_valid("relative.mp4"));
+        for suffix in ["\nforged", "\u{061c}hidden", "\u{202e}hidden", "/../other"] {
+            assert!(!review_path_valid(&format!("{}{suffix}", fixture_clip_path())));
+        }
+    }
+
+    #[test]
+    fn import_review_rejects_missing_or_mismatched_trust_fields() {
+        let path = if cfg!(windows) { r"C:\local\input.zip" } else { "/local/input.zip" };
+        let token = "c".repeat(32); let sha = "e".repeat(64); let game = "b".repeat(32);
+        let mut v = storage_fixture(1, &token);
+        v.extra.insert("confirmation".into(), json!({"kind":"reload","token":token,
+            "details":{"game_id":game,"sha256":sha,"path":path},
+            "requires_trust_reviews":true,"trusted_sha256":sha}));
+        v.extra.insert("review_kind".into(), json!("reload"));
+        v.extra.insert("review_path".into(), json!(path));
+        let raw = format!("Trust the human reviews in this exact file only after checking its SHA-256. A checksum does not establish reviewer identity.\nGame: {game}\nFile path: {path}\nSHA-256: {sha}");
+        v.extra.insert("review_detail".into(), json!(raw));
+        assert!(ReviewDisplay::from_view(&v, 0, None).is_some());
+        for (key, bad) in [("trusted_sha256", json!("d".repeat(64))), ("requires_trust_reviews", json!(false)),
+                           ("kind", json!("merge")), ("token", json!("d".repeat(32)))] {
+            let mut wrong = v.clone();
+            wrong.extra.get_mut("confirmation").unwrap()[key] = bad;
+            assert!(ReviewDisplay::from_view(&wrong, 0, None).is_none(), "{key}");
+        }
+        let mut wrong = v.clone(); wrong.extra.insert("review_detail".into(), json!("unverified"));
+        assert!(ReviewDisplay::from_view(&wrong, 0, None).is_none());
+    }
+
+    #[test]
     fn storage_review_translation_requires_the_complete_original_challenge() {
         let token = "c".repeat(32);
         for stage in [1, 2] {
             let mut v = storage_fixture(stage, &token);
             let st = StorageReview { kind:"review-delete".into(), clip:"a".repeat(32),
-                path:"/local/clip.mp4".into(), digest:"e".repeat(64), index:0, stage,
+                path:fixture_clip_path().into(), digest:"e".repeat(64), index:0, stage,
                 token:token.clone(), recovery:None };
-            let raw = format!("Delete original\nConfirmation stage: {stage}\nSource path: /local/clip.mp4\nSHA-256: {}\nBytes: 42\nReferences: 1", st.digest);
+            let raw = format!("Delete original\nConfirmation stage: {stage}\nSource path: {}\nSHA-256: {}\nBytes: 42\nReferences: 1", st.path, st.digest);
             v.extra.insert("review_detail".into(), json!(raw));
             let display = ReviewDisplay::from_view(&v, 0, Some(&st)).unwrap();
             for lang in 0..5 {
                 let text = display.wire(lang).unwrap();
-                assert!(text.contains("/local/clip.mp4") && text.contains(&st.digest));
+                assert!(text.contains(&st.path) && text.contains(&st.digest));
                 assert!(text.contains(&format!(": {stage}")) && text.contains(": 42") && text.contains(": 1"));
             }
             assert!(display.wire(2).unwrap().starts_with("刪除原片"));
@@ -4212,10 +4730,14 @@ mod tests {
         assert!(local_path(&format!("{prefix}result.spvideo")).is_some());
     }
 
+    fn fixture_clip_path() -> &'static str {
+        if cfg!(windows) { r"C:\local\clip.mp4" } else { "/local/clip.mp4" }
+    }
+
     fn storage_value(stage: u8, token: &str) -> Value {
         let clip = "a".repeat(32);
         let game = "b".repeat(32);
-        let path = "/local/clip.mp4";
+        let path = fixture_clip_path();
         // Keep each json! invocation small enough for the default recursion limit.
         let mut value = json!({
             "clips":[{"title":"Clip 1","path":path,"start":"0","end":"1000","status":""}],
@@ -4402,6 +4924,122 @@ mod tests {
         assert!(same_export_draft(&base, &current));
     }
 
+    // OpenAI-Codex_SyncViewAL: Synthetic projections exercise both directions and conflicts.
+    fn sync_fixture(lang: i32, conflict: bool) -> View {
+        let mut raw = mapping_fixture(lang as usize);
+        raw["status_code"] = json!("ready");
+        raw["status"] = json!(video_word(lang, "m_ready").unwrap());
+        raw["sync_maps"] = json!([]); raw["can_configure"] = json!(true);
+        let mut clip = raw["clips"][0].clone();
+        clip["title"] = json!("Clip 2"); clip["path"] = json!("/local/second.mp4");
+        clip["start"] = json!("100"); clip["end"] = json!("1100");
+        raw["clips"].as_array_mut().unwrap().push(clip);
+        let mut storage = raw["storage_items"][0].clone();
+        storage["title"] = json!("d".repeat(32)); storage["path"] = json!("/local/second.mp4");
+        raw["storage_items"].as_array_mut().unwrap().push(storage);
+        let mut v = View::parse(raw).unwrap();
+        let a = v.storage_items[0].title.clone(); let b = v.storage_items[1].title.clone();
+        let mut rows = vec![view::SyncProjection { id:"legacy_1".into(), source:a.clone(), target:b.clone(),
+            kind:if conflict { view::SyncKind::Conflict } else { view::SyncKind::Estimate },
+            anchors:Some([200,300]), interval:if conflict { None } else { Some([0,1000]) }, frame:None }];
+        if conflict {
+            rows.push(view::SyncProjection { id:"legacy_2".into(), source:b, target:a,
+                kind:view::SyncKind::Conflict, anchors:Some([550,400]), interval:None, frame:None });
+        }
+        v.sync_projection = Some(rows); v.sync_maps = v.sync_rows(lang, true);
+        v
+    }
+
+    #[test]
+    fn selected_sync_direction_is_display_only_and_clears_when_unavailable() {
+        let mut v = sync_fixture(0, true);
+        assert!(v.selected_sync_pair().is_none());
+        v.sync_index = 1;
+        let row = &v.sync_projection.as_ref().unwrap()[1];
+        assert_eq!(v.selected_sync_pair(), Some((row.source.as_str(), row.target.as_str())));
+        let mut blocked = v.clone(); blocked.busy = true;
+        assert!(blocked.selected_sync_pair().is_none());
+        blocked = v.clone(); blocked.can_configure = false;
+        assert!(blocked.selected_sync_pair().is_none());
+        blocked = v.clone(); blocked.status_code = view::StatusCode::MappingReadOnly;
+        assert!(blocked.selected_sync_pair().is_none());
+        blocked = v.clone(); blocked.sync_projection = None;
+        assert!(blocked.selected_sync_pair().is_none());
+        v.sync_index = 2;
+        assert!(v.selected_sync_pair().is_none());
+    }
+
+    #[test]
+    fn sync_projection_checks_language_bounds_direction_and_conflict() {
+        let first = sync_fixture(0, false);
+        assert!(first.sync_projection_valid());
+        let rows = first.sync_projection.as_ref().unwrap();
+        let a = rows[0].source.as_str(); let b = rows[0].target.as_str();
+        assert!(first.sync_estimate_lines(a, 0, 0).contains("100 ms"));
+        assert!(first.sync_estimate_lines(b, 100, 0).contains("100 ms"));
+        assert!(first.sync_estimate_lines(a, 1000, 0).is_empty());
+        assert!(first.sync_estimate_lines(b, 99, 0).is_empty());
+        assert!(first.sync_estimate_lines("other", 500, 0).is_empty());
+        for lang in 0..5 {
+            let v = sync_fixture(lang, false);
+            assert!(v.sync_projection_valid());
+            assert!(first.same_sync_content(&v));
+            assert_eq!(v.sync_ui_rows(lang, None), v.sync_maps);
+        }
+        let mut bad = first.clone();
+        bad.sync_projection.as_mut().unwrap()[0].interval = Some([0,999]);
+        assert!(!bad.sync_projection_valid());
+        let mut bad = first.clone();
+        bad.sync_projection.as_mut().unwrap()[0].frame = Some(1000);
+        assert!(!bad.sync_projection_valid());
+        let conflict = sync_fixture(0, true);
+        assert!(conflict.sync_projection_valid());
+        assert!(conflict.sync_estimate_lines(a, 500, 0).is_empty());
+        let mut bad = conflict.clone();
+        bad.sync_projection.as_mut().unwrap()[0].kind = view::SyncKind::Estimate;
+        assert!(!bad.sync_projection_valid());
+        assert!(!first.same_sync_content(&conflict));
+    }
+
+    #[test]
+    fn correction_requires_the_selected_direction_and_exact_acknowledgement() {
+        let mut before = sync_fixture(0, true);
+        before.sync_index = 1;
+        let row = before.sync_projection.as_ref().unwrap()[1].clone();
+        let mut base = Edits::default();
+        base.sync_source_clip = row.source.clone(); base.sync_target_clip = row.target.clone();
+        base.sync_source_time = "550".into(); base.sync_target_time = "400".into();
+        let mut edits = base.clone();
+        assert!(sync_correct_target(&before, &base, &edits, &row.id).is_none());
+        // OpenAI-Codex_SyncViewAL: Different spelling of the same times is still a no-op.
+        edits.sync_source_time = "000550".into(); edits.sync_target_time = "000400".into();
+        assert!(sync_correct_target(&before, &base, &edits, &row.id).is_none());
+        edits.sync_source_time = "600".into(); edits.sync_target_time = "500".into();
+        assert!(sync_correct_target(&before, &base, &edits, &row.id).is_some());
+        let mut invalid = edits.clone(); invalid.sync_source_clip = row.target.clone();
+        assert!(sync_correct_target(&before, &base, &invalid, &row.id).is_none());
+        invalid = edits.clone(); invalid.sync_source_time = "1100".into();
+        assert!(sync_correct_target(&before, &base, &invalid, &row.id).is_none());
+        invalid = edits.clone(); invalid.annotation_label = "draft".into();
+        assert!(sync_correct_target(&before, &base, &invalid, &row.id).is_none());
+        let mut pending = pending_review("correct-sync", true);
+        pending.value = row.id.clone(); pending.edits = edits;
+        pending.sync_before = before.sync_projection.clone();
+        let mut after = before.clone();
+        for p in after.sync_projection.as_mut().unwrap() {
+            p.kind = view::SyncKind::Estimate; p.interval = Some(if p.source == row.source { [100,1100] } else { [0,1000] });
+        }
+        after.sync_projection.as_mut().unwrap()[1].anchors = Some([600,500]);
+        after.status_code = view::StatusCode::Saved; after.status = video_word(0, "m_saved").unwrap().into();
+        after.sync_maps = after.sync_rows(0, true);
+        assert!(after.sync_projection_valid());
+        assert!(VideoHost::write_ack(&pending, &after));
+        after.sync_projection.as_mut().unwrap()[0].anchors = Some([201,301]);
+        assert!(!VideoHost::write_ack(&pending, &after));
+        before.status_code = view::StatusCode::MappingReadOnly;
+        assert!(sync_correct_target(&before, &base, &pending.edits, &row.id).is_none());
+    }
+
     fn reference_fixture() -> Value {
         let mut value = storage_value(1, &"c".repeat(32));
         value.as_object_mut().unwrap().remove("confirmation");
@@ -4533,7 +5171,7 @@ mod tests {
         let mut fresh = old.clone(); fresh.status_code = view::StatusCode::Analyzed;
         fresh.extra.insert("analysis_counts".into(), json!({"processed":2,"retained":2}));
         let mut p = pending_review("ingest", true);
-        p.edits = Edits { video_path:"/local/clip.mp4".into(), clip_start:"0".into(), clip_end:"1000".into(),
+        p.edits = Edits { video_path:fixture_clip_path().into(), clip_start:"0".into(), clip_end:"1000".into(),
             region_left:"0".into(), region_top:"0".into(), region_right:"10".into(), region_bottom:"10".into(),
             ..Edits::default() };
         p.job = Some(Job { job_id:"1".repeat(32), game_id:"b".repeat(32), clip_id:"a".repeat(32),
@@ -4542,7 +5180,7 @@ mod tests {
         p.ingest_times = vec![100, 200];
         p.ingest_metrics = vec![(5, None, None), (8, Some(1), Some(-1))];
         let grant = Grant { context:p.context.clone(), clip:"a".repeat(32), digest:"e".repeat(64),
-            path:"/local/clip.mp4".into() };
+            path:fixture_clip_path().into() };
         (p, old, fresh, grant)
     }
 
@@ -4899,7 +5537,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None, sync_before:None,
         }
     }
 
@@ -4971,7 +5609,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None, sync_before:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;

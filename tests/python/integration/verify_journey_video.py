@@ -4,6 +4,7 @@ OpenAI-Codex_journey_fixture_u
 OpenAI-Codex_EvidenceJourneyW
 OpenAI-Codex_MomentJourneyX
 OpenAI-Codex_JourneyVideoAG
+OpenAI-Codex_JourneyExportAL
 """
 
 from __future__ import annotations
@@ -412,6 +413,7 @@ def _verify_knowledge(repository, evidence, journey, knowledge_type):
 
 
 def _check_export(data, state, evidence, journey, video):
+    require = journey.qa.require
     # Independently reload the exact portable export and rebuild its numeric model.
     require(type(data) is bytes and 0 < len(data) <= MEDIA_LIMIT, "media_export")
     outer = video._fields(video._json(data), "body sha256")

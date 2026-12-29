@@ -6,7 +6,7 @@
 # OpenAI-Codex_editor_wire_v
 # OpenAI-Codex_JourneySignalAK
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import hashlib
@@ -164,6 +164,94 @@ class NativeJourneyVerifierTests(unittest.TestCase):
         for key in ("GITHUB_JOB", "GITHUB_SHA", "CANDIDATE_KIND", "UPGRADE_BASELINE_MODE",
                     "SHADOWPLAYER_JOURNEY_PROBE", "SHADOWPLAYER_JOURNEY_SHA256"):
             self.assertNotIn(key, child)
+
+    # OpenAI-Codex_JourneyEnvAL: Only fixed phase and exception categories may escape.
+    def test_unexpected_diagnostics_are_fixed_and_preserve_known_failures(self):
+        cases = (
+            (OSError("private"), "io"), (PermissionError("private"), "access"),
+            (FileNotFoundError("private"), "missing"), (BlockingIOError("private"), "busy"),
+            (TimeoutError("private"), "timeout"), (KeyError("private"), "lookup"),
+            (IndexError("private"), "lookup"), (TypeError("private"), "type"),
+            (ValueError("private"), "value"), (AttributeError("private"), "attribute"),
+            (UnicodeError("private"), "encoding"), (NameError("private"), "name"),
+            (UnboundLocalError("private"), "name"), (RuntimeError("private"), "other"),
+        )
+        for phase in journey.DIAGNOSTIC_PHASES:
+            for error, category in cases:
+                with self.subTest(phase=phase, category=category):
+                    with self.assertRaises(journey.qa.Failure) as failure:
+                        with journey.diagnostic_phase(phase):
+                            raise error
+                    self.assertEqual(failure.exception.code, f"verification_{phase}_{category}")
+                    self.assertTrue(failure.exception.__suppress_context__)
+                    self.assertNotIn("private", failure.exception.code)
+        self.assertEqual(journey.unexpected_code("private", ValueError("private")),
+                         "verification_unknown_value")
+        known = journey.qa.Failure("journey_child_video_reload")
+        with self.assertRaises(journey.qa.Failure) as failure:
+            with journey.diagnostic_phase("video"):
+                raise known
+        self.assertIs(failure.exception, known)
+
+    def test_unexpected_boundaries_and_main_do_not_disclose(self):
+        for module, prepare, verify, entry, phases in (
+            (journey.media, "prepare_media", "verify_media", journey.verify_hosted_media,
+             ("video_prepare", "video", "video_verify")),
+            (journey.editor, "prepare_editor", "verify_editor", journey.verify_hosted_editor,
+             ("editor_prepare", "editor", "editor_verify")),
+        ):
+            for index, phase in enumerate(phases):
+                with self.subTest(phase=phase):
+                    error = ValueError("private-path")
+                    with patch.object(module, prepare, return_value=object()) as prep, \
+                         patch.object(journey, "run_phase") as run, \
+                         patch.object(module, verify) as check:
+                        (prep, run, check)[index].side_effect = error
+                        args = (None, None, None, {}, {}, "linux", 0, None) if module is journey.media else (
+                            None, {}, "linux", 0, None)
+                        with self.assertRaises(journey.qa.Failure) as failure:
+                            entry(*args)
+                        self.assertEqual(failure.exception.code, f"verification_{phase}_value")
+        for error, expected in ((ValueError("private"), "verification_unknown_value"),
+                                (journey.qa.Failure("copy_mismatch"), "copy_mismatch")):
+            output = io.StringIO()
+            with patch.object(journey, "verify", side_effect=error), redirect_stderr(output):
+                self.assertEqual(journey.main(["--executable", "private"]), 1)
+            self.assertEqual(output.getvalue(), "NATIVE_JOURNEY_FAIL:" + expected + "\n")
+
+    # OpenAI-Codex_JourneyEnvAL: Close failures never replace existing fixed failures.
+    def test_journey_finish_close_errors_are_fixed(self):
+        for error in (BrokenPipeError("private"), ValueError("private")):
+            def close():
+                raise error
+
+            child = journey.JourneyChild.__new__(journey.JourneyChild)
+            child.process = SimpleNamespace(stdin=SimpleNamespace(close=close))
+            with self.assertRaises(journey.qa.Failure) as failure:
+                child.finish()
+            self.assertEqual(failure.exception.code, "process_io")
+            self.assertTrue(failure.exception.__suppress_context__)
+        known_close = journey.qa.Failure("process_output")
+
+        def close_known():
+            raise known_close
+
+        child = journey.JourneyChild.__new__(journey.JourneyChild)
+        child.process = SimpleNamespace(stdin=SimpleNamespace(close=close_known))
+        with self.assertRaises(journey.qa.Failure) as failure:
+            child.finish()
+        self.assertIs(failure.exception, known_close)
+        known = journey.qa.Failure("process_timeout_or_output")
+        child = journey.JourneyChild.__new__(journey.JourneyChild)
+        child.process = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), poll=lambda: None)
+
+        def remaining():
+            raise known
+
+        child.remaining = remaining
+        with self.assertRaises(journey.qa.Failure) as failure:
+            child.finish()
+        self.assertIs(failure.exception, known)
 
     def test_engine_profile_preflight_only_checks_and_stops(self):
         stop = b'{"id":2,"ok":true,"result":{}}\n'
@@ -384,6 +472,62 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                          (None, True, False, "x11"))
         self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(samples[0][0] + b"x" * 65537)),
                          (None, True, True, "other"))
+    # OpenAI-Codex_JourneyEnvAL: Native hints never make stderr acceptable.
+    def test_native_diagnostics_are_bounded_and_do_not_authorize_output(self):
+        samples = (
+            (b"Slint winit backend: a window was hidden,", "slint_window"),
+            (b"Slint: long callback/instantiation chain detected", "slint_callback"),
+            (b"Error rendering SVG:", "slint_svg"),
+            (b"Error adjusting the surface transparency:", "slint_surface"),
+            (b"dbus-daemon[123]:", "dbus"),
+            (b"dconf-WARNING **:", "dconf"),
+            (b"(first_journey:123): dconf-WARNING **:", "dconf"),
+            (b"Error watching for xdg desktop settings:", "slint_settings"),
+            (b"slint winit: unrecognized renderer", "slint_renderer"),
+            (b"Could not load rendering backend", "slint_renderer"),
+            (b"Slint: Binding loop detected for property", "slint_binding"),
+            (b"Failed to connect to bus:", "dbus"),
+            (b"Error connecting to D-Bus:", "dbus"),
+            (b"AT-SPI:", "accessibility"),
+            (b"accesskit:", "accessibility"),
+            (b"Warning: locale not supported by C library", "locale"),
+            (b"XOpenIM() failed", "xim"),
+            (b"Warning: X locale modifiers not supported", "xim"),
+            (b"Xlib:", "x11"),
+            (b"xkbcommon:", "xkb"),
+            (b"libEGL error:", "graphics"),
+            (b"MESA-LOADER:", "graphics"),
+            (b"qt.qpa.xcb:", "qt"),
+            (b"QXcbConnection:", "qt"),
+            (b"first_journey: error while loading shared libraries:", "loader"),
+            (b"(first_journey:123): Gtk-WARNING **:", "gtk"),
+            (b"(first_journey:123): GLib-GIO-CRITICAL **:", "glib"),
+        )
+        for prefix, category in samples:
+            with self.subTest(category=category):
+                line = prefix + b" private-path secret\n"
+                self.assertEqual(journey.output_category(line), category)
+                self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(line + line)),
+                                 (None, True, False, category))
+                self.assertNotIn("private", journey.output_failure("teach", "stderr", category).code)
+                child = FakeEngine([journey.EVIDENCE["teach"] + b"\n", b""], stderr_seen=True)
+                child.stderr_category = category
+                with self.assertRaises(journey.qa.Failure) as failure:
+                    journey.run_phase(None, "teach", {}, "linux", time.monotonic() + 30, lambda *_: child)
+                self.assertEqual(failure.exception.code, f"journey_output_teach_stderr_{category}")
+                self.assertEqual(journey.output_category(b"unrecognized " + line), "other")
+        for line in (b"dbus-daemon[private]: secret", b"dbus-daemon[12345678901]: secret",
+                     b"(other:123): dconf-WARNING **: secret",
+                     b"Slint: long callback/instantiation chain detectedX secret",
+                     b"(first_journey:12345678901): Gtk-WARNING **: private",
+                     b"(other:123): Gtk-WARNING **: private",
+                     b"x" * 129 + b": error while loading shared libraries: private",
+                     b"slint winit: unrecognized rendererX private"):
+            self.assertEqual(journey.output_category(line), "other")
+        self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(
+            b"Slint winit backend: a window was hidden\nXOpenIM() failed\n")),
+            (None, True, False, "mixed"))
+
     def test_output_prefixes_do_not_override_exact_evidence_or_failure_lines(self):
         known = b"SHADOWPLAYER_JOURNEY_FAILED readiness_single\n"
         self.assertEqual(journey.read_journey_stderr_detail(io.BytesIO(known)),
@@ -550,6 +694,21 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             self.assertIn(home / "appdata" / "Roaming", created)
             with self.assertRaises(journey.qa.Failure):
                 journey.child_environment({"SystemRoot": r"C:\Windows"}, home, "win32")
+
+    # OpenAI-Codex_JourneyEnvAL: Only Linux receives the fixed UTF-8 locale.
+    def test_child_locale_is_fixed_only_for_linux(self):
+        home = Path("synthetic-home")
+        env = {"DISPLAY": ":99", "LANG": "host", "LC_ALL": "host",
+               "DBUS_SESSION_BUS_ADDRESS": "private", "QT_ACCESSIBILITY": "1",
+               "XMODIFIERS": "private", "SystemRoot": r"C:\Windows"}
+        with patch.object(journey, "owned_directory"):
+            linux = journey.child_environment(env, home, "linux")
+            windows = journey.child_environment(env, PureWindowsPath(r"C:\synthetic-home"), "win32")
+        self.assertEqual((linux["LANG"], linux["LC_ALL"]), ("C.UTF-8", "C.UTF-8"))
+        for key in ("LANG", "LC_ALL", "DBUS_SESSION_BUS_ADDRESS", "QT_ACCESSIBILITY", "XMODIFIERS"):
+            self.assertNotIn(key, windows)
+        for key in ("DBUS_SESSION_BUS_ADDRESS", "QT_ACCESSIBILITY", "XMODIFIERS"):
+            self.assertNotIn(key, linux)
 
     def test_linux_profile_folders_are_unchanged(self):
         home = Path("synthetic-home")

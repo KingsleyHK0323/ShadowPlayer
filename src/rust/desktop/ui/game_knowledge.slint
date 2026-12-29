@@ -76,6 +76,8 @@ component FieldInput inherits Rectangle {
         x: 10px;
         width: parent.width - 20px;
         height: parent.height;
+        // OpenAI-Codex_FieldFitAL: Center single-line text; keep multiline text at the top.
+        vertical-alignment: root.multiline ? TextVerticalAlignment.top : TextVerticalAlignment.center;
         text: root.value;
         color: #eef5fa;
         font-size: 15px;

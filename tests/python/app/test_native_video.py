@@ -2482,5 +2482,220 @@ class NativeVideoTests(unittest.TestCase):
             self.assertIs(video_registry.mapping_needs_manual_recovery(repository, game, revision + 1), True)
             self.assertEqual(repository.read(game, "video"), before)
 
+    # OpenAI-Codex_SyncDataAL: Structured display is language independent and grants no capability.
+    def test_sync_projection_matches_legacy_rows_in_each_language_and_direction(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 350, 200)
+        self.select_sync_frame(500)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        for language in native_video._LANG:
+            self.select_evidence(language=language)
+            view = self.call("refresh", language=language)
+            rows = view["sync_projection"]
+            self.assertEqual(len(rows), len(view["sync_maps"]))
+            for i, (row, display) in enumerate(zip(rows, view["sync_maps"])):
+                self.assertEqual(set(row), {"id", "source", "target", "kind", "anchors", "interval", "frame"})
+                self.assertEqual(row["id"], display["title"])
+                self.assertEqual(row["kind"], "estimate")
+                self.assertEqual((row["source"], row["target"]), (a, b) if i == 0 else (b, a))
+                self.assertEqual(row["anchors"], [200, 350] if i == 0 else [350, 200])
+                self.assertEqual(row["interval"], [150, 1000] if i == 0 else [300, 1150])
+                self.assertEqual(row["frame"], 500 if i == 0 else 650)
+        # A language change without explicit reselection must clear the evidence.
+        self.select_evidence(language="en-US")
+        self.assertIsNone(self.call("refresh", language="zh-HK")["selected_evidence"])
+        self.assertIsNone(self.call("refresh", language="en-US")["selected_evidence"])
+        self.assertTrue(all(r["frame"] is None for r in self.call("refresh")["sync_projection"]))
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    # OpenAI-Codex_SyncDataAL: A successful correction does not extend selection lifetime.
+    def test_correct_sync_selection_expires_and_requires_reselection(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+
+        def correct(source_ms, target_ms):
+            return self.call("correct-sync", row_id, edits={
+                "sync_source_clip": a, "sync_target_clip": b,
+                "sync_source_time": str(source_ms), "sync_target_time": str(target_ms)})
+
+        self.now = 119.0
+        self.assertEqual(correct(210, 360)["status_code"], "saved")
+        self.assertEqual(correct(220, 370)["status_code"], "saved")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        self.now = 120.0
+        self.assertEqual(correct(230, 380)["status_code"], "changed")
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        self.call("select-sync", "0")
+        self.now = 240.0
+        self.assertEqual(self.call("refresh")["status_code"], "changed")
+        self.assertEqual(correct(230, 380)["status_code"], "changed")
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        self.call("select-sync", "0")
+        self.assertEqual(correct(230, 380)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, writes + 1)
+
+    def test_correct_sync_only_changes_selected_anchor_and_keeps_evidence(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        self.save_sync(b, a, 400, 200)
+        self.select_sync_frame(500)
+        view = self.call("select-sync", "1")
+        selected_id = view["sync_projection"][1]["id"]
+        self.assertEqual(view["sync_projection"][1]["kind"], "conflict")
+        revision, before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        model_before = native_video._model(before)[2].to_bytes()
+        edits = {"sync_source_clip": b, "sync_target_clip": a,
+                 "sync_source_time": "350", "sync_target_time": "200"}
+        result = self.call("correct-sync", selected_id, edits=edits)
+        after_revision, after = self.repo.read(GAME, "video")
+        self.assertEqual((after_revision, self.repo.writes), (revision + 1, writes + 1))
+        expected = copy.deepcopy(before)
+        expected["sync"][1]["source_ms"] = 350
+        self.assertEqual(after, expected)
+        self.assertEqual(native_video._model(after)[2].to_bytes(), model_before)
+        self.assertEqual([r["kind"] for r in result["sync_projection"]], ["estimate", "estimate"])
+        self.assertEqual(result["sync_projection"][1]["id"], selected_id)
+
+    def test_correct_sync_rejects_stale_wrong_direction_noop_and_failed_write(self):
+        a, b = self.sync_pair()
+        view = self.save_sync(a, b, 200, 350)
+        row_id = view["sync_projection"][0]["id"]
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        for value, changes in (("wrong", {}), (row_id, {"sync_source_clip": b, "sync_target_clip": a}),
+                               (row_id, {"sync_source_time": "200", "sync_target_time": "350"}),
+                               (row_id, {"sync_source_time": "1000"}),
+                               (row_id, {"sync_target_time": "1200"})):
+            self.call("select-sync", "0")
+            self.call("correct-sync", value, edits={**edits, **changes})
+            self.assertEqual(self.repo.read(GAME, "video"), before)
+            self.assertEqual(self.repo.writes, writes)
+        self.call("select-sync", "0")
+        self.repo.write(GAME, "video", before[0], before[1], "test:revision")
+        current = self.repo.read(GAME, "video")
+        self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(self.repo.read(GAME, "video"), current)
+        self.call("select-sync", "0")
+        with patch.object(self.repo, "write", side_effect=OSError("synthetic")):
+            self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(self.repo.read(GAME, "video"), current)
+        self.call("select-sync", "0")
+        self.call("cancel-review")
+        self.call("correct-sync", row_id, edits=edits)
+        self.assertEqual(self.repo.read(GAME, "video"), current)
+
+    # OpenAI-Codex_SyncDataAL: Duplicate legacy IDs remain visible without authority.
+    def test_duplicate_sync_ids_are_read_only_and_never_written_or_imported(self):
+        a, b = self.sync_pair()
+        for clip_id in (a, b):
+            self.assertRegex(clip_id, r"\A[0-9a-f]{32}\Z")
+        self.save_sync(a, b, 200, 350)
+        self.call("export", edits={"transfer_path": "/private/valid.spvideo"})
+        body = json.loads(self.repo.exports["/private/valid.spvideo"])["body"]
+        row = body["state"]["sync"][0]
+        row["id"] = "Legacy_Sync"
+        body["state"]["sync"].extend([
+            {**row, "source": b, "target": a, "source_ms": 350, "target_ms": 200},
+            {**row, "id": "Other_Sync"}])
+        self.repo.exports["/private/duplicate.spvideo"] = native_video._canonical({
+            "body": body, "sha256": native_video._digest(body)})
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        with self.assertRaises(ValueError):
+            native_video._state(body["state"])
+        view = self.call("reload", edits={"transfer_path": "/private/duplicate.spvideo"})
+        self.assertNotIn("confirmation", view)
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+
+        revision, _ = before
+        self.repo.write(GAME, "video", revision, body["state"], "test:legacy")
+        before, writes = self.repo.read(GAME, "video"), self.repo.writes
+        self.assertEqual(native_video._state(before[1], read_legacy_sync=True), before[1])
+        projected = native_video._sync_display(before[1]["clips"], before[1]["sync"],
+                                                "en-US", (a, 500))[1]
+        self.assertEqual([r["id"] for r in projected], ["Legacy_Sync", "Legacy_Sync", "Other_Sync"])
+        self.assertEqual([r["kind"] for r in projected], ["read_only", "read_only", "invalid"])
+        for r in projected:
+            self.assertIsNone(r["interval"])
+            self.assertIsNone(r["frame"])
+        for r in projected[:2]:
+            self.assertIsNone(r["anchors"])
+        for i in range(3):
+            view = self.call("select-sync", str(i))
+            self.assertEqual(view["status_code"], "mapping_read_only")
+            self.assertIsNone(view["sync_projection"][i]["frame"])
+        for action, value, edits in (
+                ("correct-sync", "Legacy_Sync", {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}),
+                ("save-sync", "", {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}),
+                ("export", "", {"transfer_path": "/private/blocked.spvideo"})):
+            self.call(action, value, edits=edits)
+        self.assertNotIn("/private/blocked.spvideo", self.repo.exports)
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (before, writes))
+
+    def test_correct_sync_records_one_compatible_summary(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        row_id = self.call("select-sync", "0")["sync_projection"][0]["id"]
+        edits = {"sync_source_clip": a, "sync_target_clip": b,
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        with patch.object(self.repo, "write", wraps=self.repo.write) as write:
+            self.assertEqual(self.call("correct-sync", row_id, edits=edits)["status_code"], "saved")
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_args.args[4], "video:save-sync")
+            self.call("correct-sync", "wrong", edits=edits)
+            self.assertEqual(write.call_count, 1)
+
+    def test_legacy_ids_are_exact_and_malformed_mappings_remain_read_only(self):
+        a, b = self.sync_pair()
+        self.save_sync(a, b, 200, 350)
+        revision, state = self.repo.read(GAME, "video")
+        state["clips"][0]["id"], state["clips"][1]["id"] = "Clip-A", "Clip_B"
+        state["sync"][0].update(id="Legacy_Sync", source="Clip-A", target="Clip_B")
+        self.repo.write(GAME, "video", revision, state, "test:legacy")
+        view = self.call("select-sync", "0")
+        self.assertEqual((view["sync_projection"][0]["id"], view["sync_projection"][0]["source"]),
+                         ("Legacy_Sync", "Clip-A"))
+        edits = {"sync_source_clip": "Clip-A", "sync_target_clip": "Clip_B",
+                 "sync_source_time": "210", "sync_target_time": "360"}
+        self.call("correct-sync", "legacy_sync", edits=edits)
+        self.assertEqual(self.repo.read(GAME, "video")[1], state)
+        self.call("select-sync", "0")
+        self.call("correct-sync", "Legacy_Sync", edits=edits)
+        revision, state = self.repo.read(GAME, "video")
+        self.assertEqual(state["sync"][0]["source_ms"], 210)
+        state["sync"][0]["source_ms"] = 1000
+        self.repo.write(GAME, "video", revision, state, "test:legacy")
+        before = self.repo.read(GAME, "video")
+        view = self.call("select-sync", "0")
+        self.assertEqual(view["status_code"], "mapping_read_only")
+        self.assertIsNone(view["sync_projection"][0]["anchors"])
+        self.assertIsNone(view["sync_projection"][0]["interval"])
+        self.assertIsNone(view["sync_projection"][0]["frame"])
+        self.call("correct-sync", "Legacy_Sync", edits=edits)
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+
+    def test_sync_selected_during_busy_work_cannot_authorize_correction(self):
+        a, b = self.sync_pair()
+        row_id = self.save_sync(a, b, 200, 350)["sync_projection"][0]["id"]
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]["job_id"]
+        self.call("select-sync", "0")
+        self.assertEqual(self.call("cancel-job", job), {"released": True})
+        before = self.repo.read(GAME, "video")
+        self.call("correct-sync", row_id, edits={"sync_source_clip": a, "sync_target_clip": b,
+                  "sync_source_time": "210", "sync_target_time": "360"})
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+
 if __name__ == "__main__":
     unittest.main()

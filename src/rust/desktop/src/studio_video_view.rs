@@ -172,6 +172,89 @@ impl Moment {
     }
 }
 
+// OpenAI-Codex_SyncViewAL: Display-only projection of stored time mappings.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SyncKind { Estimate, Conflict, Invalid, ReadOnly }
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SyncProjection {
+    pub id: String, pub source: String, pub target: String, pub kind: SyncKind,
+    #[serde(deserialize_with = "required_sync_option")] pub anchors: Option<[u64; 2]>,
+    #[serde(deserialize_with = "required_sync_option")] pub interval: Option<[u64; 2]>,
+    #[serde(deserialize_with = "required_sync_option")] pub frame: Option<u64>,
+}
+
+fn required_sync_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    Option::<T>::deserialize(d)
+}
+
+fn sync_projection_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<SyncProjection>>, D::Error> {
+    Vec::<SyncProjection>::deserialize(d).map(Some)
+}
+
+pub(super) fn sync_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=96).contains(&b.len()) && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+}
+
+#[cfg(test)]
+mod sync_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn projection_requires_all_exact_typed_fields() {
+        let row = json!({"id":"legacy_1","source":"a".repeat(32),"target":"b".repeat(32),
+            "kind":"estimate","anchors":[10,20],"interval":[0,100],"frame":null});
+        assert!(serde_json::from_value::<SyncProjection>(row.clone()).is_ok());
+        for key in ["id", "source", "target", "kind", "anchors", "interval", "frame"] {
+            let mut bad = row.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<SyncProjection>(bad).is_err());
+        }
+        for (key, value) in [("frame", json!(true)), ("anchors", json!([1.0,2])),
+            ("kind", json!("unknown")), ("interval", json!([0,1,2])), ("extra", json!(0))] {
+            let mut bad = row.clone(); bad[key] = value;
+            assert!(serde_json::from_value::<SyncProjection>(bad).is_err());
+        }
+        assert!(sync_id("legacy_1") && sync_id("A-9"));
+        assert!(!sync_id("../bad") && !sync_id("") && !sync_id(&"x".repeat(97)));
+    }
+}
+fn sync_number(s: &str) -> Option<u64> {
+    let n = s.parse::<u64>().ok()?;
+    (n <= i64::MAX as u64 && n.to_string() == s).then_some(n)
+}
+
+fn sync_word(lang: i32, key: &str) -> &'static str {
+    let words = match key {
+        "source" => ["Source", "Source", "來源", "來源", "来源"],
+        "target" => ["Target", "Target", "目標", "目標", "目标"],
+        "anchor" => ["anchor", "anchor", "錨點", "錨點", "锚点"],
+        "offset" => ["offset", "offset", "時間差", "時間差", "时间差"],
+        "range" => ["range", "range", "區間", "區間", "区间"],
+        "read_only" => ["Read-only · invalid time mapping. Correct the stored data before editing.",
+            "Read-only · invalid time mapping. Correct the stored data before editing.",
+            "唯讀 · 時間對映無效。修正已儲存資料後才能編輯。",
+            "唯讀 · 時間對映無效。修正已儲存資料後才能編輯。",
+            "只读 · 时间映射无效。修正已保存的数据后才能编辑。"],
+        "frame" => ["Selected frame estimate (unverified)", "Selected frame estimate (unverified)",
+            "已選影格估算（未核實）", "已選影格估算（未核實）", "所选帧估算（未核实）"],
+        "estimate" => ["Estimated, unverified · start included, end excluded",
+            "Estimated, unverified · start included, end excluded", "估算、未核實 · 包含起點，不含終點",
+            "估算、未核實 · 包含起點，不含終點", "估算、未核实 · 包含起点，不含终点"],
+        "conflict" => ["Unavailable · conflicting offsets", "Unavailable · conflicting offsets",
+            "無法估算 · 時間差互相衝突", "無法估算 · 時間差互相衝突", "无法估算 · 时间差互相冲突"],
+        _ => ["Unavailable · invalid anchor or interval", "Unavailable · invalid anchor or interval",
+            "無法估算 · 錨點或區間無效", "無法估算 · 錨點或區間無效", "无法估算 · 锚点或区间无效"],
+    };
+    words[usize::try_from(lang).ok().filter(|i| *i < 5).unwrap_or(0)]
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry { pub title: String, pub detail: String, pub status: String }
@@ -306,6 +389,7 @@ pub(super) struct View {
     pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub moments: Vec<Moment>, pub configurations: Vec<Entry>,
     pub reference_pending: i32, pub reference_suggestion: String,
     pub catalog: Vec<Entry>, pub sync_maps: Vec<Entry>, pub storage_items: Vec<Storage>,
+    #[serde(default, deserialize_with = "sync_projection_field")] pub sync_projection: Option<Vec<SyncProjection>>,
     #[serde(deserialize_with = "required_evidence")]
     pub selected_evidence: Option<SelectedEvidence>,
     pub clip_index: i32, pub mask_index: i32, pub observation_index: i32, pub configuration_index: i32,
@@ -381,6 +465,194 @@ fn status_label(value: &str, words: &[[&str; 5]], lang: i32) -> String {
 }
 
 impl View {
+    // OpenAI-Codex_SyncViewAL: Return only the verified, editable selected mapping's direction.
+    pub(super) fn selected_sync_pair(&self) -> Option<(&str, &str)> {
+        if !self.verified || self.mapping_read_only() || self.manual_recovery_required || !self.can_configure
+            || self.busy || self.paused || !self.stop_jobs.is_empty() || self.extra.contains_key("confirmation")
+            || self.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || !matches!(self.status_code, StatusCode::Ready | StatusCode::Saved | StatusCode::Analyzed | StatusCode::Invalid)
+        { return None; }
+        let i = usize::try_from(self.sync_index).ok()?;
+        let row = self.sync_projection.as_ref()?.get(i)?;
+        if self.sync_maps.get(i)?.title != row.id || !matches!(row.kind, SyncKind::Estimate | SyncKind::Conflict)
+            || row.anchors.is_none() { return None; }
+        Some((&row.source, &row.target))
+    }
+
+    // OpenAI-Codex_SyncViewAL: Validate references and arithmetic before using any projection.
+    pub(super) fn sync_clip_bounds(&self, id: &str) -> Option<(u64, u64)> {
+        let mut matches = self.storage_items.iter().enumerate().filter(|(_, r)| r.title == id);
+        let (i, _) = matches.next()?;
+        if matches.next().is_some() { return None; }
+        let clip = self.clips.get(i)?;
+        let (start, end) = (sync_number(&clip.start)?, sync_number(&clip.end)?);
+        (start < end).then_some((start, end))
+    }
+
+    pub(super) fn sync_row(&self, p: &SyncProjection, lang: i32, frame: Option<u64>) -> Option<Entry> {
+        let word = |key| sync_word(lang, key);
+        let index = |id: &str| self.storage_items.iter().position(|r| r.title == id).map(|i| i + 1);
+        let (si, ti) = (index(&p.source)?, index(&p.target)?);
+        let mut detail = format!("{} {si} ({}) → {} {ti} ({})", word("source"), p.source, word("target"), p.target);
+        if let Some([a, b]) = p.anchors {
+            let delta = i128::from(b) - i128::from(a);
+            detail.push_str(&format!("\n{} {}: {a} ms · {} {}: {b} ms · {}: {delta:+} ms",
+                word("source"), word("anchor"), word("target"), word("anchor"), word("offset")));
+        }
+        if p.kind == SyncKind::Estimate {
+            let [lo, hi] = p.interval?;
+            let [a, b] = p.anchors?;
+            let delta = i128::from(b) - i128::from(a);
+            detail.push_str(&format!("\n{} {}: [{lo}, {hi}) ms ↔ {} {}: [{}, {}) ms",
+                word("source"), word("range"), word("target"), word("range"),
+                i128::from(lo) + delta, i128::from(hi) + delta));
+            if let Some(at) = frame.filter(|at| lo <= *at && *at < hi) {
+                detail.push_str(&format!("\n{}: {} {at} ms ↔ {} {} ms",
+                    word("frame"), word("source"), word("target"), i128::from(at) + delta));
+            }
+        }
+        let status = word(match p.kind {
+            SyncKind::Estimate => "estimate", SyncKind::Conflict => "conflict",
+            SyncKind::Invalid => "invalid", SyncKind::ReadOnly => "read_only",
+        }).to_owned();
+        Some(Entry { title:p.id.clone(), detail, status })
+    }
+
+    pub(super) fn sync_rows(&self, lang: i32, frames: bool) -> Vec<Entry> {
+        match &self.sync_projection {
+            None => self.sync_maps.clone(), // Legacy text remains unchanged without a projection.
+            Some(rows) => rows.iter().filter_map(|p| self.sync_row(p, lang, if frames { p.frame } else { None })).collect(),
+        }
+    }
+
+    pub(super) fn sync_ui_rows(&self, lang: i32, proof: Option<(&str, u64)>) -> Vec<Entry> {
+        let Some(rows) = &self.sync_projection else { return self.sync_maps.clone(); };
+        rows.iter().filter_map(|p| {
+            let frame = proof.and_then(|(clip, at)| {
+                let [a,b] = p.anchors?;
+                let source_at = if p.source == clip { i128::from(at) }
+                    else if p.target == clip { i128::from(at) - (i128::from(b) - i128::from(a)) }
+                    else { return None; };
+                let source_at = u64::try_from(source_at).ok()?;
+                (p.frame == Some(source_at)).then_some(source_at)
+            });
+            self.sync_row(p, lang, frame)
+        }).collect()
+    }
+
+    pub(super) fn sync_projection_valid(&self) -> bool {
+        use std::collections::BTreeMap;
+        let Some(rows) = &self.sync_projection else { return true; };
+        if rows.len() != self.sync_maps.len() || rows.len() > 256 { return false; }
+        let mut pairs: BTreeMap<(&str, &str), (Option<i128>, bool, bool)> = BTreeMap::new();
+        for (i, p) in rows.iter().enumerate() {
+            if !sync_id(&p.id) || !hex(&p.source, 32) || !hex(&p.target, 32) || p.source == p.target
+                || self.sync_maps[i].title != p.id
+            { return false; }
+            // OpenAI-Codex_SyncViewAL: Duplicate legacy IDs may only be inspected in a fully read-only view.
+            let mut duplicates = rows.iter().filter(|r| r.id == p.id);
+            if duplicates.next().is_some() && duplicates.clone().next().is_some()
+                && !(self.mapping_read_only_valid() && rows.iter().filter(|r| r.id == p.id).all(|r|
+                    r.kind == SyncKind::ReadOnly && r.anchors.is_none() && r.interval.is_none() && r.frame.is_none()))
+            { return false; }
+            let (Some(src), Some(dst)) = (self.sync_clip_bounds(&p.source), self.sync_clip_bounds(&p.target)) else { return false; };
+            if let Some([a, b]) = p.anchors {
+                if a < src.0 || a >= src.1 || b < dst.0 || b >= dst.1 || p.kind == SyncKind::ReadOnly { return false; }
+            } else if !matches!(p.kind, SyncKind::ReadOnly | SyncKind::Invalid) { return false; }
+            let (key, reverse) = if p.source < p.target {
+                ((p.source.as_str(), p.target.as_str()), false)
+            } else { ((p.target.as_str(), p.source.as_str()), true) };
+            let group = pairs.entry(key).or_insert((None, false, false));
+            if let Some([a, b]) = p.anchors {
+                let delta = if reverse { i128::from(a) - i128::from(b) } else { i128::from(b) - i128::from(a) };
+                if group.0.is_some_and(|old| old != delta) { group.2 = true; }
+                group.0 = Some(delta);
+            } else { group.1 = true; }
+        }
+        for p in rows {
+            let key = if p.source < p.target { (p.source.as_str(), p.target.as_str()) }
+                else { (p.target.as_str(), p.source.as_str()) };
+            let Some((_, invalid, conflict)) = pairs.get(&key) else { return false; };
+            let expected = if p.anchors.is_none() {
+                if p.kind == SyncKind::ReadOnly { SyncKind::ReadOnly } else { SyncKind::Invalid }
+            } else if *invalid { SyncKind::Invalid } else if *conflict { SyncKind::Conflict } else { SyncKind::Estimate };
+            if p.kind != expected { return false; }
+            if p.kind != SyncKind::Estimate {
+                if p.interval.is_some() || p.frame.is_some() { return false; }
+                continue;
+            }
+            let (Some([a, b]), Some(src), Some(dst)) =
+                (p.anchors, self.sync_clip_bounds(&p.source), self.sync_clip_bounds(&p.target)) else { return false; };
+            let delta = i128::from(b) - i128::from(a);
+            let lo = i128::from(src.0).max(i128::from(dst.0) - delta);
+            let hi = i128::from(src.1).min(i128::from(dst.1) - delta);
+            if lo >= hi || lo < 0 || hi > i128::from(u64::MAX)
+                || p.interval != Some([lo as u64, hi as u64]) { return false; }
+            if let Some(at) = p.frame {
+                let Some((_, selected)) = self.selected() else { return false; };
+                if !self.selected_evidence.as_ref().is_some_and(|e| e.clip_id == selected.title) || (selected.title != p.source && selected.title != p.target)
+                    || i128::from(at) < lo || i128::from(at) >= hi { return false; }
+            }
+        }
+        // Validate the legacy display as a whole in one language, without parsing its text.
+        (0..5).any(|lang| self.sync_rows(lang, true) == self.sync_maps)
+    }
+
+    // OpenAI-Codex_SyncViewAL: Selection may lose an expired receipt, never gain or change a frame.
+    pub(super) fn sync_evidence_dropped(&self, fresh: &Self) -> bool {
+        if self.mapping_read_only() || fresh.mapping_read_only() || !self.verified || !fresh.verified
+            || !self.can_configure || !fresh.can_configure || self.busy || fresh.busy || self.paused || fresh.paused
+            || !self.stop_jobs.is_empty() || !fresh.stop_jobs.is_empty()
+            || fresh.status_code != StatusCode::Ready || self.selected_evidence.is_none()
+            || !self.evidence_consistent() || fresh.selected_evidence.is_some() || fresh.observation_index != -1
+            || self.clip_index != fresh.clip_index || self.region_authorized != fresh.region_authorized
+            || self.region_summary != fresh.region_summary || self.extra.get("area_revision") != fresh.extra.get("area_revision")
+            || self.masks != fresh.masks || self.clips.len() != fresh.clips.len()
+            || self.storage_items.len() != fresh.storage_items.len()
+            || self.extra.contains_key("confirmation") || fresh.extra.contains_key("confirmation")
+            || self.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+            || fresh.extra.get("review_stage").and_then(Value::as_u64) != Some(0)
+        { return false; }
+        if !self.clips.iter().zip(&fresh.clips).all(|(a,b)|
+            a.title == b.title && a.path == b.path && a.start == b.start && a.end == b.end)
+            || !self.storage_items.iter().zip(&fresh.storage_items).all(|(a,b)|
+                a.title == b.title && a.path == b.path && a.clip_sha256 == b.clip_sha256)
+        { return false; }
+        let (Some(old), Some(new)) = (&self.sync_projection, &fresh.sync_projection) else { return false; };
+        old.iter().any(|r| r.frame.is_some()) && old.len() == new.len() && old.iter().zip(new).all(|(a,b)|
+            a.id == b.id && a.source == b.source && a.target == b.target && a.kind == b.kind
+                && a.anchors == b.anchors && a.interval == b.interval && b.frame.is_none())
+    }
+    pub(super) fn same_sync_content(&self, fresh: &Self) -> bool {
+        match (&self.sync_projection, &fresh.sync_projection) {
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x,y)|
+                x.id == y.id && x.source == y.source && x.target == y.target && x.kind == y.kind
+                    && x.anchors == y.anchors && x.interval == y.interval && x.frame == y.frame),
+            (None, None) => self.sync_maps == fresh.sync_maps,
+            _ => false,
+        }
+    }
+
+    pub(super) fn sync_estimate_lines(&self, clip: &str, at: u64, lang: i32) -> String {
+        let Some(rows) = &self.sync_projection else { return String::new(); };
+        let mut text = String::new();
+        let mut count = 0;
+        for p in rows.iter().filter(|p| p.kind == SyncKind::Estimate && (p.source == clip || p.target == clip)) {
+            if count == 3 { break; }
+            let (Some([a, b]), Some([lo, hi])) = (p.anchors, p.interval) else { continue; };
+            let delta = i128::from(b) - i128::from(a);
+            let source_at = if p.source == clip { i128::from(at) } else { i128::from(at) - delta };
+            if source_at < i128::from(lo) || source_at >= i128::from(hi) { continue; }
+            count += 1;
+            let label = crate::messages::tr(lang, "Time mapping estimate (unverified)", "Time mapping estimate (unverified)",
+                "時間對映估算（未核實）", "時間對映估算（未核實）", "时间映射估算（未核实）");
+            text.push_str(&format!(" · {label} ({}) · {} {source_at} ms ↔ {} {} ms",
+                p.id, sync_word(lang, "source"), sync_word(lang, "target"), source_at + delta));
+        }
+        text
+    }
+
+
     pub fn parse(value: Value) -> Option<Self> {
         let v: Self = serde_json::from_value(value).ok()?;
         if v.reference_pending < -1
@@ -411,7 +683,7 @@ impl View {
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
                 | "review_detail" | "prediction" | "can_recheck" | "review_only" | "verified_proposals"))
         { return None; }
-        if v.status_code == StatusCode::MappingReadOnly && !v.mapping_read_only_valid() { return None; }
+        if !v.sync_projection_valid() || (v.status_code == StatusCode::MappingReadOnly && !v.mapping_read_only_valid()) { return None; }
         if !v.moments.is_empty() {
             let (clip, _) = v.selected()?;
             let start = super::milliseconds(&clip.start)?;
@@ -495,18 +767,35 @@ impl View {
             e.valid() && e.proposal_id == row.title && e.clip_id == clip.title)
     }
 
+    pub(super) fn paint_sync(&self, ui: &DeskWindow, proof: Option<(&str, u64)>) {
+        let lang = ui.global::<Desk>().get_lang();
+        let rows = self.sync_ui_rows(lang, proof);
+        ui.global::<Studio>().set_v_sync_maps(slint::ModelRc::new(slint::VecModel::from(rows.iter().map(|r|
+            VideoEntry { title:r.title.as_str().into(), detail:r.detail.as_str().into(), status:r.status.as_str().into() }
+        ).collect::<Vec<_>>())));
+    }
+
     pub(super) fn paint_moments(ui: &DeskWindow, moments: &[Moment]) {
         Self::paint_moments_with_cues(ui, moments, &[]);
     }
 
-    pub(super) fn paint_moments_with_cues(ui: &DeskWindow, moments: &[Moment],
-        cues: &[LocalCue]) {
+    pub(super) fn paint_moments_with_cues(ui: &DeskWindow, moments: &[Moment], cues: &[LocalCue]) {
+        Self::paint_moments_with_sync(ui, moments, cues, &[]);
+    }
+
+    pub(super) fn paint_moments_with_sync(ui: &DeskWindow, moments: &[Moment],
+        cues: &[LocalCue], details: &[String]) {
         let lang = ui.global::<Desk>().get_lang();
         // Mismatched batches never attach a cue to another row.
         let aligned = cues.len() == moments.len();
         ui.global::<Studio>().set_v_moments(slint::ModelRc::new(slint::VecModel::from(
-            moments.iter().enumerate().map(|(i, m)|
-                m.row(lang, if aligned { cues[i] } else { LocalCue::NoHistory })).collect::<Vec<_>>())));
+            moments.iter().enumerate().map(|(i, m)| {
+                let mut row = m.row(lang, if aligned { cues[i] } else { LocalCue::NoHistory });
+                if let Some(detail) = details.get(i).filter(|s| !s.is_empty()) {
+                    row.detail = format!("{}{}", row.detail, detail).into();
+                }
+                row
+            }).collect::<Vec<_>>())));
     }
 
     pub(super) fn clear_evidence(ui: &DeskWindow) {
@@ -579,6 +868,7 @@ impl View {
             || self.clip_index != fresh.clip_index || self.storage_index != fresh.storage_index
             || self.observation_index != fresh.observation_index || self.observations != fresh.observations
             || self.selected_evidence != fresh.selected_evidence || self.moments != fresh.moments
+            || !self.same_sync_content(fresh)
             || self.reference_pending != fresh.reference_pending || self.reference_suggestion != fresh.reference_suggestion
             || selection(self) != selection(fresh)
             || self.region_authorized != fresh.region_authorized
@@ -615,6 +905,9 @@ impl View {
             title: numbered_label(&r.title, MASK_WORDS, i, lang).into(),
             detail: r.detail.as_str().into(), status: r.status.as_str().into(),
         }).collect::<Vec<_>>())));
+        s.set_v_sync_maps(slint::ModelRc::new(slint::VecModel::from(self.sync_rows(lang, false).iter().map(|r| VideoEntry {
+            title: r.title.as_str().into(), detail: r.detail.as_str().into(), status: r.status.as_str().into(),
+        }).collect::<Vec<_>>())));
         s.set_v_observations(slint::ModelRc::new(slint::VecModel::from(self.observations.iter().map(|r| VideoEntry {
             title: r.title.as_str().into(), detail: r.detail.as_str().into(),
             status: status_label(&r.status, &REVIEW_STATUSES, lang).into(),
@@ -627,7 +920,7 @@ impl View {
             title: r.title.as_str().into(), detail: r.detail.as_str().into(), status: r.status.as_str().into(),
         }).collect::<Vec<_>>()));
         self.paint_locale(ui);
-        s.set_v_configurations(model(&self.configurations)); s.set_v_catalog(model(&self.catalog)); s.set_v_sync_maps(model(&self.sync_maps));
+        s.set_v_configurations(model(&self.configurations)); s.set_v_catalog(model(&self.catalog));
         s.set_v_storage_items(slint::ModelRc::new(slint::VecModel::from(self.storage_items.iter().map(|r| VideoStorageItem {
             title: r.title.as_str().into(), path: r.path.as_str().into(), clip_sha256: r.clip_sha256.as_str().into(),
             size: if r.size.is_empty() { unknown(ui) } else { r.size.as_str().into() },

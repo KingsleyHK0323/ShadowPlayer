@@ -51,6 +51,9 @@ export global Studio {
     in-out property <int> v-configuration-index : -1;
     in-out property <int> v-catalog-index : -1;
     in-out property <int> v-sync-index : -1;
+    // OpenAI-Codex_SyncControlAL: Host-selected mapping endpoints.
+    in-out property <string> v-sync-selected-source: "";
+    in-out property <string> v-sync-selected-target: "";
     in-out property <int> v-storage-index : -1;
     in-out property <image> v-preview;
     in-out property <bool> v-has-preview : false;
@@ -504,6 +507,8 @@ export component StudioPanel inherits Rectangle {
                 configuration-index : Studio.v-configuration-index;
                 catalog-index : Studio.v-catalog-index;
                 sync-index : Studio.v-sync-index;
+                sync-selected-source: Studio.v-sync-selected-source;
+                sync-selected-target: Studio.v-sync-selected-target;
                 storage-index : Studio.v-storage-index;
                 preview : Studio.v-preview;
                 has-preview : Studio.v-has-preview;

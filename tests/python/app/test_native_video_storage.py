@@ -700,6 +700,84 @@ class VideoBatchBindingTests(unittest.TestCase):
 
 
 
+# OpenAI-Codex_ParallelReadAL
+# OpenAI-Codex_ParallelReadAL
+def _parallel_start_child(connection, start, release, root, game, clip, path, digest):
+    """Hold one synthetic source until the parent releases both readers."""
+    from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+    class SyntheticExit(Exception):
+        pass
+
+    storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+    try:
+        root = Path(root)
+        repo = StudioRepository(root, registered_roots=(root,))
+        if storage.bind_source(repo, game, clip, path, digest)["status"] != "ok":
+            raise AssertionError("Synthetic binding failed")
+        connection.send("ready")
+        if not start.wait(20):
+            raise AssertionError("Synthetic start timed out")
+        try:
+            with storage.use(repo, game, clip):
+                connection.send("holding")
+                if not release.wait(20):
+                    raise AssertionError("Synthetic release timed out")
+                raise SyntheticExit()
+        except SyntheticExit:
+            pass
+        connection.send("released")
+    finally:
+        storage.close()
+        connection.close()
+
+
+def _parallel_read_child(connection, root, game, clips, paths, digests, copy):
+    """Exercise only the explicitly supplied hosted synthetic repository."""
+    from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+    storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+    try:
+        root = Path(root)
+        repo = StudioRepository(root, registered_roots=(root,))
+        for clip, path, digest in zip(clips, paths, digests):
+            reply = storage.bind_source(repo, game, clip, path, digest)
+            if reply["status"] != "ok":
+                raise AssertionError("Synthetic binding failed")
+        connection.send("ready")
+        if not connection.poll(20) or connection.recv() != "go":
+            raise AssertionError("Missing synthetic start")
+        with storage.use(repo, game, clips[1]):
+            pass
+        try:
+            with storage.use(repo, game, clips[0]):
+                raise AssertionError("The same source must remain exclusive")
+        except StorageError as error:
+            same = error.code
+        try:
+            with storage.relink_guard(repo, game, clips[0], copy, digests[0]):
+                raise AssertionError("Relink must not overlap a reader")
+        except StorageError as error:
+            blocked = error.code
+        connection.send(("parallel", same, blocked))
+        if not connection.poll(20) or connection.recv() != "after":
+            raise AssertionError("Missing synthetic release")
+        storage.revoke()
+        if storage.bind_source(repo, game, clips[0], paths[0], digests[0])["status"] != "ok":
+            raise AssertionError("Explicit synthetic binding failed")
+        revision, state = repo.read(game, "video")
+        with storage.relink_guard(repo, game, clips[0], copy, digests[0]):
+            state["clips"][0]["path"] = copy
+            state["clips"][0]["area"] = None
+            repo.write(game, "video", revision, state, "Synthetic relink")
+        with storage.use(repo, game, clips[0]):
+            pass
+        connection.send("relinked")
+    finally:
+        storage.close()
+        connection.close()
+
+
 _HOSTED_INVENTORY = (os.environ.get("GITHUB_ACTIONS") == "true"
                      and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
                      and os.environ.get("RUNNER_OS") in ("Windows", "Linux"))
@@ -1110,6 +1188,190 @@ class ReferenceInventoryTests(unittest.TestCase):
         self.assertEqual(registry.sources[ref].path, str(copy))
         self.assertNotIn(ref, registry.attested)
         self.assertNotIn(ref, registry.results)
+
+    def test_simultaneous_readers_and_exception_release(self):
+        import multiprocessing
+
+        game, first = self.games[1], self.clips[1]
+        revision, state = self.repo.read(game, "video")
+        second = uuid4().hex
+        state["clips"].append(dict(state["clips"][0], id=second,
+                                   path=str(self.paths[0]), sha256=self.digests[0]))
+        self.repo.write(game, "video", revision, state, "Synthetic second clip")
+        copy = self.root / "synchronized-copy.mp4"
+        copy.write_bytes(self.paths[1].read_bytes())
+        context = multiprocessing.get_context("spawn")
+        start, release = context.Event(), context.Event()
+        children = []
+
+        def receive(pipe):
+            self.assertTrue(pipe.poll(20), "Synthetic reader timed out")
+            return pipe.recv()
+
+        try:
+            # Bind sequentially, then release both readers at the same instant.
+            for clip, path, digest in ((first, self.paths[1], self.digests[1]),
+                                       (second, self.paths[0], self.digests[0])):
+                parent, child = context.Pipe()
+                process = context.Process(target=_parallel_start_child, args=(
+                    child, start, release, str(self.root), game, clip, str(path), digest))
+                process.start()
+                child.close()
+                children.append((process, parent))
+                self.assertEqual(receive(parent), "ready")
+            start.set()
+            for _, pipe in children:
+                self.assertEqual(receive(pipe), "holding")
+            before = self.repo.read(game, "video")
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with self.storage.use(self.repo, game, first):
+                    self.fail("The same physical source must remain exclusive")
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with self.storage.relink_guard(self.repo, game, first, str(copy), self.digests[1]):
+                    self.fail("A writer cannot enter with active readers")
+            self.assertEqual(self.repo.read(game, "video"), before)
+            release.set()
+            for process, pipe in children:
+                self.assertEqual(receive(pipe), "released")
+                process.join(20)
+                self.assertFalse(process.is_alive(), "Synthetic reader did not exit")
+                self.assertEqual(process.exitcode, 0)
+            # A new explicit binding succeeds only after every reader has exited.
+            self.storage.revoke()
+            self.assertEqual(self.storage.bind_source(self.repo, game, first, str(self.paths[1]),
+                                                      self.digests[1])["status"], "ok")
+            self._write_relink(copy)
+            with self.storage.use(self.repo, game, first):
+                pass
+        finally:
+            start.set()
+            release.set()
+            for process, pipe in children:
+                pipe.close()
+                if process.is_alive():
+                    process.terminate()
+                    process.join(5)
+                if process.is_alive():
+                    process.kill()
+                    process.join(5)
+                if not process.is_alive():
+                    process.close()
+
+    def test_windows_named_reader_writer_exclusion(self):
+        if os.name != "nt":
+            return
+        name = "Global\\ShadowPlayer.TestOperation." + uuid4().hex
+        with api._reader_presence(name):
+            with api._reader_presence(name):
+                with self.assertRaisesRegex(StorageError, "source_in_use"):
+                    with api._named_semaphore(name):
+                        self.fail("Readers exclude writers")
+        with self.assertRaisesRegex(ValueError, "synthetic"):
+            with api._named_semaphore(name):
+                with self.assertRaisesRegex(StorageError, "source_in_use"):
+                    with api._reader_presence(name):
+                        self.fail("Writers exclude readers")
+                raise ValueError("synthetic")
+        with api._reader_presence(name):
+            pass
+        with api._named_semaphore(name):
+            pass
+
+    def test_parallel_sources_and_exclusive_relink(self):
+        game, first = self.games[1], self.clips[1]
+        revision, state = self.repo.read(game, "video")
+        second = uuid4().hex
+        state["clips"].append(dict(state["clips"][0], id=second,
+                                   path=str(self.paths[0]), sha256=self.digests[0]))
+        self.repo.write(game, "video", revision, state, "Synthetic second clip")
+        self.assertEqual(self.storage.bind_source(self.repo, game, second, str(self.paths[0]),
+                                                 self.digests[0])["status"], "ok")
+        other = api.NativeVideoStorage(use_leases=VideoUseLeases())
+        self.addCleanup(other.close)
+        for clip, path, digest in ((first, self.paths[1], self.digests[1]),
+                                   (second, self.paths[0], self.digests[0])):
+            self.assertEqual(other.bind_source(self.repo, game, clip, str(path), digest)["status"], "ok")
+        copy = self.root / "parallel-copy.mp4"
+        copy.write_bytes(self.paths[1].read_bytes())
+        with self.storage.use(self.repo, game, first):
+            with other.use(self.repo, game, second):
+                pass
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with other.use(self.repo, game, first):
+                    self.fail("The same physical source is exclusive")
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with other.relink_guard(self.repo, game, first, str(copy), self.digests[1]):
+                    self.fail("Relink cannot enter while any reader is active")
+        # Exceptions release both the physical lease and the reader registration.
+        with self.assertRaisesRegex(ValueError, "synthetic"):
+            with self.storage.use(self.repo, game, second):
+                raise ValueError("synthetic")
+        other.revoke()
+        self.assertEqual(other.bind_source(self.repo, game, first, str(self.paths[1]),
+                                           self.digests[1])["status"], "ok")
+        self.assertEqual(other.bind_source(self.repo, game, second, str(self.paths[0]),
+                                           self.digests[0])["status"], "ok")
+        revision, state = self.repo.read(game, "video")
+        with other.relink_guard(self.repo, game, first, str(copy), self.digests[1]):
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with self.storage.use(self.repo, game, second):
+                    self.fail("A relink excludes all readers in the game")
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                with self.storage._operation_lease(self.repo, game):
+                    self.fail("Two relinks cannot overlap")
+            state["clips"][0]["path"] = str(copy)
+            state["clips"][0]["area"] = None
+            self.repo.write(game, "video", revision, state, "Synthetic relink")
+        with other.use(self.repo, game, first):
+            pass
+
+    def test_parallel_sources_across_processes(self):
+        import multiprocessing
+
+        game, first = self.games[1], self.clips[1]
+        revision, state = self.repo.read(game, "video")
+        second = uuid4().hex
+        state["clips"].append(dict(state["clips"][0], id=second,
+                                   path=str(self.paths[0]), sha256=self.digests[0]))
+        self.repo.write(game, "video", revision, state, "Synthetic second clip")
+        copy = self.root / "parallel-process-copy.mp4"
+        copy.write_bytes(self.paths[1].read_bytes())
+        context = multiprocessing.get_context("spawn")
+        parent, child = context.Pipe()
+        process = context.Process(target=_parallel_read_child, args=(
+            child, str(self.root), game, (first, second),
+            (str(self.paths[1]), str(self.paths[0])),
+            (self.digests[1], self.digests[0]), str(copy)))
+        process.start()
+        child.close()
+
+        def receive():
+            self.assertTrue(parent.poll(20), "Synthetic child timed out")
+            return parent.recv()
+
+        try:
+            self.assertEqual(receive(), "ready")
+            with self.storage.use(self.repo, game, first):
+                parent.send("go")
+                self.assertEqual(receive(), ("parallel", "source_in_use", "source_in_use"))
+            parent.send("after")
+            self.assertEqual(receive(), "relinked")
+            process.join(20)
+            self.assertFalse(process.is_alive(), "Synthetic child did not exit")
+            self.assertEqual(process.exitcode, 0)
+            _, updated = self.repo.read(game, "video")
+            self.assertEqual(updated["clips"][0]["path"], str(copy))
+            self.assertEqual(copy.read_bytes(), self.paths[1].read_bytes())
+        finally:
+            parent.close()
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            if not process.is_alive():
+                process.close()
 
     def test_relink_waits_for_other_session_use_after_revoke(self):
         game, clip = self.games[1], self.clips[1]

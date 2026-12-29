@@ -173,6 +173,11 @@ export component WorkspacePage inherits Rectangle {
     property <int> created-form-revision: Desk.created-form-revision;
     property <int> file-kind: Desk.file-kind;
     property <string> zip-path: root.zip-mode == 1 ? root.load-path : root.export-path;
+    // OpenAI-Codex_ZipGuideAL: Model presence is a prerequisite, not an export guarantee.
+    property <bool> zip-submit-ready: Desk.zip-action-ready(root.zip-mode, root.zip-path, root.pending-game-form);
+    property <bool> teach-from-zip-ready: !Desk.busy && !Desk.confirming && Desk.transfer-review == ""
+        && !Desk.dirty && !Desk.record-dirty && !Desk.recovery-active && !root.pending-game-form
+        && !root.record-editing && !root.new-record && root.transfer-path == "";
     property <bool> pending-game-form: root.new-name != "" || root.db-name != "" || root.export-path != "";
     property <bool> transfer-open: false;
     property <bool> transfer-export: false;
@@ -603,21 +608,158 @@ export component WorkspacePage inherits Rectangle {
                     }
                     HorizontalLayout {
                         spacing: 8px;
-                        WorkButton {
+                        load_zip_button := WorkButton {
                             label: Desk.tx("Load ZIP", "Load ZIP", "載入 ZIP", "載入 ZIP", "载入 ZIP");
                             selected: root.zip-mode == 1;
                             available: !root.record-draft;
                             invoke => { root.zip-mode = root.zip-mode == 1 ? 0 : 1; }
                         }
-                        WorkButton {
+                        export_zip_button := WorkButton {
                             label: Desk.tx("Export ZIP", "Export ZIP", "匯出 ZIP", "匯出 ZIP", "导出 ZIP");
                             selected: root.zip-mode == 2;
                             available: !root.record-draft;
                             invoke => { root.zip-mode = root.zip-mode == 2 ? 0 : 2; }
                         }
                     }
+                    // OpenAI-Codex_ZipGuideAL: Loading must resolve each pending field explicitly.
+                    if root.zip-mode == 1 && root.pending-game-form : VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: Desk.tx("Loading is blocked by pending fields. Review file names under New JSON or New SQLite database in Files, or clear them here.", "Loading is blocked by pending fields. Review file names under New JSON or New SQLite database in Files, or clear them here.", "待辦欄位會阻止載入。請在檔案中的「新增 JSON」或「新增 SQLite 資料庫」檢視檔名，或在此清除。", "待辦欄位會阻止載入。請在檔案中的「新增 JSON」或「新增 SQLite 資料庫」檢視檔名，或在此清除。", "待办字段会阻止加载。请在文件中的“新增 JSON”或“新增 SQLite 数据库”查看文件名，或在此清除。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.export-path != "" : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("An export path is still pending. Review or clear it before loading.", "An export path is still pending. Review or clear it before loading.", "仍有待用的匯出路徑。載入前請檢視或清除。", "仍有待用的匯出路徑。載入前請檢視或清除。", "仍有待用的导出路径。加载前请查看或清除。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            WorkButton {
+                                label: Desk.tx("Review export path", "Review export path", "檢視匯出路徑", "檢視匯出路徑", "查看导出路径");
+                                available: root.transfer-editable && !root.record-draft;
+                                invoke => {
+                                    if (root.zip-mode == 1 && root.export-path != "" && root.transfer-editable && !root.record-draft) {
+                                        root.zip-mode = 2;
+                                        export_zip_button.focus();
+                                    }
+                                }
+                            }
+                            WorkButton {
+                                label: Desk.tx("Clear pending export path", "Clear pending export path", "清除待用匯出路徑", "清除待用匯出路徑", "清除待用导出路径");
+                                available: root.transfer-editable && !root.record-draft;
+                                invoke => {
+                                    if (root.zip-mode == 1 && root.transfer-editable && !root.record-draft) {
+                                        root.export-path = "";
+                                        load_zip_button.focus();
+                                    }
+                                }
+                            }
+                        }
+                        if root.new-name != "" : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("Pending JSON name", "Pending JSON name", "待建立的 JSON 檔名", "待建立的 JSON 檔名", "待创建的 JSON 文件名") + ": " + root.new-name;
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: char-wrap;
+                            }
+                            WorkButton {
+                                label: Desk.tx("Clear pending JSON name", "Clear pending JSON name", "清除待建立的 JSON 檔名", "清除待建立的 JSON 檔名", "清除待创建的 JSON 文件名");
+                                available: root.transfer-editable && !root.record-draft;
+                                invoke => {
+                                    if (root.zip-mode == 1 && root.transfer-editable && !root.record-draft) {
+                                        root.new-name = "";
+                                        root.json-revision += 1;
+                                        load_zip_button.focus();
+                                    }
+                                }
+                            }
+                        }
+                        if root.db-name != "" : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("Pending SQLite name", "Pending SQLite name", "待建立的 SQLite 檔名", "待建立的 SQLite 檔名", "待创建的 SQLite 文件名") + ": " + root.db-name;
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: char-wrap;
+                            }
+                            WorkButton {
+                                label: Desk.tx("Clear pending SQLite name", "Clear pending SQLite name", "清除待建立的 SQLite 檔名", "清除待建立的 SQLite 檔名", "清除待创建的 SQLite 文件名");
+                                available: root.transfer-editable && !root.record-draft;
+                                invoke => {
+                                    if (root.zip-mode == 1 && root.transfer-editable && !root.record-draft) {
+                                        root.db-name = "";
+                                        root.db-revision += 1;
+                                        load_zip_button.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if root.zip-mode != 0 : VerticalLayout {
                         spacing: 6px;
+                        if root.zip-mode == 2 && !Desk.trained : VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: Desk.tx("No trained model is available to export. Train in Teach first.", "No trained model is available to export. Train in Teach first.", "尚無可匯出的訓練模型。請先到示範頁訓練。", "尚無可匯出的訓練模型。請先到示範頁訓練。", "暂无可导出的训练模型。请先到示范页训练。");
+                                color: #ffce8d;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            if !root.teach-from-zip-ready && !Desk.busy && !Desk.confirming : Text {
+                                // OpenAI-Codex_ZipGuideAL: Explain the first actual blocker without changing drafts.
+                                text: Desk.recovery-active
+                                    ? Desk.tx("In Files, compare the disk version and draft. Choose I reviewed it, keep my draft or Discard draft and use disk version. Save any retained changes.", "In Files, compare the disk version and draft. Choose I reviewed it, keep my draft or Discard draft and use disk version. Save any retained changes.", "在「檔案」比較磁碟版本與草稿。選擇「我已核對，保留草稿」或「捨棄草稿並使用磁碟版本」。保留後請儲存變更。", "在「檔案」比較磁碟版本與草稿。選擇「我已核對，保留草稿」或「捨棄草稿並使用磁碟版本」。保留後請儲存變更。", "在“文件”中比较磁盘版本与草稿。选择“我已核对，保留草稿”或“放弃草稿并使用磁盘版本”。保留后请保存更改。")
+                                    : Desk.transfer-review != ""
+                                        ? Desk.tx("In Import and export copies, finish the confirmation or select Cancel copy plan.", "In Import and export copies, finish the confirmation or select Cancel copy plan.", "在「匯入及匯出副本」完成確認，或選擇「取消副本計畫」。", "在「匯入及匯出副本」完成確認，或選擇「取消副本計畫」。", "在“导入和导出副本”中完成确认，或选择“取消副本计划”。")
+                                        : root.transfer-path != ""
+                                            ? (root.transfer-export
+                                                ? Desk.tx("Open Import and export copies. Under Export copy, clear Full destination folder path.", "Open Import and export copies. Under Export copy, clear Full destination folder path.", "開啟「匯入及匯出副本」，在「匯出副本」清除「目的資料夾完整路徑」。", "開啟「匯入及匯出副本」，在「匯出副本」清除「目的資料夾完整路徑」。", "打开“导入和导出副本”，在“导出副本”中清除“目标文件夹完整路径”。")
+                                                : Desk.tx("Open Import and export copies. Under Import copy, clear Full source file or folder path.", "Open Import and export copies. Under Import copy, clear Full source file or folder path.", "開啟「匯入及匯出副本」，在「匯入副本」清除「來源檔案或資料夾完整路徑」。", "開啟「匯入及匯出副本」，在「匯入副本」清除「來源檔案或資料夾完整路徑」。", "打开“导入和导出副本”，在“导入副本”中清除“来源文件或文件夹完整路径”。"))
+                                            : root.export-path != ""
+                                                ? Desk.tx("Select Clear ZIP path under Export ZIP.", "Select Clear ZIP path under Export ZIP.", "請在「匯出 ZIP」選擇「清除 ZIP 路徑」。", "請在「匯出 ZIP」選擇「清除 ZIP 路徑」。", "请在“导出 ZIP”下选择“清除 ZIP 路径”。")
+                                                : root.new-name != "" || root.db-name != ""
+                                                    ? Desk.tx("In Files, finish New JSON or New SQLite database, or select Clear pending fields.", "In Files, finish New JSON or New SQLite database, or select Clear pending fields.", "在「檔案」完成「新增 JSON」或「新增 SQLite 資料庫」，或選擇「清除待辦欄位」。", "在「檔案」完成「新增 JSON」或「新增 SQLite 資料庫」，或選擇「清除待辦欄位」。", "在“文件”中完成“新建 JSON”或“新建 SQLite 数据库”，或选择“清除待办字段”。")
+                                                    : Desk.dirty && !root.record-draft && !root.new-record
+                                                        ? Desk.tx("In Files, use Save or Discard for the open document. Finish any Game data or Video learning draft in its tab.", "In Files, use Save or Discard for the open document. Finish any Game data or Video learning draft in its tab.", "在「檔案」對開啟的文件選擇「儲存」或「捨棄變更」。如有「遊戲資料」或「影片學習」草稿，請在該分頁完成。", "在「檔案」對開啟的文件選擇「儲存」或「捨棄變更」。如有「遊戲資料」或「影片學習」草稿，請在該分頁完成。", "在“文件”中对打开的文档选择“保存”或“放弃更改”。如有“游戏数据”或“视频学习”草稿，请在该标签页完成。")
+                                                        : root.record-draft || root.new-record
+                                                            ? Desk.tx("In Database, use Save record or Discard draft.", "In Database, use Save record or Discard draft.", "在「資料庫」選擇「儲存記錄」或「捨棄草稿」。", "在「資料庫」選擇「儲存記錄」或「捨棄草稿」。", "在“数据库”中选择“保存记录”或“放弃草稿”。")
+                                                            : root.record-buffer == root.record-original
+                                                                ? Desk.tx("Record editing is still open. Finish the unchanged edit before opening Teach.", "Record editing is still open. Finish the unchanged edit before opening Teach.", "記錄編輯仍未結束。請先結束未變更的編輯，再開啟示範。", "記錄編輯仍未結束。請先結束未變更的編輯，再開啟示範。", "记录编辑尚未结束。请先结束未更改的编辑，再打开示范。")
+                                                                : Desk.tx("Review the record in Database and save or discard its changes before opening Teach.", "Review the record in Database and save or discard its changes before opening Teach.", "請在「資料庫」核對記錄並儲存或捨棄變更，再開啟示範。", "請在「資料庫」核對記錄並儲存或捨棄變更，再開啟示範。", "请在“数据库”中核对记录并保存或放弃更改，再打开示范。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            // An unchanged record can be closed explicitly without discarding a draft.
+                            if root.record-editing && !root.new-record && !Desk.record-dirty
+                                && root.record-buffer == root.record-original && !Desk.dirty && !Desk.recovery-active
+                                && Desk.transfer-review == "" && root.transfer-path == "" && !root.pending-game-form : WorkButton {
+                                label: Desk.tx("Finish unchanged edit", "Finish unchanged edit", "結束未變更的編輯", "結束未變更的編輯", "结束未更改的编辑");
+                                available: root.transfer-editable && !Desk.record-dirty;
+                                invoke => {
+                                    if (root.transfer-editable && root.record-editing && !root.new-record
+                                        && !Desk.record-dirty && root.record-buffer == root.record-original
+                                        && !Desk.dirty && !Desk.recovery-active && root.transfer-path == "" && !root.pending-game-form) {
+                                        root.sync-selected-record();
+                                        open_teach_button.focus();
+                                    }
+                                }
+                            }
+                            open_teach_button := WorkButton {
+                                label: Desk.tx("Open Teach", "Open Teach", "開啟示範", "開啟示範", "打开示范");
+                                available: root.teach-from-zip-ready;
+                                invoke => {
+                                    if (root.zip-mode == 2 && !Desk.trained && root.teach-from-zip-ready) {
+                                        Desk.action("page", "2");
+                                    }
+                                }
+                            }
+                        }
                         Text {
                             text: root.zip-mode == 1
                                 ? Desk.tx("Existing ZIP path", "Existing ZIP path", "現有 ZIP 路徑", "現有 ZIP 路徑", "现有 ZIP 路径")
@@ -661,8 +803,12 @@ export component WorkspacePage inherits Rectangle {
                             label: root.zip-mode == 1
                                 ? Desk.tx("Review ZIP", "Review ZIP", "檢視 ZIP", "檢視 ZIP", "查看 ZIP")
                                 : Desk.tx("Export", "Export", "匯出", "匯出", "导出");
-                            available: root.zip-path != "" && !Desk.busy && !Desk.record-dirty && (root.zip-mode != 1 || !root.pending-game-form);
-                            invoke => { Desk.action(root.zip-mode == 1 ? "load" : "export", root.zip-path); }
+                            available: root.zip-submit-ready;
+                            invoke => {
+                                if (root.zip-submit-ready) {
+                                    Desk.action(root.zip-mode == 1 ? "load" : "export", root.zip-path);
+                                }
+                            }
                         }
                         WorkButton {
                             label: Desk.tx("Clear ZIP path", "Clear ZIP path", "清除 ZIP 路徑", "清除 ZIP 路徑", "清除 ZIP 路径");
@@ -677,7 +823,7 @@ export component WorkspacePage inherits Rectangle {
                         font-size: 17px;
                         font-weight: 600;
                     }
-                    if root.pending-game-form : VerticalLayout {
+                    if root.pending-game-form && root.zip-mode != 1 : VerticalLayout {
                         spacing: 6px;
                         Text {
                             text: Desk.tx("Clear pending file names and the export path before switching games.", "Clear pending file names and the export path before switching games.", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切換遊戲前，請清除待建立的檔名及匯出路徑。", "切换游戏前，请清除待创建的文件名和导出路径。");

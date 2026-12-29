@@ -12,11 +12,12 @@
 // OpenAI-Codex_BindingBridgeAF
 // OpenAI-Codex_DraftGuardAH
 //! OpenAI-Codex_CopyViewAK
+//! OpenAI-Codex_SuspendedLocaleAL
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -814,6 +815,94 @@ fn same_empty_game(suspended: bool, snapshot: Option<&Snapshot>, game: &str, vis
 }
 
 // Legacy snapshots retain their original notice when no copy is available.
+// OpenAI-Codex_SuspendedLocaleAL: A paused view may project only the previously
+// validated snapshot in the same visible context. It never grants a capability.
+fn paused_view(s: &Snapshot, game: &str, visible: &str) -> bool {
+    game == visible && s.game_id == game && (game_id(game)
+        || (game.is_empty() && (new_game_name(s).is_some() || restore_fields(s).is_some())))
+}
+
+fn paused_hint(lang: i32) -> slint::SharedString {
+    super::tr(lang, "Unavailable while paused", "Unavailable while paused",
+        "暫停期間無法顯示", "暫停期間無法顯示", "暂停期间无法显示")
+}
+
+fn paused_hints() -> Vec<String> {
+    (0..5).map(|lang| paused_hint(lang).to_string()).collect()
+}
+
+// Legacy rows have no structural translation keys. Never infer them from text.
+fn paused_rows(s: &Snapshot, lang: i32) -> Vec<KnowledgeRow> {
+    s.rows.iter().map(|r| {
+        let mut out = display_row(r, s);
+        let projected = s.display.as_ref().and_then(|d| d.rows.get(&r.id)).is_some();
+        let binding = s.section == 1 && s.view == 0;
+        if !projected && !r.origin.is_empty() {
+            out.origin = paused_hint(lang).into();
+            out.origin_texts = strings(&paused_hints());
+        }
+        if binding || (!projected && !r.detail.is_empty()) {
+            out.detail = paused_hint(lang).into();
+            out.detail_texts = strings(&paused_hints());
+        }
+        if binding {
+            // The stroke summary and conflict controls are not a paused capability.
+            out.combination = "".into();
+            out.duration = "".into();
+            out.device = "".into();
+            out.conflict_id = "".into();
+            out.conflict_text = "".into();
+        }
+        out
+    }).collect()
+}
+
+fn paused_steps(s: &Snapshot, language: &str, lang: i32) -> Vec<KnowledgeRow> {
+    if s.ui_copy.is_some() { return copy_steps(s, language); }
+    s.steps.iter().map(|r| {
+        let mut out = row(r);
+        out.title = format!("{} {}", super::tr(lang, "Step", "Step", "步驟", "步驟", "步骤"), r.id).into();
+        // Non-change step details are user subjects and remain untouched.
+        if s.section == 5 { out.detail = paused_hint(lang).into(); }
+        out
+    }).collect()
+}
+
+// Field IDs are used only in their known editor contexts, never by matching labels.
+fn paused_standard_field(s: &Snapshot, f: &Field) -> bool {
+    if matches!(s.section, 0 | 2) && s.view == 0 && !s.game_id.is_empty() {
+        matches!(f.id.as_str(), "name" | "cost" | "value" | "effect" | "trigger")
+    } else {
+        // Other editors use fixed schema labels, including unknown legacy fields.
+        true
+    }
+}
+
+fn hide_paused_view(ui: &DeskWindow) {
+    let st = ui.global::<Studio>();
+    st.set_k_games(model(Vec::<KnowledgeGame>::new()));
+    st.set_k_rows(model(Vec::<KnowledgeRow>::new()));
+    st.set_k_fields(model(Vec::<KnowledgeField>::new()));
+    st.set_k_steps(model(Vec::<KnowledgeRow>::new()));
+    st.set_k_binding_profile_name("".into());
+    st.set_k_binding_conflicts(model(Vec::<KnowledgeRow>::new()));
+    st.set_k_selected_id("".into());
+    st.set_k_selected_step("".into());
+    st.set_k_query("".into());
+    st.set_k_transfer_path("".into());
+    // Keep only the existing discard control available when the view is hidden.
+    st.set_k_editing(true);
+    st.set_k_busy(false);
+    st.set_k_dirty(true);
+    st.set_k_can_save(false);
+    st.set_k_can_delete(false);
+    st.set_k_reviewing(false);
+    st.set_k_review_id("".into());
+    st.set_k_review_title("".into());
+    st.set_k_review_lines(strings(&[]));
+    st.set_k_can_confirm(false);
+    st.set_k_notice(super::text(ui.global::<Desk>().get_lang(), "draft"));
+}
 fn copy_notice<'a>(s: &'a Snapshot, language: &str) -> &'a str {
     s.ui_copy.as_ref().and_then(|copy| copy_index(language).map(|i| copy.notice[i].as_str()))
         .unwrap_or(s.notice.as_str())
@@ -996,9 +1085,13 @@ impl KnowledgeHost {
     fn notice_text(&self, ui: &DeskWindow, snapshot: &Snapshot) -> slint::SharedString {
         let lang = ui.global::<Desk>().get_lang();
         let base: slint::SharedString = if self.suspended {
-            super::text(lang, "draft")
+            let draft = super::text(lang, "draft");
+            // A review notice may instruct confirmation, so never expose it here.
+            if !snapshot.reviewing && snapshot.ui_copy.is_some() {
+                format!("{draft} {}", copy_notice(snapshot, language(ui))).into()
+            } else { draft }
         } else { copy_notice(snapshot, language(ui)).into() };
-        if snapshot.reviewing && self.review_language_locked {
+        if self.suspended && snapshot.reviewing { base } else if snapshot.reviewing && self.review_language_locked {
             let guidance = super::tr(lang, "Language changed. Cancel this review and start it again to confirm.",
                 "Language changed. Cancel this review and start it again to confirm.",
                 "語言已更改。請取消此預覽，再重新預覽以確認。",
@@ -1039,6 +1132,31 @@ impl KnowledgeHost {
     // user fields or review data on a language change.
     pub(super) fn refresh_language_notice(&self, ui: &DeskWindow, game: &str) {
         let st = ui.global::<Studio>();
+        if self.suspended {
+            let visible = st.get_k_game_id();
+            if let Some(snapshot) = self.snapshot.as_ref()
+                .filter(|s| paused_view(s, game, visible.as_str())) {
+                st.set_k_notice(self.notice_text(ui, snapshot));
+                st.set_k_steps(model(paused_steps(snapshot, language(ui), ui.global::<Desk>().get_lang())));
+                // Update only display-only errors in place; preserve field values and the model.
+                let fields = st.get_k_fields();
+                for i in 0..fields.row_count() {
+                    if let Some(mut field) = fields.row_data(i) {
+                        if snapshot.fields.iter().any(|f| f.id == field.id.as_str() && !f.error.is_empty()) {
+                            field.error = paused_hint(ui.global::<Desk>().get_lang());
+                            fields.set_row_data(i, field);
+                        }
+                    }
+                }
+                st.set_k_review_id("".into());
+                st.set_k_can_confirm(false);
+                st.set_k_review_title("".into());
+                st.set_k_review_lines(strings(&[]));
+            } else {
+                hide_paused_view(ui);
+            }
+            return;
+        }
         if visible_suspended_game(true, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
             if let Some(snapshot) = self.snapshot.as_ref() {
                 st.set_k_notice(self.notice_text(ui, snapshot));
@@ -1072,6 +1190,13 @@ impl KnowledgeHost {
 
     fn publish(&self, ui: &DeskWindow) {
         let st = ui.global::<Studio>();
+        if self.suspended && self.snapshot.as_ref().is_none_or(|s| {
+            let visible = st.get_k_game_id();
+            !paused_view(s, visible.as_str(), visible.as_str())
+        }) {
+            hide_paused_view(ui);
+            return;
+        }
         let Some(s) = self.snapshot.as_ref() else {
             st.set_k_games(model(Vec::<KnowledgeGame>::new()));
             st.set_k_game_id("".into());
@@ -1108,8 +1233,9 @@ impl KnowledgeHost {
         st.set_k_game_id(s.game_id.as_str().into());
         st.set_k_section(s.section);
         st.set_k_view(s.view);
-        st.set_k_rows(model(s.rows.iter().map(|r|
-            if self.suspended { row(r) } else { display_row(r, s) }).collect()));
+        st.set_k_rows(model(if self.suspended {
+            paused_rows(s, ui.global::<Desk>().get_lang())
+        } else { s.rows.iter().map(|r| display_row(r, s)).collect() }));
         // Do not expose a previous selection while a request is in flight or suspended.
         let show_bindings = binding_scope(s) && !self.suspended && self.pending.is_none()
             && st.get_k_game_id().as_str() == s.game_id;
@@ -1120,35 +1246,48 @@ impl KnowledgeHost {
         st.set_k_selected_id(s.selected_id.as_str().into());
         st.set_k_fields(model(s.fields.iter().map(|f| {
             let value = self.edits.get(&f.id).unwrap_or(&f.value);
-            let (labels, help, choices) = if self.suspended { Default::default() }
-                else { field_display(s, f, value) };
-            let projected = if self.suspended { None }
-                else { s.display.as_ref().and_then(|d| d.fields.get(&f.id)) };
-            let type_texts = projected.and_then(|p| s.display.as_ref().map(|d|
+            let (mut labels, mut help, mut choices) = field_display(s, f, value);
+            let projected = s.display.as_ref().and_then(|d| d.fields.get(&f.id));
+            let mut type_texts = projected.and_then(|p| s.display.as_ref().map(|d|
                 display_texts(d, &p.type_label))).unwrap_or_default();
-            let choice_values: Vec<String> = projected.map_or_else(Vec::new, |p|
-                p.choices.iter().map(|key| choice_value(key).to_string()).collect());
-            let selected = projected.map_or("", |p| {
+            if self.suspended && projected.is_none() {
+                if paused_standard_field(s, f) { labels = paused_hints(); }
+                if !f.type_label.is_empty() { type_texts = paused_hints(); }
+                if !f.help.is_empty() { help = paused_hints(); }
+                choices = f.choices.iter().flat_map(|_| paused_hints()).collect();
+            }
+            // Captions may be projected while paused, but wire choices stay hidden.
+            let choice_values: Vec<String> = if self.suspended { Vec::new() }
+                else { projected.map_or_else(Vec::new, |p|
+                    p.choices.iter().map(|key| choice_value(key).to_string()).collect()) };
+            let selected = if self.suspended { "" } else { projected.map_or("", |p| {
                 if choice_values.iter().any(|v| v == value) { value.as_str() } else { p.selected.as_str() }
-            });
+            }) };
             KnowledgeField {
             id: f.id.as_str().into(), label: f.label.as_str().into(), kind: f.kind.as_str().into(),
             label_texts: strings(&labels), type_texts: strings(&type_texts),
             help_texts: strings(&help), choice_texts: strings(&choices),
             choice_values: strings(&choice_values), selected_choice: selected.into(),
             value: self.edits.get(&f.id).unwrap_or(&f.value).as_str().into(),
-            mandatory: f.mandatory, readonly: f.readonly, type_label: f.type_label.as_str().into(),
-            help: if s.section == 1 && s.view == 0 && f.id == "strokes" {
+            mandatory: f.mandatory, readonly: f.readonly || self.suspended,
+            type_label: if self.suspended && !f.type_label.is_empty() {
+                paused_hint(ui.global::<Desk>().get_lang())
+            } else { f.type_label.as_str().into() },
+            help: if self.suspended && !help.is_empty() {
+                paused_hint(ui.global::<Desk>().get_lang())
+            } else if s.section == 1 && s.view == 0 && f.id == "strokes" {
                 binding_help(ui.global::<Desk>().get_lang(), self.edits.get(&f.id).unwrap_or(&f.value), &f.help).into()
             } else { f.help.as_str().into() },
-            error: f.error.as_str().into(), choices: strings(&f.choices),
+            error: if self.suspended && !f.error.is_empty() { paused_hint(ui.global::<Desk>().get_lang()) }
+                else { f.error.as_str().into() },
+            choices: strings(&f.choices),
         }}).collect()));
         st.set_k_query(s.query.as_str().into());
         st.set_k_filter(s.filter);
         st.set_k_page(s.page);
         st.set_k_more(s.more);
         st.set_k_editing(s.editing);
-        st.set_k_dirty(self.dirty());
+        st.set_k_dirty(self.dirty() || self.suspended);
         let locked = self.pending.is_some() || self.suspended || !self.edits.is_empty();
         // A held draft can be explicitly submitted for review after a language switch.
         let held_save = self.language_edits_held && s.editing && !s.reviewing
@@ -1158,7 +1297,7 @@ impl KnowledgeHost {
         st.set_k_busy(self.pending.is_some());
         st.set_k_transfer_path(s.transfer_path.as_str().into());
         st.set_k_steps(model(if self.suspended {
-            s.steps.iter().map(row).collect()
+            paused_steps(s, language(ui), ui.global::<Desk>().get_lang())
         } else { copy_steps(s, language(ui)) }));
         st.set_k_selected_step(s.selected_step.as_str().into());
         st.set_k_reviewing(s.reviewing && !self.suspended);
@@ -1202,6 +1341,7 @@ impl KnowledgeHost {
         if self.suspended && self.game_id() == game {
             self.publish(ui);
         } else if self.suspended {
+            hide_paused_view(ui);
             super::notice(ui, "draft");
         } else {
             let action = if game.is_empty() { "refresh" } else { "game" };
@@ -1485,6 +1625,103 @@ mod tests {
         s
     }
 
+    #[test]
+    #[test]
+    fn paused_projection_is_bound_to_the_visible_game_and_keeps_subjects() {
+        let mut s = copy_fixture();
+        s.section = 4;
+        for step in &mut s.ui_copy.as_mut().unwrap().steps { step.detail = None; }
+        s.steps[0].detail = "User subject 是".into();
+        let game = s.game_id.clone();
+        assert!(paused_view(&s, &game, &game));
+        assert!(!paused_view(&s, &game, &"b".repeat(32)));
+        assert!(!paused_view(&s, &"b".repeat(32), &game));
+        assert!(!paused_view(&s, "", ""));
+        let mut host = KnowledgeHost { snapshot: Some(s.clone()), suspended: true, ..Default::default() };
+        host.edits.insert("name".into(), "Original 用户输入".into());
+        for (i, lang) in ["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"].iter().enumerate() {
+            host.language_changed();
+            let rows = paused_steps(host.snapshot.as_ref().unwrap(), lang, i as i32);
+            assert_eq!(rows[0].title.as_str(), if i == 0 { s.steps[0].title.as_str() } else {
+                // The title is a fixed projection, while the subject is untouched.
+                ["", "Title 1", "Title 2", "Title 3", "Title 4"][i]
+            });
+            assert_eq!(rows[0].detail.as_str(), "User subject 是");
+            assert_eq!(copy_notice(&s, lang), s.ui_copy.as_ref().unwrap().notice[i]);
+            assert!(!host.background_allowed(false, false));
+            assert!(host.snapshot.as_ref().unwrap().review_id.is_empty());
+            assert_eq!(host.edits.get("name").map(String::as_str), Some("Original 用户输入"));
+        }
+        assert!(host.suspended);
+    }
+
+    #[test]
+    fn paused_legacy_and_review_never_expose_stale_system_copy_or_rearm() {
+        let mut s = copy_fixture();
+        s.ui_copy = None;
+        s.section = 5;
+        s.reviewing = true;
+        s.can_confirm = true;
+        s.review_id = "ticket".into();
+        let game = s.game_id.clone();
+        assert!(paused_view(&s, &game, &game));
+        for (i, lang) in ["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"].iter().enumerate() {
+            let rows = paused_steps(&s, lang, i as i32);
+            assert!(rows[0].title.as_str().ends_with(s.steps[0].id.as_str()));
+            assert_eq!(rows[0].detail, paused_hint(i as i32));
+            assert_eq!(paused_hints()[i], paused_hint(i as i32).as_str());
+            assert_eq!(review_button_id(&s, Some(*lang), lang, true), "");
+        }
+        assert_eq!(s.review_id, "ticket");
+        for restore in [false, true] {
+            let mut empty = restore_snapshot("Draft name", if restore { "/local/backup.json" } else { "" });
+            if !restore { empty.fields.retain(|f| f.id == "game-name"); }
+            assert!(paused_view(&empty, "", ""));
+            assert!(!paused_view(&empty, "", &game));
+            assert!(!paused_view(&empty, &game, &game));
+        }
+    }
+    #[test]
+    fn paused_rows_use_only_validated_keys_and_keep_user_values() {
+        use slint::Model;
+        let mut s = audit_snapshot(0, &[], false);
+        s.section = 2;
+        s.view = 0;
+        let mut r: Row = serde_json::from_value(json!({
+            "id":"card", "title":"User name 是", "detail":"Old caption", "origin":"Old origin",
+            "version":"1", "cost":"0", "effect":"User effect", "trigger":"",
+            "profile":"", "combination":"", "duration":"", "device":"",
+            "conflict_id":"", "conflict_text":""
+        })).unwrap();
+        s.rows.push(r.clone());
+        let legacy = paused_rows(&s, 3);
+        assert_eq!(legacy[0].title.as_str(), "User name 是");
+        assert_eq!(legacy[0].origin_texts.row_data(3).unwrap(), paused_hint(3));
+        assert_eq!(legacy[0].detail_texts.row_data(3).unwrap(), paused_hint(3));
+        s.display = Some(serde_json::from_value(json!({
+            "fields": {}, "rows": {"card":{"origin":"manual","detail_key":"record","value":"0"}},
+            "texts": {
+                "manual":["Manual","Manual","手動","手動","手动"],
+                "cost":["Cost","Cost","費用","費用","费用"],
+                "value":["Value","Value","數值","數值","数值"],
+                "effect":["Effect","Effect","效果","效果","效果"],
+                "trigger":["Trigger","Trigger","觸發","觸發","触发"]
+            }
+        })).unwrap());
+        assert!(valid_display(&s));
+        let rows = paused_rows(&s, 3);
+        assert_eq!(rows[0].title.as_str(), "User name 是");
+        assert_eq!(rows[0].origin_texts.row_data(3).unwrap().as_str(), "手動");
+        assert_eq!(rows[0].detail_texts.row_data(3).unwrap().as_str(), "費用: 0 · 數值: 0 · 效果: User effect");
+        s.section = 1;
+        r.combination = "Old binding summary".into();
+        r.conflict_id = "other".into();
+        s.rows[0] = r;
+        s.display = None;
+        let rows = paused_rows(&s, 2);
+        assert!(rows[0].combination.is_empty() && rows[0].conflict_id.is_empty());
+        assert_eq!(s.rows[0].combination, "Old binding summary");
+    }
     #[test]
     fn copy_requires_matching_language_rows_and_bounded_text() {
         let s = copy_fixture();

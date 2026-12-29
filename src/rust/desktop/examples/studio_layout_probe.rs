@@ -408,6 +408,7 @@ fn cold_entry_unchanged(ui: &DeskWindow) -> bool {
 }
 
 struct Probe {
+    zip_checked: bool,
     cases: VecDeque<Case>,
     phase: Phase,
     english: HashMap<(bool, usize), u64>,
@@ -418,6 +419,48 @@ struct Probe {
     settle_until: Option<Instant>,
     result: Option<Result<usize, (&'static str, Case)>>,
     started: Instant,
+}
+
+// OpenAI-Codex_ZipProofAL: Exercise the actual Desk function without submitting an action.
+fn zip_action_contract(ui: &DeskWindow) -> bool {
+    let desk = ui.global::<Desk>();
+    let saved = (desk.get_busy(), desk.get_confirming(), desk.get_record_dirty(),
+        desk.get_transfer_review(), desk.get_trained());
+    let check = |mode: i32, path: &str, pending: bool| {
+        desk.invoke_zip_action_ready(mode, path.into(), pending)
+    };
+    desk.set_busy(false);
+    desk.set_confirming(false);
+    desk.set_record_dirty(false);
+    desk.set_transfer_review("".into());
+    desk.set_trained(false);
+    let ok = (|| {
+        let path = "C:/合成/模型.zip";
+        if !check(1, path, false) || check(1, path, true) || check(2, path, false)
+            || check(0, path, false) || check(3, path, false) || check(1, "", false)
+        { return false; }
+        desk.set_trained(true);
+        if !check(2, path, false) || !check(2, path, true) || check(2, "", false)
+            || check(1, path, true)
+        { return false; }
+        desk.set_busy(true);
+        if check(1, path, false) || check(2, path, false) { return false; }
+        desk.set_busy(false);
+        desk.set_confirming(true);
+        if check(1, path, false) || check(2, path, false) { return false; }
+        desk.set_confirming(false);
+        desk.set_record_dirty(true);
+        if check(1, path, false) || check(2, path, false) { return false; }
+        desk.set_record_dirty(false);
+        desk.set_transfer_review("synthetic".into());
+        !check(1, path, false) && !check(2, path, false)
+    })();
+    desk.set_busy(saved.0);
+    desk.set_confirming(saved.1);
+    desk.set_record_dirty(saved.2);
+    desk.set_transfer_review(saved.3);
+    desk.set_trained(saved.4);
+    ok
 }
 
 fn main() {
@@ -472,7 +515,7 @@ fn main() {
         std::process::exit(1);
     }
     let state = Rc::new(RefCell::new(Probe {
-        cases: cases(), phase: Phase::Configure, english: HashMap::new(),
+        zip_checked: false, cases: cases(), phase: Phase::Configure, english: HashMap::new(),
         previous: HashMap::new(), count: 0, evidence_count: 0, path_probe: None, settle_until: None,
         result: None, started: Instant::now(),
     }));
@@ -490,6 +533,14 @@ fn main() {
         let phase = s.phase;
         let case = match phase {
             Phase::Configure => {
+                if !s.zip_checked {
+                    s.zip_checked = true;
+                    if !zip_action_contract(&ui) {
+                        s.result = Some(Err(("view-unchanged", Case { wide: false, lang: 0, view: 0 })));
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                }
                 if !actions.borrow().is_empty() {
                     let case = Case { wide: false, lang: 0, view: 0 };
                     s.result = Some(Err(("unexpected-callback", case)));

@@ -618,6 +618,90 @@ fn rate_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(Strin
     fail(probe, code, case);
 }
 
+// OpenAI-Codex_CompactProofAL
+// This separate pass never writes evidence images or changes the original case count.
+fn compact_snapshot(ui: &DeskWindow, width: f32, height: f32) -> Result<u64, &'static str> {
+    let window = ui.window();
+    let scale = window.scale_factor();
+    if !scale.is_finite() || (scale - 2.0).abs() > 0.02 { return Err("compact-scale"); }
+    let size = window.size();
+    if (size.width as f32 / scale - width).abs() > 1.5
+        || (size.height as f32 / scale - height).abs() > 1.5
+    { return Err("compact-size"); }
+    let image = window.take_snapshot().map_err(|_| "compact-snapshot")?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let pixels = image.as_slice();
+    if w.abs_diff(size.width as usize) > 2 || h.abs_diff(size.height as usize) > 2
+        || w.checked_mul(h) != Some(pixels.len())
+    { return Err("compact-snapshot"); }
+    // Inspect the rendered content between the existing header and footer.
+    if ui.get_compact_shell_active() != (height < 480.0) { return Err("compact-mode"); }
+    let header = if ui.get_compact_shell_active() { 48.0 } else { 56.0 };
+    let top = (header * scale).ceil() as usize;
+    let footer = if ui.get_compact_shell_active() { 48.0 } else { 36.0 };
+    let bottom = h.saturating_sub((footer * scale).ceil() as usize);
+    if w == 0 || top >= bottom { return Err("compact-content"); }
+    let mut colors = [false; 4096];
+    let mut opaque = 0usize;
+    let mut samples = 0usize;
+    let mut hash = 14695981039346656037u64;
+    let step = (w / 240).max(1);
+    for y in (top..bottom).step_by(step) {
+        for x in (0..w).step_by(step) {
+            let p = pixels[y * w + x];
+            colors[((p.r as usize >> 4) << 8) | ((p.g as usize >> 4) << 4)
+                | (p.b as usize >> 4)] = true;
+            opaque += usize::from(p.a != 0);
+            samples += 1;
+            for channel in [p.r, p.g, p.b, p.a] {
+                hash = (hash ^ u64::from(channel)).wrapping_mul(1099511628211);
+            }
+        }
+    }
+    if samples < 100 || opaque < samples / 2 || colors.iter().filter(|&&v| v).count() < 4 {
+        return Err("compact-content");
+    }
+    Ok(hash)
+}
+
+#[derive(Clone, Copy)]
+enum CompactPhase {
+    Baseline,
+    Page(u8),
+    SeekNavigation(u8, u8, bool),
+    NavigationOpen(u8, bool),
+    NavigationTabs(u8, u8),
+    NavigationChosen(u8),
+    NavigationClosed,
+    SeekStop(u8),
+    StopFocus,
+    StopClicked,
+    SeekLanguage(u8),
+    LanguageOpen,
+    LanguageClosed,
+    Stopped,
+    Wide,
+    WideSeek(u8),
+    WideOpen,
+    WideClosed,
+    Restored,
+    RestoredFocus(u8),
+    RestoredOpen,
+    RestoredClosed,
+}
+
+
+fn compact_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
+                code: &'static str) {
+    // The synthetic window is restored even when a dynamic check fails.
+    let desk = ui.global::<Desk>();
+    desk.set_running(false);
+    desk.set_paused(false);
+    ui.window().set_size(LogicalSize::new(720.0, 480.0));
+    actions.borrow_mut().clear();
+    fail(probe, code, Case { wide: false, language: 0, view: 0 });
+}
+
 enum Phase {
     Configure,
     Inspect(Case),
@@ -625,6 +709,7 @@ enum Phase {
     Keyboard(Case, KeyboardPhase),
     Home(Case, HomePhase),
     Rate(Case, RatePhase),
+    Compact(CompactPhase),
 }
 
 // Only fixed codes are reported. Callback values never leave the probe.
@@ -673,6 +758,8 @@ struct Probe {
     keyboard_state: Option<(bool, bool)>,
     rate_state: Option<RateDraftState>,
     home_training_ready: Option<bool>,
+    compact_done: bool,
+    compact_hashes: Vec<u64>,
 }
 
 fn home_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
@@ -774,6 +861,8 @@ fn main() {
         keyboard_state: None,
         rate_state: None,
         home_training_ready: None,
+        compact_done: false,
+        compact_hashes: Vec::new(),
     }));
     let weak = ui.as_weak();
     let state = probe.clone();
@@ -788,6 +877,11 @@ fn main() {
                     actions.borrow_mut().clear();
                     configure(&ui, case);
                     state.phase = Phase::Inspect(case);
+                } else if scale == 2.0 && !state.compact_done {
+                    state.compact_done = true;
+                    configure(&ui, Case { wide: false, language: 0, view: 0 });
+                    actions.borrow_mut().clear();
+                    state.phase = Phase::Compact(CompactPhase::Baseline);
                 } else {
                     state.result = Some(match state.escape_failures.first() {
                         Some(&(first, case)) => Err((first.code(), case)),
@@ -1161,6 +1255,250 @@ fn main() {
                     }
                 }
             }
+            Phase::Compact(step) => {
+                let desk = ui.global::<Desk>();
+                let fail_code = |state: &mut Probe, code| compact_fail(&ui, state, &actions, code);
+                match step {
+                    CompactPhase::Baseline => {
+                        if let Err(code) = compact_snapshot(&ui, 720.0, 480.0) {
+                            fail_code(&mut state, code);
+                            return;
+                        }
+                        ui.window().set_size(LogicalSize::new(640.0, 320.0));
+                        state.phase = Phase::Compact(CompactPhase::Page(0));
+                    }
+                    CompactPhase::Page(page) => {
+                        if desk.get_page() != i32::from(page) || !actions.borrow().is_empty()
+                            || ui.get_navigation_panel_open() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open()
+                        {
+                            fail_code(&mut state, "compact-page-state");
+                            return;
+                        }
+                        let hash = match compact_snapshot(&ui, 640.0, 320.0) {
+                            Ok(hash) => hash,
+                            Err(code) => { fail_code(&mut state, code); return; }
+                        };
+                        if state.compact_hashes.contains(&hash) {
+                            fail_code(&mut state, "compact-page-unchanged");
+                            return;
+                        }
+                        state.compact_hashes.push(hash);
+                        if page < 7 {
+                            desk.set_page(i32::from(page + 1));
+                            state.phase = Phase::Compact(CompactPhase::Page(page + 1));
+                        } else {
+                            desk.set_page(0);
+                            state.phase = Phase::Compact(CompactPhase::SeekNavigation(0, 0, true));
+                        }
+                    }
+                    CompactPhase::SeekNavigation(page, count, close_first) => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || ui.get_language_panel_open() || ui.get_status_panel_open()
+                            || desk.get_running() || desk.get_paused()
+                        {
+                            fail_code(&mut state, "compact-navigation-context");
+                        } else if ui.get_navigation_trigger_focused() {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Compact(CompactPhase::NavigationOpen(page, close_first));
+                        } else if count >= 48 {
+                            fail_code(&mut state, "compact-navigation-focus");
+                        } else {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Compact(CompactPhase::SeekNavigation(page, count + 1, close_first));
+                        }
+                    }
+                    CompactPhase::NavigationOpen(page, close_first) => {
+                        if !actions.borrow().is_empty() || !ui.get_navigation_panel_open()
+                            || !ui.get_navigation_focus_ready() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open()
+                        {
+                            fail_code(&mut state, "compact-navigation-open");
+                        } else if close_first {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Compact(CompactPhase::NavigationClosed);
+                        } else {
+                            // The confirmed Slint grid contains pages in row-major order.
+                            state.phase = Phase::Compact(CompactPhase::NavigationTabs(page, page + 1));
+                        }
+                    }
+                    CompactPhase::NavigationClosed => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || !ui.get_shell_focus_ready()
+                        {
+                            fail_code(&mut state, "compact-navigation-escape");
+                        } else {
+                            state.phase = Phase::Compact(CompactPhase::SeekNavigation(0, 0, false));
+                        }
+                    }
+                    CompactPhase::NavigationTabs(page, remaining) => {
+                        if !actions.borrow().is_empty() || !ui.get_navigation_panel_open()
+                            || ui.get_language_panel_open() || ui.get_status_panel_open()
+                        {
+                            fail_code(&mut state, "compact-navigation-tab");
+                        } else if remaining > 0 {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Compact(CompactPhase::NavigationTabs(page, remaining - 1));
+                        } else {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Compact(CompactPhase::NavigationChosen(page));
+                        }
+                    }
+                    CompactPhase::NavigationChosen(page) => {
+                        let matches_page = {
+                            let events = actions.borrow();
+                            events.len() == 1 && events[0].0 == "page"
+                                && events[0].1 == page.to_string()
+                        };
+                        if !matches_page || ui.get_navigation_panel_open() || !ui.get_shell_focus_ready() {
+                            fail_code(&mut state, "compact-navigation-page");
+                            return;
+                        }
+                        actions.borrow_mut().clear();
+                        desk.set_page(i32::from(page));
+                        state.phase = Phase::Compact(if page < 7 {
+                            CompactPhase::SeekNavigation(page + 1, 0, false)
+                        } else { CompactPhase::SeekStop(0) });
+                    }
+                    CompactPhase::SeekStop(count) | CompactPhase::SeekLanguage(count)
+                    | CompactPhase::RestoredFocus(count) => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || ui.get_language_panel_open() || ui.get_status_panel_open()
+                            || desk.get_running() || desk.get_paused()
+                        {
+                            fail_code(&mut state, "compact-focus-context");
+                        } else if ui.get_language_trigger_focused() {
+                            if matches!(step, CompactPhase::SeekStop(_)) {
+                                // Stop follows Language in the confirmed header order.
+                                desk.set_running(true);
+                                dispatch_probe_key(&ui, "\t");
+                                state.phase = Phase::Compact(CompactPhase::StopFocus);
+                            } else {
+                                dispatch_probe_key(&ui, "\n");
+                                state.phase = Phase::Compact(if matches!(step, CompactPhase::SeekLanguage(_)) {
+                                    CompactPhase::LanguageOpen
+                                } else { CompactPhase::RestoredOpen });
+                            }
+                        } else if count >= 48 {
+                            fail_code(&mut state, "compact-focus-unreachable");
+                        } else {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Compact(match step {
+                                CompactPhase::SeekStop(_) => CompactPhase::SeekStop(count + 1),
+                                CompactPhase::SeekLanguage(_) => CompactPhase::SeekLanguage(count + 1),
+                                _ => CompactPhase::RestoredFocus(count + 1),
+                            });
+                        }
+                    }
+                    CompactPhase::StopFocus => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || ui.get_language_panel_open() || ui.get_status_panel_open() || !desk.get_running()
+                        {
+                            fail_code(&mut state, "compact-stop-focus");
+                        } else {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Compact(CompactPhase::StopClicked);
+                        }
+                    }
+                    CompactPhase::StopClicked | CompactPhase::Stopped => {
+                        let stopped = {
+                            let events = actions.borrow();
+                            events.len() == 1 && events[0].0 == "stop" && events[0].1.is_empty()
+                                && !desk.get_running() && desk.get_paused()
+                        };
+                        if !stopped {
+                            fail_code(&mut state, "compact-stop");
+                            return;
+                        }
+                        actions.borrow_mut().clear();
+                        desk.set_paused(false);
+                        if matches!(step, CompactPhase::StopClicked) {
+                            state.phase = Phase::Compact(CompactPhase::SeekLanguage(0));
+                        } else {
+                            ui.window().set_size(LogicalSize::new(1200.0, 320.0));
+                            state.phase = Phase::Compact(CompactPhase::Wide);
+                        }
+                    }
+                    CompactPhase::LanguageOpen | CompactPhase::RestoredOpen => {
+                        if !actions.borrow().is_empty() || !ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || ui.get_navigation_panel_open()
+                        {
+                            fail_code(&mut state, "compact-language-open");
+                        } else {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Compact(if matches!(step, CompactPhase::LanguageOpen) {
+                                CompactPhase::LanguageClosed
+                            } else { CompactPhase::RestoredClosed });
+                        }
+                    }
+                    CompactPhase::LanguageClosed | CompactPhase::RestoredClosed => {
+                        if !actions.borrow().is_empty() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || ui.get_navigation_panel_open()
+                            || !ui.get_shell_focus_ready()
+                        {
+                            fail_code(&mut state, "compact-language-focus");
+                        } else if matches!(step, CompactPhase::LanguageClosed) {
+                            desk.set_running(true);
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Compact(CompactPhase::Stopped);
+                        } else {
+                            state.compact_hashes.clear();
+                            state.phase = Phase::Configure;
+                        }
+                    }
+                    CompactPhase::Wide => {
+                        if let Err(code) = compact_snapshot(&ui, 1200.0, 320.0) {
+                            fail_code(&mut state, code);
+                        } else {
+                            state.phase = Phase::Compact(CompactPhase::WideSeek(0));
+                        }
+                    }
+                    CompactPhase::WideSeek(count) => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || ui.get_language_panel_open() || ui.get_status_panel_open()
+                        {
+                            fail_code(&mut state, "compact-wide-context");
+                        } else if ui.get_navigation_trigger_focused() {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Compact(CompactPhase::WideOpen);
+                        } else if count >= 48 {
+                            fail_code(&mut state, "compact-wide-focus");
+                        } else {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Compact(CompactPhase::WideSeek(count + 1));
+                        }
+                    }
+                    CompactPhase::WideOpen => {
+                        if !actions.borrow().is_empty() || !ui.get_navigation_panel_open()
+                            || !ui.get_navigation_focus_ready() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open()
+                        {
+                            fail_code(&mut state, "compact-wide-navigation");
+                        } else {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Compact(CompactPhase::WideClosed);
+                        }
+                    }
+                    CompactPhase::WideClosed => {
+                        if !actions.borrow().is_empty() || ui.get_navigation_panel_open()
+                            || !ui.get_shell_focus_ready()
+                        {
+                            fail_code(&mut state, "compact-wide-escape");
+                        } else {
+                            ui.window().set_size(LogicalSize::new(720.0, 480.0));
+                            state.phase = Phase::Compact(CompactPhase::Restored);
+                        }
+                    }
+                    CompactPhase::Restored => {
+                        if let Err(code) = compact_snapshot(&ui, 720.0, 480.0) {
+                            fail_code(&mut state, code);
+                        } else {
+                            state.phase = Phase::Compact(CompactPhase::RestoredFocus(0));
+                        }
+                    }
+                }
+            }
+
             Phase::CheckAction(case) => {
                 let expected = case.escape_action();
                 let failure = {

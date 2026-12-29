@@ -135,6 +135,13 @@ export global Desk {
     in-out property <[string]> visual-items: [];
     callback action(string, string);
 
+    // OpenAI-Codex_ZipProofAL: Shared readiness only; the host still validates the request.
+    public pure function zip-action-ready(mode: int, path: string, pending-game: bool) -> bool {
+        return path != "" && !busy && !confirming && !record-dirty && transfer-review == ""
+            && (mode == 1 ? !pending-game : mode == 2 && trained);
+    }
+
+
     // Keep the action payload valid JSON with unquoted boolean and integer values.
     public pure function preference-payload(remember: bool) -> string {
         if (remember) { return "{\"remember\":true,\"lang\":\{lang}}"; }

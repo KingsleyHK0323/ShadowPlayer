@@ -288,8 +288,8 @@ The following changes are integrated into the 1.1.1 development source. Hosted a
 The following steps describe the 1.1.1 development candidate. Hosted acceptance and real-device or game verification are still pending. The public Snapshot instructions remain applicable to the published build.
 
 - In **Game data**, select the game and use the paged lists to find records or bindings. Use **Locate** on a binding conflict to find the affected entry even when a filter or another page hides it. Review both mappings. In input device settings, check button pairs on the same device for partial overlap and apply or discard changes before using the device.
-- In local video learning, select a proposal and inspect its clip, authorized area, masks, time, proposed links and observed input. Choose **Confirm displayed value**, **Reject selected proposal** or **Correct selected proposal** explicitly. A correction uses the selected evidence time and area. **Add a new annotation** creates a separate entry. Without verified local evidence and available names, confirmation is unavailable. Saved sync anchors are displayed as unverified and do not establish time conversion.
-- A preview may decode up to one second before the target within the authorized scope to prepare masked motion information. Frames before the target are not published as preview frames. Review the area and masks before authorizing access.
+- In local video learning, select a proposal and inspect its clip, authorized area, masks, time, proposed links and observed input. Choose **Confirm displayed value**, **Reject selected proposal** or **Correct selected proposal** explicitly. A correction uses the selected evidence time and area. **Add a new annotation** creates a separate entry. Without verified local evidence and available names, confirmation is unavailable. Saved sync anchors provide unverified time estimates only.
+- A preview may decode up to one second before the target within the authorized scope to prepare masked motion information. Frames before the target are not published as preview frames. Use only frames returned within the requested [start, end) interval. The end is excluded. If timestamps or coverage through the requested end cannot be verified, decoding is refused. Review the area and masks before authorizing access.
 
 To inspect an exact retained frame, authorize the clip area and select its time under **Choose a retained frame**. Choose **View this moment** to request the masked frame in Local preview. Selecting a time alone does not play, seek or record. Stop an active preview first. If the retained evidence has expired, analyze the authorized clip again. <!-- OpenAI-Codex_studio_docs_af -->
 - **Game Monitor** shows no recent measurement until a completed sample is available and clears stale measurements. Targets apply to the current session. Follow the input guidance to select devices and apply required bindings before starting Teach or Practice.
@@ -346,7 +346,7 @@ In **Video learning**, the unpublished candidate shows **Saved replay** and **Ot
 A suggested label needs explicit review. Missing, conflicting or unfamiliar evidence can leave the suggestion unsupported. A displayed input-time offset, when available, is an estimate from human annotations. It does not measure a key press. Imported reviews require an explicit decision to trust the annotations. A matching checksum does not establish who authored them. Unverified suggestions do not automatically send input or become confirmed training annotations.
 
 After an original is removed through the separately confirmed deletion flow, saved results and portable exports remain available. You can inspect saved evidence without granting access to the original again. To play the original later, reconnect the matching file and review area and mask permission again. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
-On **Home**, follow **Learning data → Files → ZIP packages**. Choose **Export ZIP**, enter a new full path, select **Export**, then review and confirm. To reopen a ZIP, choose **Load ZIP**, enter the full path to the existing file, select **Load**, then review and confirm. Loading does not restore capture or input permission. <!-- Signature: OpenAI-Codex_studio_docs_ab -->
+On **Home**, follow **Learning data → Files → ZIP packages**. Choose **Export ZIP**, enter a new full path, select **Export**, then review and confirm. If no trained model is available, clear the ZIP path, resolve pending changes or recovery, and choose **Open Teach**. Train a model before returning to export. To reopen a ZIP, choose **Load ZIP**, enter the full path to the existing file, select **Load**, then review and confirm. Loading does not restore capture or input permission. <!-- OpenAI-Codex_app_doc_al --> <!-- Signature: OpenAI-Codex_studio_docs_ab -->
 
 ### Studio creation and review refinements
 
@@ -361,7 +361,9 @@ The candidate's relevant controls include English (US), English (UK), Traditiona
 
 ### Video mapping and workspace drafts
 
-In **Video learning**, choose distinct source and target clips and enter an anchor time within each clip's start-inclusive, end-exclusive interval. The offset estimates time in either direction within the overlapping intervals. Conflicting anchors make estimates unavailable. Estimates never confirm annotations.
+In **Video learning**, choose distinct source and target clips and enter an anchor time in milliseconds within each clip's start-inclusive, end-exclusive interval. Save the mapping. Consistent anchors estimate time in either direction within the overlapping intervals. Conflicting anchors make estimates unavailable. Estimates never confirm annotations.
+
+To correct one mapping, select it and choose **Correct selected mapping**. Review the mapping ID, current values and both new times, then choose **Confirm correction**. The source, target and direction stay fixed. **Cancel** leaves the mapping unchanged.
 
 If a historical time mapping is invalid, the candidate may show it read-only. Keep the workspace and original video. If a temporary file is mentioned, preserve it too. Do not retry, delete or rename it. The reminder covers the selected workspace's guarded journal and grants no file or media permission.
 
@@ -369,11 +371,13 @@ For retained moments, select a displayed time in the compact list to see its det
 
 Stop using a source before choosing **Reconnect original**. The candidate checks the selected local file's identity and SHA-256 around the change. Reference checks cover verifiable registrations in the opened workspace only. Original deletion requires a verified independent export and two confirmations, both defaulting to Cancel. Inspect uncertain outcomes before any further action.
 
+Within one game, different physical originals can be read concurrently. Changes require exclusive access and may be refused while a source is in use. Stop the active read before retrying a rejected change. These checks coordinate cooperating app processes and do not establish permission to access another source.
+
 In the JSON/JSONL editor, **Draft edits** shows up to the 12 most recent changes in the current draft session. Entries show byte ranges and inserted or removed byte counts. The ledger retains no original text or paths and is not saved as workspace history. Save or discard the draft separately.
 
 Local motion-block cues are bounded estimates from successive masked frames. A cue can be absent when texture, timing, visibility or matching is insufficient. A moving block does not establish a semantic object, a character identity or an actual input. Review suggestions explicitly.
 
-The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. These changes are for the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_ak -->
+The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. In a short window, choose **Pages** to open the collapsible navigation and **Close pages** to return to the current page. Use **Language** to choose English (US/UK), Traditional Chinese (Hong Kong/Taiwan) or Simplified Chinese. Draft values remain unchanged when switching language. If a draft is suspended, copy it before discarding and reopening Game data. A language change does not confirm a pending review. These changes are for the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_al -->
 
 ## Quick start
 

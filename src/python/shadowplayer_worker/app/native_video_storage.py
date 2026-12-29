@@ -27,6 +27,73 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 
 
+# OpenAI-Codex_ParallelReadAL
+@contextmanager
+def _named_semaphore(name):
+    """Acquire a cooperating Windows gate without waiting."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create, wait = kernel.CreateSemaphoreW, kernel.WaitForSingleObject
+    release, close = kernel.ReleaseSemaphore, kernel.CloseHandle
+    create.argtypes = (ctypes.c_void_p, wintypes.LONG, wintypes.LONG, wintypes.LPCWSTR)
+    create.restype = wintypes.HANDLE
+    wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    wait.restype = wintypes.DWORD
+    release.argtypes = (wintypes.HANDLE, wintypes.LONG, ctypes.c_void_p)
+    release.restype = wintypes.BOOL
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    handle = create(None, 1, 1, name)
+    if not handle:
+        error = ctypes.get_last_error()
+        raise StorageError("source_in_use" if error == 6 else "usage_unverified")
+    acquired = False
+    try:
+        result = wait(handle, 0)
+        if result == 0x102:
+            raise StorageError("source_in_use")
+        if result != 0:
+            raise StorageError("usage_unverified")
+        acquired = True
+        yield
+    finally:
+        try:
+            if acquired and not release(handle, 1, None):
+                raise StorageError("usage_unverified")
+        finally:
+            if not close(handle):
+                raise StorageError("usage_unverified")
+
+
+@contextmanager
+def _reader_presence(name):
+    """Hold the named event while reading; a semaphore of this name excludes it."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create, close = kernel.CreateEventW, kernel.CloseHandle
+    create.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+    create.restype = wintypes.HANDLE
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    ctypes.set_last_error(0)
+    handle = create(None, True, False, name)
+    error = ctypes.get_last_error()
+    if not handle:
+        # Named kernel objects share a namespace across object types.
+        raise StorageError("source_in_use" if error == 6 else "usage_unverified")
+    try:
+        if error not in (0, 183):
+            raise StorageError("usage_unverified")
+        yield
+    finally:
+        if not close(handle):
+            raise StorageError("usage_unverified")
+
+
 def _clip_inventory(tx, rows, repository, game, revision, clip):
     """Project verified transaction metadata for this game without opening media."""
     if (tx.repos[game]._root_id != repository._root_id
@@ -352,8 +419,8 @@ class NativeVideoStorage:
                     expected_clip["area"] = None
                 with ExitStack() as leases:
                     if old is not None and not same_file:
-                        leases.enter_context(self._use_leases.hold(old))
-                    leases.enter_context(self._use_leases.hold(selected))
+                        leases.enter_context(self._hold_source(old))
+                    leases.enter_context(self._hold_source(selected))
                     current, _ = self._registry(repository)
                     if current is not registry or self._clip(repository, game_id, clip_id) != (revision, clip):
                         raise StorageError("registry_changed")
@@ -373,11 +440,11 @@ class NativeVideoStorage:
             self._relink_blocks.pop(block_key, None)
 
     @contextmanager
-    def _operation_lease(self, repository, game):
-        """Coordinate cooperating processes for one registered root and game.
+    def _operation_lease(self, repository, game, *, shared=False):
+        """Coordinate readers and mutations for a registered root and game.
 
         The game directory is distinct from the namespace locked by _guard.
-        This is not a media capability and does not protect against other programs.
+        These locks coordinate cooperating processes and grant no media access.
         """
         from shadowplayer_worker.workspace.studio_repository import _directory_id, _game_id
 
@@ -396,44 +463,17 @@ class NativeVideoStorage:
                 raise StorageError("registry_changed")
 
         if os.name == "nt":
-            import ctypes
-            from ctypes import wintypes
             from hashlib import sha256
 
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            create, wait = kernel.CreateSemaphoreW, kernel.WaitForSingleObject
-            release, close = kernel.ReleaseSemaphore, kernel.CloseHandle
-            create.argtypes = (ctypes.c_void_p, wintypes.LONG, wintypes.LONG, wintypes.LPCWSTR)
-            create.restype = wintypes.HANDLE
-            wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-            wait.restype = wintypes.DWORD
-            release.argtypes = (wintypes.HANDLE, wintypes.LONG, ctypes.c_void_p)
-            release.restype = wintypes.BOOL
-            close.argtypes = (wintypes.HANDLE,)
-            close.restype = wintypes.BOOL
-            # Root identity and game ID are stable across registered path aliases.
             key = sha256(_batch_json([*identity[0], game])).hexdigest()
-            handle = create(None, 1, 1, "Global\\ShadowPlayer.VideoOperation.v1." + key)
-            if not handle:
-                raise StorageError("usage_unverified")
-            acquired = False
-            try:
-                result = wait(handle, 0)
-                if result == 0x102:
-                    raise StorageError("source_in_use")
-                if result != 0:
-                    raise StorageError("usage_unverified")
-                acquired = True
+            name = "Global\\ShadowPlayer.VideoOperation.v1." + key
+            # Events permit multiple readers. A semaphore of the same name
+            # excludes events, and is itself acquired without waiting.
+            lease = _reader_presence(name) if shared else _named_semaphore(name)
+            with lease:
                 recheck()
                 yield
                 recheck()
-            finally:
-                try:
-                    if acquired and not release(handle, 1, None):
-                        raise StorageError("usage_unverified")
-                finally:
-                    if not close(handle):
-                        raise StorageError("usage_unverified")
         elif __import__("sys").platform.startswith("linux"):
             import fcntl
             import errno
@@ -445,7 +485,8 @@ class NativeVideoStorage:
                 if (info.st_dev, info.st_ino) != identity[3]:
                     raise StorageError("registry_changed")
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 except OSError as error:
                     code = "source_in_use" if error.errno in (errno.EACCES, errno.EAGAIN) else "usage_unverified"
                     raise StorageError(code) from None
@@ -463,6 +504,18 @@ class NativeVideoStorage:
             raise StorageError("usage_unverified")
 
     @contextmanager
+    def _hold_source(self, file):
+        """Hold the existing physical lease across Windows login sessions too."""
+        if self._use_leases is None:
+            raise StorageError("usage_unverified")
+        with ExitStack() as leases:
+            if os.name == "nt":
+                leases.enter_context(_named_semaphore(
+                    "Global\\ShadowPlayer.VideoFile.v1." + _digest(_identity(file))))
+            leases.enter_context(self._use_leases.hold(file))
+            yield
+
+    @contextmanager
     def use(self, repository, game_id, clip_id):
         """Host-only lease around the entire decoder or preview lifetime."""
         with ExitStack() as leases:
@@ -476,10 +529,10 @@ class NativeVideoStorage:
                 source = registry.sources.get(ref)
                 if source is None or source.path != clip["path"] or source.digest != clip["sha256"]:
                     raise StorageError("source_not_bound")
-                leases.enter_context(self._operation_lease(repository, game_id))
+                leases.enter_context(self._operation_lease(repository, game_id, shared=True))
                 if self._clip(repository, game_id, clip_id) != (revision, clip):
                     raise StorageError("registry_changed")
-                leases.enter_context(self._use_leases.hold(source))
+                leases.enter_context(self._hold_source(source))
                 self._active_uses += 1
             try:
                 yield
@@ -547,7 +600,7 @@ class NativeVideoStorage:
                     selected = inspect_source(path, digest)
                     if any(source is not None and source != selected for _, _, source in matches):
                         raise StorageError("registry_changed")
-                    with self._use_leases.hold(selected):
+                    with self._hold_source(selected):
                         self._registry(repository)
                         if self._generation != generation or self._active_uses or self._pending:
                             raise StorageError("registry_changed")
@@ -583,7 +636,7 @@ class NativeVideoStorage:
                     raise StorageError("usage_unverified")
                 with self._operation_lease(repository, game_id):
                     source = inspect_source(path, sha256)
-                    with self._use_leases.hold(source):
+                    with self._hold_source(source):
                         current, _ = self._registry(repository)
                         if current is not registry or self._clip(repository, game_id, clip_id) != (revision, clip):
                             raise StorageError("registry_changed")
@@ -620,7 +673,7 @@ class NativeVideoStorage:
                     raise StorageError("unverified_review")
             else:
                 _review_proof(state, clip_id, source.digest, proposal_id, sequence)
-            with self._operation_lease(repository, game_id), self._use_leases.hold(source):
+            with self._operation_lease(repository, game_id), self._hold_source(source):
                 if self._clip(repository, game_id, clip_id) != (revision, clip):
                     raise StorageError("registry_changed")
                 yield
@@ -656,7 +709,7 @@ class NativeVideoStorage:
             else:
                 raise StorageError("manual_recovery_required")
             file = source if state == "prepared" else replace(source, path=intent.staging_path)
-            with self._use_leases.hold(file):
+            with self._hold_source(file):
                 pass
         return intent, state
 
@@ -839,7 +892,7 @@ class NativeVideoStorage:
                             self._discard(item)
                             raise StorageError("usage_unverified")
                         try:
-                            with self._use_leases.hold(source):
+                            with self._hold_source(source):
                                 next_step = service.confirm(inner, True)
                         except Exception:
                             # A final-stage failure may have crossed the durable commit.
@@ -867,7 +920,7 @@ class NativeVideoStorage:
                         intent = record[0]
                         file = (replace(intent.target, path=intent.staging_path)
                                 if state == "staged" else intent.target)
-                        with self._use_leases.hold(file):
+                        with self._hold_source(file):
                             try:
                                 VideoStorageService(registry, staging=str(Path(intent.target.path).parent)).restore_pending(
                                     intent_id, confirmed=True)
@@ -916,7 +969,7 @@ class NativeVideoStorage:
                     if self._use_leases is None:
                         raise StorageError("usage_unverified")
                     service = VideoStorageService(registry, staging=str(Path(source.path).parent), clock=self._clock)
-                    with self._use_leases.hold(source):
+                    with self._hold_source(source):
                         challenge = service.begin(ref, "delete_source")
                     return self._challenge(key, game_id, clip_id, service, challenge)
                 if action in ("review-unlink", "review-cache"):

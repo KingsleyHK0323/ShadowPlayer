@@ -12,6 +12,7 @@ export { KnowledgeGame, KnowledgeRow, KnowledgeField } from "game_knowledge.slin
 export { VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
 // OpenAI-Codex_FocusRestore
 // OpenAI-Codex_ConsentContrastAE_NavigationSpacing
+// OpenAI-Codex_CompactShellAL
 
 component PageLinks inherits Rectangle {
     in property <int> item;
@@ -352,13 +353,20 @@ export component DeskWindow inherits Window {
     icon: @image-url("art/brand.svg");
     preferred-width: 1200px;
     preferred-height: 760px;
-    min-width: 720px;
-    min-height: 480px;
+    min-width: 624px;
+    min-height: 320px;
     background: #0c1014;
     // The platform window keeps its native decorations.
     // Window focus changes are handled by the native host.
     property <bool> confirming: Desk.confirming;
     property <bool> status-open: false;
+    // Short windows use an explicitly opened panel without unmounting the page.
+    property <bool> short-shell: root.height < 480px;
+    property <bool> navigation-open: false;
+    out property <bool> compact-shell-active: root.short-shell;
+    out property <bool> navigation-panel-open: root.navigation-open;
+    out property <bool> navigation-trigger-focused: navigation_trigger.keyboard-focused;
+    out property <bool> navigation-focus-ready: navigation_focus.has-focus;
     // Read-only panel state for accessibility and host inspection.
     out property <bool> language-panel-open: root.language_open;
     out property <bool> status-panel-open: root.status-open;
@@ -386,13 +394,40 @@ export component DeskWindow inherits Window {
         if (!root.workspace-allowed) { root.restore-shell-focus(); }
     }
     changed workspace-allowed => {
+        root.navigation-open = false;
         root.dismiss-status-on-context-change();
         root.restore-shell-focus();
     }
     property <string> status-line: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
     changed status-page => {
+        root.navigation-open = false;
         root.dismiss-status-on-context-change();
         root.restore-shell-focus();
+    }
+    function close-navigation() {
+        root.navigation-open = false;
+        root.restore-shell-focus();
+    }
+    function toggle-navigation() {
+        if (!root.short-shell || !root.workspace-allowed || Desk.confirming) { return; }
+        if (root.navigation-open) { root.close-navigation(); }
+        else {
+            root.language_open = false;
+            root.status-open = false;
+            root.navigation-open = true;
+            navigation_focus.focus();
+        }
+    }
+    function navigate(page: int) {
+        root.close-navigation();
+        Desk.action("page", "\{page}");
+    }
+    changed short-shell => {
+        if (root.navigation-open || root.language_open) {
+            root.navigation-open = false;
+            root.language_open = false;
+            root.restore-shell-focus();
+        }
     }
     function close-status() {
         root.status-open = false;
@@ -403,15 +438,19 @@ export component DeskWindow inherits Window {
         if (root.status-open) { root.close-status(); }
         else {
             language_open = false;
+            root.navigation-open = false;
             root.status-open = true;
         }
     }
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
-        if (root.confirming) { language_open = false; root.status-open = false; }
+        if (root.confirming) { language_open = false; root.status-open = false; root.navigation-open = false; }
         else { root.restore-shell-focus(); }
     }
     shell_focus := FocusScope {
+        changed has-focus => {
+            if (shell_focus.has-focus && root.navigation-open) { root.navigation-open = false; }
+        }
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
@@ -421,12 +460,15 @@ export component DeskWindow inherits Window {
                         Desk.action("confirm", "no");
                     } else if (Desk.busy || Desk.running || Desk.authorized || Desk.paused) {
                         // Safety takes priority over open panels.
-                        if (root.language_open || root.status-open) {
+                        if (root.language_open || root.status-open || root.navigation-open) {
+                            root.navigation-open = false;
                             root.language_open = false;
                             root.status-open = false;
                             root.restore-shell-focus();
                         }
                         Desk.action("stop", "");
+                    } else if (root.navigation-open) {
+                        root.close-navigation();
                     } else if (root.language_open) {
                         root.close-language();
                     } else if (root.status-open) {
@@ -448,10 +490,10 @@ export component DeskWindow inherits Window {
             height: parent.height;
             spacing: 0px;
             Rectangle {
-                height: 56px;
+                height: root.short-shell ? 48px : 56px;
                 background: #141c22;
                 HorizontalLayout {
-                    padding: 6px;
+                    padding: root.short-shell ? 2px : 6px;
                     spacing: 0px;
                     Image {
                         width: 36px;
@@ -469,25 +511,41 @@ export component DeskWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                     Rectangle { width: 8px; background: transparent; }
+                    navigation_trigger := DeskButton {
+                        width: root.short-shell && root.workspace-allowed && !Desk.confirming ? 112px : 0px;
+                        visible: root.short-shell && root.workspace-allowed && !Desk.confirming;
+                        enabled: root.short-shell && root.workspace-allowed && !Desk.confirming;
+                        selected: root.navigation-open;
+                        caption: root.navigation-open
+                            ? Desk.tx("Close pages", "Close pages", "收合頁面", "收合頁面", "收起页面")
+                            : Desk.tx("Pages", "Pages", "頁面", "頁面", "页面");
+                        activated => { root.toggle-navigation(); }
+                    }
+                    if root.short-shell && root.workspace-allowed && !Desk.confirming:
+                        Rectangle { width: 8px; background: transparent; }
                     language_trigger := DeskButton {
+                        changed keyboard-focused => {
+                            if (self.keyboard-focused && root.navigation-open) { root.navigation-open = false; }
+                        }
                         width: Desk.confirming ? 0px : 112px;
                         visible: !Desk.confirming;
                         enabled: !Desk.confirming;
                         caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
                         activated => {
                             if (root.language_open) { root.close-language(); }
-                            else { root.status-open = false; root.language_open = true; }
+                            else { root.navigation-open = false; root.status-open = false; root.language_open = true; if (root.short-shell) { language_focus.focus(); } }
                         }
                     }
                     if !Desk.confirming: Rectangle { width: 8px; background: transparent; }
-                    DeskButton {
+                    stop_trigger := DeskButton {
+                        changed keyboard-focused => { if (self.keyboard-focused && root.navigation-open) { root.navigation-open = false; } }
                         width: 112px;
                         caption: Desk.tx("Stop · Esc", "Stop · Esc", "停止 · Esc", "停止 · Esc", "停止 · Esc");
                         activated => { Desk.action("stop", ""); }
                     }
                 }
             }
-            if root.language_open && !Desk.confirming: Rectangle {
+            if root.language_open && !root.short-shell && !Desk.confirming: Rectangle {
                 height: 100px;
                 background: #141c22;
                 GridLayout {
@@ -504,13 +562,13 @@ export component DeskWindow inherits Window {
                     }
                 }
             }
-            if root.language_open && !Desk.confirming && root.language-save-wait: Text {
+            if root.language_open && !root.short-shell && !Desk.confirming && root.language-save-wait: Text {
                 text: Desk.tx("Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "账户设置忙碌或尚未就绪时无法保存语言偏好。请在就绪后重试。");
                 color: #ffca72;
                 font-size: 14px;
                 wrap: word-wrap;
             }
-            if !Desk.confirming && !root.status-open && root.workspace-allowed && root.width < 900px: PageNavigation {
+            if !root.short-shell && !Desk.confirming && !root.status-open && root.workspace-allowed && root.width < 900px: PageNavigation {
                 compact: true;
                 height: 100px;
             }
@@ -521,10 +579,10 @@ export component DeskWindow inherits Window {
                 if root.workspace-allowed: Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    visible: !Desk.confirming && !root.status-open;
+                    visible: !Desk.confirming && !root.status-open && !root.navigation-open && !(root.short-shell && root.language_open);
                     HorizontalLayout {
                         spacing: 0px;
-                        if root.width >= 900px: PageNavigation {
+                        if !root.short-shell && root.width >= 900px: PageNavigation {
                             min-width: 196px;
                             max-width: 196px;
                         }
@@ -534,7 +592,86 @@ export component DeskWindow inherits Window {
                 if !Desk.confirming && !root.workspace-allowed: ConsentPage {
                     width: parent.width;
                     height: parent.height;
-                    visible: !root.status-open;
+                    visible: !root.status-open && !(root.short-shell && root.language_open);
+                }
+                navigation_focus := FocusScope {
+                    width: parent.width;
+                    height: parent.height;
+                    visible: root.short-shell && root.navigation-open && root.workspace-allowed && !Desk.confirming;
+                    enabled: root.short-shell && root.navigation-open && root.workspace-allowed && !Desk.confirming;
+                    Rectangle { width: parent.width; height: parent.height; background: #10171d; }
+                    navigation_scroll := ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: max(self.height, 196px);
+                        GridLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: navigation_scroll.width;
+                            height: 196px;
+                            padding: 4px;
+                            spacing: 4px;
+                            Row {
+                                DeskButton { caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); selected: Desk.page == 0; activated => { root.navigate(0); } }
+                                DeskButton { caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); selected: Desk.page == 1; activated => { root.navigate(1); } }
+                            }
+                            Row {
+                                DeskButton { caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); selected: Desk.page == 2; activated => { root.navigate(2); } }
+                                DeskButton { caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); selected: Desk.page == 3; activated => { root.navigate(3); } }
+                            }
+                            Row {
+                                DeskButton { caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); selected: Desk.page == 4; activated => { root.navigate(4); } }
+                                DeskButton { caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); selected: Desk.page == 5; activated => { root.navigate(5); } }
+                            }
+                            Row {
+                                DeskButton { caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); selected: Desk.page == 6; activated => { root.navigate(6); } }
+                                DeskButton { caption: Desk.tx("About", "About", "關於", "關於", "关于"); selected: Desk.page == 7; activated => { root.navigate(7); } }
+                            }
+                        }
+                    }
+                }
+                language_focus := FocusScope {
+                    width: parent.width;
+                    height: parent.height;
+                    visible: root.short-shell && root.language_open && !Desk.confirming;
+                    enabled: root.short-shell && root.language_open && !Desk.confirming;
+                    Rectangle { width: parent.width; height: parent.height; background: #141c22; }
+                    language_scroll := ScrollView {
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: max(self.height, language_content.preferred-height);
+                        language_content := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: language_scroll.width;
+                            height: self.preferred-height;
+                            spacing: 4px;
+                            if root.language-save-wait: Text {
+                                text: Desk.tx("Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "账户设置忙碌或尚未就绪时无法保存语言偏好。请在就绪后重试。");
+                                color: #ffca72;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            GridLayout {
+                                height: 148px;
+                                padding: 4px;
+                                spacing: 4px;
+                                Row {
+                                    DeskButton { caption: "English (US)"; enabled: !root.language-save-wait; selected: Desk.lang == 0; activated => { root.choose_language(0); } }
+                                    DeskButton { caption: "English (UK)"; enabled: !root.language-save-wait; selected: Desk.lang == 1; activated => { root.choose_language(1); } }
+                                }
+                                Row {
+                                    DeskButton { caption: "繁體中文（香港）"; enabled: !root.language-save-wait; selected: Desk.lang == 2; activated => { root.choose_language(2); } }
+                                    DeskButton { caption: "繁體中文（台灣）"; enabled: !root.language-save-wait; selected: Desk.lang == 3; activated => { root.choose_language(3); } }
+                                }
+                                Row {
+                                    DeskButton { caption: "简体中文"; enabled: !root.language-save-wait; selected: Desk.lang == 4; activated => { root.choose_language(4); } }
+                                }
+                            }
+                        }
+                    }
                 }
                 if root.status-open && !Desk.confirming: StatusDetailPage {
                     width: parent.width;
@@ -548,7 +685,7 @@ export component DeskWindow inherits Window {
                 }
             }
             Rectangle {
-                height: 36px;
+                height: root.short-shell ? 48px : 36px;
                 background: #141c22;
                 HorizontalLayout {
                     padding: 2px;
@@ -565,16 +702,19 @@ export component DeskWindow inherits Window {
                         overflow: elide;
                     }
                     status_toggle := FocusScope {
-                        width: Desk.confirming ? 0px : 112px;
-                        height: 32px;
-                        visible: !Desk.confirming;
+                        width: Desk.confirming && !root.short-shell ? 0px : 112px;
+                        height: root.short-shell ? 44px : 32px;
+                        visible: !Desk.confirming || root.short-shell;
                         enabled: !Desk.confirming;
                         accessible-role: button;
                         accessible-label: root.status-open
                             ? Desk.tx("Hide status details", "Hide status details", "收合狀態詳情", "收合狀態詳情", "收起状态详情")
                             : Desk.tx("Status details", "Status details", "狀態詳情", "狀態詳情", "状态详情");
                         property <string> down-key: "";
-                        changed has-focus => { if (!self.has-focus) { self.down-key = ""; } }
+                        changed has-focus => {
+                            if (!self.has-focus) { self.down-key = ""; }
+                            if (self.has-focus && root.navigation-open) { root.navigation-open = false; }
+                        }
                         Rectangle {
                             width: parent.width;
                             height: parent.height;
