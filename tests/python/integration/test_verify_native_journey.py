@@ -1,4 +1,4 @@
-"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
+"""Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow. OpenAI-Codex_JourneyReceiptAG."""
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
 # OpenAI-Codex_journey_wire_u
@@ -554,10 +554,11 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             journey.run_phase(None, "video", {}, "linux", time.monotonic() - 1,
                               lambda *_: self.fail("expired video must not start"))
 
+    # OpenAI-Codex_JourneyDiagnosticsAG: include the export failure in the exact-line checks.
     def test_video_failure_codes_are_exact_and_warning_safe(self):
         codes = ("video_environment", "video_tools", "video_fixture", "video_profile", "video_root",
                  "video_game", "video_entry", "video_select", "video_clip", "video_mask",
-                 "video_scope", "video_analyze", "video_reload", "video_exit")
+                 "video_scope", "video_analyze", "video_export", "video_reload", "video_exit")
         for code in codes:
             for ending in (b"\n", b"\r\n"):
                 line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending
@@ -619,6 +620,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
         with patch.object(sys, "path", [source, *sys.path]):
             from shadowplayer_worker.workspace.game_bindings import BindingLibrary, GameBindings
             from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+            from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
             from shadowplayer_worker.workspace.studio_repository import StudioRepository
 
             with tempfile.TemporaryDirectory() as directory:
@@ -630,7 +632,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 self.assertFalse(root.exists())
                 root.mkdir()
                 repository = StudioRepository(root, registered_roots=(root,))
-                game_id = repository.create_game("Journey synthetic game")
+                game_id = "123456781234423482341234567890ab"
                 manual = GameKnowledge(game_id)
                 empty = {
                     "schema": "shadowplayer-knowledge-domain/1", "game_id": game_id,
@@ -638,7 +640,9 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                     "bindings": json.loads(BindingLibrary((GameBindings(game_id),)).to_json()),
                     "steps": [{"number": 1, "action": "create-game", "section": 0, "subject": game_id}],
                 }
-                self.assertEqual(repository.write(game_id, "knowledge", 0, empty, "knowledge:create-game"), 1)
+                # Match the public journey: atomic creation at revision one, then one save.
+                self.assertEqual(repository.create_game_with_knowledge("Journey synthetic game", game_id, empty),
+                                 game_id)
                 record_id = "b" * 32
                 self.assertTrue(manual.create_record(record_id, {"name": "Journey manual entry"}, confirmed=True))
                 full = dict(empty, manual=manual.to_dict(), steps=empty["steps"] + [
@@ -649,17 +653,18 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 journey.verify_studio(home, deadline)
                 self.assertEqual(journey.tree_manifest(root, deadline), before)
                 for revision, changed in (
-                    (True, full),
-                    (1, full),
-                    (2, dict(full, game_id="a" * 32)),
+                    (True, full), (1, full), (2, dict(full, game_id="c" * 32)),
                     (2, dict(full, steps=[full["steps"][0]])),
                     (2, dict(full, steps=[dict(full["steps"][0], number=True), full["steps"][1]])),
+                    (2, dict(full, steps=list(reversed(full["steps"])))),
+                    (2, dict(full, steps=[full["steps"][0], dict(full["steps"][1], subject="c" * 32)])),
                     (2, empty),
                 ):
                     with self.subTest(revision=revision, changed=changed), self.assertRaises(journey.qa.Failure):
                         journey.validate_studio_domain(game_id, revision, changed, GameKnowledge)
-                # The two retained stores must be the exact previous revisions.
                 folder = root / ".shadowplayer-studio" / game_id
+                primary = folder / "learning.spdb"
+                primary_bytes = primary.read_bytes()
                 receipt_path = folder / ".retention-v1.json"
                 receipt_bytes = receipt_path.read_bytes()
                 receipt = json.loads(receipt_bytes)
@@ -670,15 +675,13 @@ class NativeJourneyVerifierTests(unittest.TestCase):
 
                 self.assertEqual(receipt_bytes, encode_receipt(receipt))
                 self.assertEqual(receipt["state"], "committed")
+                self.assertIsNone(receipt["retired"])
                 self.assertIsNone(receipt["v2"])
                 current_path = folder / receipt["current"]["name"]
-                retired_path = folder / receipt["retired"]["name"]
+                current_bytes = current_path.read_bytes()
                 for changes in (
-                    {"game_id": "a" * 32 if game_id != "a" * 32 else "b" * 32},
-                    {"state": "prepared"},
-                    {"published_sha256": "0" * 64},
-                    {"current": receipt["retired"], "retired": receipt["current"]},
-                    {"retired": receipt["current"]},
+                    {"game_id": "c" * 32}, {"state": "prepared"}, {"published_sha256": "0" * 64},
+                    {"retired": receipt["current"]}, {"v2": receipt["current"]}, {"current": None},
                     {"current": dict(receipt["current"], inode="1" if receipt["current"]["inode"] != "1" else "2")},
                 ):
                     with self.subTest(changes=changes):
@@ -689,35 +692,29 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                         finally:
                             receipt_path.write_bytes(receipt_bytes)
 
-                for path, key in ((current_path, "current"), (retired_path, "retired")):
-                    original = path.read_bytes()
-                    with self.subTest(snapshot=key):
-                        path.write_bytes(b"corrupt")
-                        try:
-                            with self.assertRaises(journey.qa.Failure):
-                                journey.verify_studio(home, deadline)
-                        finally:
-                            path.write_bytes(original)
+                current_path.write_bytes(b"corrupt")
+                try:
+                    with self.assertRaises(journey.qa.Failure):
+                        journey.verify_studio(home, deadline)
+                finally:
+                    current_path.write_bytes(current_bytes)
 
-                # Even a receipt with a matching hash cannot authorize another game.
-                from shadowplayer_worker.workspace.learning_store_v2 import LearningStore
-                other_id = ("a" if game_id[0] != "a" else "b") + game_id[1:]
-                other = LearningStore.create(other_id)
+                # A matching digest cannot authorize another game's recovery.
+                other = LearningStore.create("c" * 32)
                 try:
                     other.add("session", {"role": "studio-game", "name": "Journey synthetic game"})
                     other_bytes = other.to_bytes()
                 finally:
                     other.close()
-                original = retired_path.read_bytes()
-                retired_path.write_bytes(other_bytes)
-                changed = dict(receipt, retired=dict(receipt["retired"], sha256=hashlib.sha256(other_bytes).hexdigest()))
+                current_path.write_bytes(other_bytes)
+                changed = dict(receipt, current=dict(receipt["current"], sha256=hashlib.sha256(other_bytes).hexdigest()))
                 receipt_path.write_bytes(encode_receipt(changed))
                 try:
                     with self.assertRaises(journey.qa.Failure) as error:
                         journey.verify_studio(home, deadline)
                     self.assertEqual(error.exception.code, "studio_authority")
                 finally:
-                    retired_path.write_bytes(original)
+                    current_path.write_bytes(current_bytes)
                     receipt_path.write_bytes(receipt_bytes)
 
                 extra = folder / (".backup-" + "a" * 32 + ".spdb")
@@ -730,16 +727,57 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                 finally:
                     extra.unlink()
                 journey.verify_studio(home, deadline)
-                self.assertEqual(repository.write(game_id, "video", 0, {"synthetic": True}, "video:test"), 1)
-                with self.assertRaises(journey.qa.Failure) as error:
-                    journey.verify_studio(home, deadline)
-                self.assertEqual(error.exception.code, "studio_authority")
+
+                # A valid store with unexpected video data must also be rejected.
+                altered = LearningStore.from_bytes(primary_bytes, game_id)
+                try:
+                    self.assertEqual(altered.write_document("video", 0, {"synthetic": True}, "video:test"), 1)
+                    altered_bytes = altered.to_bytes()
+                finally:
+                    altered.close()
+                primary.write_bytes(altered_bytes)
+                receipt_path.write_bytes(encode_receipt(dict(receipt, published_sha256=hashlib.sha256(altered_bytes).hexdigest())))
+                try:
+                    with self.assertRaises(journey.qa.Failure) as error:
+                        journey.verify_studio(home, deadline)
+                    self.assertEqual(error.exception.code, "studio_authority")
+                finally:
+                    primary.write_bytes(primary_bytes)
+                    receipt_path.write_bytes(receipt_bytes)
+
                 unexpected = root / "clip.mp4"
                 unexpected.write_bytes(b"synthetic")
+                try:
+                    with self.assertRaises(journey.qa.Failure) as error:
+                        journey.verify_studio(home, deadline)
+                    self.assertEqual(error.exception.code, "studio_tree")
+                    self.assertEqual(unexpected.read_bytes(), b"synthetic")
+                finally:
+                    unexpected.unlink()
+
+                # A genuine third revision has two retained snapshots. It is
+                # valid for the repository but is outside this exact journey.
+                self.assertTrue(manual.edit_record(record_id, {"name": "Changed entry"},
+                                                   expected_version=1, confirmed=True))
+                third = dict(full, manual=manual.to_dict(), steps=full["steps"] + [
+                    {"number": 3, "action": "save", "section": 0, "subject": record_id},
+                ])
+                self.assertEqual(repository.write(game_id, "knowledge", 2, third, "knowledge:save"), 3)
+                newer = json.loads(receipt_path.read_bytes())
+                self.assertEqual(newer["state"], "committed")
+                self.assertIsNone(newer["v2"])
+                self.assertEqual((folder / newer["current"]["name"]).read_bytes(), primary_bytes)
+                self.assertEqual((folder / newer["retired"]["name"]).read_bytes(), current_bytes)
+                for key in ("current", "retired"):
+                    ref = newer[key]
+                    path = folder / ref["name"]
+                    info = path.stat()
+                    self.assertEqual((str(info.st_dev), str(info.st_ino), hashlib.sha256(path.read_bytes()).hexdigest()),
+                                     (ref["device"], ref["inode"], ref["sha256"]))
                 with self.assertRaises(journey.qa.Failure) as error:
                     journey.verify_studio(home, deadline)
                 self.assertEqual(error.exception.code, "studio_tree")
-                self.assertEqual(unexpected.read_bytes(), b"synthetic")
+
     def test_editor_phase_requires_exact_evidence_and_exit(self):
         expected = b"SHADOWPLAYER_JOURNEY_EDITOR_OK"
         self.assertEqual(journey.EVIDENCE["editor"], expected)

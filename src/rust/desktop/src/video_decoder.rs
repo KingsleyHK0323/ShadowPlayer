@@ -2,6 +2,7 @@
 //! OpenAI-Codex_VideoCore52
 //! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
+//! OpenAI-Codex_MovDimensionsAG
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_SceneCueDecodeZ_QA_02
 //! OpenAI-Codex_SceneCueDecodeZ
@@ -461,6 +462,246 @@ fn walk_mov<R: Read + Seek>(reader: &mut R, start: u64, end: u64, level: u8,
     Ok(())
 }
 
+/// Bounded metadata reader for the non-fragmented, single-video mp4v case.
+/// It never reads a sample payload or resolves a reference.
+struct MovHeader<'a, R> {
+    reader: &'a mut R,
+    control: &'a Control,
+    boxes: u32,
+}
+
+impl<R: Read + Seek> MovHeader<'_, R> {
+    fn children(&mut self, start: u64, end: u64) -> VideoResult<Vec<Atom>> {
+        let mut result = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            self.control.check()?;
+            self.boxes = self.boxes.checked_add(1).ok_or("container_limit")?;
+            if self.boxes > 65_536 { return Err("container_limit"); }
+            let item = atom(self.reader, cursor, end)?;
+            if [*b"rmra", *b"rmda", *b"rdrf", *b"cmov", *b"meco", *b"meta",
+                *b"uuid", *b"moof", *b"mvex", *b"traf"].contains(&item.kind)
+            {
+                return Err("container");
+            }
+            cursor = item.end;
+            result.push(item);
+        }
+        if cursor != end { return Err("container"); }
+        Ok(result)
+    }
+
+    fn one(items: &[Atom], kind: &[u8; 4]) -> VideoResult<Atom> {
+        let mut found = items.iter().filter(|item| item.kind == *kind);
+        let item = *found.next().ok_or("container")?;
+        if found.next().is_some() { return Err("container"); }
+        Ok(item)
+    }
+
+    fn fullbox_count(&mut self, item: Atom, limit: u32) -> VideoResult<u32> {
+        if item.end.saturating_sub(item.payload) < 8 { return Err("container"); }
+        let head = read_at::<_, 8>(self.reader, item.payload)?;
+        let count = u32::from_be_bytes(head[4..].try_into().unwrap());
+        if head[..4] != [0; 4] || count == 0 || count > limit { return Err("container"); }
+        Ok(count)
+    }
+
+    fn dimensions(&mut self, size: u64) -> VideoResult<VideoDimensions> {
+        let top = self.children(0, size)?;
+        let moov = Self::one(&top, b"moov")?;
+        let mdat = Self::one(&top, b"mdat")?;
+        let movie = self.children(moov.payload, moov.end)?;
+        let tracks: Vec<_> = movie.iter().filter(|item| item.kind == *b"trak").copied().collect();
+        if tracks.is_empty() || tracks.len() > 128 { return Err("container"); }
+        let mut video = None;
+        for track in tracks {
+            let track = self.children(track.payload, track.end)?;
+            let mdia = Self::one(&track, b"mdia")?;
+            let media = self.children(mdia.payload, mdia.end)?;
+            let hdlr = Self::one(&media, b"hdlr")?;
+            if hdlr.end.saturating_sub(hdlr.payload) < 12 { return Err("container"); }
+            let head = read_at::<_, 12>(self.reader, hdlr.payload)?;
+            if head[..4] != [0; 4] { return Err("container"); }
+            match &head[8..12] {
+                b"vide" => {
+                    if video.is_some() { return Err("unsupported_media"); }
+                    video = Some(Self::one(&media, b"minf")?);
+                }
+                b"soun" | b"text" | b"subt" | b"sbtl" | b"clcp" | b"tmcd" => {}
+                _ => return Err("unsupported_media"),
+            }
+        }
+        let minf = video.ok_or("unsupported_media")?;
+        let minf = self.children(minf.payload, minf.end)?;
+        let dinf = Self::one(&minf, b"dinf")?;
+        let dinf = self.children(dinf.payload, dinf.end)?;
+        let dref = Self::one(&dinf, b"dref")?;
+        local_dref(self.reader, dref)?;
+        if self.fullbox_count(dref, 128)? != 1 { return Err("external_reference"); }
+        let stbl = Self::one(&minf, b"stbl")?;
+        let tables = self.children(stbl.payload, stbl.end)?;
+        let stsd = Self::one(&tables, b"stsd")?;
+        if self.fullbox_count(stsd, 128)? != 1 { return Err("unsupported_media"); }
+        let entry = atom(self.reader, stsd.payload + 8, stsd.end)?;
+        if entry.kind != *b"mp4v" || entry.end != stsd.end
+            || entry.end.saturating_sub(entry.payload) < 78
+        {
+            return Err("unsupported_media");
+        }
+        let visual = read_at::<_, 78>(self.reader, entry.payload)?;
+        if visual[..6] != [0; 6] || u16::from_be_bytes(visual[6..8].try_into().unwrap()) != 1 {
+            return Err("external_reference");
+        }
+        // Reject unknown extensions, including clean-aperture overrides.
+        let extensions = self.children(entry.payload + 78, entry.end)?;
+        if extensions.iter().any(|item| ![*b"esds", *b"pasp", *b"btrt", *b"fiel", *b"colr"].contains(&item.kind))
+            || Self::one(&extensions, b"esds").is_err()
+        {
+            return Err("container");
+        }
+        let width = u32::from(u16::from_be_bytes(visual[24..26].try_into().unwrap()));
+        let height = u32::from(u16::from_be_bytes(visual[26..28].try_into().unwrap()));
+        if width == 0 || height == 0 || width > 8192 || height > 8192
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
+            return Err("image_limit");
+        }
+        let stsc = Self::one(&tables, b"stsc")?;
+        let runs = self.fullbox_count(stsc, 65_536)?;
+        if stsc.end - stsc.payload != 8 + u64::from(runs) * 12 { return Err("container"); }
+        let offsets = match (Self::one(&tables, b"stco"), Self::one(&tables, b"co64")) {
+            (Ok(item), Err(_)) if item.kind == *b"stco" => (item, 4u64),
+            (Err(_), Ok(item)) if item.kind == *b"co64" => (item, 8u64),
+            _ => return Err("container"),
+        };
+        // A duplicate offset table must not be mistaken for an absent one.
+        if tables.iter().filter(|t| t.kind == *b"stco" || t.kind == *b"co64").count() != 1 {
+            return Err("container");
+        }
+        let chunks = self.fullbox_count(offsets.0, 65_536)?;
+        if offsets.0.end - offsets.0.payload != 8 + u64::from(chunks) * offsets.1 {
+            return Err("container");
+        }
+        let stsz = Self::one(&tables, b"stsz")?;
+        if stsz.end.saturating_sub(stsz.payload) < 12 { return Err("container"); }
+        let sizes = read_at::<_, 12>(self.reader, stsz.payload)?;
+        let fixed = u32::from_be_bytes(sizes[4..8].try_into().unwrap());
+        let samples = u32::from_be_bytes(sizes[8..12].try_into().unwrap());
+        if sizes[..4] != [0; 4] || samples == 0 || samples > 1_000_000
+            || stsz.end - stsz.payload != 12 + if fixed == 0 { u64::from(samples) * 4 } else { 0 }
+        {
+            return Err("container");
+        }
+        let mut mappings = Vec::new();
+        let mut previous = 0u32;
+        let mut previous_count = 0u32;
+        let mut total = 0u64;
+        for i in 0..runs {
+            self.control.check()?;
+            let row = read_at::<_, 12>(self.reader, stsc.payload + 8 + u64::from(i) * 12)?;
+            let first = u32::from_be_bytes(row[..4].try_into().unwrap());
+            let count = u32::from_be_bytes(row[4..8].try_into().unwrap());
+            let index = u32::from_be_bytes(row[8..].try_into().unwrap());
+            if first <= previous || first > chunks || (i == 0 && first != 1) || count == 0 || index != 1 {
+                return Err("container");
+            }
+            if previous != 0 {
+                total = total.checked_add(u64::from(first - previous) * u64::from(previous_count))
+                    .ok_or("container")?;
+            }
+            mappings.push((first, count));
+            previous = first;
+            previous_count = count;
+        }
+        total = total.checked_add(u64::from(chunks - previous + 1) * u64::from(previous_count))
+            .ok_or("container")?;
+        if total != u64::from(samples) { return Err("container"); }
+        // Read only the bounded size table, never the media payload.
+        let mut sample_sizes = Vec::new();
+        if fixed == 0 {
+            sample_sizes.resize(samples as usize * 4, 0);
+            self.reader.seek(SeekFrom::Start(stsz.payload + 12)).map_err(|_| "container")?;
+            self.reader.read_exact(&mut sample_sizes).map_err(|_| "container")?;
+            self.control.check()?;
+        }
+        let mut run = 0usize;
+        let mut sample = 0u32;
+        let mut last_end = mdat.payload;
+        for i in 0..chunks {
+            self.control.check()?;
+            let at = offsets.0.payload + 8 + u64::from(i) * offsets.1;
+            let offset = if offsets.1 == 4 {
+                u64::from(u32::from_be_bytes(read_at::<_, 4>(self.reader, at)?))
+            } else {
+                u64::from_be_bytes(read_at::<_, 8>(self.reader, at)?)
+            };
+            if run + 1 < mappings.len() && mappings[run + 1].0 == i + 1 { run += 1; }
+            let count = mappings[run].1;
+            let next = sample.checked_add(count).filter(|n| *n <= samples).ok_or("container")?;
+            let mut length = 0u64;
+            if fixed != 0 {
+                length = u64::from(fixed) * u64::from(count);
+            } else {
+                for index in sample..next {
+                    if index % 1024 == 0 { self.control.check()?; }
+                    let at = index as usize * 4;
+                    let size = u32::from_be_bytes(sample_sizes[at..at + 4].try_into().unwrap());
+                    if size == 0 { return Err("container"); }
+                    length += u64::from(size);
+                }
+            }
+            let end = offset.checked_add(length).filter(|n| *n <= mdat.end).ok_or("container")?;
+            if offset < last_end || length == 0 { return Err("container"); }
+            last_end = end;
+            sample = next;
+        }
+        if sample != samples { return Err("container"); }
+        self.control.check()?;
+        Ok(VideoDimensions { width, height })
+    }
+}
+
+fn mov_mp4v_dimensions<R: Read + Seek>(reader: &mut R, size: u64, control: &Control)
+    -> VideoResult<VideoDimensions>
+{
+    MovHeader { reader, control, boxes: 0 }.dimensions(size)
+}
+
+// These bounded, process-local records only add a consistency check. They
+// contain no paths or capabilities and are never evicted while the app runs.
+fn fallback_records() -> &'static Mutex<std::collections::BTreeMap<[u8; 32], VideoDimensions>> {
+    static RECORDS: std::sync::OnceLock<Mutex<std::collections::BTreeMap<[u8; 32], VideoDimensions>>> =
+        std::sync::OnceLock::new();
+    RECORDS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn record_fallback(digest: [u8; 32], dimensions: VideoDimensions) -> VideoResult<()> {
+    let mut records = fallback_records().lock().map_err(|_| "probe_failed")?;
+    if let Some(previous) = records.get(&digest) {
+        return if *previous == dimensions { Ok(()) } else { Err("image_limit") };
+    }
+    // Refuse a new fallback instead of evicting evidence needed by a later decode.
+    if records.len() >= 1024 { return Err("probe_limit"); }
+    records.insert(digest, dimensions);
+    Ok(())
+}
+
+fn recorded_fallback(digest: [u8; 32]) -> VideoResult<Option<VideoDimensions>> {
+    let records = fallback_records().lock().map_err(|_| "probe_failed")?;
+    Ok(records.get(&digest).copied())
+}
+
+// Full probing has already been authorized; compare only a previously
+// validated fallback for this exact source digest.
+fn verify_full_dimensions(bytes: &[u8], format: &str, result: (u32, u32, u32),
+    fallback: Option<VideoDimensions>) -> VideoResult<()>
+{
+    if let Some(declared) = fallback {
+        if format != "mov" || !is_mp4v_probe(bytes, result.0)? { return Err("probe_failed"); }
+        if (declared.width, declared.height) != (result.1, result.2) { return Err("image_limit"); }
+    }
+    Ok(())
+}
 fn ebml<R: Read + Seek>(reader: &mut R, offset: u64, limit: u64)
     -> VideoResult<(u64, u64, Option<u64>)>
 {
@@ -1014,16 +1255,140 @@ fn probe_finish_error(code: &'static str) -> &'static str {
     if code == "decode_failed" { "probe_failed" } else { code }
 }
 
+/// FFprobe output is bounded before parsing. Reject duplicate keys in the
+/// exceptional fallback rather than accepting the last conflicting value.
+struct UniqueProbe(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = UniqueProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value with unique keys")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueProbe(serde_json::Value::Null))
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueProbe(v.into()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueProbe(v.into()))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueProbe(v.into()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v).map(|n| UniqueProbe(n.into()))
+                    .ok_or_else(|| E::custom("invalid number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueProbe(v.into()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<UniqueProbe>()? { values.push(value.0); }
+                Ok(UniqueProbe(values.into()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry::<String, UniqueProbe>()? {
+                    if values.insert(key, value.0).is_some() {
+                        return Err(serde::de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(UniqueProbe(values.into()))
+            }
+        }
+        deserializer.deserialize_any(ProbeVisitor)
+    }
+}
+/// Only an explicit zero/zero mp4v report may use the container fallback.
+fn zero_mp4v_index(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() as u64 > MAX_PROBE { return None; }
+    let value = serde_json::from_slice::<UniqueProbe>(bytes).ok()?.0;
+    if value.as_object()?.keys().any(|key|
+        !["streams", "format", "chapters", "programs", "stream_groups"].contains(&key.as_str()))
+    {
+        return None;
+    }
+    if let Some(format) = value.get("format") {
+        let fields = format.as_object()?;
+        if fields.len() != 1 || !fields.get("format_name")?.as_str()?.split(',').any(|s| s == "mov") {
+            return None;
+        }
+    }
+    if ["chapters", "programs", "stream_groups"].iter().any(|key|
+        value.get(*key).is_some_and(|v| v.as_array().map_or(true, |a| !a.is_empty())))
+    {
+        return None;
+    }
+    let streams = value["streams"].as_array()?;
+    if streams.is_empty() || streams.len() > 128 { return None; }
+    let mut indices = std::collections::BTreeSet::new();
+    let mut video = None;
+    for stream in streams {
+        if stream.as_object()?.keys().any(|key| !["index", "codec_type", "codec_name",
+            "codec_tag_string", "width", "height", "disposition"].contains(&key.as_str()))
+        {
+            return None;
+        }
+        let index = stream["index"].as_u64().filter(|n| *n <= 65535)? as u32;
+        if !indices.insert(index) { return None; }
+        match stream["codec_type"].as_str()? {
+            "video" => {
+                if video.is_some() || stream["disposition"].as_object()?.len() != 1
+                    || stream["disposition"]["attached_pic"].as_u64() != Some(0)
+                    || stream["codec_name"].as_str() != Some("mpeg4")
+                    || stream["codec_tag_string"].as_str() != Some("mp4v")
+                    || stream["width"].as_u64() != Some(0) || stream["height"].as_u64() != Some(0)
+                {
+                    return None;
+                }
+                video = Some(index);
+            }
+            "audio" | "subtitle" => {}
+            _ => return None,
+        }
+    }
+    video
+}
+
+/// Identify the same stream in the already completed full probe.
+fn is_mp4v_probe(bytes: &[u8], index: u32) -> VideoResult<bool> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "probe_failed")?;
+    let streams = value["streams"].as_array().ok_or("probe_failed")?;
+    let stream = streams.iter().find(|s| s["index"].as_u64() == Some(u64::from(index)))
+        .ok_or("probe_failed")?;
+    let codec = stream["codec_name"].as_str();
+    let tag = stream["codec_tag_string"].as_str();
+    if tag == Some("mp4v") && codec != Some("mpeg4") { return Err("probe_failed"); }
+    if codec == Some("mpeg4") && tag.is_none() { return Err("probe_failed"); }
+    Ok(codec == Some("mpeg4") && tag == Some("mp4v"))
+}
+
+fn header_dimensions<R: Read + Seek>(bytes: &[u8], format: &str, reader: &mut R,
+    size: u64, control: &Control) -> VideoResult<(VideoDimensions, bool)>
+{
+    match parse_probe(bytes) {
+        Ok((_, width, height)) => Ok((VideoDimensions { width, height }, false)),
+        Err("image_limit") if format == "mov" && zero_mp4v_index(bytes).is_some() => {
+            mov_mp4v_dimensions(reader, size, control).map(|dimensions| (dimensions, true))
+        }
+        Err(error) => Err(error),
+    }
+}
 fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
-    control: &Arc<Control>) -> VideoResult<VideoDimensions>
+    size: u64, control: &Arc<Control>) -> VideoResult<(VideoDimensions, bool)>
 {
     control.check()?;
     let mut command = base_command(program, root);
     input_options(&mut command, format);
     // Do not call avformat_find_stream_info, request frames, or start FFmpeg.
-    // Missing header dimensions are rejected by parse_probe.
+    // Only explicit zero/zero mp4v dimensions may use the verified local header.
     command.args(["-v", "error", "-nofind_stream_info", "-show_entries",
-        "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+        "stream=index,codec_type,codec_name,codec_tag_string,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
         "-of", "json", "-i", "fd:"]);
     command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::null());
     let (mut process, output, _) = Process::spawn(command, Arc::clone(control))?;
@@ -1032,8 +1397,7 @@ fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
     process.finish(control).map_err(probe_finish_error)?;
     control.check()?;
-    let (_, width, height) = parse_probe(&bytes)?;
-    Ok(VideoDimensions { width, height })
+    header_dimensions(&bytes, format, file, size, control)
 }
 
 fn probe_source(tools: VerifiedTools, path: &Path, expected: [u8; 32],
@@ -1054,7 +1418,7 @@ fn probe_source(tools: VerifiedTools, path: &Path, expected: [u8; 32],
     inspect_container(&mut file, format, size)?;
     file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
     let ffprobe = tool_path(&tools.install_root, "ffprobe", tools.ffprobe_sha256, control)?;
-    let dimensions = probe_dimensions(&ffprobe, &tools.install_root, &mut file, format, control)?;
+    let (dimensions, fallback) = probe_dimensions(&ffprobe, &tools.install_root, &mut file, format, size, control)?;
     if source_identity(&file, path)? != identity { return Err("source_changed"); }
     file.seek(SeekFrom::Start(0)).map_err(|_| "source_changed")?;
     if digest_stream(&mut file, MAX_MEDIA_BYTES, Some(control))? != expected
@@ -1063,16 +1427,17 @@ fn probe_source(tools: VerifiedTools, path: &Path, expected: [u8; 32],
         return Err("source_changed");
     }
     control.check()?;
+    if fallback { record_fallback(expected, dimensions)?; }
     Ok(dimensions)
 }
 
 fn probe(program: &Path, root: &Path, file: &mut File, format: &str,
-    control: &Arc<Control>) -> VideoResult<(u32, u32, u32)>
+    control: &Arc<Control>, fallback: Option<VideoDimensions>) -> VideoResult<(u32, u32, u32)>
 {
     let mut command = base_command(program, root);
     input_options(&mut command, format);
     command.args(["-v", "error", "-show_entries",
-        "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+        "stream=index,codec_type,codec_name,codec_tag_string,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
         "-of", "json", "-i", "fd:"]);
     command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::null());
     let (mut process, output, _) = Process::spawn(command, Arc::clone(control))?;
@@ -1080,7 +1445,9 @@ fn probe(program: &Path, root: &Path, file: &mut File, format: &str,
     output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
     process.finish(control).map_err(probe_finish_error)?;
-    parse_probe(&bytes)
+    let result = parse_probe(&bytes)?;
+    verify_full_dimensions(&bytes, format, result, fallback)?;
+    Ok(result)
 }
 
 fn parse_probe(bytes: &[u8]) -> VideoResult<(u32, u32, u32)> {
@@ -1215,7 +1582,8 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
     file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
     let ffprobe = tool_path(&tools.install_root, "ffprobe", tools.ffprobe_sha256, &control)?;
     control.check()?;
-    let (stream, width, height) = probe(&ffprobe, &tools.install_root, &mut file, format, &control)?;
+    let fallback = if format == "mov" { recorded_fallback(request.expected_sha256)? } else { None };
+    let (stream, width, height) = probe(&ffprobe, &tools.install_root, &mut file, format, &control, fallback)?;
     if !request.rect.valid_for(width, height) || request.masks.iter().any(|m| !m.valid_for(width, height)) {
         return Err("invalid_region");
     }
@@ -1540,6 +1908,138 @@ mod tests {
     }
 
 
+    fn synthetic_mp4v(width: u16, height: u16, reference: u16, description: u32,
+        offset: u32, duplicate_video: bool, external: bool, sizes: Option<[u32; 2]>) -> Vec<u8>
+    {
+        let mut visual = vec![0u8; 78];
+        visual[6..8].copy_from_slice(&reference.to_be_bytes());
+        visual[24..26].copy_from_slice(&width.to_be_bytes());
+        visual[26..28].copy_from_slice(&height.to_be_bytes());
+        visual.extend(mov_atom(b"esds", &[]));
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend(mov_atom(b"mp4v", &visual));
+        let mut stsc = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        for value in [1u32, 2, description] { stsc.extend(value.to_be_bytes()); }
+        let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stco.extend(offset.to_be_bytes());
+        let mut stsz = vec![0, 0, 0, 0];
+        let fixed = if sizes.is_some() { 0u32 } else { 1u32 };
+        stsz.extend(fixed.to_be_bytes());
+        stsz.extend(2u32.to_be_bytes());
+        if let Some(sizes) = sizes {
+            for size in sizes { stsz.extend(size.to_be_bytes()); }
+        }
+        let mut stbl = mov_atom(b"stsd", &stsd);
+        stbl.extend(mov_atom(b"stsc", &stsc));
+        stbl.extend(mov_atom(b"stco", &stco));
+        stbl.extend(mov_atom(b"stsz", &stsz));
+        let mut dref = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        dref.extend(mov_atom(b"url ", &[0, 0, 0, if external { 0 } else { 1 }]));
+        let dinf = mov_atom(b"dinf", &mov_atom(b"dref", &dref));
+        let mut minf = dinf;
+        minf.extend(mov_atom(b"stbl", &stbl));
+        let mut hdlr = vec![0; 12];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut mdia = mov_atom(b"hdlr", &hdlr);
+        mdia.extend(mov_atom(b"minf", &minf));
+        let track = mov_atom(b"trak", &mov_atom(b"mdia", &mdia));
+        let mut movie = track.clone();
+        if duplicate_video { movie.extend(track); }
+        let mut file = mov_atom(b"mdat", &[0, 0]);
+        file.extend(mov_atom(b"moov", &movie));
+        file
+    }
+
+    #[test]
+    fn fallback_records_only_add_checks_for_the_verified_digest() {
+        let digest = [0xa7; 32];
+        let other = [0xa8; 32];
+        let declared = VideoDimensions { width: 64, height: 48 };
+        assert_eq!(recorded_fallback(digest), Ok(None));
+        assert_eq!(record_fallback(digest, declared), Ok(()));
+        assert_eq!(record_fallback(digest, declared), Ok(()));
+        assert_eq!(recorded_fallback(digest), Ok(Some(declared)));
+        assert_eq!(recorded_fallback(other), Ok(None));
+        assert_eq!(record_fallback(digest, VideoDimensions { width: 64, height: 49 }), Err("image_limit"));
+        assert_eq!(recorded_fallback(digest), Ok(Some(declared)));
+    }
+    #[test]
+    fn zero_mp4v_uses_only_verified_local_sample_dimensions() {
+        use std::io::Cursor;
+        let control = Control { cancelled: AtomicBool::new(false), paused: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(30) };
+        let zero = br#"{"streams":[{"index":0,"codec_type":"video","codec_name":"mpeg4","codec_tag_string":"mp4v","width":0,"height":0,"disposition":{"attached_pic":0}}]}"#;
+        let valid = synthetic_mp4v(64, 48, 1, 1, 8, false, false, None);
+        assert_eq!(zero_mp4v_index(zero), Some(0));
+        let declared = VideoDimensions { width: 64, height: 48 };
+        assert_eq!(header_dimensions(zero, "mov", &mut Cursor::new(&valid), valid.len() as u64, &control),
+            Ok((declared, true)));
+        assert!(header_dimensions(zero, "avi", &mut Cursor::new(&valid), valid.len() as u64, &control).is_err());
+        let positive = std::str::from_utf8(zero).unwrap()
+            .replace("\"width\":0", "\"width\":64").replace("\"height\":0", "\"height\":48");
+        // A positive probe must not require the strict non-fragmented parser.
+        let mut fragmented = valid.clone();
+        fragmented.extend(mov_atom(b"moof", &[]));
+        assert!(mov_mp4v_dimensions(&mut Cursor::new(&fragmented), fragmented.len() as u64, &control).is_err());
+        assert_eq!(header_dimensions(positive.as_bytes(), "mov", &mut Cursor::new(&fragmented),
+            fragmented.len() as u64, &control), Ok((declared, false)));
+        let result = (0, 64, 48);
+        assert_eq!(verify_full_dimensions(positive.as_bytes(), "mov", result, None), Ok(()));
+        assert_eq!(verify_full_dimensions(positive.as_bytes(), "mov", result, Some(declared)), Ok(()));
+        assert_eq!(verify_full_dimensions(positive.as_bytes(), "mov", (0, 64, 49), Some(declared)),
+            Err("image_limit"));
+        let other = positive.replace("mp4v", "avc1");
+        assert_eq!(verify_full_dimensions(other.as_bytes(), "mov", result, None), Ok(()));
+        assert_eq!(verify_full_dimensions(other.as_bytes(), "mov", result, Some(declared)), Err("probe_failed"));
+        for (width, height, reference, description, offset, duplicate, external) in [
+            (0, 48, 1, 1, 8, false, false), (8193, 48, 1, 1, 8, false, false),
+            (8192, 8192, 1, 1, 8, false, false), (64, 48, 2, 1, 8, false, false),
+            (64, 48, 1, 2, 8, false, false), (64, 48, 1, 1, 7, false, false),
+            (64, 48, 1, 1, 10, false, false), (64, 48, 1, 1, 8, true, false),
+            (64, 48, 1, 1, 8, false, true),
+        ] {
+            let data = synthetic_mp4v(width, height, reference, description, offset, duplicate, external, None);
+            assert!(mov_mp4v_dimensions(&mut Cursor::new(&data), data.len() as u64, &control).is_err());
+        }
+        for sizes in [[1, 1], [0, 1], [1, 2]] {
+            let data = synthetic_mp4v(64, 48, 1, 1, 8, false, false, Some(sizes));
+            let result = mov_mp4v_dimensions(&mut Cursor::new(&data), data.len() as u64, &control);
+            assert_eq!(result.is_ok(), sizes == [1, 1]);
+        }
+        let beyond = synthetic_mp4v(64, 48, 1, 1, 9, false, false, None);
+        assert!(mov_mp4v_dimensions(&mut Cursor::new(&beyond), beyond.len() as u64, &control).is_err());
+        for end in 0..valid.len() {
+            assert!(mov_mp4v_dimensions(&mut Cursor::new(&valid[..end]), end as u64, &control).is_err());
+        }
+        let cancelled = Control { cancelled: AtomicBool::new(true), paused: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(30) };
+        assert_eq!(mov_mp4v_dimensions(&mut Cursor::new(&valid), valid.len() as u64, &cancelled), Err("cancelled"));
+    }
+
+    #[test]
+    fn mp4v_fallback_rejects_incomplete_or_ambiguous_probe_reports() {
+        let zero = r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"mpeg4","codec_tag_string":"mp4v","width":0,"height":0,"disposition":{"attached_pic":0}}]}"#;
+        for bad in [
+            zero.replace("\"height\":0", "\"height\":1"),
+            zero.replace("\"height\":0,", ""),
+            zero.replace("\"width\":0", "\"width\":\"0\""),
+            zero.replace("\"width\":0", "\"width\":1,\"width\":0"),
+            zero.replace("\"streams\":[", "\"unknown\":true,\"streams\":["),
+            zero.replace("\"attached_pic\":0", "\"attached_pic\":0,\"extra\":0"),
+            zero.replace("\"streams\":[", "\"format\":{\"format_name\":\"avi\"},\"streams\":["),
+            zero.replace("\"codec_name\":\"mpeg4\"", "\"codec_name\":\"h264\""),
+            zero.replace("\"codec_tag_string\":\"mp4v\"", "\"codec_tag_string\":\"avc1\""),
+            zero.replace("\"attached_pic\":0", "\"attached_pic\":1"),
+            zero.replace("\"index\":0", "\"index\":-1"),
+            zero.replace("\"streams\":[", "\"chapters\":[{}],\"streams\":["),
+            zero.replace("}]}", "},{\"index\":1,\"codec_type\":\"video\",\"width\":0,\"height\":0,\"disposition\":{\"attached_pic\":0}}]}"),
+        ] {
+            assert_eq!(zero_mp4v_index(bad.as_bytes()), None);
+        }
+        assert_eq!(is_mp4v_probe(zero.as_bytes(), 0), Ok(true));
+        assert_eq!(is_mp4v_probe(zero.replace("mp4v", "avc1").as_bytes(), 0), Ok(false));
+        assert_eq!(is_mp4v_probe(zero.replace("mpeg4", "h264").as_bytes(), 0), Err("probe_failed"));
+    }
     fn mov_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut result = Vec::new();
         result.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());

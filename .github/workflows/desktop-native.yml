@@ -418,10 +418,14 @@ jobs:
             result="$results/scale-$scale.json"
             printf 'Studio layout scale=%s\n' "$scale"
             if [[ "$scale" == 1 ]]; then evidence=1; else evidence=0; fi
-            SLINT_SCALE_FACTOR="$scale" SHADOWPLAYER_STUDIO_EVIDENCE="$evidence" timeout --signal=TERM --kill-after=5s 610s \
-              xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale" > "$result"
-            python3 -B - "$result" "$scale" <<'PY'
-          import json, pathlib, sys
+            if SLINT_SCALE_FACTOR="$scale" SHADOWPLAYER_STUDIO_EVIDENCE="$evidence" timeout --signal=TERM --kill-after=5s 610s \
+              xvfb-run -a -s '-screen 0 2560x1600x24' "$probe" --scale "$scale" > "$result" 2>/dev/null; then
+              probe_rc=0
+            else
+              probe_rc=$?
+            fi
+            python3 -B - "$result" "$scale" "$probe_rc" <<'PY'
+          import json, sys
 
           def pairs(items):
               result = {}
@@ -434,11 +438,59 @@ jobs:
           def invalid(value):
               raise ValueError("Non-finite JSON number")
 
-          path = pathlib.Path(sys.argv[1])
-          if path.stat().st_size > 4096:
-              raise SystemExit("Studio probe output is too large")
-          value = json.loads(path.read_bytes().decode("utf-8", "strict"),
-                             object_pairs_hook=pairs, parse_constant=invalid)
+          # OpenAI-Codex_StudioDiagAG: report only fixed probe fields on failure.
+          early = {"arguments", "hosted-required", "event-loop", "case-count", "incomplete",
+                   "evidence-directory", "evidence-scale", "window-create", "window-show"}
+          cases = {"scale", "size", "snapshot", "snapshot-size", "content-area", "content-blank",
+                   "path-scale", "path-size", "path-snapshot", "path-area", "path-context",
+                   "path-state", "path-focus", "path-restore", "review-path-not-visible",
+                   "evidence-directory", "evidence-scale", "evidence-snapshot", "evidence-size",
+                   "evidence-file", "evidence-write", "evidence-count", "evidence-unexpected-action",
+                   "timeout", "window-create", "window-show", "window-hide", "unexpected-callback",
+                   "unexpected-config-action", "area-initial-revision", "area-sync-revision",
+                   "language-unchanged", "view-unchanged", "cancel-focus", "confirm-step-one",
+                   "unexpected-key-action", "unexpected-entry-action", "migration-not-open",
+                   "cold-entry-changed", "unexpected-restore-focus", "restore-entry-target",
+                   "language-focus", "unexpected-review-action", "review-not-open",
+                   "review-language-unchanged", "control-focus", "annotation-focus",
+                   "form-language-unchanged"}
+          languages = {"en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"}
+          views = {"no-game", "game-editor", "knowledge-review", "video-delete-review",
+                   "video-delete-final", "migration-form", "migration-review", "knowledge-confirm",
+                   "settings-custom-rates", "video-batch-draft", "video-authorized-area",
+                   "video-manual-annotation"}
+          scales = {"1", "1.25", "1.5", "2"}
+
+          def failure(value=None):
+              message = "STUDIO_PROBE_FAILURE"
+              if (type(value) is dict and value.get("probe") == "studio-layout"
+                      and value.get("status") == "failed" and type(value.get("code")) is str):
+                  code = value["code"]
+                  if set(value) == {"probe", "status", "code"} and code in early:
+                      message += " code=" + code
+                  elif (set(value) == {"probe", "status", "code", "scale", "layout", "language", "view"}
+                        and code in cases and sys.argv[2] in scales
+                        and type(value["scale"]) in (int, float) and value["scale"] == float(sys.argv[2])
+                        and type(value["layout"]) is str and value["layout"] in {"narrow", "wide"}
+                        and type(value["language"]) is str and value["language"] in languages
+                        and type(value["view"]) is str and value["view"] in views):
+                      message += (" code=" + code + " scale=" + sys.argv[2] + " layout=" + value["layout"]
+                                  + " language=" + value["language"] + " view=" + value["view"])
+              print(message)
+              raise SystemExit(1)
+
+          try:
+              with open(sys.argv[1], "rb") as stream:
+                  data = stream.read(4097)
+              if len(data) > 4096:
+                  raise ValueError("Oversized result")
+              value = json.loads(data.decode("utf-8", "strict"), object_pairs_hook=pairs, parse_constant=invalid)
+          except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
+              if sys.argv[3] != "0":
+                  failure()
+              raise SystemExit("Invalid Studio probe result") from None
+          if sys.argv[3] != "0":
+              failure(value)
           if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
                   or value["probe"] != "studio-layout" or value["status"] != "passed"
                   or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
@@ -466,7 +518,7 @@ jobs:
           $results = Join-Path $env:RUNNER_TEMP "shadowplayer-studio-layout-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $null = New-Item -ItemType Directory -Path $results
           $validator = @'
-          import json, pathlib, sys
+          import json, sys
 
           def pairs(items):
               result = {}
@@ -479,11 +531,59 @@ jobs:
           def invalid(value):
               raise ValueError("Non-finite JSON number")
 
-          path = pathlib.Path(sys.argv[1])
-          if path.stat().st_size > 4096:
-              raise SystemExit("Studio probe output is too large")
-          value = json.loads(path.read_bytes().decode("utf-8", "strict"),
-                             object_pairs_hook=pairs, parse_constant=invalid)
+          # OpenAI-Codex_StudioDiagAG: report only fixed probe fields on failure.
+          early = {"arguments", "hosted-required", "event-loop", "case-count", "incomplete",
+                   "evidence-directory", "evidence-scale", "window-create", "window-show"}
+          cases = {"scale", "size", "snapshot", "snapshot-size", "content-area", "content-blank",
+                   "path-scale", "path-size", "path-snapshot", "path-area", "path-context",
+                   "path-state", "path-focus", "path-restore", "review-path-not-visible",
+                   "evidence-directory", "evidence-scale", "evidence-snapshot", "evidence-size",
+                   "evidence-file", "evidence-write", "evidence-count", "evidence-unexpected-action",
+                   "timeout", "window-create", "window-show", "window-hide", "unexpected-callback",
+                   "unexpected-config-action", "area-initial-revision", "area-sync-revision",
+                   "language-unchanged", "view-unchanged", "cancel-focus", "confirm-step-one",
+                   "unexpected-key-action", "unexpected-entry-action", "migration-not-open",
+                   "cold-entry-changed", "unexpected-restore-focus", "restore-entry-target",
+                   "language-focus", "unexpected-review-action", "review-not-open",
+                   "review-language-unchanged", "control-focus", "annotation-focus",
+                   "form-language-unchanged"}
+          languages = {"en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"}
+          views = {"no-game", "game-editor", "knowledge-review", "video-delete-review",
+                   "video-delete-final", "migration-form", "migration-review", "knowledge-confirm",
+                   "settings-custom-rates", "video-batch-draft", "video-authorized-area",
+                   "video-manual-annotation"}
+          scales = {"1", "1.25", "1.5", "2"}
+
+          def failure(value=None):
+              message = "STUDIO_PROBE_FAILURE"
+              if (type(value) is dict and value.get("probe") == "studio-layout"
+                      and value.get("status") == "failed" and type(value.get("code")) is str):
+                  code = value["code"]
+                  if set(value) == {"probe", "status", "code"} and code in early:
+                      message += " code=" + code
+                  elif (set(value) == {"probe", "status", "code", "scale", "layout", "language", "view"}
+                        and code in cases and sys.argv[2] in scales
+                        and type(value["scale"]) in (int, float) and value["scale"] == float(sys.argv[2])
+                        and type(value["layout"]) is str and value["layout"] in {"narrow", "wide"}
+                        and type(value["language"]) is str and value["language"] in languages
+                        and type(value["view"]) is str and value["view"] in views):
+                      message += (" code=" + code + " scale=" + sys.argv[2] + " layout=" + value["layout"]
+                                  + " language=" + value["language"] + " view=" + value["view"])
+              print(message)
+              raise SystemExit(1)
+
+          try:
+              with open(sys.argv[1], "rb") as stream:
+                  data = stream.read(4097)
+              if len(data) > 4096:
+                  raise ValueError("Oversized result")
+              value = json.loads(data.decode("utf-8", "strict"), object_pairs_hook=pairs, parse_constant=invalid)
+          except (OSError, UnicodeError, ValueError, RecursionError, OverflowError):
+              if sys.argv[3] != "0":
+                  failure()
+              raise SystemExit("Invalid Studio probe result") from None
+          if sys.argv[3] != "0":
+              failure(value)
           if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
                   or value["probe"] != "studio-layout" or value["status"] != "passed"
                   or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
@@ -498,7 +598,7 @@ jobs:
               $env:SHADOWPLAYER_STUDIO_EVIDENCE = if ($scale -ceq '1') { '1' } else { '0' }
               $result = Join-Path $results "scale-$scale.json"
               Write-Output "Studio layout scale=$scale"
-              $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow -RedirectStandardOutput $result
+              $process = Start-Process -FilePath $probe -ArgumentList @('--scale', $scale) -PassThru -NoNewWindow -RedirectStandardOutput $result -RedirectStandardError 'NUL'
               try {
                 $null = $process.Handle
                 if (-not $process.WaitForExit(610000)) {
@@ -507,9 +607,9 @@ jobs:
                   throw "Studio probe timed out at scale $scale."
                 }
                 $process.WaitForExit()
-                if ($process.ExitCode -ne 0) { throw "Studio probe failed at scale $($scale): $($process.ExitCode)" }
+                $probeCode = $process.ExitCode
               } finally { $process.Dispose() }
-              & python -B -c $validator $result $scale
+              & python -B -c $validator $result $scale $probeCode
               if ($LASTEXITCODE -ne 0) { throw 'Invalid Studio probe result.' }
             }
           } finally {

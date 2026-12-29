@@ -6,9 +6,10 @@
 //! OpenAI-Codex_StudioScreensAA_Timing
 //! OpenAI-Codex_StudioScreensAA_PreAction
 //! OpenAI-Codex_ReviewVisibilityAD
+//! OpenAI-Codex_ProbeMomentAG
 
 use slint::platform::WindowEvent;
-use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
+use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
@@ -124,7 +125,21 @@ fn configure(ui: &DeskWindow, case: Case) {
     studio.set_v_region_authorized(area_view);
     studio.set_v_region_summary(if area_view { "0, 0, 640, 480 · 1 mask" } else { "" }.into());
     studio.set_v_area_revision(if area_view { 1 } else { 0 });
-    studio.set_v_annotation_time(if case.view == 11 { "1200" } else { "" }.into());
+    // A retained synthetic moment is selectable only after the area has settled.
+    let moments = if case.view == 11 {
+        let (change, movement, window) = match case.lang {
+            2 => ("畫面變化", "無法估算畫面整體位移", "可標註時間窗"),
+            3 => ("畫面變化", "無法估算畫面整體位移", "可標註時間窗"),
+            4 => ("画面变化", "无法估算画面整体位移", "可标注时间窗"),
+            _ => ("Image change", "Image-wide displacement cannot be estimated", "Annotation window"),
+        };
+        vec![VideoEntry {
+            title: "1200".into(), detail: format!("{change}: 250 / 1000 · {movement}").into(),
+            status: format!("{window}: 200–2200 ms").into(),
+        }]
+    } else { Vec::new() };
+    studio.set_v_moments(slint::ModelRc::new(slint::VecModel::from(moments)));
+    studio.set_v_annotation_time("".into());
     studio.set_v_annotation_label(if case.view == 11 { "Synthetic label" } else { "" }.into());
     studio.set_v_annotation_value(if case.view == 11 { "1" } else { "" }.into());
     studio.set_m_reviewing(case.view == 6);
@@ -370,7 +385,7 @@ enum Phase {
     TabToEntry(Case, u8), CheckMigrationOpen(Case, u64),
     TabToMigrationPreview(Case, u8), CheckEntryTarget(Case), CheckRestoreFocus(Case), CheckRestoreTarget(Case),
     SeekLanguage(Case, u8), TabToReview(Case, u8), CheckReview(Case, u64),
-    TabToAnnotation(Case, u8), CheckAnnotation(Case),
+    TabToAnnotation(Case, u8), CheckMoment(Case), TabToSave(Case, u8), CheckAnnotation(Case),
     TabToTarget(Case, u8), CheckTarget(Case), CheckAreaCancel(Case),
 }
 
@@ -434,7 +449,12 @@ fn main() {
     // Capture operation names only. Never print callback values or synthetic paths.
     let actions = Rc::new(RefCell::new(Vec::<String>::new()));
     let received = actions.clone();
-    ui.global::<Desk>().on_action(move |op, _| received.borrow_mut().push(op.to_string()));
+    ui.global::<Desk>().on_action(move |op, value| {
+        let event = if op.as_str() == "video-select-moment" {
+            format!("{op}:{value}")
+        } else { op.to_string() };
+        received.borrow_mut().push(event);
+    });
     if ui.show().is_err() {
         println!(r#"{{"probe":"studio-layout","status":"failed","code":"window-show"}}"#);
         std::process::exit(1);
@@ -489,7 +509,7 @@ fn main() {
             | Phase::TabToMigrationPreview(c, _) | Phase::CheckEntryTarget(c)
             | Phase::CheckRestoreFocus(c) | Phase::CheckRestoreTarget(c)
             | Phase::SeekLanguage(c, _) | Phase::TabToReview(c, _) | Phase::CheckReview(c, _)
-            | Phase::TabToAnnotation(c, _) | Phase::CheckAnnotation(c)
+            | Phase::TabToAnnotation(c, _) | Phase::CheckMoment(c) | Phase::TabToSave(c, _) | Phase::CheckAnnotation(c)
             | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
         };
         // Capture the actionable state before Enter or Escape can dismiss or disable it.
@@ -498,7 +518,7 @@ fn main() {
             (Phase::TabToEntry(_, 13), 0) | (Phase::Inspect(_), 1 | 2 | 4 | 6)
             | (Phase::CheckConfirm(_), 3 | 7) | (Phase::CheckMigrationOpen(_, _), 5)
             | (Phase::TabToTarget(_, 26), 8) | (Phase::TabToTarget(_, 21), 9)
-            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToAnnotation(_, 7), 11));
+            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToSave(_, 5), 11));
         let capture_failure = if s.started.elapsed() <= Duration::from_secs(600)
             && evidence_point && retained_case(case)
         {
@@ -524,7 +544,12 @@ fn main() {
                             Err(_) => Some("window-create"),
                             Ok(next) => {
                                 let received = actions.clone();
-                                next.global::<Desk>().on_action(move |op, _| received.borrow_mut().push(op.to_string()));
+                                next.global::<Desk>().on_action(move |op, value| {
+        let event = if op.as_str() == "video-select-moment" {
+            format!("{op}:{value}")
+        } else { op.to_string() };
+        received.borrow_mut().push(event);
+    });
                                 configure(&next, case);
                                 if next.show().is_err() { Some("window-show") }
                                 else if ui.hide().is_err() { Some("window-hide") }
@@ -824,13 +849,45 @@ fn main() {
                 }
                 Phase::TabToAnnotation(_, n) => {
                     if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else if n == 7 {
+                    else if n == 4 {
+                        // Select the single retained row through the window's keyboard focus chain.
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckMoment(case);
+                        None
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToAnnotation(case, n + 1);
+                        None
+                    }
+                }
+                Phase::CheckMoment(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    let studio = ui.global::<Studio>();
+                    let moments = studio.get_v_moments();
+                    if events.len() != 1 || events[0] != "video-select-moment:0"
+                        || !studio.get_v_annotation_time().is_empty() || moments.row_count() != 1
+                        || moments.row_data(0).map(|row| row.title.to_string()).as_deref() != Some("1200")
+                    {
+                        Some("annotation-focus")
+                    } else {
+                        // Emulate only the host's response to the observed selection.
+                        studio.set_v_annotation_time("1200".into());
+                        studio.set_v_annotation_input_time("".into());
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToSave(case, 1);
+                        None
+                    }
+                }
+                Phase::TabToSave(_, n) => {
+                    if !actions.borrow().is_empty() || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
+                        Some("unexpected-key-action")
+                    } else if n == 5 {
                         key(&ui, "\n");
                         s.phase = Phase::CheckAnnotation(case);
                         None
                     } else {
                         key(&ui, "\t");
-                        s.phase = Phase::TabToAnnotation(case, n + 1);
+                        s.phase = Phase::TabToSave(case, n + 1);
                         None
                     }
                 }
@@ -909,7 +966,7 @@ fn main() {
             Phase::TabToEntry(c, 13) if c.view == 0)
             || matches!(s.phase, Phase::TabToTarget(c, 26) if c.view == 8)
             || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
-            || matches!(s.phase, Phase::TabToAnnotation(c, 7) if c.view == 11);
+            || matches!(s.phase, Phase::TabToSave(c, 5) if c.view == 11);
         if failure.is_none() && (focus_settling || matches!((phase, s.phase),
             (Phase::Inspect(_), Phase::PathFirst(_)) | (Phase::PathFirst(_), Phase::PathSecond(_))
             | (Phase::PathSecond(_), Phase::PathRestored(_)) | (Phase::PathRestored(_), Phase::ReviewInspect(_))
@@ -920,7 +977,7 @@ fn main() {
             | (Phase::CheckEntryTarget(_), Phase::FormInspect(_))
             | (Phase::CheckRestoreFocus(_), Phase::CheckRestoreTarget(_))
             | (Phase::TabToReview(_, _), Phase::CheckReview(_, _))
-            | (Phase::TabToAnnotation(_, _), Phase::CheckAnnotation(_))
+            | (Phase::TabToAnnotation(_, _), Phase::CheckMoment(_)) | (Phase::CheckMoment(_), Phase::TabToSave(_, _)) | (Phase::TabToSave(_, _), Phase::CheckAnnotation(_))
             | (Phase::TabToTarget(_, _), Phase::CheckTarget(_))
             | (Phase::CheckTarget(_), Phase::CheckAreaCancel(_))
             | (Phase::CheckAreaCancel(_), Phase::CheckCancel(_))

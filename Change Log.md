@@ -1,5 +1,9 @@
 # Change Log
 
+## Unreleased — Video metadata and export guidance
+
+- Describe the bounded MPEG-4 mp4v zero-dimension header fallback and the limits of portable or unbound video exports. Keep verified exports and inspect the source before managing it. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_studio_docs_ag -->
+
 ## Unreleased — Teach readiness and binding review
 
 - Guide new users through the preselected keyboard, sample readiness and explicit training. Describe Imitate coverage as adopted, insufficient and conflicting steps without treating it as accuracy.

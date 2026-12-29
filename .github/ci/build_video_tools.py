@@ -474,9 +474,13 @@ def synthetic_ivf(work: Path) -> Path:
     return ivf
 
 
-def probe_issue(report: str, codec: str) -> str | None:
+# OpenAI-Codex_HeaderSmokeAG: Match ffprobe's forced demuxer names exactly.
+PROBE_FORMATS = {"mov": "mov,mp4,m4a,3gp,3g2,mj2", "matroska": "matroska,webm", "avi": "avi"}
+
+
+def probe_issue(report: str, codec: str, demuxer: str) -> str | None:
     """Return a fixed reason for an invalid decoded-stream report."""
-    if codec not in ("mpeg4", "ffv1", "vp8"):
+    if (demuxer, codec) not in {(case[1], case[3]) for case in SYNTHETIC_CASES}:
         return "codec"
     if not isinstance(report, str) or len(report) > 16384:
         return "fields"
@@ -492,8 +496,8 @@ def probe_issue(report: str, codec: str) -> str | None:
 
     try:
         doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
-        if type(doc) is not dict or not {"streams", "frames"} <= doc.keys() <= {
-                "streams", "frames", "programs", "stream_groups"}:
+        if type(doc) is not dict or not {"streams", "frames", "format"} <= doc.keys() <= {
+                "streams", "frames", "format", "programs", "stream_groups"}:
             return "fields"
         if any(type(doc[key]) is not list or doc[key] for key in ("programs", "stream_groups") if key in doc):
             return "fields"
@@ -501,10 +505,15 @@ def probe_issue(report: str, codec: str) -> str | None:
         if type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict:
             return "fields"
         stream = streams[0]
-        if set(stream) != {"codec_name", "width", "height", "nb_read_frames"}:
+        if set(stream) != {"codec_name", "codec_tag_string", "width", "height", "nb_read_frames"}:
             return "fields"
         if stream["codec_name"] != codec:
             return "codec"
+        if (type(stream["codec_tag_string"]) is not str or not stream["codec_tag_string"]
+                or (demuxer == "mov" and stream["codec_tag_string"] != "mp4v")):
+            return "tag"
+        if doc["format"] != {"format_name": PROBE_FORMATS[demuxer]}:
+            return "format"
         if (type(stream["width"]) is not int or type(stream["height"]) is not int
                 or stream["width"] != 64 or stream["height"] != 48 or stream["nb_read_frames"] != "2"):
             return "fields"
@@ -519,8 +528,8 @@ def probe_issue(report: str, codec: str) -> str | None:
         return "fields"
 
 
-def probe_schema(report: str, codec: str) -> bool:
-    return probe_issue(report, codec) is None
+def probe_schema(report: str, codec: str, demuxer: str) -> bool:
+    return probe_issue(report, codec, demuxer) is None
 
 
 def encode_fixture(ffmpeg: Path, fixture: Path, ivf: Path, extension: str, muxer: str, codec: str) -> None:
@@ -537,6 +546,9 @@ def encode_fixture(ffmpeg: Path, fixture: Path, ivf: Path, extension: str, muxer
 
 
 def probe_fixture(ffprobe: Path, fixture: Path, demuxer: str, codec: str) -> None:
+    if not any((fixture.name, demuxer, codec) == ("synthetic." + ext, fmt, enc)
+               for ext, fmt, _mux, enc in SYNTHETIC_CASES):
+        raise StageFailure("synthetic-probe-path")
     # OpenAI-Codex_FfmpegTiming: Keep command, input and process failures distinct.
     try:
         command_info = ffprobe.lstat()
@@ -557,18 +569,97 @@ def probe_fixture(ffprobe: Path, fixture: Path, demuxer: str, codec: str) -> Non
         try:
             report = run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
                           "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
-                          "stream=codec_name,width,height,nb_read_frames:frame=pts_time",
+                          "stream=codec_name,codec_tag_string,width,height,nb_read_frames:frame=pts_time:format=format_name",
                           "-of", "json", "-i", "fd:"], stdin=incoming, timeout=60)
         except (OSError, ValueError, subprocess.SubprocessError):
             raise StageFailure("synthetic-probe-process") from None
-    reason = probe_issue(report, codec)
+    reason = probe_issue(report, codec, demuxer)
     if reason is not None:
         raise StageFailure("synthetic-probe-" + reason)
 
 
-# OpenAI-Codex_ProbeSmokeAE: Mirror the Rust header-only probe without decoding frames.
-def header_probe_issue(report: str) -> str | None:
+# OpenAI-Codex_HeaderSmokeAG: Inspect only the generated file's bounded box structure.
+def mov_stsd_issue(data: bytes) -> str | None:
+    if not isinstance(data, bytes) or not 0 < len(data) <= 1048576:
+        return "size"
+    remaining = 4096
+
+    def boxes(start, end):
+        nonlocal remaining
+        result = []
+        while start < end:
+            remaining -= 1
+            if remaining < 0 or end - start < 8:
+                raise ValueError("container")
+            size = int.from_bytes(data[start:start + 4], "big")
+            kind = data[start + 4:start + 8]
+            header = 8
+            if size == 1:
+                if end - start < 16:
+                    raise ValueError("container")
+                size = int.from_bytes(data[start + 8:start + 16], "big")
+                header = 16
+            if size < header or size > end - start:
+                raise ValueError("container")
+            result.append((kind, start + header, start + size))
+            start += size
+        return result
+
+    def only(entries, kind, failure):
+        matches = [entry for entry in entries if entry[0] == kind]
+        if len(matches) != 1:
+            raise ValueError(failure)
+        return matches[0][1:]
+
+    def children(bounds):
+        return boxes(*bounds)
+
+    def fullbox_count(bounds, failure):
+        start, end = bounds
+        if end - start < 8 or data[start:start + 4] != bytes(4):
+            raise ValueError(failure)
+        count = int.from_bytes(data[start + 4:start + 8], "big")
+        entries = boxes(start + 8, end)
+        if count != 1 or len(entries) != 1:
+            raise ValueError(failure)
+        return entries
+
+    try:
+        moov = only(boxes(0, len(data)), b"moov", "container")
+        trak = only(children(moov), b"trak", "container")
+        mdia = children(only(children(trak), b"mdia", "container"))
+        hstart, hend = only(mdia, b"hdlr", "container")
+        if hend - hstart < 12 or data[hstart:hstart + 4] != bytes(4) or data[hstart + 8:hstart + 12] != b"vide":
+            return "container"
+        minf = children(only(mdia, b"minf", "container"))
+        stbl = children(only(minf, b"stbl", "stsd"))
+        entries = fullbox_count(only(stbl, b"stsd", "stsd"), "stsd")
+        kind, start, end = entries[0]
+        if kind != b"mp4v" or end - start < 78:
+            return "stsd"
+        if int.from_bytes(data[start + 6:start + 8], "big") != 1:
+            return "dref"
+        width = int.from_bytes(data[start + 24:start + 26], "big")
+        height = int.from_bytes(data[start + 26:start + 28], "big")
+        if (width, height) != (64, 48):
+            return "size"
+        dinf = children(only(minf, b"dinf", "dref"))
+        refs = fullbox_count(only(dinf, b"dref", "dref"), "dref")
+        kind, start, end = refs[0]
+        if kind != b"url " or data[start:end] != b"\x00\x00\x00\x01":
+            return "dref"
+        return None
+    except ValueError as error:
+        reason = str(error)
+        return reason if reason in {"container", "stsd", "dref"} else "container"
+
+
+# OpenAI-Codex_HeaderSmokeAG: Zero header dimensions require a verified local mp4v entry.
+def header_probe_issue(report: str, extension: str, demuxer: str) -> str | None:
     """Classify only fixed failures in the synthetic single-video header."""
+    case = next((case for case in SYNTHETIC_CASES if case[:2] == (extension, demuxer)), None)
+    if case is None:
+        return "format"
     if not isinstance(report, str):
         return "shape"
 
@@ -585,7 +676,7 @@ def header_probe_issue(report: str) -> str | None:
         if len(report.encode("utf-8")) > 65536:
             return "size"
         doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
-        if type(doc) is not dict or not {"streams"} <= doc.keys() <= {
+        if type(doc) is not dict or not {"streams", "format"} <= doc.keys() <= {
                 "streams", "chapters", "programs", "stream_groups", "format"}:
             return "shape"
         if any(type(doc[key]) is not list or doc[key]
@@ -595,23 +686,36 @@ def header_probe_issue(report: str) -> str | None:
         if type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict:
             return "shape"
         stream = streams[0]
-        if set(stream) != {"index", "codec_type", "width", "height", "disposition"} or stream["codec_type"] != "video":
+        if (set(stream) != {"index", "codec_type", "codec_name", "codec_tag_string", "width", "height", "disposition"}
+                or stream["codec_type"] != "video"):
             return "shape"
         if type(stream["index"]) is not int or stream["index"] != 0:
             return "index"
-        if (type(stream["width"]) is not int or type(stream["height"]) is not int
-                or (stream["width"], stream["height"]) != (64, 48)):
-            return "size"
         disposition = stream["disposition"]
         if (type(disposition) is not dict or set(disposition) != {"attached_pic"}
                 or type(disposition["attached_pic"]) is not int or disposition["attached_pic"] != 0):
             return "disposition"
-        return None
+        if stream["codec_name"] != case[3]:
+            return "codec"
+        tag = stream["codec_tag_string"]
+        # Only the MOV muxers have a pinned sample-entry tag. Other tags are opaque.
+        if type(tag) is not str or not tag or (demuxer == "mov" and tag != "mp4v"):
+            return "tag"
+        if doc["format"] != {"format_name": PROBE_FORMATS[demuxer]}:
+            return "format"
+        width, height = stream["width"], stream["height"]
+        if type(width) is not int or type(height) is not int:
+            return "size"
+        if (width, height) == (64, 48):
+            return None
+        if extension in ("mp4", "mov") and demuxer == "mov" and (width, height) == (0, 0):
+            return "mov-stsd"
+        return "size"
     except (ValueError, TypeError, UnicodeError):
         return "shape"
 
 
-def probe_header_fixture(ffprobe: Path, fixture: Path, extension: str, demuxer: str) -> None:
+def probe_header_fixture(ffprobe: Path, fixture: Path, extension: str, demuxer: str) -> str:
     """Reopen a generated fixture as fd: with the decoder's restricted options."""
     if (extension, demuxer) not in {(case[0], case[1]) for case in SYNTHETIC_CASES}:
         raise StageFailure("synthetic-header-format")
@@ -639,16 +743,33 @@ def probe_header_fixture(ffprobe: Path, fixture: Path, extension: str, demuxer: 
     if demuxer == "mov":
         args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
     args.extend(["-v", "error", "-nofind_stream_info", "-show_entries",
-                 "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+                 "stream=index,codec_type,codec_name,codec_tag_string,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
                  "-of", "json", "-i", "fd:"])
     with incoming:
         try:
+            opened = os.fstat(incoming.fileno())
+            if not os.path.samestat(info, opened) or opened.st_size != info.st_size:
+                raise StageFailure(prefix + "path")
             report = run(args, cwd=ffprobe.parent, env={}, stdin=incoming, timeout=60)
         except (OSError, ValueError, subprocess.SubprocessError):
             raise StageFailure(prefix + "process") from None
-    reason = header_probe_issue(report)
-    if reason is not None:
-        raise StageFailure(prefix + reason)
+        reason = header_probe_issue(report, extension, demuxer)
+        if reason == "mov-stsd":
+            try:
+                incoming.seek(0)
+                data = incoming.read(1048577)
+                after = os.fstat(incoming.fileno())
+                if len(data) != opened.st_size or after.st_size != opened.st_size or after.st_mtime_ns != opened.st_mtime_ns:
+                    raise StageFailure(prefix + "path")
+            except OSError:
+                raise StageFailure(prefix + "path") from None
+            reason = mov_stsd_issue(data)
+            if reason is None:
+                return "stsd"
+        if reason is not None:
+            raise StageFailure(prefix + reason)
+    return "header"
+
 
 
 def decode_fixture(ffmpeg: Path, fixture: Path, rgb: Path, demuxer: str) -> None:
@@ -667,7 +788,9 @@ def smoke(ffmpeg: Path, ffprobe: Path, work: Path) -> None:
         rgb = work / ("synthetic-" + extension + ".rgb")
         stage("synthetic-" + extension + "-encode", encode_fixture, ffmpeg, fixture, ivf, extension, muxer, codec)
         stage("synthetic-" + extension + "-probe", probe_fixture, ffprobe, fixture, demuxer, codec)
-        stage("synthetic-" + extension + "-header-probe", probe_header_fixture, ffprobe, fixture, extension, demuxer)
+        header = stage("synthetic-" + extension + "-header-probe", probe_header_fixture, ffprobe, fixture, extension, demuxer)
+        if header == "stsd":
+            print("VIDEO_SYNTHETIC_MOV_STSD_OK container=" + extension, flush=True)
         stage("synthetic-" + extension + "-decode", decode_fixture, ffmpeg, fixture, rgb, demuxer)
     print("VIDEO_SYNTHETIC_OK containers=mp4,mov,mkv,avi,webm protocol=fd", flush=True)
 
@@ -687,7 +810,7 @@ FAILURE_CODES = frozenset({
     "signature-status-expired", "signature-status-bad-signature", "signature-status-invalid",
     "toolchain", "source-extract", "compile", "binary-name", "binary-verify", "binary-digest",
     "synthetic-smoke", "synthetic-probe-command", "synthetic-probe-path", "synthetic-probe-process",
-    "synthetic-probe-codec", "synthetic-probe-timing", "synthetic-probe-fields", "windows-toolchain-path", "windows-gcc-target", "linux-gcc-target",
+    "synthetic-probe-codec", "synthetic-probe-timing", "synthetic-probe-fields", "synthetic-probe-tag", "synthetic-probe-format", "windows-toolchain-path", "windows-gcc-target", "linux-gcc-target",
     "windows-configure", "windows-make", "linux-configure", "linux-make", "linux-readelf",
     "windows-objdump", "windows-pkgconf", "windows-compiler-version", "linux-compiler-version",
     "compiler-identity", "fixture-pillow-import", "fixture-pillow-location", "fixture-pillow-version",
@@ -698,7 +821,7 @@ FAILURE_CODES = frozenset({
   | {"synthetic-" + ext + "-" + phase for ext in ("mp4", "mov", "mkv", "avi", "webm")
      for phase in ("encode", "probe", "decode")}
   | {"synthetic-" + ext + "-header-" + reason for ext in ("mp4", "mov", "mkv", "avi", "webm")
-     for reason in ("probe", "command", "path", "process", "shape", "size", "index", "disposition", "references")}
+     for reason in ("probe", "command", "path", "process", "shape", "size", "index", "disposition", "references", "container", "stsd", "dref", "codec", "tag", "format")}
   | {"synthetic-header-format"}
   | {label + "-" + result for label in ("gpg-version", "signature-import", "signature-key-list", "signature-check")
      for result in ("timeout", "start", "output", "exit-1", "exit-2", "exit-other")})

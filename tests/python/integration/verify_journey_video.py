@@ -3,6 +3,7 @@
 OpenAI-Codex_journey_fixture_u
 OpenAI-Codex_EvidenceJourneyW
 OpenAI-Codex_MomentJourneyX
+OpenAI-Codex_JourneyVideoAG
 """
 
 from __future__ import annotations
@@ -86,13 +87,26 @@ def _expected_tools(env, journey):
     return expected
 
 
-def _run(argv, child_env, deadline, journey, *, incoming=None):
+def _synthetic_frames():
+    """Return exactly two built-in 64x48 YUV420P frames, with no external input."""
+    frames = []
+    for band in (96, 108):
+        y = bytes(200 if x < 8 and row < 8 else band if 16 <= row < 32 else 16
+                  for row in range(48) for x in range(64))
+        frames.append(y + bytes([128]) * (32 * 24 * 2))
+    return b"".join(frames)
+
+
+def _run(argv, child_env, deadline, journey, *, incoming=None, synthetic=False):
     """Run a fixed argument vector with the remaining journey budget."""
     remaining = min(60.0, deadline - time.monotonic())
     journey.qa.require(remaining > 0, "journey_timeout")
     try:
-        result = subprocess.run(argv, stdin=incoming if incoming is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        journey.qa.require(type(synthetic) is bool and not (synthetic and incoming is not None),
+                           "media_process")
+        input_options = ({"input": _synthetic_frames()} if synthetic else
+                         {"stdin": incoming if incoming is not None else subprocess.DEVNULL})
+        result = subprocess.run(argv, **input_options, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=child_env, shell=False, timeout=remaining, check=False)
     except (OSError, subprocess.SubprocessError):
         raise journey.qa.Failure("media_process") from None
@@ -212,9 +226,11 @@ def prepare_media(executable, bundle, home, child_env, env, system, deadline, jo
                == installed, "media_changed")
     fixture = home / "synthetic.mp4"
     qa.require(not os.path.lexists(fixture), "media_exists")
-    _run([str(target / names[0]), "-nostdin", "-n", "-v", "error", "-f", "lavfi", "-i",
-          "testsrc2=size=64x48:rate=2", "-frames:v", "2", "-c:v", "mpeg4",
-          "-threads", "1", "-f", "mp4", str(fixture)], child_env, deadline, journey)
+    # A horizontal band makes horizontal shifts ambiguous while retaining a real change.
+    _run([str(target / names[0]), "-nostdin", "-n", "-v", "error", "-f", "rawvideo",
+          "-pixel_format", "yuv420p", "-video_size", "64x48", "-framerate", "2", "-i", "pipe:0",
+          "-frames:v", "2", "-c:v", "mpeg4", "-g", "1", "-bf", "0", "-pix_fmt", "yuv420p",
+          "-threads", "1", "-f", "mp4", str(fixture)], child_env, deadline, journey, synthetic=True)
     source = _snapshot(fixture, deadline, journey)
     qa.require(0 < source[1] <= MEDIA_LIMIT, "media_size")
     before = fixture.lstat()
@@ -314,7 +330,9 @@ def _check_video(state, evidence, journey, alternate_id):
             and first.get("dx") is None and first.get("dy") is None, "media_change")
     difference = sum(abs(a - b) for a, b in zip(first["luma"], second["luma"]))
     require(difference > 0 and type(second.get("change_milli")) is int
-            and second["change_milli"] == difference * 1000 // (64 * 255), "media_change")
+            and second["change_milli"] == difference * 1000 // (64 * 255)
+            and second.get("dx") is None and second.get("dy") is None
+            and "dx" in second and "dy" in second, "media_change")
     # Verify the original annotations and every subsequent explicit review.
     proposals, reviews = book.get("proposals"), book.get("reviews")
     require(type(proposals) is list and type(reviews) is list

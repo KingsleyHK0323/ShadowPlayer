@@ -3,6 +3,7 @@
 OpenAI-Codex_journey_fixture_u
 OpenAI-Codex_EvidenceJourneyW
 OpenAI-Codex_MomentJourneyX
+OpenAI-Codex_JourneyVideoAG
 """
 
 import copy
@@ -118,6 +119,8 @@ class JourneyVideoTests(unittest.TestCase):
             lambda s: s["features"][0]["frame"]["luma"].__setitem__(0, 1),
             lambda s: s["features"][0]["frame"].update(change_milli=1),
             lambda s: s["features"][1]["frame"].update(change_milli=0),
+            lambda s: s["features"][1]["frame"].update(dx=0, dy=0),
+            lambda s: s["features"][1]["frame"].update(dx=1, dy=None),
             lambda s: s["book"]["evidence"][1].update(start_ms=0, end_ms=1),
             lambda s: s["book"]["evidence"][0].update(end_ms=999),
             lambda s: s["book"]["evidence"][1].update(start_ms=False),
@@ -206,6 +209,29 @@ class JourneyVideoTests(unittest.TestCase):
         with patch.object(media.subprocess, "run") as run, self.assertRaises(Failure):
             media._run(["/fixed/ffprobe"], {}, time.monotonic() - 1, JOURNEY)
         run.assert_not_called()
+
+    def test_fixed_synthetic_input_and_no_mixed_input(self):
+        import time
+        data = media._synthetic_frames()
+        size = 64 * 48 + 2 * 32 * 24
+        self.assertEqual(len(data), 2 * size)
+        first, second = data[:size], data[size:]
+        for frame, band in ((first, 96), (second, 108)):
+            self.assertEqual(frame[0], 200)
+            self.assertEqual(frame[8], 16)
+            self.assertEqual(frame[16 * 64], band)
+            self.assertEqual(frame[32 * 64], 16)
+            self.assertEqual(frame[64 * 48:], bytes([128]) * (2 * 32 * 24))
+        result = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        with patch.object(media.subprocess, "run", return_value=result) as run:
+            media._run(["/fixed/ffmpeg"], {}, time.monotonic() + 5, JOURNEY, synthetic=True)
+            self.assertEqual(run.call_args.kwargs["input"], data)
+            self.assertNotIn("stdin", run.call_args.kwargs)
+            run.reset_mock()
+            with self.assertRaises(Failure):
+                media._run(["/fixed/ffmpeg"], {}, time.monotonic() + 5, JOURNEY,
+                           incoming=object(), synthetic=True)
+            run.assert_not_called()
 
     def test_process_failure_and_timeout_are_closed(self):
         import time

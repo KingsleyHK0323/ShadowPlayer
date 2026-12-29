@@ -1,3 +1,4 @@
+// OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
 // OpenAI-Codex_VideoLanguageAE
 // OpenAI-Codex_SceneCueHostZ
@@ -99,6 +100,7 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "m_reference_checked" => ["File reference checked. No source permission was granted.", "File reference checked. No source permission was granted.", "已核對檔案參照，未授予來源權限。", "已核對檔案參照，未授予來源權限。", "已核对文件引用，未授予来源权限。"],
         "m_inventory_export" => ["References are checked. Export under a new name, then review the independent result.", "References are checked. Export under a new name, then review the independent result.", "參照已核對。請以新名稱匯出，再審閱獨立成果。", "參照已核對。請以新名稱匯出，再檢視獨立成果。", "引用已核对。请以新名称导出，再审阅独立成果。"],
         "m_stopping" => ["Waiting for the decoder to stop.", "Waiting for the decoder to stop.", "正在等候解碼器停止。", "正在等候解碼器停止。", "正在等待解码器停止。"],
+        "local_interval" => ["Use ASCII milliseconds or H:MM:SS with up to three decimal places. The interval must be at most 120 seconds and end by 3600000 ms.", "Use ASCII milliseconds or H:MM:SS with up to three decimal places. The interval must be at most 120 seconds and end by 3600000 ms.", "請用 ASCII 毫秒或 H:MM:SS（最多三位小數）。片段最長 120 秒，結束時間不可超過 3600000 毫秒。", "請使用 ASCII 毫秒或 H:MM:SS（最多三位小數）。片段最長 120 秒，結束時間不可超過 3600000 毫秒。", "请使用 ASCII 毫秒或 H:MM:SS（最多三位小数）。片段最长 120 秒，结束时间不得超过 3600000 毫秒。"],
         "m_export_portable" => ["Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。", "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。"],
         "m_export_unbound" => ["Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。", "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。"],
         "m_unbound" => ["Changes were saved, but storage could not be verified. Relink the source before managing it.", "Changes were saved, but storage could not be verified. Relink the source before managing it.", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "更改已保存，但无法核实存储来源。管理前请重新关联来源。"],
@@ -171,6 +173,12 @@ impl StatusDisplay {
         ui.global::<Studio>().set_v_status(display.shown.as_str().into());
         display
     }
+}
+
+// OpenAI-Codex_VideoLocaleAG: A code alone cannot establish the export outcome.
+fn verified_export_unbound(v: &View, lang: i32, action: &str) -> bool {
+    action == "export" && v.status_code == view::StatusCode::ExportUnbound
+        && StatusDisplay::from_view(v, lang, action).is_some_and(|d| d.key == "m_export_unbound")
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -352,13 +360,8 @@ fn retained_moment_notice(ui: &DeskWindow) {
         "无法核实所选的确切保留帧。请在当前已授权片段中选择保留时刻，或重新分析。"));
 }
 
-fn interval_error(ui: &DeskWindow) {
-    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
-        "Use ASCII milliseconds or H:MM:SS with up to three decimal places. The interval must be at most 120 seconds and end by 3600000 ms.",
-        "Use ASCII milliseconds or H:MM:SS with up to three decimal places. The interval must be at most 120 seconds and end by 3600000 ms.",
-        "請用 ASCII 毫秒或 H:MM:SS（最多三位小數）。片段最長 120 秒，結束時間不可超過 3600000 毫秒。",
-        "請使用 ASCII 毫秒或 H:MM:SS（最多三位小數）。片段最長 120 秒，結束時間不可超過 3600000 毫秒。",
-        "请使用 ASCII 毫秒或 H:MM:SS（最多三位小数）。片段最长 120 秒，结束时间不得超过 3600000 毫秒。"));
+fn interval_error(ui: &DeskWindow) -> StatusDisplay {
+    StatusDisplay::local(ui, "local_interval")
 }
 
 fn same_draft(base: &Edits, current: &Edits) -> bool {
@@ -380,11 +383,11 @@ fn mask_notice(ui: &DeskWindow) {
         "查看、移动时间轴、预测或分析前，请先添加遮罩或清空遮罩栏。"));
 }
 
-fn batch_notice(ui: &DeskWindow, error: batch::BatchError) {
+fn batch_notice(ui: &DeskWindow, error: batch::BatchError) -> Option<StatusDisplay> {
     use batch::BatchError::*;
     let lang = ui.global::<Desk>().get_lang();
     let message = match error {
-        Interval => { interval_error(ui); return; }
+        Interval => return Some(interval_error(ui)),
         Count => crate::messages::tr(lang, "Enter 2 to 16 video paths, one per line.",
             "Enter 2 to 16 video paths, one per line.", "請輸入 2 至 16 個影片路徑，每行一個。",
             "請輸入 2 至 16 個影片路徑，每行一個。", "请输入 2 至 16 个视频路径，每行一个。"),
@@ -407,6 +410,7 @@ fn batch_notice(ui: &DeskWindow, error: batch::BatchError) {
             "无法验证批次。重试前请检查本地文件。"),
     };
     ui.global::<Studio>().set_v_status(message);
+    None
 }
 
 fn batch_draft(ui: &DeskWindow) -> String {
@@ -1035,6 +1039,7 @@ pub(super) struct VideoHost {
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
     invalid_review_id: Option<u64>, invalid_prediction_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
+    locale_lang: Option<i32>,
     shown_moment: Option<MomentProof>, moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
@@ -1571,12 +1576,12 @@ impl VideoHost {
         let existing: Vec<&str> = v.clips.iter().map(|c| c.path.as_str()).collect();
         let plan = match batch::validate_batch(&draft, &edits.clip_start, &edits.clip_end, &existing) {
             Ok(plan) => plan,
-            Err(error) => { batch_notice(ui, error); return; }
+            Err(error) => { self.status_display = batch_notice(ui, error); return; }
         };
         let prior = batch_rows(v);
         let job = match batch::BatchJob::start(plan.clone()) {
             Ok(job) => job,
-            Err(error) => { batch_notice(ui, error); return; }
+            Err(error) => { self.status_display = batch_notice(ui, error); return; }
         };
         self.batch = Some(BatchWork { job, plan, context, epoch: self.epoch, edits, draft, prior, cancelled: false });
     }
@@ -1593,7 +1598,7 @@ impl VideoHost {
         let output = match result {
             Ok(output) if batch_output_matches(&work.plan, &output) => output,
             Ok(_) => { Self::error(ui); return; }
-            Err(error) => { batch_notice(ui, error); return; }
+            Err(error) => { self.status_display = batch_notice(ui, error); return; }
         };
         if self.busy() || worker.busy() || self.review.is_some() || self.faulted {
             Self::error(ui); return;
@@ -2150,7 +2155,7 @@ impl VideoHost {
         let Some(context) = self.context.clone() else { return false; };
         let edits = Edits::read(ui);
         if purpose == Purpose::Add && supported_interval(&edits.clip_start, &edits.clip_end).is_none() {
-            interval_error(ui); return false;
+            self.status_display = Some(interval_error(ui)); return false;
         }
         let (path, clip) = match purpose {
             Purpose::Add => (edits.video_path.clone(), None),
@@ -2462,7 +2467,7 @@ impl VideoHost {
             }
             if r.kind == "review-area" && supported_interval(&r.edits.clip_start, &r.edits.clip_end).is_none() {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
-                self.clear_review(ui); interval_error(ui); return true;
+                self.clear_review(ui); self.status_display = Some(interval_error(ui)); return true;
             }
             let valid = matches!(r.kind.as_str(), "review-area" | "reload" | "merge" |
                 "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery")
@@ -2641,7 +2646,7 @@ impl VideoHost {
             "review-area" => {
                 let edits = Edits::read(ui);
                 if supported_interval(&edits.clip_start, &edits.clip_end).is_none() {
-                    interval_error(ui); return true;
+                    self.status_display = Some(interval_error(ui)); return true;
                 }
                 if !self.grant.as_ref().is_some_and(|g| self.view.as_ref().and_then(View::selected)
                     .is_some_and(|(c,r)| c.path == g.path && r.title == g.clip && r.clip_sha256 == g.digest
@@ -2669,7 +2674,7 @@ impl VideoHost {
                 if action == "analyze" {
                     let edits = Edits::read(ui);
                     if supported_interval(&edits.clip_start, &edits.clip_end).is_none() {
-                        interval_error(ui); return true;
+                        self.status_display = Some(interval_error(ui)); return true;
                     }
                     if self.grant.is_none() { Self::error(ui); return true; }
                     // Starting a new analysis invalidates the previous local cue history.
@@ -2716,6 +2721,7 @@ impl VideoHost {
     fn accept_view(&mut self, ui: &DeskWindow, v: &View, p: &Pending) {
         let s = ui.global::<Studio>();
         v.paint(ui);
+        self.locale_lang = Some(ui.global::<Desk>().get_lang());
         self.status_display = StatusDisplay::from_view(v, p.lang, &p.action);
         self.progress_display = StatusDisplay::progress(v, p.lang);
         self.reconcile_links(ui, v);
@@ -3011,7 +3017,11 @@ impl VideoHost {
                     self.fault_write = true;
                     self.revoke_needed = true;
                     if p.write || matches!(code, view::StatusCode::CommittedStageRetained | view::StatusCode::RecoveryRequired) {
-                        self.status_display = Some(recovery_notice(ui, code));
+                        // OpenAI-Codex_VideoLocaleAG: Preserve the verified export outcome across revocation.
+                        let unbound = p.write && v.as_ref().is_some_and(|v| verified_export_unbound(v, p.lang, &p.action));
+                        self.status_display = Some(if unbound {
+                            StatusDisplay::local(ui, "m_export_unbound")
+                        } else { recovery_notice(ui, code) });
                     } else { Self::error(ui); }
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
@@ -3330,6 +3340,11 @@ impl VideoHost {
         }
         self.render_analysis_progress(ui);
         if self.context.is_some() && self.context == active {
+            let lang = ui.global::<Desk>().get_lang();
+            if self.locale_lang != Some(lang) {
+                if let Some(v) = self.view.as_ref() { v.paint_locale(ui); }
+                self.locale_lang = Some(lang);
+            }
             let s = ui.global::<Studio>();
             if s.get_v_prediction_current() {
                 if let Some(supported) = self.prediction_supported {
@@ -3431,6 +3446,34 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_outcomes_and_interval_follow_verified_language() {
+        let mut v = storage_fixture(1, &"c".repeat(32));
+        for lang in 0..5 {
+            v.status_code = view::StatusCode::ExportUnbound;
+            v.status = video_word(lang, "m_export_unbound").unwrap().into();
+            assert!(verified_export_unbound(&v, lang, "export"));
+            assert!(!verified_export_unbound(&v, lang, "save"));
+            v.status.push('!');
+            assert!(!verified_export_unbound(&v, lang, "export"));
+            v.status_code = view::StatusCode::Saved;
+            v.status = video_word(lang, "m_export_portable").unwrap().into();
+            assert_eq!(StatusDisplay::from_view(&v, lang, "export").unwrap().key, "m_export_portable");
+            assert!(StatusDisplay::from_view(&v, lang, "save").is_none());
+            assert!(!verified_export_unbound(&v, lang, "export"));
+        }
+        let display = StatusDisplay { key: "local_interval", counts: None, shown: String::new() };
+        let initial_english = display.render(0).unwrap();
+        assert!(initial_english.starts_with("Use ASCII milliseconds"));
+        assert_eq!(display.render(1).as_deref(), Some(initial_english.as_str()));
+        assert!(display.render(2).unwrap().contains("請用"));
+        assert!(display.render(3).unwrap().contains("請使用"));
+        let simplified = display.render(4).unwrap();
+        assert!(simplified.starts_with("请使用"));
+        assert_ne!(simplified, initial_english);
+        assert_eq!(display.render(0).as_deref(), Some(initial_english.as_str()));
+    }
+
     #[test]
     fn manual_link_ids_allow_dots_only_for_objects_and_cards() {
         for kind in ["binding_id", "object_id", "card_id"] {

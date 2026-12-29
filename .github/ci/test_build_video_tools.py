@@ -49,41 +49,58 @@ class VideoContractTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertFalse(video.protocol_schema(bad))
 
+    # OpenAI-Codex_HeaderSmokeAG: Bind decoded reports to the forced container.
     def test_probe_schema_rejects_unexpected_or_ambiguous_fields(self):
-        stream = {"codec_name": "mpeg4", "width": 64, "height": 48, "nb_read_frames": "2"}
+        stream = {"codec_name": "mpeg4", "codec_tag_string": "mp4v", "width": 64, "height": 48,
+                  "nb_read_frames": "2"}
         frames = [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]
-        doc = {"streams": [stream], "frames": frames, "programs": [], "stream_groups": []}
+        doc = {"streams": [stream], "frames": frames, "programs": [], "stream_groups": [],
+               "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}
         report = json.dumps(doc)
-        self.assertTrue(video.probe_schema(report, "mpeg4"))
-        for codec in ("mpeg4", "ffv1", "vp8"):
-            self.assertIsNone(video.probe_issue(json.dumps({
-                **doc, "streams": [{**stream, "codec_name": codec}]}), codec))
+        self.assertTrue(video.probe_schema(report, "mpeg4", "mov"))
+        for demuxer, codec, format_name, tag in (
+                ("mov", "mpeg4", "mov,mp4,m4a,3gp,3g2,mj2", "mp4v"),
+                ("matroska", "ffv1", "matroska,webm", "opaque"),
+                ("matroska", "vp8", "matroska,webm", "opaque"),
+                ("avi", "mpeg4", "avi", "opaque")):
+            valid = doc | {"streams": [stream | {"codec_name": codec, "codec_tag_string": tag}],
+                           "format": {"format_name": format_name}}
+            with self.subTest(demuxer=demuxer, codec=codec):
+                self.assertIsNone(video.probe_issue(json.dumps(valid), codec, demuxer))
+                wrong_format = valid | {"format": {"format_name": "wrong"}}
+                self.assertEqual(video.probe_issue(json.dumps(wrong_format), codec, demuxer), "format")
+                wrong_codec = valid | {"streams": [valid["streams"][0] | {"codec_name": "wrong"}]}
+                self.assertEqual(video.probe_issue(json.dumps(wrong_codec), codec, demuxer), "codec")
         for bad in (
                 {**doc, "streams": [stream, stream]},
                 {**doc, "streams": [{**stream, "width": 64.0}]},
                 {**doc, "streams": [{**stream, "extra": 1}]},
                 {**doc, "programs": [1]}, {**doc, "unexpected": []},
+                {key: value for key, value in doc.items() if key != "format"},
                 {**doc, "frames": frames[:1]},
                 {**doc, "frames": [{"pts_time": "0.000000", "extra": 1}, frames[1]]}):
             with self.subTest(bad=bad):
-                self.assertEqual(video.probe_issue(json.dumps(bad), "mpeg4"), "fields")
+                self.assertEqual(video.probe_issue(json.dumps(bad), "mpeg4", "mov"), "fields")
+        self.assertEqual(video.probe_issue(json.dumps(doc | {"streams": [stream | {"codec_tag_string": "avc1"}]}),
+                                           "mpeg4", "mov"), "tag")
+        self.assertEqual(video.probe_issue(report, "mpeg4", "matroska"), "codec")
         for times in (("0.500000", "0.000000"), ("0.000000", "0.000000"),
                       ("0.000000", "0.500001"), ("0", "0.5"), ("NaN", "0.500000"),
                       (0, 0.5), ("0.000000", None)):
             with self.subTest(times=times):
                 changed = {**doc, "frames": [{"pts_time": value} for value in times]}
-                self.assertEqual(video.probe_issue(json.dumps(changed), "mpeg4"), "timing")
+                self.assertEqual(video.probe_issue(json.dumps(changed), "mpeg4", "mov"), "timing")
         for bad in (report.replace('"width": 64', '"width": 64, "width": 64'),
                     report.replace('"pts_time": "0.500000"', '"pts_time": "0.500000", "pts_time": "0.500000"'),
                     report.replace('"width": 64', '"width": NaN'), "x" * 16385):
-            self.assertEqual(video.probe_issue(bad, "mpeg4"), "fields")
-        self.assertEqual(video.probe_issue(report, "unknown"), "codec")
-        self.assertEqual(video.probe_issue(report, "ffv1"), "codec")
+            self.assertEqual(video.probe_issue(bad, "mpeg4", "mov"), "fields")
+        self.assertEqual(video.probe_issue(report, "unknown", "mov"), "codec")
+        self.assertEqual(video.probe_issue(report, "ffv1", "matroska"), "codec")
 
     def test_probe_command_path_and_process_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            command, fixture = root / "ffprobe", root / "fixture.mkv"
+            command, fixture = root / "ffprobe", root / "synthetic.mkv"
             with self.assertRaises(video.StageFailure) as failure:
                 video.probe_fixture(command, fixture, "matroska", "ffv1")
             self.assertEqual(str(failure.exception), "synthetic-probe-command")
@@ -99,12 +116,13 @@ class VideoContractTests(unittest.TestCase):
                         video.probe_fixture(command, fixture, "matroska", "ffv1")
                     self.assertEqual(str(failure.exception), "synthetic-probe-process")
             report = json.dumps({"streams": [{"codec_name": "ffv1", "width": 64, "height": 48,
-                                               "nb_read_frames": "2"}],
-                                 "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]})
+                                               "nb_read_frames": "2", "codec_tag_string": "opaque"}],
+                                 "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}],
+                                 "format": {"format_name": "matroska,webm"}})
             with patch.object(video, "run", return_value=report) as run:
                 video.probe_fixture(command, fixture, "matroska", "ffv1")
                 arguments = run.call_args.args[0]
-                self.assertIn("stream=codec_name,width,height,nb_read_frames:frame=pts_time", arguments)
+                self.assertIn("stream=codec_name,codec_tag_string,width,height,nb_read_frames:frame=pts_time:format=format_name", arguments)
                 self.assertNotIn("r_frame_rate", " ".join(arguments))
                 self.assertEqual(arguments[-2:], ["-i", "fd:"])
 
@@ -124,40 +142,72 @@ class VideoContractTests(unittest.TestCase):
                 operation.side_effect = None
 
     def test_header_probe_shape_and_private_data(self):
-        stream = {"index": 0, "codec_type": "video", "width": 64, "height": 48,
-                  "disposition": {"attached_pic": 0}}
+        stream = {"index": 0, "codec_type": "video", "codec_name": "mpeg4", "codec_tag_string": "opaque",
+                  "width": 64, "height": 48, "disposition": {"attached_pic": 0}}
         report = {"streams": [stream], "chapters": [], "programs": [], "format": {"format_name": "avi"}}
-        self.assertIsNone(video.header_probe_issue(json.dumps(report)))
+        def issue(payload):
+            return video.header_probe_issue(payload, "avi", "avi")
+
+        self.assertIsNone(issue(json.dumps(report)))
         cases = (
             ("shape", "private path"),
-            ("shape", json.dumps({"streams": []})),
-            ("shape", json.dumps({"streams": [stream, stream]})),
-            ("shape", json.dumps({"streams": [stream | {"codec_type": "audio"}]})),
+            ("shape", json.dumps(report | {"streams": []})),
+            ("shape", json.dumps(report | {"streams": [stream, stream]})),
+            ("shape", json.dumps(report | {"streams": [stream | {"codec_type": "audio"}]})),
             ("shape", '{"streams":[],"streams":[]}'),
             ("shape", '{"streams":NaN}'),
             ("size", "x" * 65537),
-            ("size", json.dumps({"streams": [stream | {"width": 63}]})),
-            ("size", json.dumps({"streams": [stream | {"height": True}]})),
-            ("index", json.dumps({"streams": [stream | {"index": False}]})),
-            ("index", json.dumps({"streams": [stream | {"index": 1}]})),
-            ("disposition", json.dumps({"streams": [stream | {"disposition": {"attached_pic": False}}]})),
-            ("disposition", json.dumps({"streams": [stream | {"disposition": {"attached_pic": 1}}]})),
+            ("size", json.dumps(report | {"streams": [stream | {"width": 63}]})),
+            ("size", json.dumps(report | {"streams": [stream | {"height": True}]})),
+            ("index", json.dumps(report | {"streams": [stream | {"index": False}]})),
+            ("index", json.dumps(report | {"streams": [stream | {"index": 1}]})),
+            ("disposition", json.dumps(report | {"streams": [stream | {"disposition": {"attached_pic": False}}]})),
+            ("disposition", json.dumps(report | {"streams": [stream | {"disposition": {"attached_pic": 1}}]})),
             ("references", json.dumps(report | {"chapters": [{"id": 1}]})),
             ("references", json.dumps(report | {"programs": None})),
+            ("codec", json.dumps(report | {"streams": [stream | {"codec_name": "ffv1"}]})),
+            ("format", json.dumps(report | {"format": {"format_name": "matroska,webm"}})),
+            ("shape", json.dumps({"streams": [stream]})),
         )
         for reason, payload in cases:
             with self.subTest(reason=reason):
-                self.assertEqual(video.header_probe_issue(payload), reason)
+                self.assertEqual(issue(payload), reason)
+
+    def test_header_fixture_identity_at_positive_and_zero_dimensions(self):
+        formats = {"mov": "mov,mp4,m4a,3gp,3g2,mj2", "matroska": "matroska,webm", "avi": "avi"}
+        for extension, demuxer, _muxer, codec in video.SYNTHETIC_CASES:
+            tag = "mp4v" if demuxer == "mov" else "opaque"
+            stream = {"index": 0, "codec_type": "video", "codec_name": codec, "codec_tag_string": tag,
+                      "width": 64, "height": 48, "disposition": {"attached_pic": 0}}
+            report = {"streams": [stream], "format": {"format_name": formats[demuxer]}}
+            with self.subTest(extension=extension):
+                self.assertIsNone(video.header_probe_issue(json.dumps(report), extension, demuxer))
+                for dimensions in ((64, 48), (0, 0)):
+                    changed = stream | {"width": dimensions[0], "height": dimensions[1]}
+                    for field, value, reason in (("codec_name", "wrong", "codec"),):
+                        bad = report | {"streams": [changed | {field: value}]}
+                        self.assertEqual(video.header_probe_issue(json.dumps(bad), extension, demuxer), reason)
+                    bad = report | {"streams": [changed], "format": {"format_name": "wrong"}}
+                    self.assertEqual(video.header_probe_issue(json.dumps(bad), extension, demuxer), "format")
+                    if demuxer == "mov":
+                        bad = report | {"streams": [changed | {"codec_tag_string": "avc1"}]}
+                        self.assertEqual(video.header_probe_issue(json.dumps(bad), extension, demuxer), "tag")
+                    expected = None if dimensions == (64, 48) else ("mov-stsd" if demuxer == "mov" else "size")
+                    self.assertEqual(video.header_probe_issue(json.dumps(report | {"streams": [changed]}),
+                                                              extension, demuxer), expected)
 
     def test_header_probe_uses_reopened_fd_and_exact_rust_options(self):
-        report = json.dumps({"streams": [{"index": 0, "codec_type": "video", "width": 64,
-                                          "height": 48, "disposition": {"attached_pic": 0}}]})
         aliases = {"mov": "mov,mp4,m4a,3gp,3g2,mj2", "matroska": "matroska,webm", "avi": "avi"}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             command = root / "ffprobe"
             command.write_bytes(b"synthetic command")
             for extension, demuxer, _muxer, codec in video.SYNTHETIC_CASES:
+                tag = "mp4v" if demuxer == "mov" else "opaque"
+                report = json.dumps({"streams": [{"index": 0, "codec_type": "video", "codec_name": codec,
+                                                  "codec_tag_string": tag, "width": 64, "height": 48,
+                                                  "disposition": {"attached_pic": 0}}],
+                                     "format": {"format_name": aliases[demuxer]}})
                 fixture = root / ("synthetic." + extension)
                 fixture.write_bytes(b"synthetic fixture")
                 with self.subTest(extension=extension), patch.object(video, "run", return_value=report) as run:
@@ -168,19 +218,23 @@ class VideoContractTests(unittest.TestCase):
                     if demuxer == "mov":
                         args.extend(["-enable_drefs", "0", "-use_absolute_path", "0"])
                     args.extend(["-v", "error", "-nofind_stream_info", "-show_entries",
-                                 "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+                                 "stream=index,codec_type,codec_name,codec_tag_string,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
                                  "-of", "json", "-i", "fd:"])
                     self.assertEqual(run.call_args.args[0], args)
                     self.assertEqual(run.call_args.kwargs["cwd"], root)
                     self.assertEqual(run.call_args.kwargs["env"], {})
                     self.assertEqual(run.call_args.kwargs["timeout"], 60)
                     self.assertTrue(run.call_args.kwargs["stdin"].closed)
+
     def test_header_probe_reopens_after_counted_probe(self):
-        counted = json.dumps({"streams": [{"codec_name": "mpeg4", "width": 64, "height": 48,
-                                          "nb_read_frames": "2"}],
-                              "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]})
-        header = json.dumps({"streams": [{"index": 0, "codec_type": "video", "width": 64,
-                                          "height": 48, "disposition": {"attached_pic": 0}}]})
+        counted = json.dumps({"streams": [{"codec_name": "mpeg4", "codec_tag_string": "mp4v",
+                                          "width": 64, "height": 48, "nb_read_frames": "2"}],
+                              "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}],
+                              "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}})
+        header = json.dumps({"streams": [{"index": 0, "codec_type": "video", "codec_name": "mpeg4",
+                                          "codec_tag_string": "mp4v", "width": 64, "height": 48,
+                                          "disposition": {"attached_pic": 0}}],
+                             "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}})
         inputs = []
 
         def capture(args, **kwargs):
@@ -228,6 +282,95 @@ class VideoContractTests(unittest.TestCase):
             with self.assertRaises(video.StageFailure) as error:
                 video.probe_header_fixture(command, fixture, "private", "mov")
             self.assertEqual(str(error.exception), "synthetic-header-format")
+    # OpenAI-Codex_HeaderSmokeAG: Construct a minimal, synthetic visual sample table.
+    @staticmethod
+    def mov_fixture(*, dimensions=(64, 48), reference=1, local=True, handler=b"vide",
+                    entry_kind=b"mp4v", duplicate_track=False, duplicate_entry=False,
+                    misplaced=False):
+        def box(kind, payload):
+            return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+        entry = bytearray(78)
+        entry[6:8] = reference.to_bytes(2, "big")
+        entry[24:26] = dimensions[0].to_bytes(2, "big")
+        entry[26:28] = dimensions[1].to_bytes(2, "big")
+        sample = box(entry_kind, bytes(entry))
+        entries = sample + (sample if duplicate_entry else b"")
+        stsd = box(b"stsd", bytes(4) + (1).to_bytes(4, "big") + entries)
+        url = box(b"url ", b"\x00\x00\x00\x01" if local else bytes(4))
+        dref = box(b"dref", bytes(4) + (1).to_bytes(4, "big") + url)
+        minf = box(b"minf", box(b"dinf", dref) + box(b"stbl", b"" if misplaced else stsd))
+        hdlr = box(b"hdlr", bytes(8) + handler)
+        track = box(b"trak", box(b"mdia", hdlr + minf + (stsd if misplaced else b"")))
+        return box(b"ftyp", b"synthetic") + box(b"moov", track + (track if duplicate_track else b""))
+
+    def test_mov_stsd_requires_unique_local_video_entry(self):
+        good = self.mov_fixture()
+        self.assertIsNone(video.mov_stsd_issue(good))
+        cases = (
+            (self.mov_fixture(dimensions=(63, 48)), "size"),
+            (self.mov_fixture(reference=0), "dref"),
+            (self.mov_fixture(local=False), "dref"),
+            (self.mov_fixture(handler=b"soun"), "container"),
+            (self.mov_fixture(entry_kind=b"avc1"), "stsd"),
+            (self.mov_fixture(duplicate_track=True), "container"),
+            (self.mov_fixture(duplicate_entry=True), "stsd"),
+            (self.mov_fixture(misplaced=True), "stsd"),
+            (good[:-1], "container"),
+            (b"\x00\x00\x00\x00moov", "container"),
+            (b"\x00\x00\x00\x01moov", "container"),
+            (b"x" * 1048577, "size"),
+        )
+        for payload, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(video.mov_stsd_issue(payload), reason)
+
+    def test_zero_header_dimensions_require_exact_mov_identity(self):
+        stream = {"index": 0, "codec_type": "video", "codec_name": "mpeg4",
+                  "codec_tag_string": "mp4v", "width": 0, "height": 0,
+                  "disposition": {"attached_pic": 0}}
+        doc = {"streams": [stream], "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}}
+        for extension in ("mp4", "mov"):
+            self.assertEqual(video.header_probe_issue(json.dumps(doc), extension, "mov"), "mov-stsd")
+        for changes, reason in (({"width": False}, "size"), ({"height": 0.0}, "size"),
+                                ({"width": 64}, "size"), ({"codec_name": "h264"}, "codec"),
+                                ({"codec_tag_string": "avc1"}, "tag")):
+            with self.subTest(changes=changes):
+                self.assertEqual(video.header_probe_issue(json.dumps(doc | {"streams": [stream | changes]}),
+                                                         "mp4", "mov"), reason)
+        self.assertEqual(video.header_probe_issue(json.dumps(doc), "mkv", "matroska"), "codec")
+        self.assertEqual(video.header_probe_issue(json.dumps(doc), "mp4", "avi"), "format")
+        self.assertEqual(video.header_probe_issue(json.dumps({"streams": [stream]}), "mp4", "mov"), "shape")
+        missing = dict(stream)
+        del missing["codec_tag_string"]
+        self.assertEqual(video.header_probe_issue(json.dumps(doc | {"streams": [missing]}), "mp4", "mov"), "shape")
+
+    def test_mov_header_checks_the_same_reopened_fixture(self):
+        report = json.dumps({"streams": [{"index": 0, "codec_type": "video", "codec_name": "mpeg4",
+                                         "codec_tag_string": "mp4v", "width": 0, "height": 0,
+                                         "disposition": {"attached_pic": 0}}],
+                             "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}})
+
+        def probe(_args, **kwargs):
+            kwargs["stdin"].read()
+            return report
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command, fixture = root / "ffprobe", root / "synthetic.mp4"
+            command.write_bytes(b"synthetic command")
+            fixture.write_bytes(self.mov_fixture())
+            with patch.object(video, "run", side_effect=probe):
+                self.assertEqual(video.probe_header_fixture(command, fixture, "mp4", "mov"), "stsd")
+                fixture.write_bytes(self.mov_fixture(local=False))
+                with self.assertRaises(video.StageFailure) as error:
+                    video.probe_header_fixture(command, fixture, "mp4", "mov")
+                self.assertEqual(str(error.exception), "synthetic-mp4-header-dref")
+        for reason in ("container", "stsd", "dref", "size"):
+            self.assertIn("synthetic-mp4-header-" + reason, video.FAILURE_CODES)
+        self.assertNotIn("synthetic-mp4-header-private", video.FAILURE_CODES)
+
+
 
     # OpenAI-Codex_ProbeOutputAF: Verify the complete cross-method order for every fixture.
     def test_smoke_runs_both_probe_rounds_in_order(self):

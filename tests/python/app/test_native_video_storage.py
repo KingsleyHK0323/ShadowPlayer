@@ -10,15 +10,17 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_InventoryCountZ
 # OpenAI-Codex_SharedReferenceCheck
+# OpenAI-Codex_RegistryFixtureAG
 
 from contextlib import nullcontext
+from dataclasses import replace
 from hashlib import sha256
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -26,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app import native_video_storage as api
 from shadowplayer_worker.workspace.video_storage_io import StorageError
-from shadowplayer_worker.workspace.video_registry import VideoUseLeases
-from shadowplayer_worker.workspace.video_storage import FileEvidence
+from shadowplayer_worker.workspace.video_registry import BoundResult, VideoRegistry, VideoUseLeases
+from shadowplayer_worker.workspace.video_storage import FileEvidence, ResultReceipt
 
 
 # OpenAI-Codex_VideoBatchBindingFix
@@ -38,8 +40,13 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.addCleanup(self.storage.close)
         self.game, self.clip = "a" * 32, "b" * 32
         self.ref = self.game + "/" + self.clip
+        archive = replace(self.source("result.spvideo", 2), digest=sha256(b"synthetic archive").hexdigest())
         self.registry = SimpleNamespace(sources={self.ref: self.source("clip.mp4", 1)},
-                                        results={self.ref: SimpleNamespace(source_revision=1)}, attested={}, close=Mock(), owned_intents=set())
+                                        results={self.ref: self.result(self.ref, "d" * 32, archive)},
+                                        attested={}, close=Mock(), owned_intents=set(),
+                                        archive_history={}, retired_archives=set())
+        # Use the real in-memory retirement implementation without opening any files.
+        self.registry.retire_result = MethodType(VideoRegistry.retire_result, self.registry)
         self.registry.transaction = lambda: nullcontext(SimpleNamespace(pending_intents=lambda: (), get_intent=lambda _: None))
         self.service = Mock()
         plan = SimpleNamespace(reclaim_upper_bound=42, affected_references=(self.ref,))
@@ -65,6 +72,11 @@ class NativeVideoStorageTests(unittest.TestCase):
         return FileEvidence(str(root / name), 1, inode, 20, "a" * 64, 1, True, False,
                             "windows" if os.name == "nt" else "posix")
 
+    def result(self, ref, result_id, archive):
+        receipt = ResultReceipt(archive, archive.digest, True, True, True, "sqlite", result_id, 1,
+                                ref, self.source("clip.mp4", 1).digest, "synthetic", 2)
+        return BoundResult(receipt, archive, 1, "e" * 64, ())
+
     def call(self, action, token="", game=None):
         return self.storage.handle(action, repository=object(), game_id=game or self.game,
                                    clip_id=self.clip, token=token)
@@ -85,7 +97,7 @@ class NativeVideoStorageTests(unittest.TestCase):
 
     def test_info_requires_a_result_for_the_current_source_revision(self):
         self.assertTrue(self.call("info")["info"]["result_ready"])
-        self.registry.results[self.ref].source_revision = 2
+        self.registry.results[self.ref] = replace(self.registry.results[self.ref], source_revision=2)
         self.assertFalse(self.call("info")["info"]["result_ready"])
         del self.registry.results[self.ref]
         self.assertFalse(self.call("info")["info"]["result_ready"])
@@ -167,6 +179,85 @@ class NativeVideoStorageTests(unittest.TestCase):
         self.assertEqual(self.call("confirm-review", second["token"])["status"], "error")
         self.assertEqual(self.service.confirm.call_args_list[0].args, ("inner1", True))
         self.assertEqual(self.service.confirm.call_args_list[1].args, ("inner2", True))
+
+    def group_bindings(self):
+        member = self.game + "/" + "c" * 32
+        unrelated = self.game + "/" + "e" * 32
+        original = self.registry.results[self.ref]
+        archive = original.archive
+        older = replace(archive, path=archive.path + ".old", inode=4,
+                        digest=sha256(b"older synthetic archive").hexdigest())
+        separate = replace(archive, path=archive.path + ".other", inode=5,
+                           digest=sha256(b"unrelated synthetic archive").hexdigest())
+        self.registry.sources[member] = self.source("member.mp4", 6)
+        self.registry.sources[unrelated] = self.source("other.mp4", 7)
+        self.registry.results[member] = self.result(member, "d" * 32, archive)
+        self.registry.results[unrelated] = self.result(unrelated, "f" * 32, separate)
+        self.registry.archive_history = {"d" * 32: {older, archive}, "f" * 32: {separate}}
+        return member, unrelated, original, older, separate
+
+    def test_cancel_at_either_stage_keeps_group_bound(self):
+        member, unrelated, original, older, separate = self.group_bindings()
+        self.service.confirm.side_effect = lambda inner, yes: self.second if yes and inner == "inner1" else None
+        for stage in ("review", "delete_source"):
+            with self.subTest(stage=stage):
+                first = self.call("review-delete")
+                ticket = first
+                if stage == "delete_source":
+                    ticket = self.call("confirm-review", first["token"])
+                    self.assertEqual(ticket["stage"], "delete_source")
+                self.assertIs(self.registry.results[self.ref], original)
+                self.assertIn(member, self.registry.results)
+                self.assertEqual(self.call("cancel-review", ticket["token"])["status"], "cancelled")
+                self.assertEqual(self.call("confirm-review", ticket["token"])["error"], "invalid_token")
+                self.assertIs(self.registry.results[self.ref], original)
+                self.assertIn(member, self.registry.results)
+                self.assertIn(unrelated, self.registry.results)
+                self.assertEqual(self.registry.archive_history["d" * 32], {older, original.archive})
+                self.assertEqual(self.registry.retired_archives, set())
+
+    def check_group_retirement(self, fail):
+        member, unrelated, original, older, separate = self.group_bindings()
+        unrelated_result = self.registry.results[unrelated]
+
+        def confirm(inner, yes):
+            if not yes:
+                return None
+            if inner == "inner1":
+                return self.second
+            self.assertEqual(inner, "inner2")
+            if fail:
+                raise StorageError("plan_changed")
+            return None
+
+        self.service.confirm.side_effect = confirm
+        first = self.call("review-delete")
+        second = self.call("confirm-review", first["token"])
+        self.assertEqual((second["status"], second["stage"]), ("confirm", "delete_source"))
+        self.assertIs(self.registry.results[self.ref], original)
+        self.assertIn(member, self.registry.results)
+        self.assertEqual(self.registry.retired_archives, set())
+        reply = self.call("confirm-review", second["token"])
+        self.assertEqual(reply["status"], "error" if fail else "ok")
+        if fail:
+            self.assertEqual(reply["error"], "plan_changed")
+            self.assertIn(self.ref, self.registry.sources)
+        else:
+            self.assertNotIn(self.ref, self.registry.sources)
+        self.assertNotIn(self.ref, self.registry.results)
+        self.assertNotIn(member, self.registry.results)
+        self.assertIn(member, self.registry.sources)
+        self.assertIs(self.registry.results[unrelated], unrelated_result)
+        self.assertEqual(self.registry.retired_archives, {older, original.archive})
+        self.assertEqual(self.registry.archive_history, {"f" * 32: {separate}})
+        for token in (first["token"], second["token"]):
+            self.assertEqual(self.call("confirm-review", token)["error"], "invalid_token")
+
+    def test_success_retires_only_the_confirmed_result_group(self):
+        self.check_group_retirement(False)
+
+    def test_final_failure_also_retires_the_result_group(self):
+        self.check_group_retirement(True)
 
     def test_cancel_expiry_and_wrong_owner_do_not_authorize(self):
         first = self.call("review-delete")

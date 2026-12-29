@@ -5,6 +5,7 @@ OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_SavedResultWireAB
 OpenAI-Codex_SavedResultWireAC
 OpenAI-Codex_ColdEngineAE
+OpenAI-Codex_ColdUnboundAG
 """
 
 from hashlib import sha256
@@ -378,7 +379,7 @@ class StudioStorageWireTests(unittest.TestCase):
                 portable = root / "after-removal.spvideo"
                 exported = video("export", edits={"transfer_path": str(portable)})
                 self.assertEqual(exported["status_code"], "saved", exported)
-                self.assertIn("No verifiable source binding", exported["status"])
+                self.assertEqual(exported["status"], "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.")
                 self.assertFalse(exported["region_authorized"])
                 self.assertFalse(exported["can_delete_original"])
                 portable_bytes = portable.read_bytes()
@@ -513,9 +514,9 @@ class StudioStorageWireTests(unittest.TestCase):
                     "action": action, "value": value, "edits": edits or {},
                     "payload": payload or {}, "language": "en-US", "game_id": game})
 
-            # OpenAI-Codex_ColdPathAF: The public status is saved even without a source binding.
-            portable_notice = ("Portable export saved and read back. No verifiable source binding is available. "
-                               "Reload this file to review it. This export grants no deletion permission.")
+            # OpenAI-Codex_ColdUnboundAG: A remaining registered path requires independent verification.
+            unbound_notice = ("Export saved and read back. Independent source binding could not be verified. "
+                              "Keep the export and inspect the source before managing it.")
 
             def reload_export(session, path, expected_bytes):
                 review = cold_video(session, "reload", edits={"transfer_path": str(path)})["confirmation"]
@@ -607,9 +608,11 @@ class StudioStorageWireTests(unittest.TestCase):
                 open_game(cold)
                 check_cold_selection(cold_video(cold, "select-clip", "0"), 0)
                 reload_export(cold, archive, original_export)
+                check_cold_selection(cold_video(cold, "refresh"), 0)
+                self.assertEqual(changed.read_bytes(), _SYNTHETIC + b"changed")
                 exported = cold_video(cold, "export", edits={"transfer_path": str(cold_export)})
-                self.assertEqual(exported["status_code"], "saved")
-                self.assertEqual(exported["status"], portable_notice)
+                self.assertEqual(exported["status_code"], "export_unbound")
+                self.assertEqual(exported["status"], unbound_notice)
                 self.assertFalse(exported["region_authorized"])
                 self.assertFalse(exported["can_delete_original"])
                 cold_bytes = cold_export.read_bytes()
@@ -703,11 +706,13 @@ class StudioStorageWireTests(unittest.TestCase):
                 no_grant(selected)
                 process_denied(first_engine)
                 process_reload(first_engine, archive, original_export)
-                # Export is an explicit new-file action after the trusted reload review.
+                # The remaining stored path is not a live binding in this process.
+                check_cold_selection(cold_video(first_engine, "refresh"), 0)
+                self.assertEqual(changed.read_bytes(), _SYNTHETIC + b"changed")
                 self.assertTrue(not process_export.exists(), "cold_engine_destination")
                 exported = cold_video(first_engine, "export", edits={"transfer_path": str(process_export)})
-                self.assertTrue(exported.get("status_code") == "saved"
-                                and exported.get("status") == portable_notice, "cold_engine_export")
+                self.assertTrue(exported.get("status_code") == "export_unbound"
+                                and exported.get("status") == unbound_notice, "cold_engine_export")
                 no_grant(exported)
                 process_bytes = _cold_file(process_export)
                 try:

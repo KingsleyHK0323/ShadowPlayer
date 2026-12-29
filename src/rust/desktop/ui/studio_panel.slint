@@ -317,103 +317,119 @@ export component StudioPanel inherits Rectangle {
                 activated => { root.select-tab(2); }
             }
         }
-        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
-            height: 48px;
+        // Keep the original focus tree order when migration opens.
+        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : Rectangle {
+            property <bool> side-by-side: self.width >= 560px && !root.migration-open;
+            height: records-trigger.y + 48px + (root.records-open ? 8px + min(220px, root.height * 0.4) : 0px);
             vertical-stretch: 0;
-            caption: root.migration-open
-                ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
-                : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
-            enabled: root.can-migrate;
-            activated => {
-                root.migration-open = !root.migration-open;
-                if (root.migration-open) { root.records-open = false; root.records-detail-visible = false; }
-            }
-        }
-        if Studio.tab == 0 && root.has-root && root.migration-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
-            height: min(220px, root.height * 0.4);
-            VerticalLayout {
-                width: root.width - 40px;
-                height: self.preferred-height;
-                spacing: 8px;
-                Text {
-                    text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
-                    color: #a8bbc5;
-                    wrap: word-wrap;
-                }
-                Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
-                LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); }
-                Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
-                LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); }
-                Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
-                LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); }
-                if Studio.m-detail != "" : Text {
-                    text: Studio.m-detail;
-                    color: #a8bbc5;
-                    wrap: char-wrap;
-                }
-                DeskButton {
-                    caption: Desk.tx("Preview migration", "Preview migration", "預覽遷移", "預覽移轉", "预览迁移");
-                    enabled: root.can-migrate && Studio.m-source != "" && Studio.m-backup != "" && Studio.m-destination != "";
-                    activated => { Desk.action("studio-migration-preview", ""); }
+            migration-trigger := DeskButton {
+                x: 0px;
+                y: 0px;
+                width: parent.side-by-side ? (parent.width - 8px) / 2 : parent.width;
+                height: 48px;
+                caption: root.migration-open
+                    ? Desk.tx("Hide database migration", "Hide database migration", "收合資料庫遷移", "收合資料庫移轉", "收起数据库迁移")
+                    : Desk.tx("Create v3 from v1/v2", "Create v3 from v1/v2", "從 v1/v2 建立 v3", "從 v1/v2 建立 v3", "从 v1/v2 创建 v3");
+                enabled: root.can-migrate;
+                activated => {
+                    root.migration-open = !root.migration-open;
+                    if (root.migration-open) { root.records-open = false; root.records-detail-visible = false; }
                 }
             }
-        }
-        if Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active : DeskButton {
-            height: 48px;
-            vertical-stretch: 0;
-            caption: root.records-open
-                ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
-                : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
-            enabled: root.can-migrate;
-            activated => {
-                root.records-open = !root.records-open;
-                root.records-detail-visible = false;
-                if (root.records-open) { root.migration-open = false; }
-            }
-        }
-        if Studio.tab == 0 && root.has-root && root.records-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
-            height: min(220px, root.height * 0.4);
-            VerticalLayout {
-                width: root.width - 40px;
-                height: self.preferred-height;
-                spacing: 8px;
-                Text {
-                    text: Desk.tx("Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "输入此工作区内 v2 或 v3 数据库的绝对路径。目标路径留空可只读查看，或输入同一工作区内全新的 .jsonl 路径。副本仅含记录，不含完整历史或训练授权，不会自动登记。可在文件页打开编辑。");
-                    color: #a8bbc5;
-                    wrap: word-wrap;
-                }
-                Text { text: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径"); color: #eef5fa; wrap: word-wrap; }
-                LineEdit {
-                    text <=> Studio.r-source;
-                    enabled: root.can-migrate;
-                    accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
-                    edited => { root.records-detail-visible = false; }
-                }
-                Text { text: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）"); color: #eef5fa; wrap: word-wrap; }
-                LineEdit {
-                    text <=> Studio.r-destination;
-                    enabled: root.can-migrate;
-                    accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
-                    edited => { root.records-detail-visible = false; }
-                }
-                DeskButton {
-                    caption: Desk.tx("Preview records", "Preview records", "預覽記錄", "預覽記錄", "预览记录");
-                    enabled: root.can-migrate && Studio.r-source != "";
-                    activated => {
-                        root.records-detail-visible = true;
-                        Studio.r-detail = "";
-                        Desk.action("studio-records-preview", "");
+            if Studio.tab == 0 && root.has-root && root.migration-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
+                x: 0px;
+                y: 56px;
+                width: parent.width;
+                height: min(220px, root.height * 0.4);
+                VerticalLayout {
+                    width: root.width - 40px;
+                    height: self.preferred-height;
+                    spacing: 8px;
+                    Text {
+                        text: Desk.tx("Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "Create an independent v3 database from a v1 or v2 source. Choose two new .sqlite3 paths for the backup and v3 copy. The source stays in place. Nothing is registered or imported, and no media or control permission is granted.", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "從 v1 或 v2 來源建立獨立 v3 資料庫。請為備份及 v3 副本選擇兩個全新 .sqlite3 路徑。原件保留，不會自動登記或匯入，也不會授予媒體或控制權限。", "从 v1 或 v2 来源创建独立 v3 数据库。请为备份和 v3 副本选择两个全新 .sqlite3 路径。原件保留，不会自动登记或导入，也不会授予媒体或控制权限。");
+                        color: #a8bbc5;
+                        wrap: word-wrap;
+                    }
+                    Text { text: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); color: #eef5fa; wrap: word-wrap; }
+                    LineEdit { text <=> Studio.m-source; enabled: root.can-migrate; accessible-label: Desk.tx("Existing v1 or v2 source", "Existing v1 or v2 source", "現有 v1 或 v2 來源", "現有 v1 或 v2 來源", "现有 v1 或 v2 来源"); }
+                    Text { text: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); color: #eef5fa; wrap: word-wrap; }
+                    LineEdit { text <=> Studio.m-backup; enabled: root.can-migrate; accessible-label: Desk.tx("New backup path", "New backup path", "新備份路徑", "新備份路徑", "新备份路径"); }
+                    Text { text: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); color: #eef5fa; wrap: word-wrap; }
+                    LineEdit { text <=> Studio.m-destination; enabled: root.can-migrate; accessible-label: Desk.tx("New v3 destination", "New v3 destination", "新 v3 目的路徑", "新 v3 目的路徑", "新 v3 目标路径"); }
+                    if Studio.m-detail != "" : Text {
+                        text: Studio.m-detail;
+                        color: #a8bbc5;
+                        wrap: char-wrap;
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Preview migration", "Preview migration", "預覽遷移", "預覽移轉", "预览迁移");
+                        enabled: root.can-migrate && Studio.m-source != "" && Studio.m-backup != "" && Studio.m-destination != "";
+                        activated => { Desk.action("studio-migration-preview", ""); }
                     }
                 }
-                if root.records-detail-visible && Studio.r-detail != "" : Text {
-                    text: Studio.r-detail;
-                    color: #a8bbc5;
-                    wrap: char-wrap;
+            }
+            records-trigger := DeskButton {
+                x: parent.side-by-side ? (parent.width + 8px) / 2 : 0px;
+                y: root.migration-open ? 64px + min(220px, root.height * 0.4) : (parent.side-by-side ? 0px : 56px);
+                width: parent.side-by-side ? (parent.width - 8px) / 2 : parent.width;
+                height: 48px;
+                caption: root.records-open
+                    ? Desk.tx("Hide records preview", "Hide records preview", "收合記錄預覽", "收合記錄預覽", "收起记录预览")
+                    : Desk.tx("Inspect records / Save JSONL", "Inspect records / Save JSONL", "檢視記錄／另存 JSONL", "檢視記錄／另存 JSONL", "查看记录／另存 JSONL");
+                enabled: root.can-migrate;
+                activated => {
+                    root.records-open = !root.records-open;
+                    root.records-detail-visible = false;
+                    if (root.records-open) { root.migration-open = false; }
                 }
-                if root.records-detail-visible : DeskButton {
-                    caption: Desk.tx("Close preview", "Close preview", "關閉預覽", "關閉預覽", "关闭预览");
-                    enabled: root.can-migrate;
-                    activated => { root.records-detail-visible = false; }
+            }
+            if Studio.tab == 0 && root.has-root && root.records-open && !Studio.m-reviewing && !root.records-review-active : ScrollView {
+                x: 0px;
+                y: records-trigger.y + 56px;
+                width: parent.width;
+                height: min(220px, root.height * 0.4);
+                VerticalLayout {
+                    width: root.width - 40px;
+                    height: self.preferred-height;
+                    spacing: 8px;
+                    Text {
+                        text: Desk.tx("Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "Enter an absolute v2 or v3 database path in this workspace. Leave the destination empty to view only, or enter a new .jsonl path in the same workspace. The copy contains records only, without full history or training permissions. It is not registered automatically. Open it in Files to edit it.", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "輸入此工作區內 v2 或 v3 資料庫的絕對路徑。目的路徑留空可唯讀檢視，或輸入同工作區內全新的 .jsonl 路徑。副本僅含記錄，不含完整歷史或訓練授權，不會自動登記。可在檔案頁開啟編輯。", "输入此工作区内 v2 或 v3 数据库的绝对路径。目标路径留空可只读查看，或输入同一工作区内全新的 .jsonl 路径。副本仅含记录，不含完整历史或训练授权，不会自动登记。可在文件页打开编辑。");
+                        color: #a8bbc5;
+                        wrap: word-wrap;
+                    }
+                    Text { text: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径"); color: #eef5fa; wrap: word-wrap; }
+                    LineEdit {
+                        text <=> Studio.r-source;
+                        enabled: root.can-migrate;
+                        accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
+                        edited => { root.records-detail-visible = false; }
+                    }
+                    Text { text: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）"); color: #eef5fa; wrap: word-wrap; }
+                    LineEdit {
+                        text <=> Studio.r-destination;
+                        enabled: root.can-migrate;
+                        accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
+                        edited => { root.records-detail-visible = false; }
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Preview records", "Preview records", "預覽記錄", "預覽記錄", "预览记录");
+                        enabled: root.can-migrate && Studio.r-source != "";
+                        activated => {
+                            root.records-detail-visible = true;
+                            Studio.r-detail = "";
+                            Desk.action("studio-records-preview", "");
+                        }
+                    }
+                    if root.records-detail-visible && Studio.r-detail != "" : Text {
+                        text: Studio.r-detail;
+                        color: #a8bbc5;
+                        wrap: char-wrap;
+                    }
+                    if root.records-detail-visible : DeskButton {
+                        caption: Desk.tx("Close preview", "Close preview", "關閉預覽", "關閉預覽", "关闭预览");
+                        enabled: root.can-migrate;
+                        activated => { root.records-detail-visible = false; }
+                    }
                 }
             }
         }
@@ -787,3 +803,4 @@ export component StudioPanel inherits Rectangle {
 }
 // OpenAI-Codex_StudioLayoutAC
 // OpenAI-Codex_WorkspaceLayoutAE
+// OpenAI-Codex_CompactFilesAG
