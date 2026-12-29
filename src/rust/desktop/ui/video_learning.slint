@@ -24,10 +24,11 @@ export struct VideoStorageItem {
     size: string,
     references: string,
     delete-token: string,
+    clip-sha256: string,
 }
 
-component VideoButton inherits FocusScope {
     in property <string> caption;
+    in property <string> section-description: "";
     in property <bool> available: true;
     in property <bool> primary: false;
     in property <bool> danger: false;
@@ -37,6 +38,7 @@ component VideoButton inherits FocusScope {
     enabled: root.available;
     accessible-role: button;
     accessible-label: root.caption;
+    accessible-description: root.section-description;
     changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
     changed available => { if (!root.available) { root.down-key = ""; } }
     changed caption => { root.down-key = ""; }
@@ -282,6 +284,7 @@ export component VideoLearning inherits Rectangle {
     in property <[VideoClip]> clips: [];
     in property <[VideoEntry]> masks: [];
     in property <[VideoEntry]> observations: [];
+    in property <[VideoEntry]> moments: [];
     in property <[VideoEntry]> configurations: [];
     in property <[VideoEntry]> catalog: [];
     in property <[VideoEntry]> sync-maps: [];
@@ -337,6 +340,7 @@ export component VideoLearning inherits Rectangle {
     in-out property <string> mask-right: "";
     in-out property <string> mask-bottom: "";
     in-out property <string> annotation-time: "";
+    in-out property <string> annotation-input-time: "";
     in-out property <string> annotation-label: "";
     in-out property <string> annotation-value: "";
     in-out property <string> configuration-name: "";
@@ -418,6 +422,14 @@ export component VideoLearning inherits Rectangle {
     property <string> evidence-game: "";
     property <bool> evidence-pending: false;
     property <bool> correction-open: false;
+    // Correction input stays separate until the user submits it.
+    property <string> correction-input-time: "";
+    property <bool> manual-frame-open: false;
+    property <bool> can-select-moment: root.panel-active && root.verified && root.can-edit &&
+        root.draft-current && root.region-authorized && !root.area-edited && !root.mask-draft &&
+        !root.busy && !Desk.confirming && root.review-stage == 0 &&
+        root.clip-index >= 0 && root.clip-index < root.clips.length && root.observation-index < 0 &&
+        root.evidence-index < 0 && !root.evidence-pending && !root.evidence-submitted;
     property <bool> evidence-submitted: false;
     property <bool> evidence-row-matches: (root.evidence-index >= 0 && root.evidence-index < root.observations.length)
         ? root.observations[root.evidence-index].title == root.evidence-id : false;
@@ -431,6 +443,8 @@ export component VideoLearning inherits Rectangle {
         root.evidence-game = "";
         root.evidence-pending = false;
         root.correction-open = false;
+        root.correction-input-time = "";
+        root.manual-frame-open = false;
         root.evidence-submitted = false;
     }
     function settle-evidence-view() {
@@ -699,11 +713,17 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Clips", "Clips", "片段", "片段", "片段");
                         primary: root.section == 0;
+                        section-description: root.section == 0
+                            ? Desk.tx("Selected section", "Selected section", "已選取的分頁", "已選取的分頁", "已选择的分页")
+                            : Desk.tx("Section not selected", "Section not selected", "未選取的分頁", "未選取的分頁", "未选择的分页");
                         invoke => { root.open-section(0); }
                     }
                     VideoButton {
                         caption: Desk.tx("Review", "Review", "審閱", "檢視", "审阅");
                         primary: root.section == 1;
+                        section-description: root.section == 1
+                            ? Desk.tx("Selected section", "Selected section", "已選取的分頁", "已選取的分頁", "已选择的分页")
+                            : Desk.tx("Section not selected", "Section not selected", "未選取的分頁", "未選取的分頁", "未选择的分页");
                         invoke => { root.open-section(1); }
                     }
                 }
@@ -712,11 +732,17 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Setup", "Setup", "配置", "配置", "配置");
                         primary: root.section == 2;
+                        section-description: root.section == 2
+                            ? Desk.tx("Selected section", "Selected section", "已選取的分頁", "已選取的分頁", "已选择的分页")
+                            : Desk.tx("Section not selected", "Section not selected", "未選取的分頁", "未選取的分頁", "未选择的分页");
                         invoke => { root.open-section(2); }
                     }
                     VideoButton {
                         caption: Desk.tx("Storage", "Storage", "儲存管理", "儲存管理", "存储管理");
                         primary: root.section == 3;
+                        section-description: root.section == 3
+                            ? Desk.tx("Selected section", "Selected section", "已選取的分頁", "已選取的分頁", "已选择的分页")
+                            : Desk.tx("Section not selected", "Section not selected", "未選取的分頁", "未選取的分頁", "未选择的分页");
                         invoke => { root.open-section(3); }
                     }
                 }
@@ -943,7 +969,13 @@ export component VideoLearning inherits Rectangle {
                         VideoHeading { text: Desk.tx("Frame prediction", "Frame prediction", "畫格預測", "影格預測", "画面预测"); }
                         VideoCopy { text: root.prediction-status; wrap: word-wrap; }
                         VideoCopy { text: root.prediction-label; wrap: word-wrap; }
-                        VideoCopy { text: root.prediction-support; wrap: word-wrap; }
+                        VideoCopy {
+                            text: Desk.tx("Supporting samples", "Supporting samples", "支持樣本數", "支持樣本數", "支持样本数")
+                                + ": " + (root.prediction-support == ""
+                                    ? Desk.tx("Unknown", "Unknown", "未知", "未知", "未知")
+                                    : root.prediction-support);
+                            wrap: word-wrap;
+                        }
                     }
                     VideoButton {
                         caption: Desk.tx("Start analysis", "Start analysis", "開始分析", "開始分析", "开始分析");
@@ -1037,7 +1069,12 @@ export component VideoLearning inherits Rectangle {
                         if !root.correction-open : VideoButton {
                             caption: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
                             available: root.can-correct && root.can-edit && !root.evidence-submitted && !root.busy && !Desk.confirming;
-                            invoke => { if (root.evidence-current && root.can-correct && !root.evidence-submitted && !root.busy && !Desk.confirming) { root.correction-open = true; } }
+                            invoke => {
+                                if (root.evidence-current && root.can-correct && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                    root.correction-input-time = "";
+                                    root.correction-open = true;
+                                }
+                            }
                         }
                         if root.evidence-submitted : VideoCopy {
                             text: Desk.tx("Decision sent. Wait for the updated evidence before continuing.",
@@ -1075,11 +1112,87 @@ export component VideoLearning inherits Rectangle {
                         if !root.correction-open : VideoHeading {
                             text: Desk.tx("Add a new annotation", "Add a new annotation", "新增標註", "新增標註", "新增标注");
                         }
+                        if !root.correction-open : VerticalLayout {
+                            spacing: 6px;
+                            VideoHeading { text: Desk.tx("Choose a retained frame", "Choose a retained frame", "選擇保留的影格", "選擇保留的影格", "选择保留的画面"); }
+                            VideoCopy {
+                                text: Desk.tx("Select a frame to set video time. This does not record input or seek playback.",
+                                    "Select a frame to set video time. This does not record input or seek playback.",
+                                    "選擇影格以設定畫面時間，不會記錄輸入或移動播放位置。",
+                                    "選擇影格以設定畫面時間，不會記錄輸入或移動播放位置。",
+                                    "选择画面以设置画面时间，不会记录输入或移动播放位置。");
+                            }
+                            if root.moments.length == 0 : VideoCopy {
+                                text: Desk.tx("No retained frames for this authorized clip. Analyze it first, or enter frame time manually.",
+                                    "No retained frames for this authorised clip. Analyse it first, or enter frame time manually.",
+                                    "此授權片段沒有保留影格。請先分析，或手動輸入畫面時間。",
+                                    "此授權片段沒有保留影格。請先分析，或手動輸入畫面時間。",
+                                    "此授权片段没有保留画面。请先分析，或手动输入画面时间。");
+                            }
+                            if root.moments.length > 0 : ScrollView {
+                                height: min(180px, max(96px, root.height * 0.24));
+                                VerticalLayout {
+                                    width: root.width - 64px;
+                                    height: self.preferred-height;
+                                    spacing: 4px;
+                                    for moment[index] in root.moments : VideoRow {
+                                        title: "\{moment.title} ms";
+                                        detail: moment.detail;
+                                        status: moment.status;
+                                        available: root.can-select-moment;
+                                        invoke => {
+                                            if (root.can-select-moment && index < root.moments.length) {
+                                                root.send("select-moment", "\{index}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            VideoCopy {
+                                text: Desk.tx("Frame PTS", "Frame PTS", "畫面時間（PTS）", "畫面時間（PTS）", "画面时间（PTS）")
+                                    + ": " + (root.annotation-time == "" ? "—" : root.annotation-time);
+                                wrap: char-wrap;
+                            }
+                            VideoButton {
+                                caption: root.manual-frame-open ?
+                                    Desk.tx("Hide manual frame time", "Hide manual frame time", "收起手動時間", "收合手動時間", "收起手动时间") :
+                                    Desk.tx("Enter frame time manually", "Enter frame time manually", "手動輸入畫面時間", "手動輸入畫面時間", "手动输入画面时间");
+                                invoke => { root.manual-frame-open = !root.manual-frame-open; }
+                            }
+                            if root.manual-frame-open : VideoField {
+                                caption: Desk.tx("Frame PTS (ms or H:MM:SS)", "Frame PTS (ms or H:MM:SS)", "畫面時間（毫秒或 H:MM:SS）",
+                                    "畫面時間（毫秒或 H:MM:SS）", "画面时间（毫秒或 H:MM:SS）");
+                                value <=> root.annotation-time;
+                                edited-value => { root.send("draft-changed", ""); }
+                                available: root.verified && root.can-edit && !root.busy && !Desk.confirming;
+                            }
+                        }
                         if !root.correction-open : VideoField {
-                            caption: Desk.tx("Time", "Time", "時間", "時間", "时间");
-                            value <=> root.annotation-time;
+                            caption: Desk.tx("Actual input time (ms or H:MM:SS)", "Actual input time (ms or H:MM:SS)", "實際操作時間（毫秒或 H:MM:SS）",
+                                "實際操作時間（毫秒或 H:MM:SS）", "实际操作时间（毫秒或 H:MM:SS）");
+                            value <=> root.annotation-input-time;
+                            available: root.verified && root.can-edit && !root.busy && !Desk.confirming;
                             edited-value => { root.send("draft-changed", ""); }
-                            available: root.verified && root.can-edit && !root.busy;
+                        }
+                        if root.correction-open : VideoField {
+                            caption: Desk.tx("Actual input time (ms or H:MM:SS)", "Actual input time (ms or H:MM:SS)", "實際操作時間（毫秒或 H:MM:SS）",
+                                "實際操作時間（毫秒或 H:MM:SS）", "实际操作时间（毫秒或 H:MM:SS）");
+                            value <=> root.correction-input-time;
+                            available: root.evidence-current && root.can-correct && !root.busy && !Desk.confirming;
+                        }
+                        VideoCopy {
+                            text: Desk.tx("Input before the frame has a negative offset; after it is positive. Use only the verified window (up to 1000 ms either side).",
+                                "Input before the frame has a negative offset; after it is positive. Use only the verified window (up to 1000 ms either side).",
+                                "操作早於畫面為負偏移，晚於畫面為正偏移。僅限已核實時間窗（前後最多 1000 毫秒）。",
+                                "操作早於畫面為負偏移，晚於畫面為正偏移。僅限已核實時間窗（前後最多 1000 毫秒）。",
+                                "操作早于画面为负偏移，晚于画面为正偏移。仅限已核实时间窗（前后最多 1000 毫秒）。");
+                        }
+                        VideoCopy {
+                            text: root.correction-open ?
+                                Desk.tx("Leave blank to keep the latest input time for this evidence.", "Leave blank to keep the latest input time for this evidence.",
+                                    "留空會保留此證據最新的操作時間。", "留空會保留此證據最新的操作時間。", "留空会保留此证据最新的操作时间。") :
+                                Desk.tx("Leave blank to use the frame time for this new annotation.", "Leave blank to use the frame time for this new annotation.",
+                                    "新增時留空會採用畫面時間。", "新增時留空會採用畫面時間。", "新增时留空会采用画面时间。");
                         }
                         VideoCopy {
                             text: Desk.tx("Choose a saved configuration or select names below. No ID or JSON is needed.",
@@ -1127,6 +1240,7 @@ export component VideoLearning inherits Rectangle {
                                 !root.busy && !Desk.confirming;
                             invoke => {
                                 if (root.evidence-current && root.can-correct && root.can-compose && !root.evidence-submitted && !root.busy && !Desk.confirming) {
+                                    root.annotation-input-time = root.correction-input-time;
                                     root.evidence-submitted = true;
                                     root.send("correct-observation", "\{root.evidence-index}");
                                 }
@@ -1135,7 +1249,7 @@ export component VideoLearning inherits Rectangle {
                         if root.correction-open : VideoButton {
                             caption: Desk.tx("Cancel correction", "Cancel correction", "取消改正", "取消改正", "取消更正");
                             available: !root.busy;
-                            invoke => { root.correction-open = false; }
+                            invoke => { root.correction-input-time = ""; root.correction-open = false; }
                         }
                     }
                 }

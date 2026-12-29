@@ -1,4 +1,5 @@
 # OpenAI-Codex_EditorExactU
+# OpenAI-Codex_RetirementX
 """Local, bounded learning workspace sessions. OpenAI-Codex_WorkspaceData."""
 
 from __future__ import annotations
@@ -244,6 +245,12 @@ class NativeWorkspace:
 
     def _studio_handle(self, op, params):
         studio = self._studio_session()
+        # A joined worker may release its old lease even if the root was replaced.
+        # This path never binds, reads the repository, or grants new authority.
+        if studio._retiring:
+            if op != "workspace_video":
+                raise ValueError("studio_busy")
+            return studio.finish_retiring(op, params)
         if self._root_index < 0:
             studio.revoke()
             if op == "workspace_studio":
@@ -276,7 +283,11 @@ class NativeWorkspace:
                 return studio.control(action, value, confirmed, root, check_root)
             return studio.delegate(op, params)
         except Exception as error:
-            studio.revoke()
+            try:
+                studio.revoke()
+            except ValueError as revoke_error:
+                # Busy must remain visible, with the original failure retained as its cause.
+                raise revoke_error from error
             if op == "workspace_studio":
                 action = params.get("action") if type(params) is dict else None
                 status = ("migration_invalid" if action == "migration-preview"

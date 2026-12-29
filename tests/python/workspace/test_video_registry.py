@@ -3,6 +3,7 @@
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_VideoResultBounded58
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_WindowProofX
 
 from dataclasses import replace
 from hashlib import sha256
@@ -118,6 +119,33 @@ class VideoRegistryTests(unittest.TestCase):
     def call(self, action, token=""):
         return self.storage.handle(action, repository=self.repo, game_id=self.game,
                                    clip_id=self.clip, token=token)
+
+    def test_review_proof_binds_the_exact_authorized_window(self):
+        from shadowplayer_worker.workspace.video_registry import _review_proof
+
+        state = _state(self.clip, self.digest, self.source)
+        first = _review_proof(state, self.clip, self.digest, "p0", 1)[0]
+        second = _review_proof(state, self.clip, self.digest, "p1", 2)[0]
+        self.assertGreaterEqual(_prediction(state, self.clip, self.digest, (first, second))[1], 2)
+        wide = native_video._json(native_video._canonical(state))
+        wide["book"]["evidence"][0].update(start_ms=0, end_ms=1000)
+        native_video._state(wide)
+        changed = _review_proof(wide, self.clip, self.digest, "p0", 1)[0]
+        self.assertNotEqual(first, changed)
+        with self.assertRaises(StorageError):
+            _prediction(wide, self.clip, self.digest, (first, second))
+        self.assertGreaterEqual(_prediction(wide, self.clip, self.digest, (changed, second))[1], 2)
+        malformed = native_video._json(native_video._canonical(wide))
+        malformed["book"]["evidence"][0]["end_ms"] = 999
+        native_video._state(malformed)
+        with self.assertRaises(StorageError):
+            _review_proof(malformed, self.clip, self.digest, "p0", 1)
+        malformed["book"]["scopes"].append({
+            **malformed["book"]["scopes"][0], "id": "other_scope"})
+        malformed["book"]["evidence"][0].update(scope_id="other_scope", start_ms=100, end_ms=101)
+        native_video._state(malformed)
+        with self.assertRaises(StorageError):
+            _review_proof(malformed, self.clip, self.digest, "p0", 1)
 
     def test_intent_sqlite_round_trip_preserves_approvals(self):
         from shadowplayer_worker.workspace.learning_store_v2 import LearningStore

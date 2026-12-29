@@ -1,4 +1,4 @@
-"""Authorized studio session and explicit legacy migration. OpenAI-Codex_StudioHost56."""
+"""Authorized studio session and explicit legacy migration. OpenAI-Codex_StudioHost56. OpenAI-Codex_RetirementX."""
 
 import hashlib
 import json
@@ -373,20 +373,44 @@ class NativeStudio:
             return self._apply(root, value, check_root)
         raise ValueError("studio_request")
 
+    # OpenAI-Codex_RetirementX: Release only the cancelled, joined lease without consulting the root.
+    def finish_retiring(self, op, params):
+        from . import native_video as wire
+
+        _check(self._retiring and not self._video_enabled and self._video is not None
+               and self._repository is not None and self._key is not None
+               and type(self._game) is str and _GAME.fullmatch(self._game))
+        _check(op == "workspace_video")
+        wire._fields(params, "action value edits language game_id payload")
+        action = wire._text(params["action"], 64)
+        job = wire._text(params["value"], 128)
+        edits = params["edits"]
+        _check(action in ("finish-preview", "cancel-job") and _TICKET.fullmatch(job)
+               and type(params["game_id"]) is str and params["game_id"] == self._game
+               and type(params["language"]) is str and params["language"] in wire._LANG
+               and type(edits) is dict and set(edits) <= wire._EDITS
+               and type(params["payload"]) is dict and not params["payload"])
+        for value in edits.values():
+            wire._text(value)
+        kind = "preview" if action == "finish-preview" else "analysis"
+        uses = self._video._uses
+        use = uses.get(job)
+        if (len(uses) != 1 or use is None or use.get("game") != self._game
+                or use.get("kind") != kind or use.get("cancelled") is not True):
+            return {"released": False}
+        released = self._video._finish_use(self._game, job, kind)
+        if released:
+            _check(not self._video._uses)
+            # close() already revoked storage. Do not reopen or revalidate a replaced root.
+            self._video = None
+            self._retiring = False
+        return {"released": released}
+
     def delegate(self, op, params):
+        if self._retiring:
+            return self.finish_retiring(op, params)
         self.revoke_records()
         self._migration = None
-        if self._retiring:
-            # Only a joined worker's exact acknowledgement can release the retained service.
-            _check(op == "workspace_video" and type(params) is dict
-                   and params.get("game_id") == self._game
-                   and params.get("action") in ("finish-preview", "cancel-job")
-                   and type(params.get("value")) is str and _TICKET.fullmatch(params["value"])
-                   and params.get("payload") == {})
-            result = self._video.handle(op, params, repository=self._repository)
-            if type(result) is dict and result == {"released": True}:
-                self._video_idle()
-            return result
         if op == "workspace_knowledge":
             self._video_idle()
             service = self._knowledge_service()

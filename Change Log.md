@@ -7,6 +7,9 @@
 - Describe paged game data and bounded build diagnostics. Native hardware, game tracking and hosted acceptance remain unverified. <!-- OpenAI-Codex_studio_docs_w -->
 
 
+- Describe the candidate distinction between system pointer input and a driver-reported pen on the focused app-owned X11 canvas. Stop when source or event timing is uncertain. Physical pen and Wayland compatibility remain unverified. <!-- OpenAI-Codex_studio_docs_x -->
+- Describe manual input-time alignment for retained, authorized video frames within the same evidence interval and a maximum 1,000 ms offset. Blank new times use the frame time, while blank corrections retain the previous input time. Rejected evidence does not train. After a source change, allow only the old worker to release its lease. Candidate acceptance remains pending. <!-- OpenAI-Codex_studio_docs_x -->
+
 ## Unreleased — Game and video history and recovery review
 
 - Describe the candidate's read-only, paged per-game knowledge and video change history, separate game-data restore review, and explicit active-profile selection. Clarify duplicate physical control restrictions for selected bindings.

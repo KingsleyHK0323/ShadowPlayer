@@ -102,6 +102,10 @@ In **Learning data**, review the source of each example before exporting to a ne
 
 After successful workspace creation, the submitted name field is cleared. JSON files do not support SQLite record operations. Workspace edits remain drafts until saved. Save or discard them before switching or closing. In **Steps**, completed steps appear newest first with bounded, public before-and-after values when available; unsubmitted changes are excluded. If a save response cannot be verified, the draft is retained. Check the file before reopening. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
 
+The unpublished input candidate distinguishes the system pointer from an identified pen. Mouse and touchpad share the system pointer. The Linux X11 candidate can identify a driver-reported stylus only on the focused, app-owned Signal Catch canvas when matching XI2 evidence is available. If the source or event timing cannot be verified, the gesture stops. Physical pen compatibility and Wayland support remain unverified. <!-- OpenAI-Codex_studio_docs_x -->
+
+For a retained video moment, select a locally verified frame from the currently authorized clip before manually annotating it. The frame time and the input time you enter are separate. An entered time must stay within the same evidence interval and at most 1,000 ms from the frame. Leaving a new annotation time blank uses the frame time. Leaving a correction blank keeps the previous input time. Rejected or unverified evidence does not train a model. If the source changes, only the old worker may finish releasing its lease. <!-- OpenAI-Codex_studio_docs_x -->
+
 The hosted native journey uses synthetic actions. Synthetic frame preparation and analysis timings measure those stages only, excluding capture and display. They do not establish frame rate (FPS), human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
 ### Organizing workspace files

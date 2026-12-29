@@ -16,9 +16,13 @@
 //! OpenAI-Codex_TeachGate
 //! OpenAI-Codex_SourceCode02
 //! OpenAI-Codex_BatchShell52
+//! OpenAI-Codex_PenCanvasX
 
 #[path = "canvas_input.rs"]
 mod canvas_input;
+#[cfg(target_os = "linux")]
+#[path = "canvas_x11.rs"]
+mod canvas_x11;
 use canvas_input::{CanvasInput, PointerEffect};
 use crate::cadence::Rates;
 use crate::messages::tr;
@@ -50,6 +54,10 @@ struct Shell {
     keyboard: i32,
     pointer: i32,
     canvas: Rc<RefCell<CanvasInput>>,
+    #[cfg(target_os = "linux")]
+    pen_probe: Rc<RefCell<canvas_x11::WindowPenProbe>>,
+    #[cfg(target_os = "linux")]
+    window_focused: Rc<Cell<bool>>,
     canvas_effect: Rc<Cell<PointerEffect>>,
     last_input: Option<bool>,
     analog_at: Option<Instant>,
@@ -140,6 +148,14 @@ fn canvas_active(page: i32, running: bool, paused: bool, confirming: bool, conse
     page == 2 && running && !paused && !confirming && consented
 }
 
+// A Winit release without a matching XI receipt cannot continue the gesture.
+#[cfg(target_os = "linux")]
+fn checked_pen_hold(hold: canvas_x11::PenHold, window_release: bool) -> canvas_x11::PenHold {
+    if window_release && hold == canvas_x11::PenHold::Active {
+        canvas_x11::PenHold::Invalid
+    } else { hold }
+}
+
 fn defer_canvas_effect(pending: &Cell<PointerEffect>, effect: PointerEffect) {
     match effect {
         PointerEffect::Interrupt | PointerEffect::Unsupported => pending.set(PointerEffect::Interrupt),
@@ -214,6 +230,10 @@ impl Shell {
             keyboard: 0,
             pointer: 0,
             canvas: Rc::new(RefCell::new(CanvasInput::default())),
+            #[cfg(target_os = "linux")]
+            pen_probe: Rc::new(RefCell::new(canvas_x11::WindowPenProbe::default())),
+            #[cfg(target_os = "linux")]
+            window_focused: Rc::new(Cell::new(false)),
             canvas_effect: Rc::new(Cell::new(PointerEffect::None)),
             last_input: None,
             analog_at: None,
@@ -284,6 +304,8 @@ impl Shell {
     }
 
     fn clear_input(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.pen_probe.borrow_mut().revoke();
         self.canvas.borrow_mut().revoke();
         self.canvas_effect.set(PointerEffect::None);
         self.keyboard = 0;
@@ -363,6 +385,26 @@ impl Shell {
             self.pointer = 0;
             self.apply_input(false);
         }
+    }
+
+    // A pen hold must remain verifiable before it can move the practice state.
+    #[cfg(target_os = "linux")]
+    fn check_pen_hold(&mut self, ui: &DeskWindow) -> bool {
+        if !self.canvas.borrow().has_pen_contact() { return true; }
+        let desk = ui.global::<Desk>();
+        let view = self.practice.snapshot();
+        let selected = desk.get_selected_devices();
+        let active = !self.smoke && self.window_focused.get() && selected & 8 != 0
+            && canvas_active(desk.get_page(), view.running, view.paused,
+                desk.get_confirming(), desk.get_consented());
+        let hold = if active { checked_pen_hold(self.pen_probe.borrow_mut().pen_hold(), false) }
+            else { canvas_x11::PenHold::Invalid };
+        if hold == canvas_x11::PenHold::Active { return true; }
+        let effect = self.canvas.borrow_mut().end_pen(hold == canvas_x11::PenHold::Released, selected);
+        self.pen_probe.borrow_mut().revoke();
+        defer_canvas_effect(&self.canvas_effect, effect);
+        self.apply_canvas_effect(ui);
+        false
     }
 
     fn apply_canvas_effect(&mut self, ui: &DeskWindow) {
@@ -789,6 +831,8 @@ impl Shell {
                 let view = self.practice.snapshot();
                 let active = desk.get_page() == 2 && view.running && !view.paused;
                 if !keyboard {
+                    #[cfg(target_os = "linux")]
+                    if dir != 0 && !self.check_pen_hold(ui) { return; }
                     let permitted = canvas_active(desk.get_page(), view.running, view.paused,
                         desk.get_confirming(), desk.get_consented())
                         && self.canvas.borrow_mut().permit(dir, desk.get_selected_devices(), active);
@@ -915,6 +959,16 @@ impl Shell {
             self.last_tick += Duration::from_millis(elapsed);
         }
         let desk = ui.global::<Desk>();
+        #[cfg(target_os = "linux")]
+        {
+            let view = self.practice.snapshot();
+            let active = !self.smoke && self.window_focused.get() && desk.get_selected_devices() & 8 != 0
+                && canvas_active(desk.get_page(), view.running, view.paused,
+                    desk.get_confirming(), desk.get_consented());
+            self.pen_probe.borrow_mut().sync(ui.window(), active);
+            // Resolve a released or invalid pen before advancing the next frame.
+            self.check_pen_hold(ui);
+        }
         if !self.smoke {
             self.monitor.tick(ui);
             self.workspace.tick(ui);
@@ -1147,6 +1201,8 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         let actions = Rc::clone(&actions);
         let canvas = Rc::clone(&state.borrow().canvas);
         let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
+        #[cfg(target_os = "linux")]
+        let pen_probe = Rc::clone(&state.borrow().pen_probe);
         ui.global::<Desk>().on_action(move |op, value| {
             if let Some(ui) = weak_ui.upgrade() {
                 let event = (op.to_string(), value.to_string());
@@ -1156,6 +1212,8 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                         if actions.borrow().is_empty() && canvas_effect.get() == PointerEffect::None {
                             shell.dispatch(&ui, "pointer", &event.1);
                         } else {
+                            #[cfg(target_os = "linux")]
+                            pen_probe.borrow_mut().revoke();
                             canvas.borrow_mut().revoke();
                             defer_canvas_effect(&canvas_effect, PointerEffect::Interrupt);
                         }
@@ -1163,12 +1221,16 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                         drop(shell);
                         if !smoke { schedule(&timer, &period, &state, &actions, &ui); }
                     } else {
+                        #[cfg(target_os = "linux")]
+                        pen_probe.borrow_mut().revoke();
                         canvas.borrow_mut().revoke();
                         defer_canvas_effect(&canvas_effect, PointerEffect::Interrupt);
                     }
                     return;
                 }
                 if event.0 == "stop" || event.0 == "blur" {
+                    #[cfg(target_os = "linux")]
+                    pen_probe.borrow_mut().revoke();
                     let mut queue = actions.borrow_mut();
                     let stop_pending = queue.front().is_some_and(|(op, _)| op == "stop");
                     if event.0 == "stop" || !stop_pending {
@@ -1209,13 +1271,20 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         let canvas_effect = Rc::clone(&state.borrow().canvas_effect);
         // A drop is accepted only while this window is focused. No file is
         // opened here, and a later focus event cannot authorize an earlier drop.
+        #[cfg(target_os = "linux")]
+        let window_focused = Rc::clone(&state.borrow().window_focused);
+        #[cfg(not(target_os = "linux"))]
         let window_focused = Cell::new(false);
+        #[cfg(target_os = "linux")]
+        let pen_probe = Rc::clone(&state.borrow().pen_probe);
         // Window events establish the source; Slint still receives every event.
         ui.window().on_winit_window_event(move |_, event| {
             if let winit::event::WindowEvent::Focused(focused) = event {
                 window_focused.set(*focused);
             }
             if matches!(event, winit::event::WindowEvent::Focused(false)) {
+                #[cfg(target_os = "linux")]
+                pen_probe.borrow_mut().revoke();
                 canvas.borrow_mut().revoke();
                 canvas_effect.set(PointerEffect::None);
                 if let Some(ui) = weak_ui.upgrade() {
@@ -1248,9 +1317,49 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 let active = canvas_active(desk.get_page(), desk.get_running(), desk.get_paused(),
                     desk.get_confirming(), desk.get_consented());
                 let effect = if canvas_effect.get() == PointerEffect::None {
-                    canvas.borrow_mut().window_event(event, desk.get_selected_devices(), active)
+                    #[cfg(target_os = "linux")]
+                    {
+                        let selected = desk.get_selected_devices();
+                        let pen_active = !smoke && active && window_focused.get() && selected & 8 != 0;
+                        let pen_release = pen_active && canvas.borrow().has_pen_contact()
+                            && matches!(event, winit::event::WindowEvent::MouseInput {
+                                button: winit::event::MouseButton::Left,
+                                state: winit::event::ElementState::Released, .. });
+                        let source = if pen_active {
+                            pen_probe.borrow_mut().observe(event)
+                        } else {
+                            pen_probe.borrow_mut().revoke();
+                            canvas_x11::ContactSource::Unavailable
+                        };
+                        if pen_active && source != canvas_x11::ContactSource::Pen
+                            && matches!(event, winit::event::WindowEvent::MouseInput {
+                                button: winit::event::MouseButton::Left,
+                                state: winit::event::ElementState::Pressed, .. })
+                        {
+                            say(&ui, "Pen source could not be verified. Only an explicitly selected mouse can be used.",
+                                "Pen source could not be verified. Only an explicitly selected mouse can be used.",
+                                "無法核實手寫筆來源。只能使用已明確選取的滑鼠。",
+                                "無法確認手寫筆來源。只能使用已明確選取的滑鼠。",
+                                "无法确认手写笔来源。只能使用已明确选中的鼠标。");
+                        }
+                        if pen_release {
+                            // Observe Winit first, then consume the matching XI receipt once.
+                            let hold = checked_pen_hold(pen_probe.borrow_mut().pen_hold(), true);
+                            let effect = canvas.borrow_mut().end_pen_window(hold == canvas_x11::PenHold::Released, selected);
+                            pen_probe.borrow_mut().revoke();
+                            effect
+                        } else if selected & 8 != 0 {
+                            canvas.borrow_mut().window_event_with_pen(event, selected, pen_active, source)
+                        } else {
+                            canvas.borrow_mut().window_event(event, selected, active)
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    { canvas.borrow_mut().window_event(event, desk.get_selected_devices(), active) }
                 } else {
                     // A deferred effect cannot be joined to a new press.
+                    #[cfg(target_os = "linux")]
+                    pen_probe.borrow_mut().revoke();
                     canvas.borrow_mut().revoke();
                     PointerEffect::None
                 };
@@ -1513,6 +1622,18 @@ mod tests {
         assert!(!accepts_direction_input(1, 0, false, true));
         assert!(!accepts_direction_input(1, 0, true, false));
         assert!(!accepts_direction_input(2, 0, true, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pen_hold_requires_a_receipt_for_window_release() {
+        use super::canvas_x11::PenHold;
+        assert_eq!(super::checked_pen_hold(PenHold::Active, false), PenHold::Active);
+        assert_eq!(super::checked_pen_hold(PenHold::Released, false), PenHold::Released);
+        assert_eq!(super::checked_pen_hold(PenHold::Invalid, false), PenHold::Invalid);
+        assert_eq!(super::checked_pen_hold(PenHold::Released, true), PenHold::Released);
+        assert_eq!(super::checked_pen_hold(PenHold::Active, true), PenHold::Invalid);
+        assert_eq!(super::checked_pen_hold(PenHold::Invalid, true), PenHold::Invalid);
     }
 
     #[test]

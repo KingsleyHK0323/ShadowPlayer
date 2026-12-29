@@ -2,6 +2,8 @@
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_JourneyVideoFixV
 //! OpenAI-Codex_EvidenceJourneyW
+//! OpenAI-Codex_MomentJourneyX
+//! OpenAI-Codex_SourceCode01
 //! The fixture uses the production decoder's source fingerprint.
 
 use super::{absent, action, checked_directory, plain_file, Desk, DeskWindow, Studio};
@@ -179,6 +181,42 @@ fn observations(ui: &DeskWindow, entry: &str) -> Option<Vec<(String, String, Str
     Some(result)
 }
 
+// Parse the English projection emitted by studio_video_view::Moment::row.
+fn moment_change(detail: &str) -> Option<u16> {
+    let (change, movement) = detail.strip_prefix("Image change: ")?.split_once(" / 1000 · ")?;
+    let value = change.parse::<u16>().ok()?;
+    if value > 1000 || value.to_string() != change { return None; }
+    if movement != "Image-wide displacement cannot be estimated" {
+        let (horizontal, vertical) = movement.split_once(" · ")?;
+        let displacement = |text: &str, prefix: &str| -> Option<i32> {
+            let number = text.strip_prefix(prefix)?.strip_suffix(" pixels")?;
+            let n = number.parse::<i32>().ok()?;
+            ((-65535..=65535).contains(&n) && format!("{n:+}") == number).then_some(n)
+        };
+        displacement(horizontal, "Estimated image-wide horizontal displacement: ")?;
+        displacement(vertical, "Estimated image-wide vertical displacement: ")?;
+    }
+    Some(value)
+}
+
+// Select only the actual retained moments exposed by the current grant.
+fn moment_index(ui: &DeskWindow, at: &str) -> Option<usize> {
+    let s = ui.global::<Studio>();
+    let rows = s.get_v_moments();
+    if rows.row_count() != 2 || s.get_v_observation_index() != -1 { return None; }
+    let mut selected = None;
+    for (i, expected) in ["0", "500"].iter().enumerate() {
+        let row = rows.row_data(i)?;
+        let change = moment_change(row.detail.as_str())?;
+        if row.title.as_str() != *expected || row.status.as_str() != "Annotation window: 0–999 ms"
+            || (i == 0 && (change != 0 || row.detail.as_str()
+                != "Image change: 0 / 1000 · Image-wide displacement cannot be estimated"))
+            || (i == 1 && change == 0) { return None; }
+        if *expected == at { selected = Some(i); }
+    }
+    selected
+}
+
 impl Probe {
     fn go(&mut self, stage: Stage) { self.stage = stage; self.entered = Instant::now(); }
     fn fail(&mut self, code: &'static str) {
@@ -224,6 +262,12 @@ impl Probe {
             && rows.row_count() == 2 && rows.row_data(index).is_some_and(|r|
                 self.observations.get(index).is_some_and(|old| r.title.as_str() == old.0))
             && detail.contains(target) && detail.contains(name)
+    }
+    // The signed offset must remain visible after correction and subsequent review.
+    fn picked_offset(&self, ui: &DeskWindow, index: usize, target: &str, name: &str, offset: &str) -> bool {
+        self.picked(ui, index, target, name)
+            && ui.global::<Studio>().get_v_evidence_description().as_str().split_whitespace()
+                .any(|part| part.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')')) == offset)
     }
     fn reviewed_rows(&self, ui: &DeskWindow, status: &str) -> bool {
         let rows = ui.global::<Studio>().get_v_observations();
@@ -413,8 +457,9 @@ impl Probe {
                     r.status.as_str() == "object_id" && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY));
                 let Some(index) = matches.next() else { self.fail("video_entry"); return; };
                 if matches.next().is_some() { self.fail("video_entry"); return; }
+                let Some(moment) = moment_index(ui, "0") else { self.fail("video_analyze"); return; };
+                action(ui, "video-select-moment", &moment.to_string());
                 action(ui, "video-select-object", &index.to_string());
-                studio.set_v_annotation_time("0".into());
                 self.go(Stage::LabelZeroDraft); action(ui, "video-draft-changed", "");
             }
             Stage::LabelZeroDraft | Stage::LabelHalfDraft => {
@@ -422,6 +467,7 @@ impl Probe {
                 let zero = self.stage == Stage::LabelZeroDraft;
                 if !self.annotation_matches(ui, &self.entry, ENTRY)
                     || studio.get_v_observations().row_count() != if zero { 0 } else { 1 }
+                    || !studio.get_v_annotation_input_time().is_empty()
                     || studio.get_v_annotation_time().as_str() != if zero { "0" } else { "500" } {
                     self.fail("video_analyze"); return;
                 }
@@ -435,7 +481,8 @@ impl Probe {
                 if !id(row.title.as_str()) || row.detail.as_str() != format!("0 ms · {}", self.entry)
                     || row.status.as_str() != "Confirmed" { self.fail("video_analyze"); return; }
                 self.observations.push((row.title.to_string(), row.detail.to_string(), row.status.to_string()));
-                studio.set_v_annotation_time("500".into());
+                let Some(moment) = moment_index(ui, "500") else { self.fail("video_analyze"); return; };
+                action(ui, "video-select-moment", &moment.to_string());
                 self.go(Stage::LabelHalfDraft); action(ui, "video-draft-changed", "");
             }
             Stage::LabelHalf => {
@@ -471,13 +518,14 @@ impl Probe {
                 let Some(index) = rows.next() else { self.fail("video_entry"); return; };
                 if rows.next().is_some() { self.fail("video_entry"); return; }
                 action(ui, "video-select-object", &index.to_string());
-                studio.set_v_annotation_time("0".into());
+                studio.set_v_annotation_input_time("80".into());
                 self.go(Stage::CorrectionDraft); action(ui, "video-draft-changed", "");
             }
             Stage::CorrectionDraft => {
                 if !ready { return; }
                 if !self.picked(ui, 0, &self.entry, ENTRY) || !self.annotation_matches(ui, &self.alternate, ALTERNATE)
-                    || studio.get_v_annotation_time().as_str() != "0" { self.fail("video_analyze"); return; }
+                    || studio.get_v_annotation_time().as_str() != "0"
+                    || studio.get_v_annotation_input_time().as_str() != "80" { self.fail("video_analyze"); return; }
                 self.go(Stage::Corrected); action(ui, "video-correct-observation", "0");
             }
             Stage::Corrected => {
@@ -486,7 +534,7 @@ impl Probe {
             }
             Stage::ConfirmPick => {
                 if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
-                if !self.picked(ui, 0, &self.alternate, ALTERNATE) { self.fail("video_analyze"); return; }
+                if !self.picked_offset(ui, 0, &self.alternate, ALTERNATE, "+80") { self.fail("video_analyze"); return; }
                 self.go(Stage::Confirmed); action(ui, "video-confirm-observation", "0");
             }
             Stage::Confirmed => {
@@ -495,7 +543,7 @@ impl Probe {
             }
             Stage::RejectPick => {
                 if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
-                if !self.picked(ui, 0, &self.alternate, ALTERNATE) { self.fail("video_analyze"); return; }
+                if !self.picked_offset(ui, 0, &self.alternate, ALTERNATE, "+80") { self.fail("video_analyze"); return; }
                 self.go(Stage::Rejected); action(ui, "video-reject-observation", "0");
             }
             Stage::Rejected => {
@@ -504,7 +552,7 @@ impl Probe {
             }
             Stage::RejectInspect => {
                 if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
-                if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.reviewed_rows(ui, "Rejected") {
+                if !self.picked_offset(ui, 0, &self.alternate, ALTERNATE, "+80") || !self.reviewed_rows(ui, "Rejected") {
                     self.fail("video_analyze"); return;
                 }
                 self.go(Stage::RejectClear); action(ui, "video-clear-observation", "");
@@ -526,7 +574,7 @@ impl Probe {
             }
             Stage::RestorePick => {
                 if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
-                if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.reviewed_rows(ui, "Rejected") {
+                if !self.picked_offset(ui, 0, &self.alternate, ALTERNATE, "+80") || !self.reviewed_rows(ui, "Rejected") {
                     self.fail("video_analyze"); return;
                 }
                 let catalog = studio.get_v_catalog();
@@ -536,13 +584,15 @@ impl Probe {
                 let Some(index) = rows.next() else { self.fail("video_entry"); return; };
                 if rows.next().is_some() { self.fail("video_entry"); return; }
                 action(ui, "video-select-object", &index.to_string());
-                studio.set_v_annotation_time("0".into());
+                // Restore the original input time explicitly; an empty value retains 80 ms.
+                studio.set_v_annotation_input_time("0".into());
                 self.go(Stage::RestoreDraft); action(ui, "video-draft-changed", "");
             }
             Stage::RestoreDraft => {
                 if !ready { return; }
                 if !self.picked(ui, 0, &self.alternate, ALTERNATE) || !self.annotation_matches(ui, &self.entry, ENTRY)
-                    || studio.get_v_annotation_time().as_str() != "0" { self.fail("video_analyze"); return; }
+                    || studio.get_v_annotation_time().as_str() != "0"
+                    || studio.get_v_annotation_input_time().as_str() != "0" { self.fail("video_analyze"); return; }
                 self.go(Stage::Restored); action(ui, "video-correct-observation", "0");
             }
             Stage::Restored => {
@@ -551,7 +601,7 @@ impl Probe {
             }
             Stage::RestoreConfirmPick => {
                 if !ready || studio.get_v_observation_index() != 0 || studio.get_v_evidence_description().is_empty() { return; }
-                if !self.picked(ui, 0, &self.entry, ENTRY) || !self.restored_rows(ui, "Corrected") {
+                if !self.picked_offset(ui, 0, &self.entry, ENTRY, "+0") || !self.restored_rows(ui, "Corrected") {
                     self.fail("video_analyze"); return;
                 }
                 self.go(Stage::RestoreConfirmed); action(ui, "video-confirm-observation", "0");
@@ -562,8 +612,9 @@ impl Probe {
                 let export = self.root.join("journey.spvideo");
                 let Some(path) = export.to_str() else { self.fail("video_export"); return; };
                 if !checked_directory(&self.root) || !absent(&export) { self.fail("video_export"); return; }
-                // Restore the last saved editor time before exporting the complete game.
-                studio.set_v_annotation_time("500".into());
+                // Select the retained second moment without modifying any saved review.
+                let Some(moment) = moment_index(ui, "500") else { self.fail("video_export"); return; };
+                action(ui, "video-select-moment", &moment.to_string());
                 studio.set_v_transfer_path(path.into());
                 self.go(Stage::ExportDraft); action(ui, "video-draft-changed", "");
             }
@@ -573,6 +624,7 @@ impl Probe {
                 if !checked_directory(&self.root) || !absent(&export)
                     || export.to_str() != Some(studio.get_v_transfer_path().as_str())
                     || studio.get_v_annotation_time().as_str() != "500"
+                    || !studio.get_v_annotation_input_time().is_empty()
                     || studio.get_v_observation_index() != -1
                     || observations(ui, &self.entry).as_ref() != Some(&self.observations)
                     || !studio.get_v_can_transfer() { self.fail("video_export"); return; }

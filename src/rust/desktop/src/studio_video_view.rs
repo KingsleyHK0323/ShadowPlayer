@@ -1,3 +1,4 @@
+//! OpenAI-Codex_MomentHostX
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_BatchHost52
@@ -17,7 +18,7 @@ pub(super) struct Edits {
     pub video_path: String, pub clip_start: String, pub clip_end: String,
     pub region_left: String, pub region_top: String, pub region_right: String, pub region_bottom: String,
     pub mask_left: String, pub mask_top: String, pub mask_right: String, pub mask_bottom: String,
-    pub annotation_time: String, pub annotation_label: String, pub annotation_value: String,
+    pub annotation_time: String, pub annotation_input_time: String, pub annotation_label: String, pub annotation_value: String,
     pub configuration_name: String, pub configuration_value: String, pub catalog_query: String,
     pub sync_source_clip: String, pub sync_target_clip: String, pub sync_source_time: String,
     pub sync_target_time: String, pub transfer_path: String,
@@ -33,6 +34,7 @@ impl Edits {
             region_bottom: s.get_v_region_bottom().to_string(), mask_left: s.get_v_mask_left().to_string(),
             mask_top: s.get_v_mask_top().to_string(), mask_right: s.get_v_mask_right().to_string(),
             mask_bottom: s.get_v_mask_bottom().to_string(), annotation_time: s.get_v_annotation_time().to_string(),
+            annotation_input_time: s.get_v_annotation_input_time().to_string(),
             annotation_label: s.get_v_annotation_label().to_string(), annotation_value: s.get_v_annotation_value().to_string(),
             configuration_name: s.get_v_configuration_name().to_string(),
             configuration_value: s.get_v_configuration_value().to_string(), catalog_query: s.get_v_catalog_query().to_string(),
@@ -47,7 +49,7 @@ impl Edits {
         s.set_v_video_path("".into()); s.set_v_clip_start("".into()); s.set_v_clip_end("".into());
         s.set_v_region_left("".into()); s.set_v_region_top("".into()); s.set_v_region_right("".into()); s.set_v_region_bottom("".into());
         s.set_v_mask_left("".into()); s.set_v_mask_top("".into()); s.set_v_mask_right("".into()); s.set_v_mask_bottom("".into());
-        s.set_v_annotation_time("".into()); s.set_v_annotation_label("".into()); s.set_v_annotation_value("".into());
+        s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into()); s.set_v_annotation_label("".into()); s.set_v_annotation_value("".into());
         s.set_v_configuration_name("".into()); s.set_v_configuration_value("".into()); s.set_v_catalog_query("".into());
         s.set_v_sync_source_clip("".into()); s.set_v_sync_target_clip("".into());
         s.set_v_sync_source_time("".into()); s.set_v_sync_target_time("".into()); s.set_v_transfer_path("".into());
@@ -62,6 +64,59 @@ pub(super) fn language(ui: &DeskWindow) -> &'static str {
 #[serde(deny_unknown_fields)]
 pub(super) struct Clip {
     pub title: String, pub path: String, pub start: String, pub end: String, pub status: String,
+}
+
+// Image measurements never establish an input label.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Moment {
+    pub frame_ms: u64, pub start_ms: u64, pub end_ms: u64, pub change_milli: u16,
+    #[serde(deserialize_with = "required_i32")] pub dx: Option<i32>,
+    #[serde(deserialize_with = "required_i32")] pub dy: Option<i32>,
+}
+
+fn required_i32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
+    Option::<i32>::deserialize(d)
+}
+
+impl Moment {
+    pub fn valid_for(&self, start: u64, end: u64) -> bool {
+        let window = (self.frame_ms.saturating_sub(1000).max(start),
+            self.frame_ms.saturating_add(1001).min(end));
+        start <= self.start_ms && self.start_ms <= self.frame_ms && self.frame_ms < self.end_ms
+            && self.end_ms <= end && self.change_milli <= 1000
+            && ((self.start_ms, self.end_ms) == window
+                || (self.start_ms == self.frame_ms && self.end_ms == self.frame_ms.saturating_add(1)))
+            && match (self.dx, self.dy) {
+                (None, None) => true,
+                (Some(x), Some(y)) => (-65535..=65535).contains(&x) && (-65535..=65535).contains(&y),
+                _ => false,
+            }
+    }
+
+    fn row(&self, lang: i32) -> VideoEntry {
+        let label = crate::messages::tr(lang, "Image change", "Image change", "畫面變化", "畫面變化", "画面变化");
+        let movement = match (self.dx, self.dy) {
+            (Some(x), Some(y)) => {
+                let horizontal = crate::messages::tr(lang, "Estimated image-wide horizontal displacement",
+                    "Estimated image-wide horizontal displacement", "畫面整體估算水平位移",
+                    "畫面整體估算水平位移", "画面整体估算水平位移");
+                let vertical = crate::messages::tr(lang, "Estimated image-wide vertical displacement",
+                    "Estimated image-wide vertical displacement", "畫面整體估算垂直位移",
+                    "畫面整體估算垂直位移", "画面整体估算垂直位移");
+                let unit = crate::messages::tr(lang, "pixels", "pixels", "像素", "像素", "像素");
+                format!("{horizontal}: {x:+} {unit} · {vertical}: {y:+} {unit}")
+            }
+            _ => crate::messages::tr(lang, "Image-wide displacement cannot be estimated",
+                "Image-wide displacement cannot be estimated", "無法估算畫面整體位移",
+                "無法估算畫面整體位移", "无法估算画面整体位移").to_string(),
+        };
+        let window = crate::messages::tr(lang, "Annotation window", "Annotation window",
+            "可標註時間窗", "可標註時間窗", "可标注时间窗");
+        VideoEntry { title: self.frame_ms.to_string().into(),
+            detail: format!("{label}: {} / 1000 · {movement}", self.change_milli).into(),
+            status: format!("{window}: {}–{} ms", self.start_ms, self.end_ms - 1).into() }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -186,7 +241,7 @@ pub(super) struct StopJob { pub job_id: String, pub kind: StopKind }
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct View {
-    pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub configurations: Vec<Entry>,
+    pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub moments: Vec<Moment>, pub configurations: Vec<Entry>,
     pub catalog: Vec<Entry>, pub sync_maps: Vec<Entry>, pub storage_items: Vec<Storage>,
     #[serde(deserialize_with = "required_evidence")]
     pub selected_evidence: Option<SelectedEvidence>,
@@ -230,7 +285,7 @@ impl View {
             || !v.progress.is_finite() || !(0.0..=1.0).contains(&v.progress)
             || [v.clips.len(), v.masks.len(), v.observations.len(), v.configurations.len(),
                 v.catalog.len(), v.sync_maps.len(), v.storage_items.len()].iter().any(|n| *n > 4096)
-            || v.clips.len() > 256 || v.masks.len() > 64 || v.storage_items.len() != v.clips.len()
+            || v.clips.len() > 256 || v.masks.len() > 64 || v.moments.len() > 256 || v.storage_items.len() != v.clips.len()
             || v.storage_recoveries.len() > 4096 || v.stop_jobs.len() > 256
             || v.storage_recoveries.iter().any(|r| !hex(&r.id, 32))
             || v.stop_jobs.iter().any(|j| !hex(&j.job_id, 32))
@@ -249,6 +304,13 @@ impl View {
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
                 | "review_detail" | "prediction"))
         { return None; }
+        if !v.moments.is_empty() {
+            let (clip, _) = v.selected()?;
+            let start = super::milliseconds(&clip.start)?;
+            let end = super::milliseconds(&clip.end)?;
+            if !v.region_authorized || v.moments.iter().any(|m| !m.valid_for(start, end))
+                || v.moments.windows(2).any(|w| w[0].frame_ms >= w[1].frame_ms) { return None; }
+        }
         if v.observations.iter().any(|r| !hex(&r.title, 32))
             || v.observations.iter().enumerate().any(|(i, r)| v.observations[..i].iter().any(|p| p.title == r.title))
             || !v.evidence_consistent()
@@ -266,6 +328,12 @@ impl View {
         let Some((_, clip)) = self.selected() else { return false; };
         self.selected_evidence.as_ref().is_some_and(|e|
             e.valid() && e.proposal_id == row.title && e.clip_id == clip.title)
+    }
+
+    pub(super) fn paint_moments(ui: &DeskWindow, moments: &[Moment]) {
+        let lang = ui.global::<Desk>().get_lang();
+        ui.global::<Studio>().set_v_moments(slint::ModelRc::new(slint::VecModel::from(
+            moments.iter().map(|m| m.row(lang)).collect::<Vec<_>>())));
     }
 
     pub(super) fn clear_evidence(ui: &DeskWindow) {
@@ -324,7 +392,7 @@ impl View {
             || fresh.can_pause || fresh.can_resume || fresh.can_cancel
             || self.clip_index != fresh.clip_index || self.storage_index != fresh.storage_index
             || self.observation_index != fresh.observation_index || self.observations != fresh.observations
-            || self.selected_evidence != fresh.selected_evidence
+            || self.selected_evidence != fresh.selected_evidence || self.moments != fresh.moments
             || selection(self) != selection(fresh)
             || self.region_authorized != fresh.region_authorized
             || self.extra.get("area_revision") != fresh.extra.get("area_revision")
@@ -356,7 +424,7 @@ impl View {
         s.set_v_masks(model(&self.masks)); s.set_v_observations(model(&self.observations));
         s.set_v_configurations(model(&self.configurations)); s.set_v_catalog(model(&self.catalog)); s.set_v_sync_maps(model(&self.sync_maps));
         s.set_v_storage_items(slint::ModelRc::new(slint::VecModel::from(self.storage_items.iter().map(|r| VideoStorageItem {
-            title: r.title.as_str().into(), path: r.path.as_str().into(),
+            title: r.title.as_str().into(), path: r.path.as_str().into(), clip_sha256: r.clip_sha256.as_str().into(),
             size: if r.size.is_empty() { unknown(ui) } else { r.size.as_str().into() },
             references: if r.references.is_empty() { unknown(ui) } else { r.references.as_str().into() },
             delete_token: "".into(),

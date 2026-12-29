@@ -5,6 +5,8 @@ OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
 OpenAI-Codex_RecoveryServiceV
 OpenAI-Codex_EvidenceServiceW
+OpenAI-Codex_MomentServiceX
+OpenAI-Codex_WindowProofX
 """
 import copy
 from contextlib import contextmanager
@@ -318,6 +320,64 @@ class NativeVideoTests(unittest.TestCase):
         self.assertNotEqual(self.call("reject-observation", "0", payload=payload)["status_code"], "saved")
         self.assertEqual(self.repo.writes, before)
 
+    def test_moments_and_separate_input_times_require_current_local_grant(self):
+        self.call("add-clip", edits={"video_path": "/private/long.mp4", "clip_start": "0",
+                                    "clip_end": "5000"}, payload={"clip_sha256": SHA})
+        token = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.call("confirm-review", token, edits=AREA)
+        job = self.call("analyze", edits=AREA)["job"]
+        view = self.call("ingest", payload=batch(job, [frame(1000), frame(2000), frame(3000)]))
+        self.assertEqual([(m["frame_ms"], m["start_ms"], m["end_ms"]) for m in view["moments"]],
+                         [(1000, 0, 2001), (2000, 1000, 3001), (3000, 2000, 4001)])
+        self.assertEqual((view["moments"][0]["change_milli"], view["moments"][0]["dx"],
+                          view["moments"][0]["dy"]), (10, None, None))
+        before = self.repo.writes
+        invalid = self.call("save-annotation", edits={"annotation_time": "1000",
+                            "annotation_input_time": "2001", "annotation_value": json.dumps(LINK)})
+        self.assertNotEqual(invalid["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        result = self.call("save-annotation", edits={"annotation_time": "1000",
+                           "annotation_input_time": "0", "annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "saved")
+        self.assertEqual(result["observations"][0]["detail"], f"1000 ms · {BINDING}")
+        result = self.review_evidence("correct-observation", edits={"annotation_input_time": "2000",
+                                      "annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "saved")
+        result = self.review_evidence("correct-observation", edits={"annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "saved")
+        reviews = self.repo.read(GAME, "video")[1]["book"]["reviews"]
+        self.assertEqual(reviews[-1]["replacement"]["input_ms"], 2000)
+        selected = self.select_evidence()
+        self.assertIn("+1000", selected["description"])
+        before = self.repo.writes
+        for value in ("2001", "-1", "１"):
+            with self.subTest(value=value):
+                result = self.review_evidence("correct-observation", edits={
+                    "annotation_input_time": value, "annotation_value": json.dumps(LINK)})
+                self.assertNotEqual(result["status_code"], "saved")
+                self.assertEqual(self.repo.writes, before)
+        result = self.review_evidence("confirm-observation", edits={"annotation_input_time": "0"})
+        self.assertEqual(result["status_code"], "saved")
+        reviews = self.repo.read(GAME, "video")[1]["book"]["reviews"]
+        self.assertEqual(reviews[-1]["replacement"]["input_ms"], 2000)
+        self.assertEqual(self.review_evidence("reject-observation",
+                         edits={"annotation_input_time": "0"})["status_code"], "saved")
+        # Two explicit annotations may share one retained frame without duplicating it.
+        for at in ("1000", "3000"):
+            result = self.call("save-annotation", edits={"annotation_time": at,
+                               "annotation_input_time": "", "annotation_value": json.dumps(LINK)})
+            self.assertEqual(result["status_code"], "saved")
+        state = self.repo.read(GAME, "video")[1]
+        self.assertEqual(len(state["features"]), 3)
+        self.assertEqual(len(state["book"]["proposals"]), 3)
+        self.assertEqual(state["book"]["proposals"][-1]["link"]["input_ms"], 3000)
+        self.assertEqual(self.call("leave")["moments"], [])
+        self.assertEqual(self.call("refresh")["moments"], [])
+        before = self.repo.writes
+        self.assertNotEqual(self.call("save-annotation", edits={"annotation_time": "1000",
+                            "annotation_value": json.dumps(LINK)})["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+
     def test_selected_review_uses_receipt_not_editor_draft(self):
         self.authorize()
         job = self.call("analyze", edits=AREA)["job"]
@@ -340,6 +400,58 @@ class NativeVideoTests(unittest.TestCase):
         self.assertEqual(self.repo.writes, before + 1)
         self.assertEqual(self.repo.read(GAME, "video")[1]["book"]["reviews"][-1]["decision"], "confirm")
 
+    def test_changed_window_cannot_reuse_a_local_receipt(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        revision, state = self.repo.read(GAME, "video")
+        book, features, _ = native_video._model(state)
+        clip = state["clips"][0]
+        feature = next(f for f in features if f.frame.at_ms == 100)
+        self.assertTrue(self.video._moment_verified(GAME, book, clip, feature))
+        changed = copy.deepcopy(state)
+        evidence = next(e for e in changed["book"]["evidence"] if e["id"] == feature.evidence_id)
+        evidence.update(start_ms=100, end_ms=101)
+        changed_book, _, _ = native_video._model(changed)
+        self.assertFalse(self.video._moment_verified(GAME, changed_book, clip, feature))
+        self.repo.write(GAME, "video", revision, changed, "external")
+        self.call("refresh")
+        self.assertFalse(self.video._local_features)
+        self.storage.bind_source(self.repo, GAME, clip["id"], clip["path"], SHA)
+        selected = self.select_evidence()
+        self.assertFalse(selected["can_confirm"])
+        self.assertFalse(selected["can_correct"])
+        before = self.repo.writes
+        result = self.call("confirm-observation", "0", payload={
+            "proposal_id": selected["proposal_id"], "receipt": selected["receipt"]})
+        self.assertNotEqual(result["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        token = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.call("confirm-review", token, edits=AREA)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        result = self.call("save-annotation", edits={"annotation_time": "100",
+                           "annotation_value": json.dumps(LINK)})
+        self.assertEqual(result["status_code"], "saved")
+        self.assertTrue(self.select_evidence(1)["can_confirm"])
+
+    def test_window_validation_rejects_nonstandard_and_wrong_scope(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        _, state = self.repo.read(GAME, "video")
+        book, features, _ = native_video._model(state)
+        clip = state["clips"][0]
+        feature = features[0]
+        self.assertTrue(self.video._valid_window(book, clip, feature))
+        altered = copy.deepcopy(state)
+        evidence = next(e for e in altered["book"]["evidence"] if e["id"] == feature.evidence_id)
+        evidence["end_ms"] -= 1
+        altered_book, _, _ = native_video._model(altered)
+        self.assertFalse(self.video._valid_window(altered_book, clip, feature))
+        self.assertFalse(self.video._moment_verified(GAME, altered_book, clip, feature))
+
     def test_host_correction_uses_only_the_verified_frame_time_and_explicit_link(self):
         self.authorize()
         job = self.call("analyze", edits=AREA)["job"]
@@ -357,8 +469,6 @@ class NativeVideoTests(unittest.TestCase):
                 self.assertEqual(reviews[-1]["replacement"], {**replacement, "input_ms": 100})
         for edits in (
                 {"annotation_time": "200", "annotation_value": json.dumps(replacement)},
-                {"annotation_time": 100, "annotation_value": json.dumps(replacement)},
-                {"annotation_time": None, "annotation_value": json.dumps(replacement)},
                 {"annotation_time": "", "annotation_value": ""},
                 {"annotation_value": json.dumps({"binding_id": None, "object_id": None, "card_id": None})},
                 {"annotation_value": "{}"}):
@@ -367,6 +477,19 @@ class NativeVideoTests(unittest.TestCase):
                 result = self.review_evidence("correct-observation", edits=edits)
                 self.assertNotEqual(result["status_code"], "saved")
                 self.assertEqual(self.repo.writes, before)
+        # The host validates wire types before returning a service view.
+        for field in ("annotation_time", "annotation_input_time"):
+            for value in (100, None, True):
+                with self.subTest(field=field, value=value):
+                    before = self.repo.writes
+                    saved = self.repo.read(GAME, "video")
+                    bound = copy.deepcopy(self.storage.bound)
+                    with self.assertRaises(ValueError):
+                        self.review_evidence("correct-observation", edits={
+                            field: value, "annotation_value": json.dumps(replacement)})
+                    self.assertEqual(self.repo.writes, before)
+                    self.assertEqual(self.repo.read(GAME, "video"), saved)
+                    self.assertEqual(self.storage.bound, bound)
         before = self.repo.writes
         result = self.call("save-annotation", edits={"annotation_time": "", "annotation_value": json.dumps(LINK)})
         self.assertNotEqual(result["status_code"], "saved")

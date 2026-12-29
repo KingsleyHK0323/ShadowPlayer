@@ -1,3 +1,4 @@
+//! OpenAI-Codex_MomentHostX
 //! Local video host. The shared engine owns evidence and persistence.
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_BatchHost52
@@ -172,6 +173,39 @@ fn supported_interval(start: &str, end: &str) -> Option<(u64, u64)> {
     }
     let (start, end) = (strict_ms(start)?, strict_ms(end)?);
     (start < end && end <= 3_600_000 && end - start <= 120_000).then_some((start, end))
+}
+
+// Annotation times use the same bounded ASCII wire format as the service.
+fn annotation_ms(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.is_ascii() { return None; }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return (s.len() <= 12).then(|| s.parse().ok()).flatten();
+    }
+    let mut parts = s.split(':');
+    let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !(1..=6).contains(&hours.len())
+        || !hours.bytes().all(|b| b.is_ascii_digit()) || minutes.len() != 2
+        || !minutes.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let sec = match seconds.split_once('.') {
+        Some((sec, frac)) if (1..=3).contains(&frac.len()) && frac.bytes().all(|b| b.is_ascii_digit()) => sec,
+        Some(_) => return None,
+        None => seconds,
+    };
+    if sec.len() != 2 || !sec.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    milliseconds(s)
+}
+
+fn input_in_window(text: &str, moment: &view::Moment) -> bool {
+    text.is_empty() || annotation_ms(text).is_some_and(|t| moment.start_ms <= t && t < moment.end_ms)
+}
+
+fn moment_notice(ui: &DeskWindow) {
+    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
+        "Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
+        "Image frame selected. Enter the actual input time if known. Blank uses the frame time for a new annotation. Earlier input is negative and later input is positive.",
+        "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
+        "已選取畫面影格。如知道實際輸入時間，請填寫。新增時留空會採用影格時間。輸入早於畫面為負偏移，晚於畫面為正偏移。",
+        "已选择画面帧。如知道实际输入时间，请填写。新增时留空会采用帧时间。输入早于画面为负偏移，晚于画面为正偏移。"));
 }
 
 fn interval_error(ui: &DeskWindow) {
@@ -430,13 +464,14 @@ struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
-    batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>,
+    batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
 }
 // Only a successfully acknowledged ingest may publish these local frame times.
 // No source pixels or user-entered values are retained here.
 #[derive(Clone)]
 struct DecodedEvidence {
     grant: Grant, epoch: u64, job: Job, interval: (u64, u64), area_revision: i64, at_ms: u64,
+    metrics: (u16, Option<i32>, Option<i32>),
 }
 
 fn scope_revision(v: &View) -> Option<i64> {
@@ -473,12 +508,13 @@ fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Optio
     if p.action != "ingest" || !p.write || fresh.status_code != view::StatusCode::Analyzed
         || scope_revision(fresh) != Some(revision) || retained != p.ingest_times.len() as u64
         || p.ingest_times.is_empty() || p.ingest_times.len() > job.review_budget
+        || p.ingest_metrics.len() != p.ingest_times.len()
         || p.ingest_times.iter().any(|t| *t < interval.0 || *t >= interval.1)
         || p.ingest_times.windows(2).any(|w| w[0] >= w[1])
         || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
     { return None; }
-    Some(p.ingest_times.iter().map(|at_ms| DecodedEvidence { grant:grant.clone(), epoch:p.epoch,
-        job:job.clone(), interval, area_revision:revision, at_ms:*at_ms }).collect())
+    Some(p.ingest_times.iter().zip(&p.ingest_metrics).map(|(at_ms, metrics)| DecodedEvidence { grant:grant.clone(), epoch:p.epoch,
+        job:job.clone(), interval, area_revision:revision, at_ms:*at_ms, metrics:*metrics }).collect())
 }
 
 fn annotation_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant,
@@ -585,12 +621,25 @@ fn review_request(p: &Pending) -> bool {
         "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery" | "confirm-review")
 }
 
+#[derive(Clone)]
+struct MomentChoice { grant: Grant, epoch: u64, revision: i64, moment: view::Moment }
+
+// A visible time is usable only while its native decode proof and live grant agree.
+fn moment_proven(moment: &view::Moment, context: &Context, epoch: u64, grant: &Grant,
+                 edits: &Edits, v: &View, decoded: &[DecodedEvidence]) -> bool {
+    v.region_authorized && v.moments.contains(moment)
+        && decoded.iter().filter(|d| d.matches(context, epoch, grant, edits, v, moment.frame_ms)).count() == 1
+        && decoded.iter().any(|d| d.matches(context, epoch, grant, edits, v, moment.frame_ms)
+            && d.metrics == (moment.change_milli, moment.dx, moment.dy))
+}
+
 #[derive(Default)]
 pub(super) struct VideoHost {
     context: Option<Context>, epoch: u64, view: Option<View>, baseline: Option<Edits>, dirty: bool,
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
     invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
+    moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
     seek: Option<Seek>, paused: bool,
@@ -618,8 +667,10 @@ impl VideoHost {
             && self.probe.is_none() && self.retiring_probes.is_empty() && self.play_decode.is_none() && !self.write_pending()
     }
     /// Called by the shell after it has cancelled the old connection once.
-    pub(super) fn engine_revoked(&mut self, _ui: &DeskWindow) -> bool {
+    pub(super) fn engine_revoked(&mut self, ui: &DeskWindow) -> bool {
         if !self.revoke_required() { return false; }
+        self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
+        View::paint_moments(ui, &[]);
         self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
         self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
         self.observation_clear_needed = false; self.observation_lang = None;
@@ -676,6 +727,10 @@ impl VideoHost {
     }
 
     fn invalidate_observation(&mut self, ui: &DeskWindow) {
+        if self.observation_scope.is_some() {
+            let s = ui.global::<Studio>();
+            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+        }
         if self.view.as_ref().is_some_and(|v| v.observation_index >= 0)
             || self.pending.as_ref().is_some_and(|p| p.action == "select-observation") {
             self.observation_clear_needed = true;
@@ -695,6 +750,77 @@ impl VideoHost {
             && milliseconds(&clip.end) == milliseconds(&edits.clip_end)
             && supported_interval(&edits.clip_start, &edits.clip_end).is_some()
             && self.review_evidence.iter().any(|e| e.matches(proposal, grant, &edits, v))
+    }
+
+    fn clear_moment(&mut self, ui: &DeskWindow) {
+        if let Some(choice) = self.moment_choice.take() {
+            let s = ui.global::<Studio>();
+            if annotation_ms(&s.get_v_annotation_time()) == Some(choice.moment.frame_ms) {
+                s.set_v_annotation_time("".into());
+            }
+            s.set_v_annotation_input_time("".into());
+        }
+    }
+
+    fn available_moments(&self, ui: &DeskWindow) -> Vec<(usize, view::Moment)> {
+        if self.faulted || self.revoke_needed { return vec![]; }
+        let (Some(scope), Some(v)) = (self.media_scope(ui), self.view.as_ref()) else { return vec![]; };
+        v.moments.iter().enumerate().filter(|(_, m)|
+            moment_proven(m, &scope.grant.context, self.epoch, &scope.grant, &scope.edits, v, &self.decoded_evidence))
+            .map(|(i, m)| (i, m.clone())).collect()
+    }
+
+    fn render_moments(&mut self, ui: &DeskWindow) {
+        let rows = self.available_moments(ui);
+        let lang = ui.global::<Desk>().get_lang();
+        if self.published_moments != rows || self.moment_lang != Some(lang) {
+            View::paint_moments(ui, &rows.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>());
+            self.published_moments = rows; self.moment_lang = Some(lang);
+        }
+        if self.moment_choice.as_ref().is_some_and(|c|
+            self.grant.as_ref() != Some(&c.grant) || self.epoch != c.epoch
+                || !self.view.as_ref().is_some_and(|v| scope_revision(v) == Some(c.revision))
+                || !self.published_moments.iter().any(|(_, m)| *m == c.moment)
+                || annotation_ms(&Edits::read(ui).annotation_time) != Some(c.moment.frame_ms)) {
+            self.clear_moment(ui);
+        }
+    }
+
+    fn select_moment(&mut self, ui: &DeskWindow, value: &str) {
+        let index = value.parse::<usize>().ok().filter(|i| i.to_string() == value);
+        let rows = self.available_moments(ui);
+        let selected = index.and_then(|i| self.published_moments.get(i))
+            .filter(|r| rows.contains(r));
+        let (Some((_, moment)), Some(grant), Some(v)) = (selected, self.grant.as_ref(), self.view.as_ref())
+            else { evidence_notice(ui); return; };
+        if self.busy() || self.review.is_some() || v.busy || v.paused || !v.stop_jobs.is_empty()
+            || v.extra.contains_key("confirmation") || v.observation_index != -1
+            || ui.global::<Studio>().get_v_observation_index() != -1 || self.observation_clear_needed
+        { evidence_notice(ui); return; }
+        let Some(revision) = scope_revision(v) else { evidence_notice(ui); return; };
+        let moment = moment.clone();
+        self.moment_choice = Some(MomentChoice { grant:grant.clone(), epoch:self.epoch, revision, moment:moment.clone() });
+        let s = ui.global::<Studio>();
+        s.set_v_annotation_time(moment.frame_ms.to_string().into());
+        s.set_v_annotation_input_time("".into());
+        moment_notice(ui);
+    }
+
+    fn annotation_allowed(&self, ui: &DeskWindow, correction: bool) -> bool {
+        let edits = Edits::read(ui);
+        let (Some(scope), Some(v)) = (self.media_scope(ui), self.view.as_ref()) else { return false; };
+        let at = if correction {
+            let Some(e) = v.selected_evidence.as_ref() else { return false; };
+            let Some(proof) = self.review_evidence.iter().find(|p|
+                p.matches(&e.proposal_id, &scope.grant, &edits, v)) else { return false; };
+            proof.at_ms
+        } else {
+            if v.observation_index != -1 { return false; }
+            let Some(at) = annotation_ms(&edits.annotation_time) else { return false; };
+            at
+        };
+        self.available_moments(ui).iter().any(|(_, m)|
+            m.frame_ms == at && input_in_window(&edits.annotation_input_time, m))
     }
 
     fn media_scope(&self, ui: &DeskWindow) -> Option<MediaScope> {
@@ -896,6 +1022,8 @@ impl VideoHost {
     }
 
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
+        View::paint_moments(ui, &[]);
         self.revoke_needed = true;
         self.stop_size(); self.stop_playback(ui, 0);
         self.cancel_batch();
@@ -1037,6 +1165,8 @@ impl VideoHost {
             "无法核实视频操作，请重新查看所选项目。"));
     }
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
+        self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
+        View::paint_moments(ui, &[]);
         self.retire();
         self.view = None; self.grant = None; self.bound.clear(); self.last_frame = None;
         self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
@@ -1180,6 +1310,7 @@ impl VideoHost {
             }
             "save-annotation" => {
                 base.annotation_time.clone_from(&e.annotation_time);
+                base.annotation_input_time.clone_from(&e.annotation_input_time);
                 base.annotation_label.clone_from(&e.annotation_label);
                 base.annotation_value.clone_from(&e.annotation_value);
             }
@@ -1254,6 +1385,7 @@ impl VideoHost {
 
     /// Drop only review authority. Submitted writes and active decoding continue.
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.clear_moment(ui);
         self.invalidate_observation(ui);
         self.cancel_batch();
         if self.size_state == 1 { self.stop_size(); }
@@ -1281,6 +1413,8 @@ impl VideoHost {
     }
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
+        self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
+        View::paint_moments(ui, &[]);
         View::clear_recovery(ui);
         self.epoch = self.epoch.wrapping_add(1);
         self.refresh_after_release = None;
@@ -1335,6 +1469,7 @@ impl VideoHost {
         if matches!(action, "select-observation" | "clear-observation" | "confirm-observation" | "reject-observation" | "correct-observation") {
             // Confirmation and rejection never consume the annotation editor.
             wire.annotation_time.clear(); wire.annotation_label.clear(); wire.annotation_value.clear();
+            if action != "correct-observation" { wire.annotation_input_time.clear(); }
             if action == "correct-observation" { wire.annotation_value = self.link_values().to_string(); }
         }
         let Ok(mut wire) = serde_json::to_value(wire) else { return false; };
@@ -1346,7 +1481,7 @@ impl VideoHost {
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![] });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![] });
         true
     }
 
@@ -1486,7 +1621,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![] });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![] });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -1585,10 +1720,17 @@ impl VideoHost {
         }
         if action == "draft-changed" {
             let edits = Edits::read(ui);
+            if let (Some(grant), Some(v)) = (self.grant.as_ref(), self.view.as_ref()) {
+                let epoch = self.epoch;
+                self.decoded_evidence.retain(|d| d.matches(&grant.context, epoch, grant, &edits, v, d.at_ms));
+                self.review_evidence.retain(|r| r.matches(&r.proposal, grant, &edits, v));
+            } else { self.decoded_evidence.clear(); self.review_evidence.clear(); }
+            self.render_moments(ui);
             if self.observation_scope.as_ref().is_some_and(|old| !same_observation_scope(old, &edits))
                 || self.pending.as_ref().is_some_and(|p| p.action == "select-observation" && !same_observation_scope(&p.edits, &edits)) {
                 self.invalidate_observation(ui);
             }
+            self.render_moments(ui);
             if self.probe.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope)) { self.stop_size(); }
             if self.play_decode.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
                 || self.playback.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
@@ -1719,6 +1861,7 @@ impl VideoHost {
         }
         if self.review.is_some() { return true; }
         match action {
+            "select-moment" => { if !worker.busy() { self.select_moment(ui, value); } }
             "batch-add" if value.is_empty() => { self.begin_batch(ui); }
             "batch-clear" if value.is_empty() => { ui.global::<Studio>().set_v_batch_paths("".into()); }
             "add-clip" => { self.begin_fingerprint(ui, Purpose::Add); }
@@ -1801,6 +1944,9 @@ impl VideoHost {
                 let target = index.and_then(|i| self.view.as_ref().and_then(|v| observation_target(v, i, false)));
                 let Some(target) = target else { Self::error(ui); return true; };
                 let payload = json!({"proposal_id":target.proposal});
+                self.clear_moment(ui);
+                let s = ui.global::<Studio>();
+                s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
                 if self.submit(ui, worker, action, value, payload, false, None, None) {
                     if let Some(p) = self.pending.as_mut() { p.observation = Some(target); }
                     self.observation_scope = None; self.observation_lang = None;
@@ -1829,7 +1975,7 @@ impl VideoHost {
                     "confirm-observation" => evidence.is_some_and(|e| e.can_confirm)
                         && self.observation_proven(ui, v, &target.proposal),
                     _ => evidence.is_some_and(|e| e.can_correct) && self.observation_proven(ui, v, &target.proposal)
-                        && self.links.iter().any(Option::is_some),
+                        && self.links.iter().any(Option::is_some) && self.annotation_allowed(ui, true),
                 };
                 if !current || !allowed { evidence_notice(ui); return true; }
                 let payload = json!({"proposal_id":target.proposal, "receipt":target.receipt});
@@ -1839,6 +1985,7 @@ impl VideoHost {
             }
             "select-clip" | "select-mask" | "select-sync" | "select-storage" => {
                 if action == "select-clip" {
+                    self.clear_moment(ui);
                     self.invalidate_observation(ui);
                     self.last_frame = None;
                     ui.global::<Studio>().set_v_prediction_current(false); Self::clear_preview(ui);
@@ -1868,14 +2015,8 @@ impl VideoHost {
                 if matches!(action, "analyze" | "save-annotation" | "confirm-observation")
                     && !self.media_scope(ui).is_some_and(|_| self.view.as_ref().is_some_and(|v| v.region_authorized))
                 { source_review_notice(ui); return true; }
-                if action == "save-annotation" {
-                    // A new annotation must name one locally decoded, currently authorized frame.
-                    let edits = Edits::read(ui);
-                    let valid = milliseconds(&edits.annotation_time).is_some_and(|at|
-                        self.grant.as_ref().zip(self.view.as_ref()).is_some_and(|(grant, v)|
-                            v.observation_index == -1 && self.decoded_evidence.iter().filter(|d|
-                                d.matches(&grant.context, self.epoch, grant, &edits, v, at)).count() == 1));
-                    if !valid { evidence_notice(ui); return true; }
+                if action == "save-annotation" && !self.annotation_allowed(ui, false) {
+                    evidence_notice(ui); return true;
                 }
                 if action == "analyze" {
                     let edits = Edits::read(ui);
@@ -2033,9 +2174,34 @@ impl VideoHost {
                 s.set_v_evidence_description("".into()); s.set_v_can_confirm(false); s.set_v_can_correct(false);
             } else {
                 s.set_v_can_confirm(e.can_confirm && proven); s.set_v_can_correct(e.can_correct && proven);
+                if p.action == "select-observation" {
+                    let edits = Edits::read(ui);
+                    let at = self.review_evidence.iter().find(|r| self.grant.as_ref()
+                        .is_some_and(|g| r.matches(&e.proposal_id, g, &edits, v))).map(|r| r.at_ms);
+                    s.set_v_annotation_time(if proven { at.map(|t| t.to_string()).unwrap_or_default() } else { String::new() }.into());
+                    s.set_v_annotation_input_time("".into());
+                    if let Some(base) = self.baseline.as_mut() {
+                        base.annotation_time = s.get_v_annotation_time().to_string();
+                        base.annotation_input_time.clear();
+                    }
+                }
             }
         }
-        if matches!(p.action.as_str(), "add-clip" | "add-clips" | "relink") { self.review_evidence.clear(); self.decoded_evidence.clear(); }
+        if p.action == "clear-observation" {
+            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+            if let Some(base) = self.baseline.as_mut() {
+                base.annotation_time.clear(); base.annotation_input_time.clear();
+            }
+        }
+        let binding_changed = matches!(p.action.as_str(), "add-clip" | "add-clips" | "relink" | "select-clip" |
+            "reload" | "merge" | "add-mask" | "remove-mask")
+            || (p.action == "confirm-review" && p.confirmation.as_deref() == Some("review-area"));
+        if binding_changed || p.action == "review-area" { self.clear_moment(ui); }
+        if binding_changed {
+            let s = ui.global::<Studio>();
+            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+        }
+        if binding_changed { self.review_evidence.clear(); self.decoded_evidence.clear(); }
         if let Some(ctx) = self.context.as_ref() {
             retain_evidence(&mut self.review_evidence, ctx, self.grant.as_ref(), v);
             let grant = self.grant.as_ref();
@@ -2241,6 +2407,14 @@ impl VideoHost {
                         if p.action == "ingest" { self.remember_ingest(&p, &v); }
                         if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
+                        if matches!(p.action.as_str(), "save-annotation" | "correct-observation") {
+                            self.clear_moment(ui);
+                            let s = ui.global::<Studio>();
+                            s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
+                            if let Some(base) = self.baseline.as_mut() {
+                                base.annotation_time.clear(); base.annotation_input_time.clear();
+                            }
+                        }
                         if p.action == "add-clips" { self.finish_batch(ui, &p, &v); }
                         if p.action == "add-mask" { self.finish_mask(ui, &p); }
                         if p.storage_review.as_ref().is_some_and(|r|
@@ -2367,7 +2541,10 @@ impl VideoHost {
                                 let times: Vec<u64> = frames.iter().map(|f| f.at_ms).collect();
                                 if !self.submit(ui, worker, "ingest", "", payload, true, None, Some(job.clone())) {
                                     self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
-                                } else if let Some(p) = self.pending.as_mut() { p.ingest_times = times; }
+                                } else if let Some(p) = self.pending.as_mut() {
+                                    p.ingest_times = times;
+                                    p.ingest_metrics = frames.iter().map(|f| (f.change_milli, f.dx, f.dy)).collect();
+                                }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
                                 self.release(d.context, d.epoch, d.edits, "cancel-job", id); Self::error(ui);
@@ -2442,6 +2619,7 @@ impl VideoHost {
                 }
             }
             self.render_batch(ui);
+            self.render_moments(ui);
             if let Some(base) = &self.baseline {
                 self.dirty = !same_draft(base, &Edits::read(ui)) || !batch_draft(ui).is_empty();
             }
@@ -2521,7 +2699,7 @@ mod tests {
         // Keep each json! invocation small enough for the default recursion limit.
         let mut value = json!({
             "clips":[{"title":"Clip 1","path":path,"start":"0","end":"1000","status":""}],
-            "masks":[], "observations":[], "configurations":[], "catalog":[], "sync_maps":[],
+            "masks":[], "observations":[], "moments":[], "configurations":[], "catalog":[], "sync_maps":[],
             "storage_items":[{"title":clip,"path":path,"size":"42","references":"1","delete_token":"",
                 "clip_sha256":"e".repeat(64)}]
         });
@@ -2600,9 +2778,61 @@ mod tests {
             clip_sha256:"e".repeat(64), scope_id:"d".repeat(32), authorization_id:"f".repeat(32),
             rect:[0,0,10,10], masks:vec![], review_budget:2 });
         p.ingest_times = vec![100, 200];
+        p.ingest_metrics = vec![(5, None, None), (8, Some(1), Some(-1))];
         let grant = Grant { context:p.context.clone(), clip:"a".repeat(32), digest:"e".repeat(64),
             path:"/local/clip.mp4".into() };
         (p, old, fresh, grant)
+    }
+
+    #[test]
+    fn moments_require_exact_native_metrics_and_live_scope() {
+        let (p, old, fresh, grant) = decoded_fixture();
+        let decoded = decoded_ingest(&p, &old, &fresh, &grant).unwrap();
+        let moment = view::Moment { frame_ms:100, start_ms:0, end_ms:1000, change_milli:5, dx:None, dy:None };
+        let mut v = fresh.clone(); v.moments.push(moment.clone());
+        assert!(moment_proven(&moment, &p.context, p.epoch, &grant, &p.edits, &v, &decoded));
+        assert!(!moment_proven(&moment, &p.context, p.epoch + 1, &grant, &p.edits, &v, &decoded));
+        let mut wrong = moment.clone(); wrong.change_milli = 6;
+        v.moments[0] = wrong.clone();
+        assert!(!moment_proven(&wrong, &p.context, p.epoch, &grant, &p.edits, &v, &decoded));
+        v.moments[0] = moment.clone(); v.extra.insert("area_revision".into(), json!(8));
+        assert!(!moment_proven(&moment, &p.context, p.epoch, &grant, &p.edits, &v, &decoded));
+        assert!(input_in_window("0", &moment));
+        assert!(input_in_window("", &moment));
+        assert!(input_in_window("999", &moment));
+        assert!(!input_in_window("1000", &moment));
+        assert!(!input_in_window("-1", &moment));
+        assert!(!input_in_window(" 100", &moment));
+        assert!(!input_in_window("１００", &moment));
+        assert_eq!(annotation_ms("01:02:03.4"), Some(3_723_400));
+        assert_eq!(annotation_ms("0"), Some(0));
+        for s in ["1:2:03", "1:60:00", "1:00:60", "+1", "1.0", "1:00:00.", "1:00:00.1234"] {
+            assert!(annotation_ms(s).is_none());
+        }
+    }
+
+    #[test]
+    fn moment_wire_is_bounded_ordered_and_exact() {
+        let mut base = storage_value(1, &"c".repeat(32));
+        base["region_authorized"] = json!(true);
+        base["moments"] = json!([{"frame_ms":100,"start_ms":0,"end_ms":1000,"change_milli":5,"dx":null,"dy":null}]);
+        assert!(View::parse(base.clone()).is_some());
+        for (key, value) in [("frame_ms",json!(1000)), ("start_ms",json!(101)),
+            ("end_ms",json!(1001)), ("change_milli",json!(1001)), ("dx",json!(1)), ("dy",json!(true))] {
+            let mut bad = base.clone(); bad["moments"][0][key] = value;
+            assert!(View::parse(bad).is_none());
+        }
+        let mut missing = base.clone(); missing["moments"][0].as_object_mut().unwrap().remove("dx");
+        assert!(View::parse(missing).is_none());
+        let mut extra = base.clone(); extra["moments"][0]["label"] = json!("input");
+        assert!(View::parse(extra).is_none());
+        let mut duplicate = base.clone();
+        let row = duplicate["moments"][0].clone(); duplicate["moments"].as_array_mut().unwrap().push(row);
+        assert!(View::parse(duplicate).is_none());
+        let mut unauthorized = base.clone(); unauthorized["region_authorized"] = json!(false);
+        assert!(View::parse(unauthorized).is_none());
+        base["moments"][0]["start_ms"] = json!(100); base["moments"][0]["end_ms"] = json!(101);
+        assert!(View::parse(base).is_some());
     }
 
     #[test]
@@ -2883,7 +3113,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![],
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![],
         }
     }
 
@@ -2941,7 +3171,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![],
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![],
         });
         assert!(!host.revoke_required());
         host.pending = None;

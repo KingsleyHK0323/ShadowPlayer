@@ -6,6 +6,7 @@ supply file capabilities to the physical-removal service.
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_VideoResultBounded58
+# OpenAI-Codex_WindowProofX
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -117,8 +118,10 @@ def _video():
 
 
 def _review_proof(state, clip_id, source_digest, proposal_id, sequence):
-    """Fingerprint one locally attested review and its exact numeric evidence."""
+    """Fingerprint the exact locally reviewed evidence, scope and feature."""
     video = _video()
+    if type(sequence) is not int or sequence < 1:
+        raise StorageError("unverified_review")
     book, features, _ = video._model(state)
     truth = next((t for t in book.confirmed_truths()
                   if t.proposal_id == proposal_id and t.review_sequence == sequence), None)
@@ -130,9 +133,23 @@ def _review_proof(state, clip_id, source_digest, proposal_id, sequence):
     if not history or history[-1].sequence != sequence or history[-1].reviewer_id != "local_user":
         raise StorageError("unverified_review")
     scope = book.get_scope(feature.scope_id)
-    proof = _digest((asdict(truth), feature._data(), asdict(scope)))
+    evidence = book.get_evidence(feature.evidence_id)
+    clips = [c for c in state["clips"] if c["id"] == clip_id and c["sha256"] == source_digest]
+    if scope is None or evidence is None or len(clips) != 1:
+        raise StorageError("unverified_review")
+    clip = clips[0]
+    at = feature.frame.at_ms
+    window = (evidence.start_ms, evidence.end_ms)
+    standard = (max(clip["start"], at - 1000), min(clip["end"], at + 1001))
+    if (scope.clip_id != clip_id or evidence.scope_id != scope.id
+            or (scope.start_ms, scope.end_ms) != (clip["start"], clip["end"])
+            or not scope.start_ms <= at < scope.end_ms
+            or window not in ((at, at + 1), standard)
+            or not evidence.start_ms <= truth.link.input_ms < evidence.end_ms):
+        raise StorageError("unverified_review")
+    # A session proof must not survive replacement by another valid window.
+    proof = _digest((asdict(truth), feature._data(), asdict(scope), asdict(evidence)))
     return proof, truth, feature, scope
-
 
 def _prediction(state, clip_id, source_digest, attestations):
     from shadowplayer_worker.learning.video_learning import VideoModel, _distance, _DISTANCE_LIMIT

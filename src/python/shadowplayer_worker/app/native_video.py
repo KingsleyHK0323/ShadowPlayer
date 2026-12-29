@@ -5,9 +5,12 @@ OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
 OpenAI-Codex_RecoveryServiceV
 OpenAI-Codex_EvidenceServiceW
+OpenAI-Codex_MomentServiceX
+OpenAI-Codex_WindowProofX
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 import hashlib
 import json
 import math
@@ -19,6 +22,7 @@ from uuid import uuid4
 
 from shadowplayer_worker.workspace.video_storage_io import StorageError
 from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
+from shadowplayer_worker.app.native_video_moments import align_input, annotation_window, available_moments
 from shadowplayer_worker.app.native_video_review import (
     effective_link, review_projection, selected_evidence, visible_proposals,
 )
@@ -37,7 +41,7 @@ _TIME = re.compile(r"(?:(\d{1,6}):([0-5]\d):([0-5]\d)(?:\.(\d{1,3}))?|(\d{1,12})
 _LIMIT = 8 * 1024 * 1024
 _EDITS = frozenset(("video_path", "clip_start", "clip_end", "region_left", "region_top",
                     "region_right", "region_bottom", "mask_left", "mask_top", "mask_right",
-                    "mask_bottom", "annotation_time", "annotation_label", "annotation_value",
+                    "mask_bottom", "annotation_time", "annotation_input_time", "annotation_label", "annotation_value",
                     "configuration_name", "configuration_value", "catalog_query", "sync_source_clip",
                     "sync_target_clip", "sync_source_time", "sync_target_time", "transfer_path"))
 _LANG = ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN")
@@ -378,9 +382,35 @@ class NativeVideo:
         self._local_features = {}
         self._evidence_selection = None
 
-    def _local_feature(self, game, feature):
+    @staticmethod
+    def _feature_receipt(book, feature):
+        evidence = book.get_evidence(feature.evidence_id)
+        scope = book.get_scope(feature.scope_id)
+        if evidence is None or scope is None or evidence.scope_id != scope.id or scope.clip_id != feature.clip_id:
+            return None
+        return _digest((_feature_data(feature), asdict(evidence), asdict(scope)))
+
+    @staticmethod
+    def _valid_window(book, clip, feature):
+        if not clip or feature.clip_id != clip["id"] or feature.clip_sha256 != clip["sha256"]:
+            return False
+        evidence = book.get_evidence(feature.evidence_id)
+        scope = book.get_scope(feature.scope_id)
+        at = feature.frame.at_ms
+        if (evidence is None or scope is None or evidence.scope_id != scope.id
+                or scope.clip_id != clip["id"] or (scope.start_ms, scope.end_ms) != (clip["start"], clip["end"])
+                or not scope.start_ms <= at < scope.end_ms):
+            return False
+        return (evidence.start_ms, evidence.end_ms) in (
+            (at, at + 1), annotation_window(at, clip["start"], clip["end"]))
+
+    def _local_feature(self, game, book, feature):
         key = (game, feature.clip_id, feature.evidence_id)
-        return self._local_features.get(key) == _digest(_feature_data(feature))
+        receipt = self._feature_receipt(book, feature)
+        return receipt is not None and self._local_features.get(key) == receipt
+
+    def _moment_verified(self, game, book, clip, feature):
+        return self._valid_window(book, clip, feature) and self._local_feature(game, book, feature)
 
     def _cancel_storage(self):
         pending, self._storage_pending = self._storage_pending, None
@@ -677,10 +707,10 @@ class NativeVideo:
         matches = [f for f in features if f.evidence_id == proposal.evidence_id]
         _need(len(matches) == 1, "changed")
         feature = matches[0]
-        local = self._local_feature(self._game_id, feature) and self._review_bound(repository, clip)
+        local = self._moment_verified(self._game_id, book, clip, feature) and self._review_bound(repository, clip)
         # Imported evidence may be displayed without granting a local review capability.
         projection["can_confirm"] = projection["can_confirm"] and local
-        projection["can_correct"] = projection["can_correct"] and local
+        projection["can_correct"] = projection["can_correct"] and local and self._live(self._game_id, clip)
         return index, proposal, feature, book, projection
 
     def _selected_projection(self, state, knowledge, language, revision):
@@ -805,15 +835,18 @@ class NativeVideo:
         def word(key):
             return _WORDS[key][_LANG.index(language)]
 
-        book, _, _ = _model(state)
+        book, features, _ = _model(state)
         clip = self._current(state)
         proposals = visible_proposals(book, state, clip)
+        by_evidence = {f.evidence_id: f for f in features}
         links, statuses = review_projection(book, proposals)
         observations = []
         for proposal in proposals:
             link = links[proposal.id]
+            _need(proposal.evidence_id in by_evidence, "changed")
+            frame_ms = by_evidence[proposal.evidence_id].frame.at_ms
             observations.append({"title": proposal.id,
-                                 "detail": f"{link.input_ms} ms · {link.binding_id or link.object_id or link.card_id}",
+                                 "detail": f"{frame_ms} ms · {link.binding_id or link.object_id or link.card_id}",
                                  "status": word(statuses[proposal.id])})
         selected_evidence_view = None
         if self._evidence_selection:
@@ -840,7 +873,16 @@ class NativeVideo:
         selected_catalog = catalog[self._selected["catalog"]] if 0 <= self._selected["catalog"] < len(catalog) else None
         selected_config = (state["configurations"][self._selected["configuration"]]
                            if 0 <= self._selected["configuration"] < len(state["configurations"]) else None)
-        view = {"clips": clips, "masks": masks, "observations": observations,
+        moments = []
+        if clip and clip["area"] and self._live(self._game_id, clip):
+            scope = book.get_scope(clip["area"]["scope_id"])
+            try:
+                moments = available_moments(book=book, clip=clip, scope=scope, features=features,
+                    authorization_id=clip["area"]["authorization_id"],
+                    locally_verified=lambda f: self._moment_verified(self._game_id, book, clip, f))
+            except (ValueError, KeyError, TypeError):
+                moments = []  # Ambiguous or invalid evidence never becomes a selectable moment.
+        view = {"clips": clips, "masks": masks, "observations": observations, "moments": moments,
                 "selected_evidence": selected_evidence_view,
                 "configurations": [{"title": c["name"], "detail": c["id"], "status": ""}
                                    for c in state["configurations"]],
@@ -979,6 +1021,7 @@ class NativeVideo:
         _number(revision)
         if self._revision is not None and revision != self._revision:
             self._revoke()
+            self._local_features.clear()
             self._storage.revoke()
             self._selected = {k: -1 for k in self._selected}
             self._position = 0.0
@@ -1076,7 +1119,7 @@ class NativeVideo:
             i, proposal, feature, book, projection = self._selected_projection(
                 latest_state, latest_knowledge, language, latest)
             _need(value == str(i) and projection["receipt"] == payload["receipt"]
-                  and self._local_feature(game, feature)
+                  and self._moment_verified(game, book, self._current(latest_state), feature)
                   and self._review_bound(repository, self._current(latest_state)), "changed")
             return proposal, feature, book, projection
 
@@ -1123,7 +1166,7 @@ class NativeVideo:
                 _need(job is not None and job["job_id"] == payload["job_id"] and not job["paused"] and revision == job["revision"]
                       and self._live(game, self._current(state)), "changed")
                 p = _fields(payload, "job_id game_id clip_id clip_sha256 scope_id authorization_id rect masks review_budget complete processed_frames frames")
-                _need(p["complete"] is True and all(p[k] == job[k] for k in
+                _need(p["complete"] is True and all(_canonical(p[k]) == _canonical(job[k]) for k in
                       ("job_id", "game_id", "clip_id", "clip_sha256", "scope_id",
                        "authorization_id", "rect", "masks", "review_budget")))
                 clip = current()
@@ -1146,15 +1189,17 @@ class NativeVideo:
                         _need(existing[key].frame == frame and
                               [list(r) for r in existing[key].masks] == job["masks"])
                         f = existing[key]
-                        receipts[game, f.clip_id, f.evidence_id] = _digest(_feature_data(f))
+                        _need(self._valid_window(book, clip, f), "changed")
+                        receipts[game, f.clip_id, f.evidence_id] = self._feature_receipt(book, f)
                         continue
                     _need(len(state["features"]) < 256)
                     evidence_id = _new_id()
-                    book.add_evidence(Evidence(evidence_id, job["scope_id"], frame.at_ms, frame.at_ms + 1))
+                    start, end = annotation_window(frame.at_ms, clip["start"], clip["end"])
+                    book.add_evidence(Evidence(evidence_id, job["scope_id"], start, end))
                     f = FeatureEvidence(evidence_id, clip["id"], clip["sha256"], job["scope_id"],
                                         tuple(tuple(r) for r in job["masks"]), frame)
                     state["features"].append(_feature_data(f))
-                    receipts[game, f.clip_id, f.evidence_id] = _digest(_feature_data(f))
+                    receipts[game, f.clip_id, f.evidence_id] = self._feature_receipt(book, f)
                     existing[key] = f
                     scope = book.get_scope(job["scope_id"])
                     prediction = model.predict(frame, scope, f.masks)
@@ -1382,14 +1427,18 @@ class NativeVideo:
                     _need(value == "" and self._evidence_selection is None, "changed")
                     clip = current()
                     area = clip["area"]
-                    at = _time(edits.get("annotation_time", ""))
+                    _need(self._live(game, clip) and area is not None, "source_required")
+                    frame_ms = _time(edits.get("annotation_time", ""))
                     book, features, _ = _model(state)
                     # New annotations never modify an existing proposal.
                     matches = [f for f in features if f.clip_id == clip["id"]
-                               and f.clip_sha256 == clip["sha256"] and f.frame.at_ms == at
-                               and (area is None or f.scope_id == area["scope_id"])
-                               and self._local_feature(game, f)]
+                               and f.clip_sha256 == clip["sha256"] and f.frame.at_ms == frame_ms
+                               and f.scope_id == area["scope_id"] and [list(r) for r in f.masks] == clip["masks"]
+                               and self._moment_verified(game, book, clip, f)]
                     _need(len(matches) == 1, "source_required")
+                    evidence = book.get_evidence(matches[0].evidence_id)
+                    _need(evidence is not None and evidence.scope_id == area["scope_id"], "changed")
+                    at = align_input(frame_ms, evidence.start_ms, evidence.end_ms, edits.get("annotation_input_time", ""))
                     link = annotation_link(at)
                     proposal = Proposal(_new_id(), matches[0].evidence_id, "manual", link)
                     book.add_proposal(proposal)
@@ -1404,11 +1453,17 @@ class NativeVideo:
                     link = effective_link(book, proposal)
                     if action == "correct-observation":
                         _need(projection["can_correct"] is True, "changed")
-                        # The host may omit the time when correcting the selected evidence.
+                        clip = current()
+                        _need(self._live(game, clip), "source_required")
+                        # The selected evidence supplies the frame; an optional draft must match it.
                         raw_time = edits.get("annotation_time", "")
-                        _need(type(raw_time) is str, "changed")
-                        at = feature.frame.at_ms if raw_time == "" else _time(raw_time)
-                        _need(at == feature.frame.at_ms == link.input_ms, "changed")
+                        _need(type(raw_time) is str and (raw_time == "" or _time(raw_time) == feature.frame.at_ms),
+                              "changed")
+                        evidence = book.get_evidence(proposal.evidence_id)
+                        _need(evidence is not None and evidence.scope_id == feature.scope_id, "changed")
+                        at = align_input(feature.frame.at_ms, evidence.start_ms, evidence.end_ms,
+                                         edits.get("annotation_input_time", ""), correction=True,
+                                         previous_input_ms=link.input_ms)
                         # Corrections require an explicit link, never a selected editor default.
                         _need(type(edits.get("annotation_value")) is str
                               and bool(edits["annotation_value"].strip()), "changed")
@@ -1459,6 +1514,7 @@ class NativeVideo:
                         clip["path"] = p["path"]
                         clip["area"] = None
                         save()
+                        self._local_features.clear()
                 elif action in ("export", "reload", "merge"):
                     path = _display_path(edits.get("transfer_path", ""))
                     _need(path)
@@ -1516,6 +1572,7 @@ class NativeVideo:
                                         state[group].append(row)
                                         by_id[row["id"]] = row
                             save()
+                            self._local_features.clear()
                             self._storage.revoke()
                             self._selected = {k: -1 for k in self._selected}
                         self._review_path = path
@@ -1536,6 +1593,7 @@ class NativeVideo:
             if write_started:
                 # Never retry a write or present an unverified result as saved.
                 self._status = "unbound" if write_verified else "save_uncertain"
+                self._local_features.clear()
                 self._permit = None
                 self._storage.revoke()
             elif isinstance(exc, StorageError):
@@ -1555,7 +1613,13 @@ class NativeVideo:
             extra = {}
             # Only a committed snapshot may replace the view after a failure.
             try:
-                self._revision, committed = repository.read(game, "video")
+                latest, committed = repository.read(game, "video")
+                if latest != self._revision:
+                    self._revoke()
+                    self._local_features.clear()
+                    self._storage.revoke()
+                    self._selected = {k: -1 for k in self._selected}
+                self._revision = latest
                 state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
             except Exception:
                 self._revoke()

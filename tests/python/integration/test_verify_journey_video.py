@@ -2,6 +2,7 @@
 
 OpenAI-Codex_journey_fixture_u
 OpenAI-Codex_EvidenceJourneyW
+OpenAI-Codex_MomentJourneyX
 """
 
 import copy
@@ -58,7 +59,7 @@ def state_for(ev):
                        "area": {"scope_id": "scope", "authorization_id": "auth",
                                 "rect": [0, 0, 64, 48]}}],
             "book": {"version": 1, "scopes": [scope], "evidence": [
-                {"id": evidence_ids[i], "scope_id": "scope", "start_ms": t, "end_ms": t + 1,
+                {"id": evidence_ids[i], "scope_id": "scope", "start_ms": 0, "end_ms": 1000,
                  "observations": []} for i, t in enumerate(times)],
                 "proposals": [
                     {"id": proposal_ids[i], "model_id": "manual", "evidence_id": evidence_ids[i],
@@ -66,8 +67,9 @@ def state_for(ev):
                               "card_id": None}} for i, t in enumerate(times)],
                 "reviews": [
                     {"sequence": sequence, "proposal_id": proposal_ids[index], "reviewer_id": "local_user",
-                     "reviewed_at_ms": times[index], "decision": decision,
-                     "replacement": ({"binding_id": None, "object_id": ev.object_id if sequence == 7 else ALT_ID, "input_ms": 0, "card_id": None}
+                     "reviewed_at_ms": 80 if sequence in (3, 4, 5) else times[index], "decision": decision,
+                     "replacement": ({"binding_id": None, "object_id": ev.object_id if sequence == 7 else ALT_ID,
+                                      "input_ms": 0 if sequence == 7 else 80, "card_id": None}
                                      if decision == "correct" else None)}
                     for sequence, (index, decision) in enumerate((
                         (0, "confirm"), (1, "confirm"), (0, "correct"), (0, "correct"),
@@ -117,6 +119,8 @@ class JourneyVideoTests(unittest.TestCase):
             lambda s: s["features"][0]["frame"].update(change_milli=1),
             lambda s: s["features"][1]["frame"].update(change_milli=0),
             lambda s: s["book"]["evidence"][1].update(start_ms=0, end_ms=1),
+            lambda s: s["book"]["evidence"][0].update(end_ms=999),
+            lambda s: s["book"]["evidence"][1].update(start_ms=False),
             lambda s: s.update(configurations=[{}]),
         )
         for change in changes:
@@ -167,6 +171,10 @@ class JourneyVideoTests(unittest.TestCase):
             lambda s: s["book"]["reviews"][2]["replacement"].update(object_id="f" * 32),
             lambda s: s["book"]["reviews"][3].update(replacement=None),
             lambda s: s["book"]["reviews"][4].update(decision="confirm"),
+            lambda s: s["book"]["reviews"][2]["replacement"].update(input_ms=0),
+            lambda s: s["book"]["reviews"][3]["replacement"].update(input_ms=81),
+            lambda s: s["book"]["reviews"][4].update(reviewed_at_ms=0),
+            lambda s: s["book"]["reviews"][6]["replacement"].update(input_ms=80),
             lambda s: s["book"]["reviews"][5].update(proposal_id=s["book"]["reviews"][0]["proposal_id"]),
              lambda s: s["book"]["reviews"][6]["replacement"].update(object_id=ALT_ID),
              lambda s: s["book"]["reviews"][7].update(decision="reject"),

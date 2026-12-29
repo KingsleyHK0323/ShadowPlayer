@@ -1,3 +1,4 @@
+// OpenAI-Codex_PenGuideX
 // OpenAI-Codex_BindingUI
 // OpenAI-Codex_Design02
 // OpenAI-Codex_DesignFix02
@@ -898,7 +899,13 @@ export component PracticePage inherits Rectangle {
                             wrap: word-wrap;
                         }
                         Text {
-                            text: Desk.tx("Select the input that sends your movement. Mouse and touchpad share the system pointer. If the system does not recognize the pen, select Mouse / touchpad.", "Select the input that sends your movement. Mouse and touchpad share the system pointer. If the system does not recognize the pen, select Mouse / touchpad.", "請選擇實際傳送移動的輸入。滑鼠與觸控板共用系統指標。系統未識別為筆時，請選滑鼠／觸控板。", "請選擇實際傳送移動的輸入。滑鼠與觸控板共用系統指標。系統未識別為筆時，請選滑鼠／觸控板。", "请选择实际发送移动的输入。鼠标与触控板共用系统指针。系统未识别为笔时，请选鼠标／触控板。");
+                            text: Desk.tx("Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置亦使用此指標。系統識別為筆時才會獨立記錄。", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置也使用此指標。系統識別為筆時才會獨立記錄。", "请选择实际发送移动的来源。鼠标和触控板共用系统指针，模拟鼠标的设备也使用此指针。系统识别为笔时才会单独记录。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "若只選手寫筆卻沒有記錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只選手寫筆卻沒有紀錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只选手写笔却没有记录，请检查设备、窗口焦点和来源。未识别的输入不会记为手写笔。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;

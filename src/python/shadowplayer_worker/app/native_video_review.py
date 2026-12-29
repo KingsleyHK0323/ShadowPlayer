@@ -1,6 +1,7 @@
 """Pure projections for explicit, local video evidence review.
 
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_MomentServiceX
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import json
 import re
 import unicodedata
 
+from shadowplayer_worker.app.native_video_moments import annotation_window
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, VideoModel
 from shadowplayer_worker.workspace.video_evidence import EvidenceBook, InputLink, Proposal
 
@@ -27,7 +29,10 @@ _WORDS = {
     "range": ("Clip interval (ms)", "Clip interval (ms)", "片段範圍（毫秒）", "片段範圍（毫秒）", "片段范围（毫秒）"),
     "region": ("Region (x, y, width, height)", "Region (x, y, width, height)", "區域（x、y、寬、高）", "區域（x、y、寬、高）", "区域（x、y、宽、高）"),
     "masks": ("Masks (x, y, width, height)", "Masks (x, y, width, height)", "遮罩（x、y、寬、高）", "遮罩（x、y、寬、高）", "遮罩（x、y、宽、高）"),
-    "time": ("Media timeline (ms)", "Media timeline (ms)", "媒體時間軸（毫秒）", "媒體時間軸（毫秒）", "媒体时间轴（毫秒）"),
+    "time": ("Input time (ms)", "Input time (ms)", "輸入時間（毫秒）", "輸入時間（毫秒）", "输入时间（毫秒）"),
+    "frame": ("Frame PTS (ms)", "Frame PTS (ms)", "畫面時間（毫秒）", "畫面時間（毫秒）", "画面时间（毫秒）"),
+    "offset": ("Input minus frame (ms; earlier negative, later positive)", "Input minus frame (ms; earlier negative, later positive)", "輸入減畫面（毫秒；較早為負，較晚為正）", "輸入減畫面（毫秒；較早為負，較晚為正）", "输入减画面（毫秒；较早为负，较晚为正）"),
+    "window": ("Available input window (ms, inclusive)", "Available input window (ms, inclusive)", "可標註輸入範圍（毫秒，含兩端）", "可標註輸入範圍（毫秒，含兩端）", "可标注输入范围（毫秒，含两端）"),
     "proposed": ("Original suggestion", "Original suggestion", "原建議", "原建議", "原建议"),
     "effective": ("Latest non-rejected link", "Latest non-rejected link", "最近未拒絕的關聯", "最近未拒絕的關聯", "最近未拒绝的关联"),
     "observed": ("Observed input", "Observed input", "觀察到的輸入", "觀察到的輸入", "观察到的输入"),
@@ -223,8 +228,10 @@ def _feature_for(book, state, features, proposal, clip, evidence, scope):
     matches = [f for f in features if f.evidence_id == proposal.evidence_id]
     _need(len(matches) == 1)
     f = matches[0]
+    legacy = (f.frame.at_ms, f.frame.at_ms + 1)
+    window = annotation_window(f.frame.at_ms, scope.start_ms, scope.end_ms)
     _need(f.clip_id == clip["id"] and f.clip_sha256 == clip["sha256"] and f.scope_id == scope.id
-          and evidence.start_ms == f.frame.at_ms and evidence.end_ms == f.frame.at_ms + 1)
+          and (evidence.start_ms, evidence.end_ms) in (legacy, window))
     return f
 
 
@@ -275,7 +282,11 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
         word = lambda key: _WORDS[key][_LANGUAGES.index(language)]
         original_text, original_known = _link_text(proposal.link, knowledge, word)
         effective_text, effective_known = _link_text(link, knowledge, word)
+        start, end = annotation_window(f.frame.at_ms, evidence.start_ms, evidence.end_ms)
         lines = [
+            f"{word('frame')}: {f.frame.at_ms}",
+            f"{word('offset')}: {link.input_ms - f.frame.at_ms:+d}",
+            f"{word('window')}: {start}..{end - 1}",
             f"{word('clip')}: {clip['id']}",
             f"{word('source')}: {clip['sha256']}",
             f"{word('range')}: {clip['start']}–{clip['end']}",
@@ -302,7 +313,7 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
         can_correct = (known and area is not None and area["scope_id"] == scope.id
                        and area["authorization_id"] == scope.authorization_id
                        and _rect(area["rect"]) == scope.rect and masks == f.masks
-                       and link.input_ms == f.frame.at_ms)
+                       and start <= link.input_ms < end)
         state_bytes = _canonical(state)
         _need(len(state_bytes) <= _LIMIT)
         receipt = hashlib.sha256(_canonical({

@@ -1,6 +1,7 @@
 """Synthetic checks for local video evidence projections.
 
 OpenAI-Codex_SourceCode03
+OpenAI-Codex_MomentServiceX
 """
 
 from copy import deepcopy
@@ -71,6 +72,31 @@ def select(data, **overrides):
 
 
 class VideoReviewProjectionTests(unittest.TestCase):
+    def test_wide_window_is_exact_and_reports_frame_input_and_signed_offset(self):
+        data = fixture()
+        _book, state, features, _a, _b, knowledge = data
+        raw = deepcopy(state["book"])
+        raw["evidence"][0]["start_ms"] = 100
+        raw["evidence"][0]["end_ms"] = 1000
+        book = EvidenceBook.from_json(json.dumps(raw))
+        state["book"] = json.loads(book.to_json())
+        a, b = book.get_proposal("propA"), book.get_proposal("propB")
+        corrected = InputLink("bind2", "obj2", 100, "card2")
+        book.review(a.id, "local_user", "correct", 100, corrected)
+        state["book"] = json.loads(book.to_json())
+        data = (book, state, features, a, b, knowledge)
+        view = select(data)
+        self.assertTrue(view["can_correct"])
+        self.assertIn("Frame PTS (ms): 500", view["description"])
+        self.assertIn("earlier negative, later positive): -400", view["description"])
+        self.assertIn("100..999", view["description"])
+        raw = deepcopy(state["book"])
+        raw["evidence"][0]["end_ms"] = 999
+        bad = EvidenceBook.from_json(json.dumps(raw))
+        state["book"] = json.loads(bad.to_json())
+        with self.assertRaises(ValueError):
+            select((bad, state, features, bad.get_proposal("propA"), bad.get_proposal("propB"), knowledge))
+
     def test_only_selected_clip_in_persisted_order(self):
         book, state, _features, a, b, _knowledge = fixture()
         self.assertEqual(visible_proposals(book, state, None), ())

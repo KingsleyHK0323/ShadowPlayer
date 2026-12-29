@@ -3,6 +3,7 @@
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_BatchShell52
 //! OpenAI-Codex_RecordsReasonV
+//! OpenAI-Codex_TimingWireX
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -373,6 +374,13 @@ fn append_batch_path(draft: &str, path: &str) -> Option<String> {
 struct VideoDraft { owner: Option<VideoOwner>, values: Vec<String> }
 
 impl VideoDraft {
+    const INPUT_TIME: usize = 23;
+    const VALUE_COUNT: usize = 24;
+
+    fn input_time(&self) -> Option<&str> {
+        (self.values.len() == Self::VALUE_COUNT).then(|| self.values[Self::INPUT_TIME].as_str())
+    }
+
     fn belongs_to(&self, scope: Option<&(String, String)>, game: &str) -> bool {
         self.owner.as_ref().is_some_and(|owner| owner.matches(scope, game))
     }
@@ -390,13 +398,13 @@ impl VideoDraft {
             s.get_v_catalog_query().to_string(), s.get_v_sync_source_clip().to_string(),
             s.get_v_sync_target_clip().to_string(), s.get_v_sync_source_time().to_string(),
             s.get_v_sync_target_time().to_string(), s.get_v_transfer_path().to_string(),
-            s.get_v_batch_paths().to_string()] }
+            s.get_v_batch_paths().to_string(), s.get_v_annotation_input_time().to_string()] }
     }
 
     fn restore(&self, ui: &DeskWindow) {
         let s = ui.global::<StudioState>();
+        let Some(input_time) = self.input_time() else { return; };
         let v = &self.values;
-        if v.len() != 23 { return; }
         s.set_v_video_path(v[0].as_str().into()); s.set_v_clip_start(v[1].as_str().into());
         s.set_v_clip_end(v[2].as_str().into()); s.set_v_region_left(v[3].as_str().into());
         s.set_v_region_top(v[4].as_str().into()); s.set_v_region_right(v[5].as_str().into());
@@ -409,6 +417,7 @@ impl VideoDraft {
         s.set_v_sync_target_clip(v[18].as_str().into()); s.set_v_sync_source_time(v[19].as_str().into());
         s.set_v_sync_target_time(v[20].as_str().into()); s.set_v_transfer_path(v[21].as_str().into());
         s.set_v_batch_paths(v[22].as_str().into());
+        s.set_v_annotation_input_time(input_time.into());
     }
 }
 
@@ -568,10 +577,12 @@ impl Studio {
     fn hide_video(&mut self, ui: &DeskWindow) {
         let st = ui.global::<StudioState>();
         // Never leave a batch draft visible under another scope or game.
-        if !st.get_v_batch_paths().is_empty() && self.video_draft.is_none() {
+        if (!st.get_v_batch_paths().is_empty() || !st.get_v_annotation_input_time().is_empty())
+            && self.video_draft.is_none() {
             self.video_draft = Some(VideoDraft::capture(ui, self.video_owner.clone()));
         }
         st.set_v_batch_paths("".into());
+        st.set_v_annotation_input_time("".into());
         self.video_owner = None;
         st.set_v_draft_owner("".into());
         st.set_v_can_discard_draft(false);
@@ -1475,6 +1486,18 @@ mod tests {
         for op in ["video-add-mask", "video-remove-mask", "video-pause", "video-cancel-job"] {
             assert!(!mask_blocks_action(op));
         }
+    }
+
+    #[test]
+    fn video_draft_keeps_input_time_after_batch_paths() {
+        let draft = VideoDraft { owner: None, values: (0..24).map(|i| i.to_string()).collect() };
+        assert_eq!(draft.values[22], "22");
+        assert_eq!(draft.input_time(), Some("23"));
+        let mut incomplete = draft.clone();
+        incomplete.values.pop();
+        assert_eq!(incomplete.input_time(), None);
+        incomplete.values.extend(["23".into(), "extra".into()]);
+        assert_eq!(incomplete.input_time(), None);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Scoped pointer evidence for the Signal Catch canvas.
 //! OpenAI-Codex_CanvasInput
+//! OpenAI-Codex_PenCanvasX
 
 use slint::winit_030::winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use std::time::{Duration, Instant};
@@ -132,6 +133,16 @@ mod platform {
     pub(super) fn touch_source(_id: u64) -> Option<Source> { Some(Source::Touch) }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_mouse_source(source: super::canvas_x11::ContactSource, selected: i32) -> Option<Source> {
+    use super::canvas_x11::ContactSource;
+    match source {
+        ContactSource::Pen if selected & 8 != 0 => Some(Source::Pen),
+        ContactSource::Pointer | ContactSource::Unavailable if selected & 2 != 0 => Some(Source::SystemPointer),
+        _ => None,
+    }
+}
+
 /// Tracks only a current window gesture. No coordinates or hardware IDs are retained.
 #[derive(Default)]
 pub struct CanvasInput {
@@ -141,16 +152,22 @@ pub struct CanvasInput {
     overflow: bool,
     armed_at: Option<Instant>,
     engaged: bool,
+    #[cfg(target_os = "linux")]
+    pen_release_pending: bool,
 }
 
 impl CanvasInput {
     pub fn revoke(&mut self) {
+        #[cfg(target_os = "linux")]
+        let pending_release = self.pen_release_pending || self.has_pen_contact();
         self.contacts.clear();
         self.promoted = 0;
         self.ambiguous = false;
         self.overflow = false;
         self.armed_at = None;
         self.engaged = false;
+        #[cfg(target_os = "linux")]
+        { self.pen_release_pending = pending_release; }
     }
 
     fn interrupt(&mut self) -> PointerEffect {
@@ -280,6 +297,8 @@ impl CanvasInput {
             self.revoke();
             return if engaged { PointerEffect::Interrupt } else { PointerEffect::None };
         }
+        #[cfg(target_os = "linux")]
+        if self.consume_late_release(event) { return PointerEffect::None; }
         let signal = match event {
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 let down = *state == ElementState::Pressed;
@@ -314,6 +333,71 @@ impl CanvasInput {
             }
         };
         self.apply(signal, selected, active, Instant::now())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_pen_release(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pen_release_pending);
+        pending && !self.contacts.iter().any(|c| c.token == Token::Mouse)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn consume_late_release(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Pressed, .. } => {
+                self.pen_release_pending = false;
+                false
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state: ElementState::Released, .. } => {
+                self.take_pen_release()
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn has_pen_contact(&self) -> bool {
+        self.contacts.iter().any(|c| c.token == Token::Mouse && c.source == Some(Source::Pen))
+    }
+
+    /// End a verified pen once, even if Winit has not delivered its release yet.
+    #[cfg(target_os = "linux")]
+    pub fn end_pen(&mut self, released: bool, selected: i32) -> PointerEffect {
+        if !self.has_pen_contact() { return PointerEffect::None; }
+        let contact = Contact { token: Token::Mouse, source: Some(Source::Pen) };
+        let signal = if released { Signal::Up(contact) } else { Signal::Cancel(contact) };
+        let effect = self.apply(signal, selected, true, Instant::now());
+        self.pen_release_pending = true;
+        effect
+    }
+
+    // The Winit release has already arrived, so no late release remains to consume.
+    #[cfg(target_os = "linux")]
+    pub fn end_pen_window(&mut self, released: bool, selected: i32) -> PointerEffect {
+        let effect = self.end_pen(released, selected);
+        self.pen_release_pending = false;
+        effect
+    }
+
+    /// Join a verified X11 source only to this window's current left-button event.
+    #[cfg(target_os = "linux")]
+    pub fn window_event_with_pen(&mut self, event: &WindowEvent, selected: i32, active: bool,
+        source: super::canvas_x11::ContactSource) -> PointerEffect
+    {
+        if !active { return self.window_event(event, selected, false); }
+        if self.consume_late_release(event) { return PointerEffect::None; }
+        if let WindowEvent::MouseInput { button: MouseButton::Left, state, .. } = event {
+            let source = if *state == ElementState::Pressed {
+                linux_mouse_source(source, selected)
+            } else {
+                // Release can only end the existing contact; it never creates permission.
+                self.contacts.iter().find(|c| c.token == Token::Mouse).and_then(|c| c.source)
+            };
+            let contact = Contact { token: Token::Mouse, source };
+            let signal = if *state == ElementState::Pressed { Signal::Down(contact) } else { Signal::Up(contact) };
+            return self.apply(signal, selected, active, Instant::now());
+        }
+        self.window_event(event, selected, active)
     }
 
     fn permit_at(&mut self, direction: i32, selected: i32, active: bool, now: Instant) -> bool {
@@ -357,6 +441,75 @@ mod tests {
 
     fn down(input: &mut CanvasInput, c: Contact, selected: i32, now: Instant) {
         assert_eq!(input.apply(Signal::Down(c), selected, true, now), PointerEffect::None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pen_hold_release_and_invalid_end_only_once() {
+        let now = Instant::now();
+        let pen = contact(Token::Mouse, Source::Pen);
+        let touch = contact(Token::Touch(9), Source::Touch);
+        let mut input = CanvasInput::default();
+        down(&mut input, pen, 8, now);
+        assert!(input.has_pen_contact());
+        assert!(input.permit_at(1, 8, true, now));
+        assert_eq!(input.end_pen(true, 8), PointerEffect::Release);
+        assert!(!input.has_pen_contact());
+        assert_eq!(input.end_pen(true, 8), PointerEffect::None);
+        assert!(!input.permit_at(1, 8, true, now));
+        // A delayed release must not be interpreted as the end of a touch.
+        assert!(input.pen_release_pending);
+        input.revoke();
+        assert!(input.pen_release_pending);
+        assert!(!input.has_pen_contact());
+        down(&mut input, touch, 4, now);
+        assert!(input.permit_at(-1, 4, true, now));
+        assert!(input.take_pen_release());
+        assert!(!input.take_pen_release());
+        assert!(input.permit_at(-1, 4, true, now));
+        assert_eq!(input.apply(Signal::Up(touch), 4, true, now), PointerEffect::Release);
+        down(&mut input, pen, 8, now);
+        assert!(input.permit_at(1, 8, true, now));
+        assert_eq!(input.end_pen(false, 8), PointerEffect::Interrupt);
+        assert!(!input.permit_at(1, 8, true, now));
+        assert_eq!(input.end_pen(false, 8), PointerEffect::None);
+        input.revoke();
+        down(&mut input, pen, 8, now);
+        assert!(input.permit_at(1, 8, true, now));
+        assert_eq!(input.end_pen_window(true, 8), PointerEffect::Release);
+        assert!(!input.pen_release_pending);
+        assert_eq!(input.end_pen_window(false, 8), PointerEffect::None);
+        down(&mut input, pen, 8, now);
+        assert!(input.permit_at(1, 8, true, now));
+        // Winit arrived first and no verified XI release was available.
+        assert_eq!(input.end_pen_window(false, 8), PointerEffect::Interrupt);
+        assert!(!input.pen_release_pending);
+        assert!(!input.permit_at(1, 8, true, now));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_pen_requires_verified_press_and_never_reuses_revoked_evidence() {
+        use super::super::canvas_x11::ContactSource;
+        assert_eq!(linux_mouse_source(ContactSource::Pen, 8), Some(Source::Pen));
+        assert_eq!(linux_mouse_source(ContactSource::Pen, 2), None);
+        assert_eq!(linux_mouse_source(ContactSource::Pointer, 8), None);
+        assert_eq!(linux_mouse_source(ContactSource::Unavailable, 8), None);
+        assert_eq!(linux_mouse_source(ContactSource::Unavailable, 2 | 8), Some(Source::SystemPointer));
+        assert_eq!(linux_mouse_source(ContactSource::Pointer, 2 | 8), Some(Source::SystemPointer));
+
+        let now = Instant::now();
+        let pen = contact(Token::Mouse, Source::Pen);
+        let mut input = CanvasInput::default();
+        down(&mut input, pen, 8, now);
+        assert!(input.permit_at(1, 8, true, now));
+        assert_eq!(input.apply(Signal::Down(pen), 8, true, now), PointerEffect::Interrupt);
+        assert!(!input.permit_at(1, 8, true, now));
+        input.revoke();
+        assert!(!input.permit_at(1, 8, true, now));
+        down(&mut input, pen, 8, now);
+        assert!(!input.permit_at(1, 2, true, now));
+        assert!(!input.permit_at(1, 8, true, now));
     }
 
     #[test]

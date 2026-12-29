@@ -2,6 +2,7 @@
 
 OpenAI-Codex_journey_fixture_u
 OpenAI-Codex_EvidenceJourneyW
+OpenAI-Codex_MomentJourneyX
 """
 
 from __future__ import annotations
@@ -296,8 +297,8 @@ def _check_video(state, evidence, journey, alternate_id):
         require(type(row) is dict and set(row) == {"id", "scope_id", "start_ms", "end_ms", "observations"}
                 and type(row["id"]) is str and row["id"] in by_evidence and row["id"] not in seen
                 and row["scope_id"] == area["scope_id"] and type(row["start_ms"]) is int
-                and row["start_ms"] == by_evidence[row["id"]] and type(row["end_ms"]) is int
-                and row["end_ms"] == row["start_ms"] + 1
+                and row["start_ms"] == max(0, by_evidence[row["id"]] - 1000) and type(row["end_ms"]) is int
+                and row["end_ms"] == min(1000, by_evidence[row["id"]] + 1001)
                 and journey.studio_same_json(row["observations"], []), "media_frames")
         seen.add(row["id"])
     require(seen == set(by_evidence), "media_frames")
@@ -336,7 +337,7 @@ def _check_video(state, evidence, journey, alternate_id):
         by_time_proposal[at] = proposal["id"]
         seen_evidence.add(proposal["evidence_id"])
     require(seen_evidence == set(by_evidence) and set(by_time_proposal) == {0, 500}, "media_reviews")
-    corrected = {"binding_id": None, "object_id": alternate_id, "input_ms": 0, "card_id": None}
+    corrected = {"binding_id": None, "object_id": alternate_id, "input_ms": 80, "card_id": None}
     # A later confirmation must retain the explicit correction. Rejection must
     # not restore the original suggestion or turn it into a training truth.
     expected = [(0, "confirm", None), (500, "confirm", None),
@@ -353,7 +354,8 @@ def _check_video(state, evidence, journey, alternate_id):
     for sequence, (at, decision, replacement) in enumerate(expected, 1):
         require(journey.studio_same_json(by_sequence[sequence], {
             "sequence": sequence, "proposal_id": by_time_proposal[at], "reviewer_id": "local_user",
-            "reviewed_at_ms": at, "decision": decision, "replacement": replacement,
+            "reviewed_at_ms": 80 if sequence in (3, 4, 5) else at,
+            "decision": decision, "replacement": replacement,
         }), "media_reviews")
 
 
@@ -401,8 +403,25 @@ def _check_export(data, state, evidence, journey, video):
             and journey.studio_same_json(body["state"], video._portable(state)), "media_export")
     portable = video._state(body["state"])
     require(all(c["path"] == "" and c["area"] is None for c in portable["clips"]), "media_export")
-    _, _, model = video._model(portable)
-    require(body["model_sha256"] == hashlib.sha256(model.to_bytes()).hexdigest(), "media_export")
+    book, features, model = video._model(portable)
+    encoded = model.to_bytes()
+    require(body["model_sha256"] == hashlib.sha256(encoded).hexdigest(), "media_export")
+    # Rebuild independently and require both restored, explicitly reviewed supports.
+    reloaded = type(model).from_bytes(encoded, trusted_reviews=True)
+    require(reloaded.to_bytes() == encoded, "media_export")
+    truths = book.confirmed_truths()
+    by_id = {feature.evidence_id: feature for feature in features}
+    require(len(truths) == len(by_id) == 2
+            and {truth.evidence_id for truth in truths} == set(by_id)
+            and {truth.link.input_ms for truth in truths} == {0, 500}
+            and all((truth.link.binding_id, truth.link.object_id, truth.link.card_id)
+                    == (None, evidence.object_id, None) for truth in truths), "media_export")
+    for feature in features:
+        scope = book.get_scope(feature.scope_id)
+        require(scope is not None, "media_export")
+        prediction = reloaded.predict(feature.frame, scope, feature.masks)
+        require(prediction.status == "predicted" and prediction.label == (None, evidence.object_id, None)
+                and prediction.support == 2, "media_export")
 
 
 def verify_media(home, evidence, deadline, journey):

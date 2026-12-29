@@ -1,4 +1,4 @@
-"""Synthetic studio host tests. OpenAI-Codex_StudioHost56."""
+"""Synthetic studio host tests. OpenAI-Codex_StudioHost56. OpenAI-Codex_RetirementX."""
 
 import json
 from pathlib import Path
@@ -391,6 +391,53 @@ class StudioHostTests(unittest.TestCase):
                 self.assertEqual(self.control("select", second)["game_id"], second)
                 with self.assertRaises(ValueError):
                     self.video_ack(first, action, "a" * 32)
+
+    def test_replaced_root_allows_only_the_retiring_join(self):
+        from unittest.mock import patch
+
+        for kind, action, wrong_kind in (("preview", "finish-preview", "cancel-job"),
+                                         ("analysis", "cancel-job", "finish-preview")):
+            with self.subTest(kind=kind):
+                self.host.close()
+                self.host = NativeWorkspace()
+                self.addCleanup(self.host.close)
+                # Each case uses a distinct registered root, without accessing real media.
+                self.root = self.parent / ("root-" + kind)
+                self.root.mkdir()
+                first, second, studio, video, events = self.leased_studio(kind)
+                old_root = self.parent / ("old-" + kind)
+                self.root.rename(old_root)
+                self.root.mkdir()
+                # The first failed root check revokes authority but must retain the lease.
+                with self.assertRaisesRegex(ValueError, "studio_busy"):
+                    self.control("revoke")
+                self.assertTrue(studio._retiring)
+                self.assertNotIn("released", events)
+                with self.assertRaises(ValueError):
+                    self.control("select", second)
+                with patch.object(self.host, "_checked_root", side_effect=AssertionError("root I/O")), \
+                     patch.object(video, "handle", side_effect=AssertionError("repository dispatch")), \
+                     patch.object(video, "close", side_effect=AssertionError("repeat close")):
+                    self.assertEqual(self.video_ack(first, wrong_kind, "a" * 32), {"released": False})
+                    self.assertEqual(self.video_ack(first, action, "b" * 32), {"released": False})
+                    valid = dict(action=action, value="a" * 32, edits={}, language="en-US",
+                                 game_id=first, payload={})
+                    for changes in ({"game_id": second}, {"payload": {"extra": 1}},
+                                    {"edits": {"unknown": "x"}}, {"language": "bad"},
+                                    {"value": "not-a-ticket"}, {"extra": True},
+                                    {"action": "refresh"}, {"edits": {"video_path": True}}):
+                        with self.subTest(changes=changes), self.assertRaises(ValueError):
+                            self.host.handle("workspace_video", {**valid, **changes})
+                    self.assertNotIn("released", events)
+                    self.assertEqual(self.host.handle("workspace_video", valid), {"released": True})
+                self.assertEqual(events.count("released"), 1)
+                self.assertFalse(studio._retiring)
+                self.assertIsNone(studio._video)
+                with self.assertRaises(ValueError):
+                    self.video_ack(first, action, "a" * 32)
+                with self.assertRaises(ValueError):
+                    self.control("select", second)
+                self.assertEqual(events.count("released"), 1)
 
     def test_idle_revoke_and_pending_close_preserve_session_until_ack(self):
         first, second, studio, video, events = self.leased_studio("preview")

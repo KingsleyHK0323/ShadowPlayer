@@ -4,6 +4,7 @@
 //! OpenAI-Codex_native111_bridge_sync
 //! OpenAI-Codex_FrameWire
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_TimingWireX
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -485,12 +486,12 @@ fn video_batch_count(op: &str, params: &Value) -> Option<usize> {
     if game.len() != 32 || !game.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
-    const EDITS: [&str; 21] = [
+    const EDITS: [&str; 22] = [
         "clip_start", "clip_end", "region_left", "region_top", "region_right",
         "region_bottom", "mask_left", "mask_top", "mask_right", "mask_bottom",
         "annotation_time", "annotation_label", "annotation_value", "configuration_name",
         "configuration_value", "catalog_query", "sync_source_clip", "sync_target_clip",
-        "sync_source_time", "sync_target_time", "transfer_path",
+        "sync_source_time", "sync_target_time", "transfer_path", "annotation_input_time",
     ];
     let edits = p.get("edits")?.as_object()?;
     // Batch submissions omit video_path and retain the transfer path.
@@ -1020,7 +1021,7 @@ mod tests {
             "region_right", "region_bottom", "mask_left", "mask_top", "mask_right", "mask_bottom",
             "annotation_time", "annotation_label", "annotation_value", "configuration_name",
             "configuration_value", "catalog_query", "sync_source_clip", "sync_target_clip",
-            "sync_source_time", "sync_target_time", "transfer_path"] {
+            "sync_source_time", "sync_target_time", "transfer_path", "annotation_input_time"] {
             edits.insert(key.into(), serde_json::json!(""));
         }
         edits.insert("clip_start".into(), serde_json::json!("0"));
@@ -1034,6 +1035,16 @@ mod tests {
         }).collect();
         serde_json::json!({"action":"add-clips", "value":"", "edits":edits,
             "language":"en-US", "game_id":"a".repeat(32), "payload":{"clips":clips}})
+    }
+
+    #[test]
+    fn selecting_a_video_moment_does_not_extend_a_batch_deadline() {
+        let mut p = batch_request(2);
+        p["action"] = serde_json::json!("select-moment");
+        p["value"] = serde_json::json!("0");
+        p["payload"] = serde_json::json!({});
+        assert_eq!(video_batch_count("workspace_video", &p), None);
+        assert_eq!(request_timeout("workspace_video", &p), Duration::from_secs(30));
     }
 
     #[test]
@@ -1052,6 +1063,8 @@ mod tests {
         let mut invalid = Vec::new();
         let mut p = original.clone(); p["edits"]["video_path"] = serde_json::json!(""); invalid.push(p);
         let mut p = original.clone(); p["edits"].as_object_mut().unwrap().remove("transfer_path"); invalid.push(p);
+        let mut p = original.clone(); p["edits"].as_object_mut().unwrap().remove("annotation_input_time"); invalid.push(p);
+        let mut p = original.clone(); p["edits"]["annotation_input_time"] = serde_json::json!(true); invalid.push(p);
         let mut p = original.clone(); p["value"] = serde_json::json!("unexpected"); invalid.push(p);
         let mut p = original.clone(); p["game_id"] = serde_json::json!(true); invalid.push(p);
         let mut p = original.clone(); p["language"] = serde_json::json!("xx"); invalid.push(p);

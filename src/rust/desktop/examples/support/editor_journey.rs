@@ -1,5 +1,6 @@
 //! Hosted editor journey through the normal shell and workspace worker.
 //! OpenAI-Codex_editor_journey_v
+//! OpenAI-Codex_EditorBorrowX
 //!
 //! This probe accepts only the fixed synthetic fixture in the isolated home.
 //! It never prints paths, document text, or worker replies.
@@ -185,9 +186,9 @@ impl Probe {
             }
             Stage::Page => {
                 if !ready || desk.get_page() != 5 { return; }
-                let Some(root) = self.root.to_str() else { self.fail("editor_environment"); return };
+                let Some(root) = self.root.to_str().map(str::to_owned) else { self.fail("editor_environment"); return };
                 self.go(Stage::Root);
-                action(ui, "root-open", root);
+                action(ui, "root-open", &root);
             }
             Stage::Root => {
                 if !ready || desk.get_root_index() < 0 { return; }

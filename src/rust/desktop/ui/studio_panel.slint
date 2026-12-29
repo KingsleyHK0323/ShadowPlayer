@@ -37,6 +37,7 @@ export global Studio {
     in-out property <[VideoClip]> v-clips : [];
     in-out property <[VideoEntry]> v-masks : [];
     in-out property <[VideoEntry]> v-observations : [];
+    in-out property <[VideoEntry]> v-moments : [];
     in-out property <[VideoEntry]> v-configurations : [];
     in-out property <[VideoEntry]> v-catalog : [];
     in-out property <[VideoEntry]> v-sync-maps : [];
@@ -93,6 +94,7 @@ export global Studio {
     in-out property <string> v-mask-right : "";
     in-out property <string> v-mask-bottom : "";
     in-out property <string> v-annotation-time : "";
+    in-out property <string> v-annotation-input-time : "";
     in-out property <string> v-annotation-label : "";
     in-out property <string> v-annotation-value : "";
     in-out property <string> v-configuration-name : "";
@@ -460,6 +462,7 @@ export component StudioPanel inherits Rectangle {
                 clips : Studio.v-clips;
                 masks : Studio.v-masks;
                 observations : Studio.v-observations;
+                moments: Studio.v-moments;
                 configurations : Studio.v-configurations;
                 catalog : Studio.v-catalog;
                 sync-maps : Studio.v-sync-maps;
@@ -515,6 +518,7 @@ export component StudioPanel inherits Rectangle {
                 mask-right <=> Studio.v-mask-right;
                 mask-bottom <=> Studio.v-mask-bottom;
                 annotation-time <=> Studio.v-annotation-time;
+                annotation-input-time <=> Studio.v-annotation-input-time;
                 annotation-label <=> Studio.v-annotation-label;
                 annotation-value <=> Studio.v-annotation-value;
                 configuration-name <=> Studio.v-configuration-name;
