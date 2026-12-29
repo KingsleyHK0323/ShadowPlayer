@@ -1,5 +1,6 @@
 //! Bounded local video decoding. The host supplies trusted hashes for fixed tools.
 //! OpenAI-Codex_VideoCore52
+//! OpenAI-Codex_SizeProbeU
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
@@ -126,6 +127,58 @@ impl VideoDecoder {
 }
 
 impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+    }
+}
+
+/// Original dimensions only. No frame, path, or authorization is returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoDimensions {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A cancellable metadata-only task. Poll until it joins before releasing
+/// the host's source-use lease. Dropping it also cancels and joins.
+pub struct VideoProbe {
+    control: Arc<Control>,
+    worker: Option<JoinHandle<VideoResult<VideoDimensions>>>,
+}
+
+impl VideoProbe {
+    pub fn start(tools: VerifiedTools, file: PathBuf, expected_sha256: [u8; 32],
+        timeout: Duration) -> VideoResult<Self>
+    {
+        if !local_absolute(&file) || timeout < Duration::from_secs(1)
+            || timeout > Duration::from_secs(300)
+        {
+            return Err("invalid_request");
+        }
+        let control = Arc::new(Control { cancelled: AtomicBool::new(false),
+            paused: AtomicBool::new(false), deadline: Instant::now() + timeout });
+        let active = Arc::clone(&control);
+        let worker = thread::Builder::new().name("video-size-probe".into())
+            .spawn(move || probe_source(tools, &file, expected_sha256, &active))
+            .map_err(|_| "worker_start")?;
+        Ok(Self { control, worker: Some(worker) })
+    }
+
+    pub fn cancel(&self) {
+        self.control.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn poll(&mut self) -> Option<VideoResult<VideoDimensions>> {
+        if !self.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+            return None;
+        }
+        let result = self.worker.take().unwrap().join().unwrap_or(Err("worker_failed"));
+        Some(self.control.check().and(result))
+    }
+}
+
+impl Drop for VideoProbe {
     fn drop(&mut self) {
         self.cancel();
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
@@ -741,6 +794,159 @@ fn input_options(command: &mut Command, format: &str) {
     }
 }
 
+// Limit the probe process independently of the per-allocation FFprobe limit.
+// Failure to install a platform limit rejects the probe.
+#[cfg(windows)]
+struct ProbeMemory {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl ProbeMemory {
+    fn prepare(_: &mut Command) -> VideoResult<Self> {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct Basic {
+            process_time: i64, job_time: i64, flags: u32,
+            min_working_set: usize, max_working_set: usize, active_processes: u32,
+            affinity: usize, priority: u32, scheduling: u32,
+        }
+        #[repr(C)]
+        struct Extended {
+            basic: Basic, io: [u64; 6], process_memory: usize, job_memory: usize,
+            peak_process_memory: usize, peak_job_memory: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+            fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+        }
+        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle.is_null() { return Err("probe_memory_limit"); }
+        let guard = Self { handle };
+        // PROCESS_MEMORY | ACTIVE_PROCESS | KILL_ON_JOB_CLOSE.
+        let mut info: Extended = unsafe { std::mem::zeroed() };
+        info.basic.flags = 0x100 | 0x8 | 0x2000;
+        info.basic.active_processes = 1;
+        info.process_memory = 512 * 1024 * 1024;
+        if unsafe { SetInformationJobObject(handle, 9, &info as *const _ as *const c_void,
+            std::mem::size_of::<Extended>() as u32) } == 0
+        {
+            return Err("probe_memory_limit");
+        }
+        Ok(guard)
+    }
+
+    fn attach(&self, process: &Process) -> VideoResult<()> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        }
+        let child = process.child.lock().map_err(|_| "probe_memory_limit")?;
+        if unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) } == 0 {
+            return Err("probe_memory_limit");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProbeMemory {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn CloseHandle(handle: *mut std::ffi::c_void) -> i32; }
+        unsafe { CloseHandle(self.handle); }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct ProbeMemory;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl ProbeMemory {
+    fn prepare(command: &mut Command) -> VideoResult<Self> {
+        use std::os::unix::process::CommandExt;
+        #[repr(C)]
+        struct Limit { current: u64, maximum: u64 }
+        unsafe extern "C" { fn setrlimit(resource: i32, limit: *const Limit) -> i32; }
+        // Set RLIMIT_AS in the child before exec. No allocation in the hook.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = Limit { current: 512 * 1024 * 1024, maximum: 512 * 1024 * 1024 };
+                if setrlimit(9, &limit) != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        Ok(Self)
+    }
+
+    fn attach(&self, _: &Process) -> VideoResult<()> { Ok(()) }
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+struct ProbeMemory;
+
+#[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+impl ProbeMemory {
+    fn prepare(_: &mut Command) -> VideoResult<Self> { Err("unsupported_platform") }
+    fn attach(&self, _: &Process) -> VideoResult<()> { Err("unsupported_platform") }
+}
+
+fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
+    control: &Arc<Control>) -> VideoResult<VideoDimensions>
+{
+    control.check()?;
+    let mut command = base_command(program, root);
+    input_options(&mut command, format);
+    // Do not call avformat_find_stream_info, request frames, or start FFmpeg.
+    // Missing header dimensions are rejected by parse_probe.
+    command.args(["-v", "error", "-nofind_stream_info", "-show_entries",
+        "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
+        "-of", "json", "-i", "fd:"]);
+    command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::null());
+    let memory = ProbeMemory::prepare(&mut command)?;
+    let (mut process, output, _) = Process::spawn(command, Arc::clone(control))?;
+    memory.attach(&process)?;
+    let mut bytes = Vec::new();
+    output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
+    if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
+    process.finish(control)?;
+    control.check()?;
+    let (_, width, height) = parse_probe(&bytes)?;
+    Ok(VideoDimensions { width, height })
+}
+
+fn probe_source(tools: VerifiedTools, path: &Path, expected: [u8; 32],
+    control: &Arc<Control>) -> VideoResult<VideoDimensions>
+{
+    control.check()?;
+    let format = demuxer(path)?;
+    let mut file = checked_file(path)?;
+    let size = file.metadata().map_err(|_| "input_read")?.len();
+    if size == 0 || size > MAX_MEDIA_BYTES { return Err("input_limit"); }
+    let identity = source_identity(&file, path)?;
+    if digest_stream(&mut file, MAX_MEDIA_BYTES, Some(control))? != expected
+        || source_identity(&file, path)? != identity
+    {
+        return Err("source_changed");
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
+    inspect_container(&mut file, format, size)?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
+    let ffprobe = tool_path(&tools.install_root, "ffprobe", tools.ffprobe_sha256, control)?;
+    let dimensions = probe_dimensions(&ffprobe, &tools.install_root, &mut file, format, control)?;
+    if source_identity(&file, path)? != identity { return Err("source_changed"); }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "source_changed")?;
+    if digest_stream(&mut file, MAX_MEDIA_BYTES, Some(control))? != expected
+        || source_identity(&file, path)? != identity
+    {
+        return Err("source_changed");
+    }
+    control.check()?;
+    Ok(dimensions)
+}
+
 fn probe(program: &Path, root: &Path, file: &mut File, format: &str,
     control: &Arc<Control>) -> VideoResult<(u32, u32, u32)>
 {
@@ -755,7 +961,11 @@ fn probe(program: &Path, root: &Path, file: &mut File, format: &str,
     output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
     process.finish(control)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "probe_failed")?;
+    parse_probe(&bytes)
+}
+
+fn parse_probe(bytes: &[u8]) -> VideoResult<(u32, u32, u32)> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "probe_failed")?;
     if ["chapters", "programs"].iter().any(|key| value[key].as_array().is_some_and(|a| !a.is_empty())) {
         return Err("external_reference");
     }
@@ -970,6 +1180,30 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, control: Arc<Control>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_probe_rejects_ambiguous_or_oversized_streams() {
+        let valid = br#"{"streams":[{"index":0,"codec_type":"video","width":64,"height":48,"disposition":{"attached_pic":0}}]}"#;
+        assert_eq!(parse_probe(valid), Ok((0, 64, 48)));
+        let attached = br#"{"streams":[{"index":0,"codec_type":"video","width":64,"height":48,"disposition":{"attached_pic":1}}]}"#;
+        let oversized = br#"{"streams":[{"index":0,"codec_type":"video","width":8192,"height":8192,"disposition":{"attached_pic":0}}]}"#;
+        let duplicate = br#"{"streams":[{"index":0,"codec_type":"video","width":64,"height":48,"disposition":{"attached_pic":0}},{"index":1,"codec_type":"video","width":64,"height":48,"disposition":{"attached_pic":0}}]}"#;
+        assert_eq!(parse_probe(attached), Err("unsupported_media"));
+        assert_eq!(parse_probe(oversized), Err("image_limit"));
+        assert_eq!(parse_probe(duplicate), Err("unsupported_media"));
+        assert!(parse_probe(b"not json").is_err());
+    }
+
+    #[test]
+    fn metadata_probe_control_rejects_cancel_and_expiry() {
+        let control = Control { cancelled: AtomicBool::new(true), paused: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(1) };
+        assert_eq!(control.check(), Err("cancelled"));
+        let expired = Control { cancelled: AtomicBool::new(false), paused: AtomicBool::new(false),
+            deadline: Instant::now() };
+        assert_eq!(expired.check(), Err("timeout"));
+    }
+
 
     fn mov_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut result = Vec::new();

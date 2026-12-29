@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Paged workspace editing and masked video preview
+
+- Describe JSON and JSONL page navigation, the shared full-document draft, explicit saving and the 4 MiB document limit. Navigation targets 80 lines or 64 KiB and does not save.
+- Describe the separate video size read and area permission review. The local silent preview displays only after verification and supports pause, resume, stop and seeking without writing training data.
+- Record the 15 fps preview sampling cap and 48 MiB RGB preview buffer limit. These do not measure analysis speed or total application memory. The 1.1.1 candidate remains unpublished and hosted synthetic acceptance is pending. <!-- OpenAI-Codex_studio_docs_u -->
+
 ## Unreleased — Local video batch registration and result checks
 
 - Describe the candidate's explicit 2–16 file batch, shared interval of up to 120 seconds and 256-clip capacity. Validate the local path draft before a single registration save. Registration grants no area permission and starts no analysis or training.

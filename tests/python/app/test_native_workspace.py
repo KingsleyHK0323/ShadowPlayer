@@ -1,3 +1,4 @@
+# OpenAI-Codex_EditorExactU
 """Synthetic workspace session tests. OpenAI-Codex_WorkspaceData, OpenAI-Codex_RootSession."""
 
 import hashlib
@@ -246,6 +247,53 @@ class NativeWorkspaceTests(unittest.TestCase):
         corrected = self.action("save", '{"count": 2}\n', confirmed=True)
         self.assertTrue(corrected["changed"])
         self.assertTrue(any("save_text" in step for step in corrected["steps"]))
+
+    # OpenAI-Codex_EditorExactU: Preserve the full native draft across pages.
+    def test_mixed_native_drafts_preserve_every_unedited_byte(self):
+        cases = (
+            ("mixed.json", '{\r\n  "first": "漢",\n  "second": 1\r}\n',
+             '{\r\n  "first": "漢",\n  "second": 2\r}\n'),
+            ("mixed.jsonl", '{"a":"漢"}\r\n{"b":1}\n{"c":3}\r{"d":4}',
+             '{"a":"漢"}\r\n{"b":2}\n{"c":3}\r{"d":4}'),
+        )
+        untouched = self.first / "other.json"
+        untouched.write_bytes(b'{"keep":true}\r\n')
+        for name, original, draft in cases:
+            with self.subTest(name=name):
+                path = self.first / name
+                before = b"\xef\xbb\xbf" + original.encode("utf-8")
+                path.write_bytes(before)
+                self.open_file(self.first, name)
+                edited = self.action("edit", draft)
+                self.assertEqual(edited["document"], draft)
+                saved = self.action("save", draft, confirmed=True)
+                self.assertTrue(saved["changed"])
+                self.assertEqual(saved["document"], draft)
+                self.assertEqual(path.read_bytes(), b"\xef\xbb\xbf" + draft.encode("utf-8"))
+                self.assertEqual(untouched.read_bytes(), b'{"keep":true}\r\n')
+        backups = tuple((self.first / ".shadowplayer-backups").glob("*.bak"))
+        self.assertEqual(len(backups), len(cases))
+
+    def test_bom_over_limit_preserves_session_and_can_be_corrected(self):
+        path = self.first / "budget.json"
+        original = b'\xef\xbb\xbf{"n":1}'
+        path.write_bytes(original)
+        self.open_file(self.first, path.name)
+        draft = self.action("edit", '{"n":2}')
+        limit = 4 * 1024 * 1024
+        too_large = '{"n":3}' + " " * (limit - len('{"n":3}'))
+        rejected = self.action("save", too_large, confirmed=True)
+        self.assertFalse(rejected["changed"])
+        self.assertEqual(rejected["warning"], "document_too_large")
+        self.assertEqual(rejected["document"], draft["document"])
+        self.assertEqual(rejected["steps"], draft["steps"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.first / ".shadowplayer-backups").exists())
+        corrected = self.action("save", '{"n":3}', confirmed=True)
+        self.assertTrue(corrected["changed"])
+        self.assertEqual(corrected["document"], '{"n":3}')
+        self.assertEqual(path.read_bytes(), b'\xef\xbb\xbf{"n":3}')
+        self.assertEqual(len(tuple((self.first / ".shadowplayer-backups").glob("*.bak"))), 1)
 
     def test_save_preserves_original_newline_style_without_adding_a_final_newline(self):
         cases = (

@@ -397,6 +397,7 @@ jobs:
             }
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
 
+      # OpenAI-Codex_StudioGateU: require all 120 Studio cases per scale.
       - name: Verify Studio layout at each Linux scale
         if: ${{ runner.os == 'Linux' }}
         shell: bash
@@ -437,7 +438,7 @@ jobs:
           if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
                   or value["probe"] != "studio-layout" or value["status"] != "passed"
                   or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
-                  or type(value["cases"]) is not int or value["cases"] != 80):
+                  or type(value["cases"]) is not int or value["cases"] != 120):
               raise SystemExit("Invalid Studio probe result")
           PY
           done
@@ -481,7 +482,7 @@ jobs:
           if (type(value) is not dict or set(value) != {"probe", "status", "scale", "cases"}
                   or value["probe"] != "studio-layout" or value["status"] != "passed"
                   or type(value["scale"]) not in (int, float) or value["scale"] != float(sys.argv[2])
-                  or type(value["cases"]) is not int or value["cases"] != 80):
+                  or type(value["cases"]) is not int or value["cases"] != 120):
               raise SystemExit("Invalid Studio probe result")
           '@
           $previousScale = $env:SLINT_SCALE_FACTOR

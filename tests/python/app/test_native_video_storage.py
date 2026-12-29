@@ -2,6 +2,7 @@
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode02_StorageRelink58
+# OpenAI-Codex_BatchLockU
 
 from contextlib import nullcontext
 import os
@@ -400,7 +401,12 @@ class VideoBatchBindingTests(unittest.TestCase):
         @contextmanager
         def failing_release(*args, **kwargs):
             row = rows[0]
-            yield (FileEvidence(row["path"], 1, 1, 20, row["sha256"], 1, True, False, "posix"),)
+            self.assertFalse(self.lease_active)
+            self.lease_active = True
+            try:
+                yield (FileEvidence(row["path"], 1, 1, 20, row["sha256"], 1, True, False, "posix"),)
+            finally:
+                self.lease_active = False
             raise OSError("synthetic_release_failure")
 
         with patch.object(native_video_batch, "checked_batch", side_effect=failing_release):
@@ -409,8 +415,19 @@ class VideoBatchBindingTests(unittest.TestCase):
                     with self.storage.bind_checked_batch(self.repo, self.game, 0, rows, files):
                         self.write(rows)
         self.assertEqual((self.repo.writes, self.registry.sources), (1, {}))
+        self.assertFalse(self.lease_active)
 
+    def test_validation_failure_does_not_write_or_publish(self):
+        from shadowplayer_worker.app import native_video_batch
 
+        rows = self.rows(2)
+        for code in ("source_in_use", "usage_unverified"):
+            with self.subTest(code=code):
+                with patch.object(native_video_batch, "checked_batch", side_effect=StorageError(code)):
+                    with self.assertRaisesRegex(StorageError, "^" + code + "$"):
+                        with self.checked(rows):
+                            self.fail("Unverified leases cannot authorize a write")
+                self.assertEqual((self.repo.writes, self.registry.sources), (0, {}))
 
     def test_revoke_during_validation_cannot_issue_a_proof(self):
         rows = self.rows(1)

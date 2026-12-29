@@ -1,3 +1,4 @@
+# OpenAI-Codex_EditorExactU
 """Safe local file operations for explicitly selected learning workspaces. OpenAI-Codex_beta_workspace."""
 
 from __future__ import annotations
@@ -48,6 +49,10 @@ _TEMPORAL_UNSET = object()
 
 class WorkspaceError(ValueError):
     """The requested workspace operation is invalid or outside its root."""
+
+
+class DocumentTooLarge(WorkspaceError):
+    """The encoded document exceeds the workspace save limit."""
 
 
 class WorkspaceScanCancelled(Exception):
@@ -436,16 +441,35 @@ def _encode_document(text: str, newline: str, bom: bool) -> bytes:
     normalized = normalize_newlines(text)
     if newline != "\n":
         normalized = normalized.replace("\n", newline)
+    return _encode_exact_document(normalized, bom)
+
+
+def _encode_exact_document(text: str, bom: bool) -> bytes:
     prefix = b"\xef\xbb\xbf" if bom else b""
-    data = prefix + normalized.encode("utf-8")
+    data = prefix + text.encode("utf-8")
     if len(data) > MAX_DATA_BYTES:
-        raise WorkspaceError(f"Files larger than {MAX_DATA_BYTES // (1024 * 1024)} MiB cannot be saved")
+        raise DocumentTooLarge(f"Files larger than {MAX_DATA_BYTES // (1024 * 1024)} MiB cannot be saved")
     return data
 
 
-def ensure_formatted_document_fits(document: WorkspaceDocument, text: str) -> None:
-    """Check the save limit with the document's original newline and BOM."""
-    _encode_document(text, document.newline, document.utf8_bom)
+def _mixed_newlines(text: str) -> bool:
+    pairs = text.count("\r\n")
+    return sum((pairs > 0, text.count("\r") > pairs, text.count("\n") > pairs)) > 1
+
+
+def _encode_for_document(document: WorkspaceDocument, text: str, preserve_mixed: bool) -> bytes:
+    # Legacy editors normalize newlines. The native editor supplies a full draft
+    # with original line endings, which must remain intact for mixed documents.
+    if preserve_mixed and (_mixed_newlines(document.text) or _mixed_newlines(text)):
+        return _encode_exact_document(text, document.utf8_bom)
+    return _encode_document(text, document.newline, document.utf8_bom)
+
+
+def ensure_formatted_document_fits(
+    document: WorkspaceDocument, text: str, *, preserve_mixed: bool = False,
+) -> None:
+    """Check the exact bytes that the selected save mode would write."""
+    _encode_for_document(document, text, preserve_mixed)
 
 
 def normalize_newlines(text: str) -> str:
@@ -491,7 +515,8 @@ def _internal_directory(root: Path, name: str) -> Path:
 
 
 def save_document(
-    root: str | os.PathLike[str], document: WorkspaceDocument, text: str,
+    root: str | os.PathLike[str], document: WorkspaceDocument, text: str, *,
+    preserve_mixed: bool = False,
 ) -> WorkspaceDocument:
     """Save after an optimistic concurrency check, keeping a recoverable original."""
     canonical_root = normalize_root(root)
@@ -505,7 +530,7 @@ def save_document(
         raise WorkspaceConflict("The file changed outside ShadowPlayer; reload it before saving")
     if normalize_newlines(text) == normalize_newlines(document.text):
         return document
-    replacement = _encode_document(text, document.newline, document.utf8_bom)
+    replacement = _encode_for_document(document, text, preserve_mixed)
     if replacement == current:
         return document
 
@@ -532,6 +557,9 @@ def save_document(
         _remove_owned_stage(temporary, temporary_identity)
 
     saved = open_document(canonical_root, target)
+    if preserve_mixed and (saved.snapshot.sha256 != hashlib.sha256(replacement).hexdigest()
+                           or saved.text != replacement.decode("utf-8-sig" if document.utf8_bom else "utf-8")):
+        raise WorkspaceConflict("The saved document changed before it could be verified")
     return WorkspaceDocument(
         saved.root, saved.path, saved.text, saved.snapshot,
         saved.utf8_bom, saved.newline, backup_path,

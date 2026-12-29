@@ -1,3 +1,4 @@
+# OpenAI-Codex_EditorExactU
 """Offline tests for bounded local learning-workspace operations.
 
 OpenAI-Codex_beta_workspace
@@ -635,6 +636,52 @@ class LearningWorkspaceTests(unittest.TestCase):
         self.assertIs(saved, document)
         self.assertEqual(saved.snapshot.sha256, hashlib.sha256(original).hexdigest())
         self.assertEqual(path.read_bytes(), replacement)
+        self.assertFalse((self.root / ".shadowplayer-backups").exists())
+
+    def test_native_mixed_save_preserves_exact_bytes_and_legacy_default(self):
+        cases = (
+            ("mixed.json", '{\r\n  "first": "漢",\n  "second": 1\r}\n',
+             '{\r\n  "first": "漢",\n  "second": 2\r}\n'),
+            ("mixed.jsonl", '{"a":"漢"}\r\n{"b":1}\n{"c":3}\r{"d":4}',
+             '{"a":"漢"}\r\n{"b":2}\n{"c":3}\r{"d":4}'),
+        )
+        for name, original, draft in cases:
+            with self.subTest(name=name):
+                path = self.root / name
+                before = b"\xef\xbb\xbf" + original.encode("utf-8")
+                path.write_bytes(before)
+                document = open_document(self.root, path)
+                ensure_formatted_document_fits(document, draft, preserve_mixed=True)
+                saved = save_document(self.root, document, draft, preserve_mixed=True)
+                self.assertEqual(path.read_bytes(), b"\xef\xbb\xbf" + draft.encode("utf-8"))
+                self.assertEqual(saved.text, draft)
+                self.assertEqual(saved.backup_path.read_bytes(), before)
+
+                # The default API still normalizes to the original preferred style.
+                legacy = save_document(self.root, saved, draft.replace(":2", ":5").replace(" 2", " 5"))
+                self.assertNotEqual(legacy.text, draft.replace(":2", ":5").replace(" 2", " 5"))
+                self.assertEqual(legacy.text, workspace_api.normalize_newlines(legacy.text).replace("\n", "\r\n"))
+
+    def test_native_mixed_save_noop_conflict_and_exact_size_preflight(self):
+        path = self.root / "mixed-budget.jsonl"
+        original = b'\xef\xbb\xbf{"n":1}\r\n{"n":2}\n{"n":3}\r'
+        path.write_bytes(original)
+        opened = open_document(self.root, path)
+        unchanged = save_document(self.root, opened, workspace_api.normalize_newlines(opened.text),
+                                  preserve_mixed=True)
+        self.assertIs(unchanged, opened)
+        self.assertEqual(path.read_bytes(), original)
+        draft = opened.text.replace("2", "9")
+        size = len(b"\xef\xbb\xbf" + draft.encode("utf-8"))
+        with patch.object(workspace_api, "MAX_DATA_BYTES", size - 1):
+            with self.assertRaises(workspace_api.DocumentTooLarge):
+                ensure_formatted_document_fits(opened, draft, preserve_mixed=True)
+        with patch.object(workspace_api, "MAX_DATA_BYTES", size):
+            self.assertIsNone(ensure_formatted_document_fits(opened, draft, preserve_mixed=True))
+        path.write_bytes(b'{"external":true}')
+        with self.assertRaises(WorkspaceConflict):
+            save_document(self.root, opened, draft, preserve_mixed=True)
+        self.assertEqual(path.read_bytes(), b'{"external":true}')
         self.assertFalse((self.root / ".shadowplayer-backups").exists())
 
     def test_noop_save_keeps_mixed_line_endings_and_mtime_after_snapshot_check(self):

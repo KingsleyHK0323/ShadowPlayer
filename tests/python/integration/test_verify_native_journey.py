@@ -1,6 +1,7 @@
 """Synthetic checks for the hosted journey verifier. OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow."""
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
+# OpenAI-Codex_journey_wire_u
 # OpenAI-Codex_journey_verifier_r
 
 from contextlib import nullcontext
@@ -520,6 +521,86 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             journey.run_phase(None, "studio", {}, "linux", time.monotonic() + 30, lambda *_: timed_out)
         self.assertTrue(timed_out.closed)
         self.assertFalse(timed_out.finished)
+
+    def test_video_phase_requires_exact_evidence_and_exit(self):
+        expected = b"SHADOWPLAYER_JOURNEY_VIDEO_OK"
+        self.assertEqual(journey.EVIDENCE["video"], expected)
+        for lines, exit_ok, stderr_seen, success in (
+            ([expected + b"\n", b""], True, False, True),
+            ([expected + b"\r\n", b""], True, False, True),
+            ([b"SHADOWPLAYER_JOURNEY_STUDIO_OK\n"], True, False, False),
+            ([expected + b"\n", b"extra\n"], True, False, False),
+            ([expected + b"\n", b""], False, False, False),
+            ([expected + b"\n", b""], True, True, False),
+        ):
+            child = FakeChild(lines, exit_ok=exit_ok)
+            child.stderr_seen = stderr_seen
+            calls = []
+
+            def factory(*args):
+                calls.append(args)
+                return child
+
+            with self.subTest(lines=lines, exit_ok=exit_ok, stderr_seen=stderr_seen):
+                if success:
+                    journey.run_phase(None, "video", {}, "linux", time.monotonic() + 30, factory)
+                else:
+                    with self.assertRaises(journey.qa.Failure):
+                        journey.run_phase(None, "video", {}, "linux", time.monotonic() + 30, factory)
+                self.assertTrue(child.closed)
+                self.assertEqual(len(calls), 1)
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "video", {}, "linux", time.monotonic() - 1,
+                              lambda *_: self.fail("expired video must not start"))
+
+    def test_video_failure_codes_are_exact_and_warning_safe(self):
+        codes = ("video_environment", "video_tools", "video_fixture", "video_profile", "video_root",
+                 "video_game", "video_entry", "video_select", "video_clip", "video_mask",
+                 "video_scope", "video_analyze", "video_reload", "video_exit")
+        for code in codes:
+            for ending in (b"\n", b"\r\n"):
+                line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending
+                with self.subTest(code=code, ending=ending):
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line)), (code, True, False))
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line + b"warning\n")),
+                                     (None, True, False))
+        unknown = b"SHADOWPLAYER_JOURNEY_FAILED video_unknown\n"
+        self.assertEqual(journey.read_journey_stderr(io.BytesIO(unknown)), (None, True, False))
+
+    def test_video_preparation_phase_and_verification_are_ordered(self):
+        executable, bundle, home, probe = (Path("/synthetic") / name for name in
+                                           ("app", "bundle", "home", "probe"))
+        child_env, env = {"HOME": "synthetic"}, {"GITHUB_WORKSPACE": "synthetic"}
+        deadline = time.monotonic() + 30
+        evidence = object()
+        calls = []
+
+        def prepare(*args):
+            calls.append("prepare")
+            self.assertEqual(args, (executable, bundle, home, child_env, env, "linux", deadline, journey))
+            return evidence
+
+        def phase(*args):
+            calls.append("phase")
+            self.assertEqual(args, (probe, "video", journey.studio_environment(child_env, "linux"),
+                                    "linux", deadline))
+
+        def verify(*args):
+            calls.append("verify")
+            self.assertEqual(args, (home, evidence, deadline, journey))
+
+        with patch.object(journey.media, "prepare_media", side_effect=prepare), \
+                patch.object(journey, "run_phase", side_effect=phase), \
+                patch.object(journey.media, "verify_media", side_effect=verify):
+            journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe)
+        self.assertEqual(calls, ["prepare", "phase", "verify"])
+
+        with patch.object(journey.media, "prepare_media", return_value=evidence), \
+                patch.object(journey, "run_phase", side_effect=journey.qa.Failure("journey_timeout")), \
+                patch.object(journey.media, "verify_media") as verify_media:
+            with self.assertRaises(journey.qa.Failure):
+                journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe)
+            verify_media.assert_not_called()
 
     def test_studio_environment_is_scoped_to_the_probe(self):
         original = {"HOME": "synthetic", "SHADOWPLAYER_JOURNEY": "1"}

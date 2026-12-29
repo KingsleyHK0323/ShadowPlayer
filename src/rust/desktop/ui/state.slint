@@ -76,6 +76,14 @@ export global Desk {
     in-out property <bool> more-records: false;
     in-out property <bool> can-save: false;
     in-out property <string> document;
+    // OpenAI-Codex_EditorUI36: The token binds edits and navigation to the active UTF-8 page.
+    in-out property <string> editor-page-text: "";
+    in-out property <int> editor-page-start: 0;
+    in-out property <int> editor-page-end: 0;
+    in-out property <int> editor-total-bytes: 0;
+    in-out property <bool> editor-has-previous: false;
+    in-out property <bool> editor-has-next: false;
+    in-out property <string> editor-page-id: "";
     in-out property <bool> recovery-active: false;
     in-out property <string> recovery-document: "";
     in-out property <string> workspace-path;
@@ -124,3 +132,4 @@ export global Desk {
     }
 }
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_EditorUI36

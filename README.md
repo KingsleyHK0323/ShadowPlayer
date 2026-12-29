@@ -130,6 +130,16 @@ To convert an older database, open **Files → Create v3 from v1/v2**. Enter the
 
 In **Files → Inspect records / Save JSONL**, enter an absolute v2 or v3 database path within the authorized workspace. Leave the destination empty for a read-only preview, or enter a new .jsonl path in the same workspace. Choose **Preview records**, review the source, count and destination, then choose **Save new JSONL** or cancel. The independent copy contains records only, without full history or training permissions. It is not registered automatically; open it in Files to edit it. Existing files are not overwritten. If saving has started, it cannot be cancelled. If the outcome is unknown, inspect the destination before starting another preview. <!-- OpenAI-Codex_studio_docs_qa -->
 
+### Paged editing and local video preview
+
+In **Learning data → Files**, open a JSON or JSONL file. Use **Previous page** and **Next page** to move through the editor. Pages target up to 80 lines or 64 KiB when navigating. All pages share one complete in-memory draft. Changing pages does not save it. Choose **Save** to save the full document, which is limited to 4 MiB. An edit can make a page larger until you navigate again.
+
+In **Learning data → Video learning**, select a clip and choose **Read video size** to get its dimensions for pixel coordinates. Reading the size does not authorize or play the clip. Set the visible rectangle and masks, then choose **Review area permission** and confirm the displayed area. Changes to the area or masks require another review.
+
+After authorization, choose **Play preview** under **Local preview**. The app prepares and verifies the masked clip before displaying it. The preview is local and silent and does not write training data. Use **Pause preview**, **Resume preview**, **Stop preview** or the clip timeline to control playback. Preview sampling is capped at 15 frames per second. The 48 MiB limit applies to the RGB preview buffer, not total app memory or analysis speed. These controls are part of the unpublished 1.1.1 candidate and still await hosted acceptance.
+
+<!-- OpenAI-Codex_studio_docs_u -->
+
 ### Local video learning
 
 To register several local videos, enter a shared start and end time, then choose **Add multiple videos**. Paste one absolute local file path per line or drop files into the list for review. The batch accepts 2–16 files and up to 256 clips in total. Each interval can be at most 120 seconds and must end by one hour. Supported extensions are MP4, MKV, MOV, AVI and WebM. Network paths, duplicate paths and unsupported files are rejected.

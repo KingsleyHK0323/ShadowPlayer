@@ -1,6 +1,8 @@
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_BatchHost52
+//! OpenAI-Codex_PlayerHostU
+//! OpenAI-Codex_HostOnlyU
 
 use crate::{Desk, DeskWindow, Studio, VideoClip, VideoEntry, VideoStorageItem};
 use serde::{Deserialize, Serialize};
@@ -108,6 +110,19 @@ pub(super) enum RecoveryState { Prepared, Staged }
 #[serde(deny_unknown_fields)]
 pub(super) struct Recovery { pub id: String, pub state: RecoveryState }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SizeJob {
+    pub job_id: String, pub game_id: String, pub clip_id: String, pub clip_sha256: String,
+}
+
+impl SizeJob {
+    fn valid(&self) -> bool {
+        hex(&self.job_id, 32) && hex(&self.game_id, 32)
+            && hex(&self.clip_id, 32) && hex(&self.clip_sha256, 64)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StopKind { Preview, Analysis }
@@ -170,10 +185,13 @@ impl View {
                 || !hex(&r.clip_sha256, 64) || r.path != c.path || r.path.len() > 4096 || r.size.len() > 128 || r.references.len() > 128)
             || v.storage_items.iter().enumerate().any(|(i, r)| v.storage_items[..i].iter().any(|p| p.title == r.title))
             || v.extra.keys().any(|k| !matches!(k.as_str(), "job" | "job_control" | "confirmation" | "ingested" | "storage_request"
-                | "analysis_counts" | "preview_job" | "preview_at_ms" | "area_revision" | "catalog_query" | "game_selected" | "selected_configuration_id"
+                | "analysis_counts" | "preview_job" | "preview_at_ms" | "size_job" | "area_revision" | "catalog_query" | "game_selected" | "selected_configuration_id"
                 | "selected_catalog_id" | "selected_catalog_kind" | "selected_binding_id" | "selected_card_id"
                 | "selected_object_id" | "review_stage" | "review_kind" | "review_token" | "review_path"
                 | "review_detail" | "prediction"))
+        { return None; }
+        if v.extra.get("size_job").is_some_and(|raw|
+            !serde_json::from_value::<SizeJob>(raw.clone()).is_ok_and(|j| j.valid()))
         { return None; }
         Some(v)
     }
@@ -181,6 +199,35 @@ impl View {
     pub fn selected(&self) -> Option<(&Clip, &Storage)> {
         let i = usize::try_from(self.clip_index).ok()?;
         Some((self.clips.get(i)?, self.storage_items.get(i)?))
+    }
+
+    /// Refresh only capabilities after a lease release. Never replace selections,
+    /// drafts, preview state, or confirmation data with a background response.
+    pub(super) fn update_availability(&mut self, fresh: &Self) -> bool {
+        fn selection(v: &View) -> Option<(&str, &str, &str, &str, &str)> {
+            v.selected().map(|(clip, row)| (clip.path.as_str(), clip.start.as_str(),
+                clip.end.as_str(), row.title.as_str(), row.clip_sha256.as_str()))
+        }
+        if !fresh.verified || fresh.busy || fresh.paused || !fresh.stop_jobs.is_empty()
+            || fresh.status_code != StatusCode::Ready || fresh.extra.contains_key("confirmation")
+            || fresh.extra.get("review_stage").and_then(Value::as_i64) != Some(0)
+            || fresh.can_pause || fresh.can_resume || fresh.can_cancel
+            || self.clip_index != fresh.clip_index || self.storage_index != fresh.storage_index
+            || selection(self) != selection(fresh)
+            || self.region_authorized != fresh.region_authorized
+            || self.extra.get("area_revision") != fresh.extra.get("area_revision")
+            || self.region_summary != fresh.region_summary
+        { return false; }
+        self.busy = fresh.busy; self.paused = fresh.paused;
+        self.can_edit = fresh.can_edit; self.can_analyze = fresh.can_analyze;
+        self.can_pause = fresh.can_pause; self.can_resume = fresh.can_resume;
+        self.can_cancel = fresh.can_cancel; self.can_review = fresh.can_review;
+        self.can_configure = fresh.can_configure; self.can_transfer = fresh.can_transfer;
+        self.can_relink = fresh.can_relink; self.can_unlink = fresh.can_unlink;
+        self.can_clear_cache = fresh.can_clear_cache; self.can_delete_original = fresh.can_delete_original;
+        self.status = fresh.status.clone(); self.status_code = fresh.status_code;
+        self.progress_label = fresh.progress_label.clone(); self.progress = fresh.progress;
+        true
     }
 
     pub fn paint(&self, ui: &DeskWindow) {

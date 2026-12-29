@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+# OpenAI-Codex_SourceCode03
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app.native_workspace import NativeWorkspace
@@ -165,6 +167,10 @@ class StudioStorageWireTests(unittest.TestCase):
                 self.assertTrue(source.exists())
                 done = video("confirm-review", second["token"])
                 self.assertNotIn("confirmation", done)
+                # Report only a bounded status when the hosted deletion fails.
+                self.assertEqual(done.get("status_code") if done.get("status_code") in
+                                 ("saved", "changed", "invalid", "busy", "unbound", "ready")
+                                 else "other", "saved")
                 self.assertFalse(source.exists())
                 self.assertTrue(archive.is_file())
 
@@ -195,9 +201,27 @@ class StudioStorageWireTests(unittest.TestCase):
                       "clip_end": "1000"}, payload={"clip_sha256": digest})
                 changed.write_bytes(_SYNTHETIC + b"changed")
                 video("select-storage", "1")
-                video("relink", payload={"clip_sha256": digest, "path": str(changed)})
+                rejected = video("relink", payload={"clip_sha256": digest, "path": str(changed)})
+                self.assertEqual(rejected.get("status_code") if rejected.get("status_code") in
+                                 ("changed", "invalid", "saved", "source_required") else "other", "changed")
+                # A changed source revokes the Studio video session.
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    video("select-clip", "1")
+                selected = studio("select", game)
+                self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
+                video("select-storage", "1")
+                rejected = video("relink", payload={"clip_sha256": digest, "path": str(changed)})
+                self.assertEqual(rejected.get("status_code") if rejected.get("status_code") in
+                                 ("changed", "invalid", "saved", "source_required") else "other", "changed")
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    video("select-clip", "1")
+                self.assertEqual(studio("select", game)["status"], "ready")
                 video("select-clip", "1")
-                self.assertNotIn("confirmation", video("review-area", edits=_AREA))
+                denied = video("review-area", edits=_AREA)
+                self.assertNotIn("confirmation", denied)
+                self.assertFalse(denied["region_authorized"])
+                self.assertEqual(denied.get("status_code") if denied.get("status_code") in
+                                 ("source_required", "changed", "invalid") else "other", "source_required")
                 self.assertTrue(changed.exists())
                 self.assertEqual(changed.read_bytes(), _SYNTHETIC + b"changed")
             finally:

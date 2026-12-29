@@ -5,6 +5,7 @@
 //! OpenAI-Codex_JourneyReadiness
 //! OpenAI-Codex_windows_journey_audit
 //! OpenAI-Codex_StudioJourneyR
+//! OpenAI-Codex_SourceCode03
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -22,10 +23,18 @@ mod profile;
 mod shell;
 #[path = "../src/worker.rs"]
 mod worker;
+#[path = "../src/video_features.rs"]
+mod video_features;
+#[path = "../src/video_decoder.rs"]
+mod video_decoder;
+#[path = "../src/workspace_pages.rs"]
+mod workspace_pages;
 #[path = "../src/workspace.rs"]
 mod workspace;
 #[path = "support/studio_journey.rs"]
 mod studio_journey;
+#[path = "support/video_journey.rs"]
+mod video_journey;
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -713,6 +722,14 @@ impl Journey {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "video") {
+        let zip = match isolated_path() {
+            Ok(path) => path,
+            Err(_) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED video_environment"); std::process::exit(1); }
+        };
+        video_journey::run(zip);
+        return;
+    }
     if matches!(args.as_slice(), [arg] if arg == "studio") {
         let zip = match isolated_path() {
             Ok(path) => path,

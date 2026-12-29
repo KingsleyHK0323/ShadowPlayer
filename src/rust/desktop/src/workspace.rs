@@ -6,8 +6,10 @@
 //! OpenAI-Codex_WorkspaceStatus
 //! OpenAI-Codex_WorkspaceControlsO
 //! OpenAI-Codex_BatchShell52
+//! OpenAI-Codex_EditorSaveGuard
+//! OpenAI-Codex_EditorWire36
 
-use crate::{messages::tr, worker::Worker, Desk, DeskWindow};
+use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::ComponentHandle;
@@ -107,6 +109,11 @@ pub struct Workspace {
     prompt: Option<(String, String)>,
     snapshot: Option<Snapshot>,
     draft: String,
+    // Last full document published to Desk. Paged edits live in `pages` until publication.
+    pages: Option<WorkspacePages>,
+    page_token: Option<PageToken>,
+    page_id: u64,
+    page_serial: u64,
     // An explicitly new record can have the same text as the previous record.
     record_draft_active: bool,
     draft_revision: u64,
@@ -224,10 +231,38 @@ fn same_document(previous: &Snapshot, reopened: &Snapshot, file: &str) -> bool {
         && reopened.file_name == file && reopened.file_index >= 0
 }
 
+// The service preserves the original preferred newline when an effective save
+// rewrites a mixed-newline document. A normalized no-op retains the original.
+fn mixed_newlines(text: &str) -> bool {
+    let crlf = text.contains("\r\n");
+    let rest = text.replace("\r\n", "");
+    (crlf && (rest.contains('\r') || rest.contains('\n')))
+        || (rest.contains('\r') && rest.contains('\n'))
+}
+
+fn saved_mixed_text(original: &str, draft: &str) -> String {
+    let newline = if original.contains("\r\n") { "\r\n" }
+        else if original.contains('\r') { "\r" } else { "\n" };
+    draft.replace("\r\n", "\n").replace('\r', "\n").replace('\n', newline)
+}
+
 // A successful save reply must still describe the submitted document and text.
 fn save_reply_matches(previous: Option<&Snapshot>, next: &Snapshot, draft: &str) -> bool {
+    let Some(old) = previous else { return false };
+    if !same_document(old, next, &old.file_name) { return false; }
+    if mixed_newlines(&old.document) {
+        if same_editor_text(&old.file_name, &old.document, draft) {
+            return !next.changed && next.document == old.document;
+        }
+        return next.changed && next.document == saved_mixed_text(&old.document, draft);
+    }
+    same_editor_text(&next.file_name, &next.document, draft)
+}
+
+// Pre-write warnings must not replace the active session or its retained draft.
+fn prewrite_save_rejected(previous: Option<&Snapshot>, next: &Snapshot, submitted: &str, current: &str) -> bool {
     previous.is_some_and(|old| same_document(old, next, &old.file_name))
-        && same_editor_text(&next.file_name, &next.document, draft)
+        && !next.changed && submitted == current
 }
 
 fn valid_rows(rows: &Value) -> bool {
@@ -424,6 +459,43 @@ fn same_editor_text(file: &str, left: &str, right: &str) -> bool {
         } else { std::borrow::Cow::Borrowed(text) }
     }
     normalized(left) == normalized(right)
+}
+
+// Preserve untouched original line endings when a text widget returns LF only.
+// A single contiguous edit is mapped back to the original UTF-8 boundaries.
+fn page_editor_text(original: &str, edited: &str) -> String {
+    if original == edited || !original.contains('\r') || edited.contains('\r') {
+        return edited.to_owned();
+    }
+    let normalized = original.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized == edited { return original.to_owned(); }
+    let prefix: usize = normalized.chars().zip(edited.chars())
+        .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+    let suffix: usize = normalized[prefix..].chars().rev().zip(edited[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+    fn original_offset(text: &str, offset: usize) -> usize {
+        let mut chars = text.char_indices().peekable();
+        let mut normalized_bytes = 0;
+        while let Some((index, c)) = chars.next() {
+            if normalized_bytes == offset { return index; }
+            if c == '\r' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\n') { chars.next(); }
+                normalized_bytes += 1;
+            } else {
+                normalized_bytes += c.len_utf8();
+            }
+        }
+        text.len()
+    }
+    let start = original_offset(original, prefix);
+    let end = original_offset(original, normalized.len() - suffix);
+    let newline = if original.contains("\r\n") { "\r\n" } else { "\r" };
+    let inserted = edited[prefix..edited.len() - suffix].replace('\n', newline);
+    let mut result = String::with_capacity(start + inserted.len() + original.len() - end);
+    result.push_str(&original[..start]);
+    result.push_str(&inserted);
+    result.push_str(&original[end..]);
+    result
 }
 
 // OpenAI-Codex_WorkspaceControlsO: Match the portable organization API.
@@ -651,6 +723,128 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
 }
 
 impl Workspace {
+    fn current_draft(&self) -> &str {
+        self.pages.as_ref().map_or(self.draft.as_str(), |pages| pages.draft())
+    }
+
+    // IDs are never reused, including after a file change or a discard.
+    fn renew_page(&mut self) -> bool {
+        self.page_id = 0;
+        self.page_token = None;
+        let Some(pages) = self.pages.as_ref() else { return false };
+        let Some(serial) = self.page_serial.checked_add(1) else { return false };
+        self.page_serial = serial;
+        self.page_id = serial;
+        self.page_token = Some(pages.page().token);
+        true
+    }
+
+    fn reset_pages(&mut self) {
+        self.pages = self.text_editable().then(|| WorkspacePages::new(self.draft.clone()));
+        self.page_id = 0;
+        self.page_token = None;
+        if self.pages.is_some() { self.renew_page(); }
+    }
+
+    fn accepts_full_save(&self, value: &str) -> bool {
+        value == self.draft || value == self.current_draft()
+    }
+
+    fn page_id_matches(&self, id: &str) -> bool {
+        self.page_id != 0 && self.page_token.is_some() && id == self.page_id.to_string()
+    }
+
+    fn publish_page(&self, ui: &DeskWindow, replace_text: bool) {
+        let desk = ui.global::<Desk>();
+        if let Some(pages) = self.pages.as_ref().filter(|_| self.page_id != 0) {
+            let page = pages.page();
+            let range = page.token.range();
+            let bounded = |n: usize| n.min(i32::MAX as usize) as i32;
+            if replace_text { desk.set_editor_page_text(page.text.into()); }
+            desk.set_editor_page_start(bounded(range.start));
+            desk.set_editor_page_end(bounded(range.end));
+            desk.set_editor_total_bytes(bounded(pages.draft().len()));
+            desk.set_editor_has_previous(page.has_previous);
+            desk.set_editor_has_next(page.has_next);
+            desk.set_editor_page_id(self.page_id.to_string().as_str().into());
+        } else {
+            if replace_text { desk.set_editor_page_text("".into()); }
+            desk.set_editor_page_start(0);
+            desk.set_editor_page_end(0);
+            desk.set_editor_total_bytes(0);
+            desk.set_editor_has_previous(false);
+            desk.set_editor_has_next(false);
+            desk.set_editor_page_id("".into());
+        }
+    }
+
+    fn reject_page(&self, ui: &DeskWindow) {
+        self.publish_page(ui, true);
+        refused(ui);
+    }
+
+    fn page_action(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        let (id, edit) = if op == "edit-page" {
+            let Some((id, text)) = value.split_once(':') else { self.reject_page(ui); return };
+            (id, Some(text))
+        } else { (value, None) };
+        if !self.text_editable() || !self.page_id_matches(id) || self.page_serial == u64::MAX
+            || (edit.is_some() && !draft_target_allowed(self.snapshot.as_ref(), ui.global::<Desk>().get_record_dirty()))
+            || (edit.is_none() && self.busy())
+        {
+            self.reject_page(ui);
+            return;
+        }
+        let Some(token) = self.page_token.clone() else { self.reject_page(ui); return };
+        let Some(pages) = self.pages.as_mut() else { self.reject_page(ui); return };
+        let (has_previous, has_next) = {
+            let page = pages.page();
+            (page.has_previous, page.has_next)
+        };
+        let previously_oversized = pages.draft().len() > MAX_DOCUMENT;
+        let result = match (op, edit) {
+            ("edit-page", Some(text)) => {
+                let Some(revision) = self.draft_revision.checked_add(1) else { self.reject_page(ui); return };
+                let original = pages.page().text;
+                let text = page_editor_text(original, text);
+                let changed = text != original;
+                let result = pages.replace_page(&token, &text);
+                if result.is_ok() && changed { self.draft_revision = revision; }
+                result
+            }
+            ("editor-previous", None) if has_previous => pages.previous_page(&token),
+            ("editor-next", None) if has_next => pages.next_page(&token),
+            _ => { self.reject_page(ui); return; }
+        };
+        if result.is_err() || !self.renew_page() { self.reject_page(ui); return; }
+        if edit.is_some() {
+            self.clear_transfer(ui);
+            self.prompt = None;
+            self.review_proof = None;
+            self.organization_proof = None;
+            let desk = ui.global::<Desk>();
+            desk.set_confirming(false);
+            desk.set_dirty(self.dirty() || self.recovery_active || self.studio.has_draft());
+            desk.set_can_save(self.can_save());
+            if self.current_draft().len() > MAX_DOCUMENT {
+                set_status(ui, true, |lang| tr(lang,
+                    "The draft exceeds the 4 MiB document limit. Your draft is retained.",
+                    "The draft exceeds the 4 MiB document limit. Your draft is retained.",
+                    "草稿超出 4 MiB 文件上限。草稿已保留。", "草稿超出 4 MiB 文件上限。草稿已保留。",
+                    "草稿超出 4 MiB 文档上限。草稿已保留。"));
+            } else if previously_oversized {
+                set_status(ui, false, |lang| tr(lang,
+                    "The draft is within the document limit.", "The draft is within the document limit.",
+                    "草稿已符合文件大小上限。", "草稿已符合文件大小上限。", "草稿已符合文档大小上限。"));
+            }
+        } else {
+            // Publish the full draft at explicit navigation boundaries, not per keystroke.
+            self.draft = self.current_draft().to_owned();
+            ui.global::<Desk>().set_document(self.draft.as_str().into());
+        }
+        self.publish_page(ui, edit.is_none());
+    }
+
     fn selected(&self, op: &str, value: &str) -> bool {
         let Some(s) = self.snapshot.as_ref() else {
             return matches!(op, "root-open" | "root-create" | "load" | "export");
@@ -726,7 +920,7 @@ impl Workspace {
     }
 
     fn pending_draft_matches(&self, pending: &Pending, ui_record_dirty: bool) -> bool {
-        self.draft == pending.draft && self.draft_revision == pending.draft_revision
+        self.current_draft() == pending.draft && self.draft_revision == pending.draft_revision
             && !(self.record_editing() && ui_record_dirty && !self.record_draft_active)
     }
 
@@ -736,7 +930,7 @@ impl Workspace {
                 self.snapshot.as_ref().is_some_and(|s| s.record_index >= 0)
                     && self.draft.len() <= 1024 * 1024
             } else {
-                self.text_editable() && self.draft.len() <= MAX_DOCUMENT
+                self.text_editable() && self.current_draft().len() <= MAX_DOCUMENT
             }
     }
 
@@ -744,12 +938,14 @@ impl Workspace {
         let s = self.snapshot.as_ref()?;
         (self.session_valid && self.recovery_active && s.file_index >= 0).then(|| ReviewProof {
             root: s.workspace_path.clone(), token: s.root_token.clone(),
-            file: s.file_name.clone(), disk: s.document.clone(), draft: self.draft.clone(),
+            file: s.file_name.clone(), disk: s.document.clone(), draft: self.current_draft().to_owned(),
         })
     }
 
     fn dirty(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(|s| !same_editor_text(&s.file_name, &self.draft, &s.document))
+        self.snapshot.as_ref().is_some_and(|s| if self.pages.is_some() {
+            self.current_draft() != s.document
+        } else { !same_editor_text(&s.file_name, self.current_draft(), &s.document) })
     }
 
     /// Refresh localized workspace and studio presentation after a language change.
@@ -771,7 +967,9 @@ impl Workspace {
         }
     }
 
-    fn publish(&self, ui: &DeskWindow) {
+    fn publish(&mut self, ui: &DeskWindow) {
+        self.draft = self.current_draft().to_owned();
+        self.publish_page(ui, true);
         let Some(s) = self.snapshot.as_ref() else { return };
         let desk = ui.global::<Desk>();
         desk.set_roots(string_model(&s.roots));
@@ -904,7 +1102,7 @@ impl Workspace {
         match self.worker.submit(remote, params) {
             Ok(_) => {
                 self.pending = Some(Pending {
-                    op: op.into(), value: value.into(), draft: self.draft.clone(),
+                    op: op.into(), value: value.into(), draft: self.current_draft().to_owned(),
                     draft_revision: self.draft_revision, recover_file: None,
                 });
                 true
@@ -1035,10 +1233,14 @@ impl Workspace {
         if op == "discard" && confirmed && value.is_empty() && self.studio.has_draft() {
             if !self.studio.discard_local(ui) { return true; }
             self.sync_studio_state(ui);
-        } else if self.studio.blocks_file_change() && (operation(op) || matches!(op, "edit" | "discard"
+        } else if self.studio.blocks_file_change() && (operation(op) || matches!(op, "edit" | "edit-page" | "editor-previous" | "editor-next" | "discard"
             | "transfer-item" | "import-plan" | "export-plan" | "transfer-apply" | "transfer-cancel"))
         {
             refused(ui);
+            return true;
+        }
+        if matches!(op, "edit-page" | "editor-previous" | "editor-next") {
+            self.page_action(ui, op, value);
             return true;
         }
         if matches!(op, "transfer-item" | "import-plan" | "export-plan" | "transfer-apply" | "transfer-cancel") {
@@ -1057,7 +1259,7 @@ impl Workspace {
                 ui.global::<Desk>().set_confirming(false);
             }
             self.review_proof = None;
-            if self.editable() && draft_target_allowed(self.snapshot.as_ref(), ui.global::<Desk>().get_record_dirty()) {
+            if !self.text_editable() && self.editable() && draft_target_allowed(self.snapshot.as_ref(), ui.global::<Desk>().get_record_dirty()) {
                 let previously_oversized = self.draft.len() > MAX_DOCUMENT;
                 let desk = ui.global::<Desk>();
                 if !self.update_draft(value, desk.get_record_dirty()) {
@@ -1125,7 +1327,7 @@ impl Workspace {
                 Ok(_) => {
                     self.review_proof = proof;
                     self.pending = Some(Pending {
-                        op: op.to_owned(), value: value.to_owned(), draft: self.draft.clone(),
+                        op: op.to_owned(), value: value.to_owned(), draft: self.current_draft().to_owned(),
                         draft_revision: self.draft_revision, recover_file: None,
                     });
                 }
@@ -1150,6 +1352,7 @@ impl Workspace {
                 if let Some(s) = self.snapshot.as_ref() {
                     self.draft = s.document.clone();
                 }
+                self.reset_pages();
                 self.recovery_active = false;
                 self.review_proof = None;
                 self.record_draft_active = false;
@@ -1176,6 +1379,7 @@ impl Workspace {
                 if let Some(s) = self.snapshot.as_ref() {
                     self.draft = s.document.clone();
                 }
+                self.reset_pages();
                 self.record_draft_active = false;
                 if record_dirty {
                     reset_record_draft(ui);
@@ -1208,8 +1412,16 @@ impl Workspace {
             record_draft_blocked(ui);
             return true;
         }
+        // The UI may still hold the last published full document while a page is edited.
+        // Never accept a page as a full document. Save only the authoritative draft.
+        if op == "save" && !self.accepts_full_save(value) {
+            self.prompt = None;
+            refused(ui);
+            return true;
+        }
+        let full_save = (op == "save").then(|| self.current_draft().to_owned());
+        let value = full_save.as_deref().unwrap_or(value);
         if self.busy() || !valid_value(op, value) || !self.selected(op, value)
-            || (op == "save" && value != self.draft)
             || (record_action_with_draft(op) && value.len() > 1024 * 1024)
             || (op == "export" && (self.trained.is_none() || self.trained_origin.as_ref()
                 .is_some_and(|origin| self.trained.as_ref() != Some(&origin.rows)
@@ -1296,6 +1508,10 @@ impl Workspace {
             _ => (format!("workspace_{}", op.replace('-', "_")),
                 json!({ "value": value, "confirmed": confirmed })),
         };
+        if op == "save" && self.pages.is_some() {
+            self.draft = value.to_owned();
+            ui.global::<Desk>().set_document(self.draft.as_str().into());
+        }
         match self.worker.submit(&remote_op, params) {
             Ok(_) => {
                 if op == "load" {
@@ -1309,7 +1525,7 @@ impl Workspace {
                     self.snapshot.as_ref().map(|s| s.file_name.clone())
                 } else { None };
                 self.pending = Some(Pending {
-                    op: op.to_owned(), value: value.to_owned(), draft: self.draft.clone(),
+                    op: op.to_owned(), value: value.to_owned(), draft: self.current_draft().to_owned(),
                     draft_revision: self.draft_revision, recover_file,
                 });
             }
@@ -1474,14 +1690,23 @@ impl Workspace {
             self.failed(ui);
             return;
         }
-        if pending.op == "save" && snapshot.warning.as_deref() == Some("invalid_document") {
-            // The service guarantees this warning precedes any write.
-            let same_file = self.snapshot.as_ref().is_some_and(|old|
-                same_document(old, &snapshot, &old.file_name));
-            if snapshot.changed || !same_file || self.draft != pending.draft {
+        if pending.op == "save" && matches!(snapshot.warning.as_deref(),
+            Some("invalid_document" | "document_too_large"))
+        {
+            // These warnings precede any write. Never publish their snapshot over the draft.
+            if !self.session_valid || !prewrite_save_rejected(
+                self.snapshot.as_ref(), &snapshot, &pending.draft, self.current_draft())
+            {
                 self.worker.cancel();
                 self.invalidate(ui);
                 self.failed(ui);
+            } else if snapshot.warning.as_deref() == Some("document_too_large") {
+                set_status(ui, true, |lang| tr(lang,
+                    "The UTF-8 document exceeds 4 MiB including its BOM and line endings. No write was attempted. Shorten the retained draft and save again.",
+                    "The UTF-8 document exceeds 4 MiB including its BOM and line endings. No write was attempted. Shorten the retained draft and save again.",
+                    "UTF-8 文件連同 BOM 和換行超出 4 MiB。未嘗試寫入。請縮短已保留的草稿後再儲存。",
+                    "UTF-8 文件連同 BOM 和換行超出 4 MiB。未嘗試寫入。請縮短已保留的草稿後再儲存。",
+                    "UTF-8 文件连同 BOM 和换行超出 4 MiB。未尝试写入。请缩短保留的草稿后再保存。"));
             } else {
                 set_status(ui, true, |lang| tr(lang,
                     "Invalid JSON or JSONL. No write was attempted. Correct the retained draft and save again.",
@@ -1529,6 +1754,7 @@ impl Workspace {
             self.remember_root(&snapshot);
             self.snapshot = Some(snapshot);
             self.draft = pending.draft;
+            self.reset_pages();
             self.session_valid = true;
             self.recovery_active = disk_changed;
             self.publish(ui);
@@ -1649,6 +1875,7 @@ impl Workspace {
         self.remember_root(&snapshot);
         self.draft = snapshot.document.clone();
         self.snapshot = Some(snapshot);
+        self.reset_pages();
         self.session_valid = true;
         self.recovery_active = false;
         self.review_proof = None;
@@ -1805,6 +2032,100 @@ pub fn self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paged_workspace(file: &str, document: &str) -> Workspace {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": [file],
+            "file_index": 0, "file_name": file, "document": document,
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        let mut workspace = Workspace::default();
+        workspace.draft = document.to_owned();
+        workspace.snapshot = Some(snapshot);
+        workspace.session_valid = true;
+        workspace.reset_pages();
+        workspace
+    }
+
+    #[test]
+    fn page_widget_preserves_unedited_utf8_and_line_endings() {
+        let original = "\u{feff}{\r\n  \"字\": \"😀\",\r\n  \"n\": 1\n}\r\n";
+        let normalized = "\u{feff}{\n  \"字\": \"😀\",\n  \"n\": 1\n}\n";
+        assert_eq!(page_editor_text(original, normalized), original);
+        assert_eq!(page_editor_text(original, &normalized.replace('1', "2")),
+            original.replace('1', "2"));
+        assert_eq!(page_editor_text("a\r\nb", "a\nx\nb"), "a\r\nx\r\nb");
+        assert_eq!(page_editor_text("a\r😀", "a\n😀!"), "a\r😀!");
+        assert_eq!(page_editor_text("a\r\nb", ""), "");
+        assert_eq!(page_editor_text("abc", "a\nbc"), "a\nbc");
+    }
+
+    #[test]
+    fn page_tokens_bind_edits_to_full_draft_and_never_authorize_a_page_as_save() {
+        let original = format!("\u{feff}{}\r\n尾😀", "a".repeat(70_000));
+        let mut workspace = paged_workspace("data.jsonl", &original);
+        let first_id = workspace.page_id.to_string();
+        assert!(workspace.page_id_matches(&first_id));
+        assert!(!workspace.page_id_matches(&format!("0{first_id}")));
+        let first = workspace.page_token.clone().unwrap();
+        let pages = workspace.pages.as_mut().unwrap();
+        let fragment = pages.page().text.to_owned();
+        assert!(pages.page().has_next);
+        let next = pages.next_page(&first).unwrap();
+        assert!(pages.replace_page(&first, "wrong").is_err());
+        let tail = pages.page().text.to_owned();
+        let edited = format!("{tail}!");
+        pages.replace_page(&next, &edited).unwrap();
+        workspace.draft_revision += 1;
+        assert!(workspace.renew_page());
+        assert!(!workspace.page_id_matches(&first_id));
+        assert!(workspace.dirty() && workspace.can_save());
+        assert_eq!(workspace.current_draft(), format!("{original}!"));
+        assert!(workspace.accepts_full_save(&original)); // Last published full document.
+        assert!(workspace.accepts_full_save(workspace.current_draft()));
+        assert!(!workspace.accepts_full_save(&fragment));
+        assert!(!workspace.accepts_full_save(&edited));
+        let pending = Pending {
+            op: "save".into(), value: String::new(), draft: workspace.current_draft().to_owned(),
+            draft_revision: workspace.draft_revision, recover_file: None,
+        };
+        assert!(workspace.pending_draft_matches(&pending, false));
+        let old = workspace.page_token.clone().unwrap();
+        let pages = workspace.pages.as_mut().unwrap();
+        pages.previous_page(&old).unwrap();
+        assert_eq!(pages.draft(), format!("{original}!"));
+        assert!(pages.replace_page(&old, "stale").is_err());
+        assert!(workspace.renew_page());
+        workspace.draft = workspace.current_draft().to_owned();
+        workspace.reset_pages();
+        assert!(!workspace.page_id_matches(&first_id));
+        assert!(workspace.pages.as_mut().unwrap().replace_page(&old, "other file").is_err());
+        workspace.draft_revision += 1;
+        assert!(!workspace.pending_draft_matches(&pending, false));
+    }
+
+    #[test]
+    fn oversized_and_database_drafts_keep_their_original_rules() {
+        let original = "x".repeat(MAX_DOCUMENT + 1);
+        let mut workspace = paged_workspace("data.json", &original);
+        assert_eq!(workspace.current_draft().len(), MAX_DOCUMENT + 1);
+        assert!(!workspace.can_save());
+        let token = workspace.page_token.clone().unwrap();
+        let pages = workspace.pages.as_mut().unwrap();
+        pages.replace_page(&token, "").unwrap();
+        assert_eq!(pages.draft().len(), MAX_DOCUMENT + 1 - crate::workspace_pages::PAGE_BYTES);
+        assert!(workspace.renew_page());
+        assert!(workspace.can_save());
+        let mut database = paged_workspace("data.sqlite3", "{}");
+        assert!(database.pages.is_none());
+        assert!(!database.page_id_matches("1"));
+        assert!(database.update_draft("{\"row\":1}", true));
+        assert_eq!(database.current_draft(), "{\"row\":1}");
+        assert!(database.record_draft_active);
+    }
+
 
     #[test]
     fn workspace_status_rebuilds_translations_without_changing_zip_metadata() {
@@ -2098,6 +2419,56 @@ mod tests {
             reply.file_name = "other.json".into();
             assert!(!save_reply_matches(Some(&original), &reply, "{\n}"));
         }
+    }
+
+    #[test]
+    fn prewrite_rejection_retains_the_same_session_and_draft() {
+        let old: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{}",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        let draft = "x".repeat(MAX_DOCUMENT);
+        for warning in ["invalid_document", "document_too_large"] {
+            let mut reply = old.clone();
+            reply.warning = Some(warning.into());
+            assert!(prewrite_save_rejected(Some(&old), &reply, &draft, &draft));
+            assert!(!prewrite_save_rejected(None, &reply, &draft, &draft));
+            assert!(!prewrite_save_rejected(Some(&old), &reply, &draft, "new draft"));
+            reply.changed = true;
+            assert!(!prewrite_save_rejected(Some(&old), &reply, &draft, &draft));
+            reply.changed = false;
+            reply.root_token = "b".repeat(64);
+            assert!(!prewrite_save_rejected(Some(&old), &reply, &draft, &draft));
+            reply.root_token = old.root_token.clone();
+            reply.file_name = "other.json".into();
+            assert!(!prewrite_save_rejected(Some(&old), &reply, &draft, &draft));
+        }
+    }
+
+    #[test]
+    fn mixed_newline_save_checks_the_complete_document() {
+        let old: Snapshot = serde_json::from_value(json!({
+            "roots": ["/game"], "root_index": 0, "files": ["data.json"],
+            "file_index": 0, "file_name": "data.json", "document": "{\r\n\"a\": 1,\n\"b\": 2\r}\n",
+            "steps": [], "records": [], "record_index": -1, "record_page": 0,
+            "more_records": false, "can_save": false, "dirty": false,
+            "workspace_path": "/game", "root_token": "a".repeat(64), "changed": false
+        })).unwrap();
+        let mut reply = old.clone();
+        assert!(save_reply_matches(Some(&old), &reply, "{\n\"a\": 1,\n\"b\": 2\n}\n"));
+        reply.document = "{\r\n\"a\": 1,\r\n\"b\": 2\r\n}\r\n".into();
+        assert!(!save_reply_matches(Some(&old), &reply, &old.document));
+        let draft = old.document.replace(": 1", ": 3");
+        reply.changed = true;
+        reply.document = saved_mixed_text(&old.document, &draft);
+        assert!(save_reply_matches(Some(&old), &reply, &draft));
+        reply.document = reply.document.replace(": 2", ": 9");
+        assert!(!save_reply_matches(Some(&old), &reply, &draft));
+        reply.document = draft.clone();
+        assert!(!save_reply_matches(Some(&old), &reply, &draft));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Hosted synthetic Studio layout and keyboard probe. Never included in product bundles.
 //! OpenAI-Codex_StudioLayoutQA
+//! OpenAI-Codex_studio_probe_u
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
@@ -11,9 +12,10 @@ use std::time::{Duration, Instant};
 slint::include_modules!();
 
 const LANGUAGES: [&str; 5] = ["en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"];
-const VIEWS: [&str; 8] = [
+const VIEWS: [&str; 12] = [
     "no-game", "game-editor", "knowledge-review", "video-delete-review",
     "video-delete-final", "migration-form", "migration-review", "knowledge-confirm",
+    "settings-custom-rates", "video-batch-draft", "video-authorized-area", "video-manual-annotation",
 ];
 const GAME: &str = "0123456789abcdef0123456789abcdef";
 const TOKEN: &str = "synthetic-ticket";
@@ -48,14 +50,17 @@ fn configure(ui: &DeskWindow, case: Case) {
     desk.set_consented(true);
     desk.set_profile_ready(true);
     desk.set_lang(case.lang as i32);
-    desk.set_page(5);
+    desk.set_page(if case.view == 8 { 6 } else { 5 });
+    desk.set_mode(if case.view == 8 { 7 } else { 1 });
+    desk.set_key_rate(120);
+    desk.set_full_rate(60);
     desk.set_status("".into());
     desk.set_roots(slint::ModelRc::new(slint::VecModel::from(vec!["Synthetic workspace".into()])));
     desk.set_root_index(0);
     desk.set_dirty(false);
     desk.set_record_dirty(false);
-    studio.set_tab(if matches!(case.view, 5 | 6) { 0 } else if matches!(case.view, 3 | 4) { 2 } else { 1 });
-    studio.set_k_game_id(if matches!(case.view, 2 | 3 | 4 | 7) { GAME } else { "" }.into());
+    studio.set_tab(if matches!(case.view, 5 | 6) { 0 } else if matches!(case.view, 3 | 4 | 9 | 10 | 11) { 2 } else { 1 });
+    studio.set_k_game_id(if matches!(case.view, 2 | 3 | 4 | 7 | 9 | 10 | 11) { GAME } else { "" }.into());
     studio.set_k_games(slint::ModelRc::new(slint::VecModel::from(Vec::<KnowledgeGame>::new())));
     studio.set_k_editing(case.view == 1);
     studio.set_k_dirty(case.view == 1);
@@ -72,14 +77,50 @@ fn configure(ui: &DeskWindow, case: Case) {
     studio.set_k_review_id(if matches!(case.view, 2 | 7) { TOKEN } else { "" }.into());
     studio.set_k_review_title(if matches!(case.view, 2 | 7) { "Synthetic review · 合成" } else { "" }.into());
     studio.set_k_can_confirm(matches!(case.view, 2 | 7));
-    studio.set_v_game_selected(matches!(case.view, 3 | 4));
-    studio.set_v_verified(matches!(case.view, 3 | 4));
-    studio.set_v_draft_owner(if matches!(case.view, 3 | 4) { GAME } else { "" }.into());
+    studio.set_v_game_selected(matches!(case.view, 3 | 4 | 9 | 10 | 11));
+    studio.set_v_verified(matches!(case.view, 3 | 4 | 9 | 10 | 11));
+    studio.set_v_draft_owner(if matches!(case.view, 3 | 4 | 9 | 10 | 11) { GAME } else { "" }.into());
     studio.set_v_review_stage(match case.view { 3 => 1, 4 => 2, _ => 0 });
     studio.set_v_review_kind(if matches!(case.view, 3 | 4) { "delete_source" } else { "" }.into());
     studio.set_v_review_token(if matches!(case.view, 3 | 4) { TOKEN } else { "" }.into());
     studio.set_v_review_path(if matches!(case.view, 3 | 4) { "C:/合成/片段.mp4" } else { "" }.into());
     studio.set_v_review_detail(if matches!(case.view, 3 | 4) { "Synthetic 123 bytes" } else { "" }.into());
+    // These values populate existing controls without granting host capabilities.
+    let video_view = matches!(case.view, 9 | 10 | 11);
+    let area_view = matches!(case.view, 10 | 11);
+    studio.set_v_can_edit(video_view);
+    studio.set_v_can_compose(case.view == 11);
+    studio.set_v_clips(slint::ModelRc::new(slint::VecModel::from(if video_view {
+        vec![VideoClip {
+            title: "Synthetic clip · 合成片段".into(), path: "C:/Synthetic/clip-a.mp4".into(),
+            start: "0".into(), end: "10000".into(), status: "Ready".into(),
+        }]
+    } else { Vec::new() })));
+    studio.set_v_clip_index(if area_view { 0 } else { -1 });
+    studio.set_v_masks(slint::ModelRc::new(slint::VecModel::from(if area_view {
+        vec![VideoEntry {
+            title: "Synthetic mask · 合成遮罩".into(), detail: "20, 30, 80, 90".into(),
+            status: "Included".into(),
+        }]
+    } else { Vec::new() })));
+    studio.set_v_mask_index(if area_view { 0 } else { -1 });
+    studio.set_v_batch_paths(if case.view == 9 {
+        "C:/Synthetic/clip-a.mp4\nC:/Synthetic/clip-b.mp4"
+    } else { "" }.into());
+    studio.set_v_batch_count(if case.view == 9 { 2 } else { 0 });
+    studio.set_v_batch_summary(if case.view == 9 { "Synthetic batch · 2 files" } else { "" }.into());
+    studio.set_v_clip_start(if video_view { "0" } else { "" }.into());
+    studio.set_v_clip_end(if video_view { "10000" } else { "" }.into());
+    studio.set_v_region_left(if area_view { "0" } else { "" }.into());
+    studio.set_v_region_top(if area_view { "0" } else { "" }.into());
+    studio.set_v_region_right(if area_view { "640" } else { "" }.into());
+    studio.set_v_region_bottom(if area_view { "480" } else { "" }.into());
+    studio.set_v_region_authorized(area_view);
+    studio.set_v_region_summary(if area_view { "0, 0, 640, 480 · 1 mask" } else { "" }.into());
+    studio.set_v_area_revision(if area_view { 1 } else { 0 });
+    studio.set_v_annotation_time(if case.view == 11 { "1200" } else { "" }.into());
+    studio.set_v_annotation_label(if case.view == 11 { "Synthetic label" } else { "" }.into());
+    studio.set_v_annotation_value(if case.view == 11 { "1" } else { "" }.into());
     studio.set_m_reviewing(case.view == 6);
     studio.set_m_token(if case.view == 6 { TOKEN } else { "" }.into());
     studio.set_m_source("C:/合成/來源.sqlite3".into());
@@ -133,7 +174,15 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'st
 }
 
 #[derive(Clone, Copy)]
-enum Phase { Configure, Prepare(Case), Inspect(Case), CheckCancel(Case), CheckConfirm(Case), CheckEntry(Case, u8), EntryActivate(Case, u8), FormInspect(Case) }
+enum Phase {
+    Configure, Prepare(Case), PrimeArea(Case), WaitArea(Case), Inspect(Case), CheckCancel(Case), CheckConfirm(Case),
+    CheckConfirmed(Case), FormInspect(Case),
+    TabToEntry(Case, u8), CheckMigrationOpen(Case, u64),
+    TabToMigrationPreview(Case, u8), CheckEntryTarget(Case),
+    SeekLanguage(Case, u8), TabToReview(Case, u8), CheckReview(Case, u64),
+    TabToAnnotation(Case, u8), CheckAnnotation(Case),
+    TabToTarget(Case, u8), CheckTarget(Case), CheckAreaCancel(Case),
+}
 
 struct Probe {
     cases: VecDeque<Case>,
@@ -185,15 +234,22 @@ fn main() {
         cases: cases(), phase: Phase::Configure, english: HashMap::new(),
         previous: HashMap::new(), count: 0, result: None, started: Instant::now(),
     }));
-    let weak = ui.as_weak();
+    // Recreate only views with private expansion state, so each case starts closed.
+    let active = Rc::new(RefCell::new(ui));
     let shared = state.clone();
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
-        let Some(ui) = weak.upgrade() else { return };
+        let Some(ui) = active.borrow().as_weak().upgrade() else { return };
         let mut s = shared.borrow_mut();
         let phase = s.phase;
         let case = match phase {
             Phase::Configure => {
+                if !actions.borrow().is_empty() {
+                    let case = Case { wide: false, lang: 0, view: 0 };
+                    s.result = Some(Err(("unexpected-callback", case)));
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
                 if let Some(case) = s.cases.pop_front() {
                     // Let the previous review unmount and clear its pending state first.
                     let studio = ui.global::<Studio>();
@@ -202,7 +258,6 @@ fn main() {
                     studio.set_k_reviewing(false);
                     studio.set_k_review_id("".into());
                     studio.set_m_reviewing(false);
-                    actions.borrow_mut().clear();
                     s.phase = Phase::Prepare(case);
                 } else {
                     s.result = Some(Ok(s.count));
@@ -210,21 +265,80 @@ fn main() {
                 }
                 return;
             }
-            Phase::Prepare(c) | Phase::Inspect(c) | Phase::CheckCancel(c) | Phase::CheckConfirm(c)
-            | Phase::CheckEntry(c, _) | Phase::EntryActivate(c, _) | Phase::FormInspect(c) => c,
+            Phase::Prepare(c) | Phase::PrimeArea(c) | Phase::WaitArea(c) | Phase::Inspect(c)
+            | Phase::CheckCancel(c) | Phase::CheckConfirm(c)
+            | Phase::CheckConfirmed(c) | Phase::FormInspect(c)
+            | Phase::TabToEntry(c, _) | Phase::CheckMigrationOpen(c, _)
+            | Phase::TabToMigrationPreview(c, _) | Phase::CheckEntryTarget(c)
+            | Phase::SeekLanguage(c, _) | Phase::TabToReview(c, _) | Phase::CheckReview(c, _)
+            | Phase::TabToAnnotation(c, _) | Phase::CheckAnnotation(c)
+            | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
         };
         let failure = if s.started.elapsed() > Duration::from_secs(600) {
             Some("timeout")
         } else {
             match phase {
                 Phase::Prepare(_) => {
-                    configure(&ui, case);
-                    s.phase = Phase::Inspect(case);
-                    None
+                    if matches!(case.view, 0 | 5 | 8 | 9 | 10 | 11) {
+                        match DeskWindow::new() {
+                            Err(_) => Some("window-create"),
+                            Ok(next) => {
+                                let received = actions.clone();
+                                next.global::<Desk>().on_action(move |op, _| received.borrow_mut().push(op.to_string()));
+                                configure(&next, case);
+                                if next.show().is_err() { Some("window-show") }
+                                else if ui.hide().is_err() { Some("window-hide") }
+                                else {
+                                    *active.borrow_mut() = next;
+                                    s.phase = if matches!(case.view, 10 | 11) { Phase::PrimeArea(case) }
+                                        else { Phase::Inspect(case) };
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        configure(&ui, case);
+                        s.phase = if matches!(case.view, 10 | 11) { Phase::PrimeArea(case) }
+                            else { Phase::Inspect(case) };
+                        None
+                    }
                 }
-                Phase::Inspect(_) => match inspect(&ui, case, scale) {
+                Phase::PrimeArea(_) => {
+                    // Let the initial clip and region mount before changing the revision.
+                    if !actions.borrow().is_empty() { Some("unexpected-config-action") }
+                    else if ui.global::<Studio>().get_v_area_revision() != 1 { Some("area-initial-revision") }
+                    else {
+                        match inspect(&ui, case, scale) {
+                            Err(code) => Some(code),
+                            Ok(_) => {
+                                ui.global::<Studio>().set_v_area_revision(2);
+                                s.phase = Phase::WaitArea(case);
+                                None
+                            }
+                        }
+                    }
+                }
+                Phase::WaitArea(_) => {
+                    // A later timer tick allows the Slint changed handler and rendering to settle.
+                    if !actions.borrow().is_empty() { Some("unexpected-config-action") }
+                    else if ui.global::<Studio>().get_v_area_revision() != 2 { Some("area-sync-revision") }
+                    else {
+                        match inspect(&ui, case, scale) {
+                            Err(code) => Some(code),
+                            Ok(_) => { s.phase = Phase::Inspect(case); None }
+                        }
+                    }
+                }
+                Phase::Inspect(_) => if !actions.borrow().is_empty() { Some("unexpected-config-action") }
+                else { match inspect(&ui, case, scale) {
                     Err(code) => Some(code),
                     Ok(hash) => {
+                        if case.view == 11 {
+                            // Locate the language trigger without activating unrelated controls.
+                            key(&ui, "\t");
+                            s.phase = Phase::SeekLanguage(case, 1);
+                            return;
+                        }
                         let slot = (case.wide, case.view);
                         if case.lang == 0 && case.view != 5 { s.english.insert(slot, hash); }
                         if case.view != 5 && case.lang >= 2 && s.english.get(&slot) == Some(&hash) {
@@ -233,10 +347,9 @@ fn main() {
                             Some("view-unchanged")
                         } else {
                             s.previous.insert((case.wide, case.lang), hash);
-                            actions.borrow_mut().clear();
-                            if matches!(case.view, 0 | 5) {
+                            if matches!(case.view, 0 | 5 | 8 | 9 | 10) {
                                 key(&ui, "\t");
-                                s.phase = Phase::CheckEntry(case, 0);
+                                s.phase = Phase::SeekLanguage(case, 1);
                             } else if matches!(case.view, 3 | 7) {
                                 key(&ui, "\t");
                                 s.phase = Phase::CheckConfirm(case);
@@ -250,39 +363,208 @@ fn main() {
                             None
                         }
                     }
-                },
+                } },
                 Phase::CheckCancel(_) => {
                     let expected = match case.view {
-                        2 => "knowledge-cancel-review", 4 => "video-cancel-review",
+                        2 => "knowledge-cancel-review", 4 | 10 => "video-cancel-review",
                         _ => "studio-migration-cancel",
                     };
-                    let events = actions.borrow();
+                    let events = std::mem::take(&mut *actions.borrow_mut());
                     if events.len() != 1 || events[0] != expected { Some("cancel-focus") }
                     else { s.count += 1; s.phase = Phase::Configure; None }
                 }
                 Phase::CheckConfirm(_) => {
                     // A Tab followed by Enter must explicitly reach the first confirmation.
                     if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else { key(&ui, "\n"); s.phase = Phase::CheckEntry(case, 255); None }
+                    else { key(&ui, "\n"); s.phase = Phase::CheckConfirmed(case); None }
                 }
-                Phase::CheckEntry(_, 255) => {
-                    let events = actions.borrow();
+                Phase::CheckConfirmed(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
                     if events.len() != 1 || events[0] != (if case.view == 7 { "knowledge-confirm" } else { "video-confirm-review" }) { Some("confirm-step-one") }
                     else { s.count += 1; s.phase = Phase::Configure; None }
                 }
-                Phase::CheckEntry(_, n) => {
-                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else { key(&ui, "\n"); s.phase = Phase::EntryActivate(case, n); None }
-                }
-                Phase::EntryActivate(_, n) => {
-                    let events = std::mem::take(&mut *actions.borrow_mut());
-                    let target = if case.view == 5 { "studio-migration-preview" } else { "knowledge-new-game" };
-                    if events.iter().any(|op| op == target) {
-                        if case.view == 5 { s.phase = Phase::FormInspect(case); }
-                        else { s.count += 1; s.phase = Phase::Configure; }
+                Phase::TabToEntry(_, n) => {
+                    // The cold game panel exposes New game directly. Files exposes the migration form.
+                    if !actions.borrow().is_empty() || ui.get_language_panel_open() || ui.get_status_panel_open() {
+                        Some("unexpected-key-action")
+                    } else if n == 13 {
+                        if case.view == 0 {
+                            key(&ui, "\n");
+                            s.phase = Phase::CheckEntryTarget(case);
+                            None
+                        } else {
+                            match inspect(&ui, case, scale) {
+                                Err(code) => Some(code),
+                                Ok(hash) => {
+                                    key(&ui, "\n");
+                                    s.phase = Phase::CheckMigrationOpen(case, hash);
+                                    None
+                                }
+                            }
+                        }
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToEntry(case, n + 1);
                         None
-                    } else if n >= 40 { Some("entry-keyboard") }
-                    else { key(&ui, "\t"); s.phase = Phase::CheckEntry(case, n + 1); None }
+                    }
+                }
+                Phase::CheckMigrationOpen(_, before) => {
+                    if !actions.borrow().is_empty() || ui.get_language_panel_open() || ui.get_status_panel_open() {
+                        Some("unexpected-entry-action")
+                    } else {
+                        match inspect(&ui, case, scale) {
+                            Err(code) => Some(code),
+                            Ok(hash) if hash == before => Some("migration-not-open"),
+                            Ok(_) => {
+                                key(&ui, "\t");
+                                s.phase = Phase::TabToMigrationPreview(case, 1);
+                                None
+                            }
+                        }
+                    }
+                }
+                Phase::TabToMigrationPreview(_, n) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if n == 4 {
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckEntryTarget(case);
+                        None
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToMigrationPreview(case, n + 1);
+                        None
+                    }
+                }
+                Phase::CheckEntryTarget(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    let expected = if case.view == 5 { "studio-migration-preview" } else { "knowledge-new-game" };
+                    if events.len() != 1 || events[0] != expected || ui.get_language_panel_open() || ui.get_status_panel_open() {
+                        Some("unexpected-entry-action")
+                    } else if case.view == 5 {
+                        s.phase = Phase::FormInspect(case);
+                        None
+                    } else {
+                        s.count += 1;
+                        s.phase = Phase::Configure;
+                        None
+                    }
+                }
+                Phase::SeekLanguage(_, n) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if ui.get_language_trigger_focused() {
+                        key(&ui, "\t");
+                        s.phase = match case.view {
+                            0 | 5 => Phase::TabToEntry(case, 1),
+                            11 => Phase::TabToReview(case, 1),
+                            _ => Phase::TabToTarget(case, 1),
+                        };
+                        None
+                    } else if n >= 40 { Some("language-focus") }
+                    else { key(&ui, "\t"); s.phase = Phase::SeekLanguage(case, n + 1); None }
+                }
+                Phase::TabToReview(_, n) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if n == 14 {
+                        match inspect(&ui, case, scale) {
+                            Err(code) => Some(code),
+                            Ok(hash) => {
+                                key(&ui, "\n");
+                                s.phase = Phase::CheckReview(case, hash);
+                                None
+                            }
+                        }
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToReview(case, n + 1);
+                        None
+                    }
+                }
+                Phase::CheckReview(_, before) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-review-action") }
+                    else {
+                        match inspect(&ui, case, scale) {
+                            Err(code) => Some(code),
+                            Ok(hash) if hash == before => Some("review-not-open"),
+                            Ok(hash) => {
+                                let slot = (case.wide, case.view);
+                                if case.lang == 0 { s.english.insert(slot, hash); }
+                                if case.lang >= 2 && s.english.get(&slot) == Some(&hash) {
+                                    Some("review-language-unchanged")
+                                } else {
+                                    s.previous.insert((case.wide, case.lang), hash);
+                                    key(&ui, "\t");
+                                    s.phase = Phase::TabToAnnotation(case, 1);
+                                    None
+                                }
+                            }
+                        }
+                    }
+                }
+                Phase::TabToAnnotation(_, n) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if n == 7 {
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckAnnotation(case);
+                        None
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToAnnotation(case, n + 1);
+                        None
+                    }
+                }
+                Phase::TabToTarget(_, n) => {
+                    // From the language trigger, traverse only. No intermediate control is activated.
+                    let target_tab = match case.view { 8 => 26, 9 => 21, 10 => 27, _ => unreachable!() };
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if n == target_tab {
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckTarget(case);
+                        None
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToTarget(case, n + 1);
+                        None
+                    }
+                }
+                Phase::CheckTarget(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    let expected = match case.view {
+                        8 => "rates", 9 => "video-batch-add", 10 => "video-review-area", _ => unreachable!(),
+                    };
+                    if events.len() != 1 || events[0] != expected {
+                        Some("control-focus")
+                    } else if case.view == 10 {
+                        // Simulate the host's review response. No permission or files are involved.
+                        let studio = ui.global::<Studio>();
+                        studio.set_v_review_kind("area".into());
+                        studio.set_v_review_token(TOKEN.into());
+                        studio.set_v_review_detail("Synthetic rectangle and one mask".into());
+                        studio.set_v_review_stage(1);
+                        s.phase = Phase::CheckAreaCancel(case);
+                        None
+                    } else {
+                        s.count += 1;
+                        s.phase = Phase::Configure;
+                        None
+                    }
+                }
+                Phase::CheckAreaCancel(_) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else {
+                        key(&ui, "\u{1b}");
+                        s.phase = Phase::CheckCancel(case);
+                        None
+                    }
+                }
+                Phase::CheckAnnotation(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    if events.len() != 1 || events[0] != "video-save-annotation" {
+                        Some("annotation-focus")
+                    } else {
+                        s.count += 1;
+                        s.phase = Phase::Configure;
+                        None
+                    }
                 }
                 Phase::FormInspect(_) => match inspect(&ui, case, scale) {
                     Err(code) => Some(code),
@@ -312,6 +594,10 @@ fn main() {
         std::process::exit(1);
     }
     match result {
+        Some(Ok(count)) if count != 120 => {
+            println!(r#"{{"probe":"studio-layout","status":"failed","code":"case-count"}}"#);
+            std::process::exit(1);
+        }
         Some(Ok(count)) => println!(
             r#"{{"probe":"studio-layout","status":"passed","scale":{},"cases":{}}}"#, scale, count
         ),

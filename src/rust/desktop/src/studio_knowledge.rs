@@ -1,5 +1,6 @@
 //! Local game knowledge presentation and request coordination.
 //! OpenAI-Codex_StudioRust56
+//! OpenAI-Codex_SourceCode03
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -110,7 +111,7 @@ fn language(ui: &DeskWindow) -> &'static str {
     }
 }
 
-fn model<T: 'static>(items: Vec<T>) -> slint::ModelRc<T> {
+fn model<T: Clone + 'static>(items: Vec<T>) -> slint::ModelRc<T> {
     Rc::new(slint::VecModel::from(items)).into()
 }
 

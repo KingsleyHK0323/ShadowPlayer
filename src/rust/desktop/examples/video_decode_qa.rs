@@ -1,5 +1,6 @@
 //! Hosted-only acceptance for the production video decoder.
 //! OpenAI-Codex_video_decoder_acceptance
+//! OpenAI-Codex_SizeProbeU
 //!
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
-use video_decoder::{fingerprint_source, DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder};
+use video_decoder::{fingerprint_source, DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder, VideoDimensions, VideoProbe};
 use video_features::{FeatureExtractor, FeatureFrame, FrameFeature, Rect, PREVIEW_EDGE};
 
 type QaResult<T> = Result<T, &'static str>;
@@ -131,6 +132,61 @@ fn collect(mut decoder: VideoDecoder, cancel: bool) -> QaResult<Outcome> {
 fn run(root: &Path, hashes: Hashes, request: DecodeRequest, cancel: bool) -> QaResult<Outcome> {
     let decoder = VideoDecoder::start(tools(root, hashes), request).map_err(|_| "start")?;
     collect(decoder, cancel)
+}
+
+fn collect_probe(mut probe: VideoProbe, cancel: bool) -> QaResult<VideoDimensions> {
+    let started = Instant::now();
+    if cancel { probe.cancel(); }
+    loop {
+        if started.elapsed() > Duration::from_secs(35) {
+            probe.cancel();
+            return Err("probe_lifetime");
+        }
+        if let Some(result) = probe.poll() {
+            if probe.poll().is_some() || started.elapsed() > Duration::from_secs(40) {
+                return Err("probe_lifetime");
+            }
+            return result;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run_probe(file: &Path, root: &Path, hashes: Hashes, expected: [u8; 32],
+    cancel: bool) -> QaResult<VideoDimensions>
+{
+    let probe = VideoProbe::start(tools(root, hashes), file.to_path_buf(), expected, TIMEOUT)?;
+    collect_probe(probe, cancel)
+}
+
+fn check_probe(file: &Path, root: &Path, hashes: Hashes, expected: [u8; 32]) -> QaResult<()> {
+    let dimensions = run_probe(file, root, hashes, expected, false)?;
+    if dimensions != (VideoDimensions { width: 64, height: 48 }) { return Err("probe_dimensions"); }
+    let mut wrong = expected;
+    wrong[0] ^= 1;
+    if !matches!(run_probe(file, root, hashes, wrong, false), Err("source_changed")) {
+        return Err("probe_source");
+    }
+    let mut wrong_tool = hashes;
+    wrong_tool.ffprobe[0] ^= 1;
+    if !matches!(run_probe(file, root, wrong_tool, expected, false), Err("tool_hash")) {
+        return Err("probe_tool");
+    }
+    if !matches!(run_probe(file, root, hashes, expected, true), Err("cancelled")) {
+        return Err("probe_cancel");
+    }
+    if !matches!(VideoProbe::start(tools(root, hashes), file.to_path_buf(), expected, Duration::ZERO),
+        Err("invalid_request"))
+    {
+        return Err("probe_timeout");
+    }
+    // FFmpeg is not needed for metadata-only probing.
+    let mut no_ffmpeg = hashes;
+    no_ffmpeg.ffmpeg[0] ^= 1;
+    if run_probe(file, root, no_ffmpeg, expected, false)? != dimensions {
+        return Err("probe_tools");
+    }
+    Ok(())
 }
 
 fn completed(outcome: Outcome) -> QaResult<Vec<FeatureFrame>> {
@@ -256,6 +312,7 @@ fn check_crop(full: &[FeatureFrame], cropped: &[FeatureFrame]) -> QaResult<()> {
 
 fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<()> {
     let hash = fingerprint_source(file, TIMEOUT).map_err(|_| "fingerprint")?;
+    check_probe(file, root, hashes, hash)?;
     if mov { trailing_moov(file)?; }
     let plain = completed(run(root, hashes, request(file, hash, 0, 1000, true, vec![]), false)?)?;
     let masked = completed(run(root, hashes, request(file, hash, 0, 1000, true, vec![MASK]), false)?)?;

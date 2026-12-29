@@ -2,6 +2,7 @@
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_VideoResultBounded58
+# OpenAI-Codex_SourceCode03
 
 from dataclasses import replace
 from hashlib import sha256
@@ -328,17 +329,60 @@ class VideoRegistryTests(unittest.TestCase):
         state = native_video._empty()
         state["clips"] = [{"id": other_clip, "sha256": self.digest, "path": str(self.source),
                            "start": 0, "end": 1000, "masks": [], "area": None}]
-        other_repo.write(other_game, "video", 0, state, "Synthetic shared reference")
+
+        # Bind the verified result before a second reference exists.
         self.assertEqual(self.storage.bind_source(first_repo, self.game, self.clip,
-                                                  str(self.source), self.digest)["status"], "ok")
-        self.assertEqual(self.storage.bind_source(other_repo, other_game, other_clip,
                                                   str(self.source), self.digest)["status"], "ok")
         self.attest(first_repo)
         self.assertEqual(self.storage.bind_result(first_repo, self.game, str(self.archive))["status"], "ok")
+        other_repo.write(other_game, "video", 0, state, "Synthetic shared reference")
+        self.assertEqual(self.storage.bind_source(other_repo, other_game, other_clip,
+                                                  str(self.source), self.digest)["status"], "ok")
+        before = (first_repo.read(self.game, "video"), other_repo.read(other_game, "video"))
+        files = {p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}
+        source_bytes, archive_bytes = self.source.read_bytes(), self.archive.read_bytes()
+        snapshots = {p: p.read_bytes() for p in
+                     (self.root / ".shadowplayer-studio" / self.game).glob("video-result-*.spdb")}
+        self.assertEqual(len(snapshots), 1)
         response = self.storage.handle("review-delete", repository=first_repo,
                                        game_id=self.game, clip_id=self.clip)
-        self.assertEqual(response["status"], "error")
-        self.assertTrue(self.source.exists())
+        self.assertEqual((response["status"], response["error"]), ("error", "plan_blocked"))
+        self.assertEqual(self.storage.handle("review-delete", repository=other_repo,
+                         game_id=other_game, clip_id=other_clip)["status"], "error")
+        self.assertEqual((first_repo.read(self.game, "video"), other_repo.read(other_game, "video")), before)
+        self.assertEqual(self.source.read_bytes(), source_bytes)
+        self.assertEqual(self.archive.read_bytes(), archive_bytes)
+        self.assertEqual({p: p.read_bytes() for p in snapshots}, snapshots)
+        self.assertEqual({p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}, files)
+
+    def test_existing_shared_source_cannot_bind_result_or_be_deleted(self):
+        second_root = self.root / "other"
+        second_root.mkdir()
+        roots = (self.root, second_root)
+        first_repo = StudioRepository(self.root, registered_roots=roots)
+        other_repo = StudioRepository(second_root, registered_roots=roots)
+        other_game = other_repo.create_game("Other game")
+        other_clip = uuid4().hex
+        state = native_video._empty()
+        state["clips"] = [{"id": other_clip, "sha256": self.digest, "path": str(self.source),
+                           "start": 0, "end": 1000, "masks": [], "area": None}]
+        other_repo.write(other_game, "video", 0, state, "Synthetic shared reference")
+        for repo, game, clip in ((first_repo, self.game, self.clip), (other_repo, other_game, other_clip)):
+            self.assertEqual(self.storage.bind_source(repo, game, clip, str(self.source),
+                                                      self.digest)["status"], "ok")
+        self.attest(first_repo)
+        before = (first_repo.read(self.game, "video"), other_repo.read(other_game, "video"))
+        files = {p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}
+        source_bytes, archive_bytes = self.source.read_bytes(), self.archive.read_bytes()
+        result = self.storage.bind_result(first_repo, self.game, str(self.archive))
+        self.assertEqual((result["status"], result["error"]), ("error", "shared_file"))
+        for repo, game, clip in ((first_repo, self.game, self.clip), (other_repo, other_game, other_clip)):
+            self.assertEqual(self.storage.handle("review-delete", repository=repo,
+                             game_id=game, clip_id=clip)["status"], "error")
+        self.assertEqual((first_repo.read(self.game, "video"), other_repo.read(other_game, "video")), before)
+        self.assertEqual(self.source.read_bytes(), source_bytes)
+        self.assertEqual(self.archive.read_bytes(), archive_bytes)
+        self.assertEqual({p.relative_to(self.root) for p in self.root.rglob("*") if p.is_file()}, files)
 
     def test_imported_reviews_and_revoked_generation_do_not_authorize(self):
         self.assertEqual(self.storage.bind_source(self.repo, self.game, self.clip, str(self.source),

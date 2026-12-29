@@ -25,15 +25,18 @@ import zipfile
 # OpenAI-Codex_JourneyDiagnosis
 # OpenAI-Codex_windows_journey_audit
 # OpenAI-Codex_studio_journey_qa
+# OpenAI-Codex_journey_wire_u
 # OpenAI-Codex_journey_verifier_r
 
 if __package__:
+    from . import verify_journey_video as media
     from . import verify_native_desktop as qa
     from .verify_windows_profile import verify_windows_profile
 else:
     # Isolated Python omits the script directory. Import only the checked sibling.
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
     try:
+        import verify_journey_video as media
         import verify_native_desktop as qa
         from verify_windows_profile import verify_windows_profile
     finally:
@@ -48,6 +51,7 @@ ENTRY_LIMIT = 100_000
 EVIDENCE = {
     "teach": b"SHADOWPLAYER_JOURNEY_TEACH_OK",
     "replay": b"SHADOWPLAYER_JOURNEY_REPLAY_OK",
+    "video": b"SHADOWPLAYER_JOURNEY_VIDEO_OK",
     "studio": b"SHADOWPLAYER_JOURNEY_STUDIO_OK",
 }
 
@@ -349,6 +353,8 @@ studio_unexpected_authority studio_environment studio_shutdown studio_initial st
 studio_path studio_root_early studio_root_identity studio_not_empty studio_game_review
 studio_game_identity studio_game_selection studio_entry_review studio_game_changed
 studio_video_identity studio_video_authority studio_return_identity studio_exit_state
+video_environment video_tools video_fixture video_profile video_root video_game video_entry
+video_select video_clip video_mask video_scope video_analyze video_reload video_exit
 """.split())
 FAILURE_LINES = {
     b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending: code
@@ -702,6 +708,15 @@ def verify_studio(home, deadline):
     qa.require(studio_manifest(root, deadline) == before, "studio_changed")
     within_budget(deadline)
 
+
+def verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, probe):
+    """Prepare the fixed fixture, exercise the hosted UI, and verify its persisted result."""
+    journey = sys.modules[__name__]
+    evidence = media.prepare_media(executable, bundle, home, child_env, env, system, deadline, journey)
+    run_phase(probe, "video", studio_environment(child_env, system), system, deadline)
+    media.verify_media(home, evidence, deadline, journey)
+
+
 def verify_hosted_windows_profile(system, child_env, home, deadline):
     """Run the separate Windows diagnosis only after the hosted target is approved."""
     if system == "win32":
@@ -751,10 +766,14 @@ def verify(executable):
     qa.require(not os.path.lexists(home / "studio"), "studio_exists")
     run_phase(sandbox_probe, "studio", studio_environment(child_env, system), system, deadline)
     verify_studio(home, deadline)
+    verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
     require_archive_unchanged(archive, archive_hash)
     qa.require(file_copy_or_hash(executable, deadline) == original_main
                and file_copy_or_hash(engine, deadline) == engine_hash
                and file_copy_or_hash(probe, deadline) == probe_hash
+               and file_copy_or_hash(sandbox_engine, deadline) == engine_hash
+               and file_copy_or_hash(sandbox_probe, deadline) == probe_hash
+               and tree_manifest(bundle / "_internal", deadline) == original_tree
                and tree_manifest(internal, deadline) == original_tree, "installation_changed")
     within_budget(deadline)
     return int((time.monotonic() - started) * 1000)

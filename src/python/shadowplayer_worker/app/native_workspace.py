@@ -1,3 +1,4 @@
+# OpenAI-Codex_EditorExactU
 """Local, bounded learning workspace sessions. OpenAI-Codex_WorkspaceData."""
 
 from __future__ import annotations
@@ -458,7 +459,7 @@ class NativeWorkspace:
     def _set_draft(self, value, *, record=True):
         _require(self._document is not None)
         _require(len(value.encode("utf-8")) <= _DOCUMENT_LIMIT)
-        workspace.ensure_formatted_document_fits(self._document, value)
+        workspace.ensure_formatted_document_fits(self._document, value, preserve_mixed=True)
         if workspace.normalize_newlines(value) == workspace.normalize_newlines(self._draft):
             return False
         before = self._draft
@@ -552,7 +553,11 @@ class NativeWorkspace:
         _require(self._document is not None)
         previous = self._document
         _require(len(value.encode("utf-8")) <= _DOCUMENT_LIMIT)
-        workspace.ensure_formatted_document_fits(previous, value)
+        try:
+            workspace.ensure_formatted_document_fits(previous, value, preserve_mixed=True)
+        except workspace.DocumentTooLarge:
+            self._warning = "document_too_large"
+            return False
         if workspace.validate_document_text(value, previous.path.suffix):
             # Validation is known to precede all writes. Keep the previous snapshot.
             self._warning = "invalid_document"
@@ -561,7 +566,11 @@ class NativeWorkspace:
             self._draft = previous.text
             return False
         # Commit the editor state only after validation and the atomic save succeed.
-        saved = workspace.save_document(self._root(), previous, value)
+        try:
+            saved = workspace.save_document(self._root(), previous, value, preserve_mixed=True)
+        except workspace.DocumentTooLarge:
+            self._warning = "document_too_large"
+            return False
         self._document = saved
         self._draft = saved.text
         if saved.snapshot == previous.snapshot:

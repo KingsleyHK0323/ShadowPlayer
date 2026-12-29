@@ -2,6 +2,8 @@
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_BatchHost52
 //! OpenAI-Codex_BatchPath
+//! OpenAI-Codex_PlayerHostU
+//! OpenAI-Codex_HostOnlyU
 //!
 //! Decoder frames are provisional until the source digest has been checked again.
 //! Only a finished, bounded batch is handed to the evidence service.
@@ -16,6 +18,8 @@ mod view;
 mod reduce;
 #[path = "studio_video_batch.rs"]
 mod batch;
+#[path = "studio_video_player.rs"]
+mod player;
 
 use crate::{Desk, DeskWindow, Studio};
 use crate::worker::Worker;
@@ -26,8 +30,8 @@ use std::path::{Path, PathBuf};
 use video_features::FrameFeature;
 use std::thread::{self, JoinHandle};
 use std::collections::VecDeque;
-use std::time::Duration;
-use video_decoder::{DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder};
+use std::time::{Duration, Instant};
+use video_decoder::{DecodeRequest, DecoderEvent, VerifiedTools, VideoDecoder, VideoDimensions, VideoProbe};
 use video_features::{MaskedPreview, Rect};
 use view::{Edits, View};
 
@@ -46,7 +50,7 @@ impl Context {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Grant { context: Context, clip: String, digest: String, path: String }
 
 #[derive(Deserialize, Clone)]
@@ -300,7 +304,7 @@ struct Pending {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct StorageReview { kind: String, clip: String, path: String, digest: String, index: usize, stage: u8, token: String }
-struct Release { context: Context, edits: Edits, action: &'static str, value: String }
+struct Release { context: Context, epoch: u64, edits: Edits, action: &'static str, value: String }
 struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview }
 struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
@@ -311,7 +315,19 @@ struct Decode {
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
     feature: Option<FrameFeature>,
 }
-struct Seek { position: f64 }
+struct Seek { position: f64, playback: bool }
+
+// A source and UI scope is never reconstructed from a late worker reply.
+#[derive(Clone)]
+struct MediaScope { grant: Grant, epoch: u64, edits: Edits }
+struct SizeRun { probe: VideoProbe, scope: MediaScope, job_id: String }
+struct SizeDisplay { scope: MediaScope, dimensions: VideoDimensions }
+struct PlaybackDecode {
+    decoder: VideoDecoder, buffer: player::PreviewBuffer, scope: MediaScope, job: Job,
+}
+struct Playback {
+    player: player::PreviewPlayer, scope: MediaScope, job: Job, last_frame: Option<u64>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LateReview { Cancel, Committed, Invalid }
@@ -332,29 +348,236 @@ pub(super) struct VideoHost {
     last_frame: Option<(Job, FrameFeature, Edits)>, links: [Option<(String, String, usize)>; 3],
     needs_enter: bool, last_lang: Option<i32>, trust_path: Option<String>,
     batch: Option<BatchWork>, completed_batch: Option<(Context, String)>,
+    probe: Option<SizeRun>, retiring_probes: Vec<VideoProbe>, size_display: Option<SizeDisplay>,
+    size_state: i32, size_cancelled: bool,
+    play_decode: Option<PlaybackDecode>, playback: Option<Playback>, play_state: i32, play_cancelled: bool,
+    refresh_after_release: Option<(Context, u64)>, availability_refresh_id: Option<u64>,
 }
 
 impl VideoHost {
     pub(super) fn busy(&self) -> bool {
         self.needs_enter || self.revoke_needed || !self.releases.is_empty() || self.pending.is_some()
             || self.fingerprint.is_some() || self.batch.is_some() || self.decode.is_some() || !self.retiring.is_empty()
+            || self.probe.is_some() || !self.retiring_probes.is_empty() || self.play_decode.is_some() || self.playback.is_some()
+            || self.refresh_after_release.is_some()
     }
     pub(super) fn write_pending(&self) -> bool { self.pending.as_ref().is_some_and(|p| p.write) }
     pub(super) fn dirty(&self) -> bool { self.dirty }
     /// Close the old engine only after every local decoder has joined.
     pub(super) fn revoke_required(&self) -> bool {
-        self.revoke_needed && self.decode.is_none() && self.retiring.is_empty() && !self.write_pending()
+        self.revoke_needed && self.decode.is_none() && self.retiring.is_empty()
+            && self.probe.is_none() && self.retiring_probes.is_empty() && self.play_decode.is_none() && !self.write_pending()
     }
     /// Called by the shell after it has cancelled the old connection once.
     pub(super) fn engine_revoked(&mut self, _ui: &DeskWindow) -> bool {
         if !self.revoke_required() { return false; }
         self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
         self.preview_result = None; self.needs_enter = false;
+        self.refresh_after_release = None; self.availability_refresh_id = None;
         self.faulted = true;
         true
     }
 
+    fn media_scope(&self, ui: &DeskWindow) -> Option<MediaScope> {
+        let grant = self.grant.as_ref()?;
+        let context = self.context.as_ref()?;
+        let (clip, row) = self.view.as_ref()?.selected()?;
+        let edits = Edits::read(ui);
+        if Context::read(ui).as_ref() != Some(context) || grant.context != *context
+            || row.title != grant.clip || row.clip_sha256 != grant.digest
+            || clip.path != grant.path || edits.video_path != grant.path || mask_pending(&edits)
+            || milliseconds(&clip.start) != milliseconds(&edits.clip_start)
+            || milliseconds(&clip.end) != milliseconds(&edits.clip_end)
+        { return None; }
+        Some(MediaScope { grant:grant.clone(), epoch:self.epoch, edits })
+    }
+
+    fn media_current(&self, ui: &DeskWindow, scope: &MediaScope) -> bool {
+        self.media_scope(ui).is_some_and(|now|
+            now.epoch == scope.epoch && now.grant == scope.grant && now.edits == scope.edits)
+    }
+
+    fn stop_size(&mut self) {
+        if self.pending.as_ref().is_some_and(|p| p.action == "read-size") { self.size_cancelled = true; }
+        if let Some(run) = self.probe.take() {
+            run.probe.cancel();
+            self.retiring_probes.push(run.probe);
+            self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job_id);
+        }
+        self.size_display = None; self.size_state = 0;
+    }
+
+    fn stop_playback(&mut self, ui: &DeskWindow, state: i32) {
+        if self.pending.as_ref().is_some_and(|p| p.action == "seek")
+            && self.seek.as_ref().is_some_and(|s| s.playback) { self.play_cancelled = true; }
+        if let Some(run) = self.play_decode.take() {
+            run.decoder.cancel(); self.retiring.push(run.decoder);
+            self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job.job_id);
+        }
+        if let Some(run) = self.playback.take() {
+            self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job.job_id);
+        }
+        self.play_state = state; self.last_frame = None;
+        Self::clear_preview(ui); ui.global::<Studio>().set_v_prediction_current(false);
+    }
+
+    fn start_size_reply(&mut self, ui: &DeskWindow, p: &Pending, v: &View) {
+        let job = v.extra.get("size_job").cloned()
+            .and_then(|raw| serde_json::from_value::<view::SizeJob>(raw).ok());
+        let Some(job) = job else { self.revoke_needed = true; self.size_state = 3; return; };
+        let scope = self.media_scope(ui).filter(|s| s.epoch == p.epoch
+            && s.grant.context == p.context && s.edits == p.edits
+            && v.status_code == view::StatusCode::Ready
+            && job.game_id == p.context.game && job.clip_id == s.grant.clip
+            && job.clip_sha256 == s.grant.digest);
+        let Some(scope) = scope.filter(|_| !self.size_cancelled) else {
+            self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", job.job_id);
+            self.size_state = if self.size_cancelled { 0 } else { 3 }; return;
+        };
+        let probe = tools().zip(local_video_path(&scope.grant.path)).zip(digest(&scope.grant.digest))
+            .and_then(|((tools, path), hash)| VideoProbe::start(tools, path, hash, Duration::from_secs(300)).ok());
+        if let Some(probe) = probe {
+            self.probe = Some(SizeRun { probe, scope, job_id:job.job_id }); self.size_state = 1;
+        } else {
+            self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", job.job_id); self.size_state = 3;
+        }
+    }
+
+    fn start_playback_reply(&mut self, ui: &DeskWindow, p: &Pending, job: Job, at: Option<u64>) -> bool {
+        let Some(scope) = self.media_scope(ui).filter(|s| s.epoch == p.epoch
+            && s.grant.context == p.context && s.edits == p.edits) else { return false; };
+        let Some(v) = self.view.as_ref() else { return false; };
+        if job.review_budget != 1 || !job.valid(&p.context, &scope.grant, &scope.edits, v) { return false; }
+        let Some((start, end)) = supported_interval(&scope.edits.clip_start, &scope.edits.clip_end) else { return false; };
+        if at != Some(start) { return false; }
+        let (Some(tools), Some(file), Some(hash), Some(buffer)) = (tools(),
+            local_video_path(&scope.grant.path), digest(&scope.grant.digest), player::PreviewBuffer::new(start, end))
+            else { return false; };
+        let rect = |r: [u32; 4]| Rect { x:r[0], y:r[1], w:r[2], h:r[3] };
+        let request = DecodeRequest { file, expected_sha256:hash, start_ms:start, end_ms:end,
+            rect:rect(job.rect), masks:job.masks.iter().copied().map(rect).collect(),
+            previews:true, timeout:Duration::from_secs(300) };
+        let Ok(decoder) = VideoDecoder::start(tools, request) else { return false; };
+        self.play_decode = Some(PlaybackDecode { decoder, buffer, scope, job });
+        self.play_state = 1; Self::clear_preview(ui); true
+    }
+
+    fn paint_masked(ui: &DeskWindow, image: &MaskedPreview) -> bool {
+        let size = (image.width as usize).checked_mul(image.height as usize).and_then(|n| n.checked_mul(3));
+        if image.width == 0 || image.height == 0 || size != Some(image.rgb.len()) { return false; }
+        let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(image.width, image.height);
+        pixels.make_mut_bytes().copy_from_slice(&image.rgb);
+        let s = ui.global::<Studio>();
+        s.set_v_preview(slint::Image::from_rgb8(pixels)); s.set_v_has_preview(true); true
+    }
+
+    fn poll_media(&mut self, ui: &DeskWindow) {
+        // Keep the lease until the cancelled probe has joined.
+        let mut i = 0;
+        while i < self.retiring_probes.len() {
+            if self.retiring_probes[i].poll().is_some() { self.retiring_probes.swap_remove(i); }
+            else { i += 1; }
+        }
+        if self.size_display.as_ref().is_some_and(|d| !self.media_current(ui, &d.scope)) {
+            self.size_display = None; self.size_state = 0;
+        }
+        if self.probe.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope)) { self.stop_size(); }
+        if let Some(result) = self.probe.as_mut().and_then(|r| r.probe.poll()) {
+            let run = self.probe.take().unwrap();
+            let current = self.media_current(ui, &run.scope);
+            if let Ok(dimensions) = result {
+                if current && dimensions.width > 0 && dimensions.height > 0
+                    && u64::from(dimensions.width) * u64::from(dimensions.height) <= 8_294_400
+                {
+                    self.size_display = Some(SizeDisplay { scope:run.scope.clone(), dimensions });
+                    self.size_state = 2;
+                } else { self.size_state = 3; }
+            } else { self.size_state = 3; }
+            self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job_id);
+        }
+        let valid = |host: &Self, scope: &MediaScope, job: &Job| {
+            host.media_current(ui, scope) && host.view.as_ref().is_some_and(|v|
+                job.valid(&scope.grant.context, &scope.grant, &scope.edits, v))
+        };
+        if self.play_decode.as_ref().is_some_and(|r| !valid(self, &r.scope, &r.job))
+            || self.playback.as_ref().is_some_and(|r| !valid(self, &r.scope, &r.job))
+        { self.stop_playback(ui, 5); }
+        // Bound channel work per tick, including high frame rate sources.
+        for _ in 0..16 {
+            let event = self.play_decode.as_mut().and_then(|r| r.decoder.poll());
+            match event {
+                Some(DecoderEvent::Frame(frame)) => {
+                    let ok = self.play_decode.as_mut().is_some_and(|r|
+                        frame.preview.is_some_and(|image| r.buffer.push(frame.feature.at_ms, image).is_ok()));
+                    if !ok { self.stop_playback(ui, 5); break; }
+                }
+                Some(DecoderEvent::Finished) => {
+                    let run = self.play_decode.take().unwrap();
+                    match run.buffer.finish(Instant::now()) {
+                        Ok(player) if self.media_current(ui, &run.scope) => {
+                            self.playback = Some(Playback { player, scope:run.scope, job:run.job, last_frame:None });
+                            self.play_state = 2;
+                        }
+                        _ => {
+                            self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job.job_id);
+                            self.play_state = 5; Self::clear_preview(ui);
+                        }
+                    }
+                    break;
+                }
+                Some(DecoderEvent::Failed(_)) => {
+                    // A terminal event has already joined the decoder. Do not
+                    // put it in the retirement queue, where poll would stay empty.
+                    if let Some(run) = self.play_decode.take() {
+                        self.release(run.scope.grant.context, run.scope.epoch, run.scope.edits, "finish-preview", run.job.job_id);
+                    }
+                    self.play_state = 5; Self::clear_preview(ui); break;
+                }
+                None => break,
+            }
+        }
+        let now = Instant::now();
+        let mut finished = false;
+        let mut bad_image = false;
+        if let Some(run) = self.playback.as_mut() {
+            let sample = run.player.sample(now);
+            finished = sample.finished;
+            let s = ui.global::<Studio>();
+            s.set_v_position(sample.position);
+            s.set_v_time_label(format!("{} ms", sample.at_ms).into());
+            if run.last_frame != Some(sample.at_ms) {
+                bad_image = !Self::paint_masked(ui, sample.image);
+                if !bad_image { run.last_frame = Some(sample.at_ms); }
+            }
+        }
+        if bad_image { self.stop_playback(ui, 5); }
+        else if finished {
+            self.stop_playback(ui, 4);
+            ui.global::<Studio>().set_v_position(1.0);
+        }
+    }
+
+    fn render_media(&self, ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        let current = self.media_scope(ui);
+        let idle = !self.busy() && !self.faulted && !self.revoke_needed && self.review.is_none();
+        let dimensions = self.size_display.as_ref().filter(|d| self.media_current(ui, &d.scope))
+            .map(|d| (d.dimensions.width as i32, d.dimensions.height as i32)).unwrap_or((0, 0));
+        s.set_v_frame_width(dimensions.0); s.set_v_frame_height(dimensions.1);
+        s.set_v_size_state(self.size_state);
+        s.set_v_can_read_size(idle && current.is_some() && tools().is_some());
+        s.set_v_preview_state(self.play_state);
+        let playable = current.as_ref().is_some_and(|scope| self.view.as_ref().is_some_and(|v| v.region_authorized)
+            && supported_interval(&scope.edits.clip_start, &scope.edits.clip_end).is_some());
+        s.set_v_can_play_preview(idle && playable && tools().is_some());
+        s.set_v_can_pause_preview(self.play_state == 2 && self.playback.is_some());
+        s.set_v_can_resume_preview(self.play_state == 3 && self.playback.is_some());
+        s.set_v_can_stop_preview(matches!(self.play_state, 1..=3));
+    }
+
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        self.revoke_needed = true;
+        self.stop_size(); self.stop_playback(ui, 0);
         self.cancel_batch();
         // A revoked service must not receive cancellation or cleanup retries.
         if let Some(d) = self.decode.take() {
@@ -364,7 +587,7 @@ impl VideoHost {
         self.paused = false; self.releases.clear(); self.review = None;
         self.grant = None; self.bound.clear(); self.view = None; self.last_frame = None;
         self.preview_result = None; self.seek = None; self.needs_enter = false;
-        self.faulted = true; self.revoke_needed = true;
+        self.faulted = true; self.revoke_needed = true; self.refresh_after_release = None;
         if let Some(base) = &self.baseline { self.dirty = !same_draft(base, &Edits::read(ui)); }
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
@@ -627,21 +850,21 @@ impl VideoHost {
         }
     }
 
-    fn release(&mut self, context: Context, edits: Edits, action: &'static str, value: String) {
+    fn release(&mut self, context: Context, epoch: u64, edits: Edits, action: &'static str, value: String) {
         if self.revoke_needed || self.faulted { return; }
         if matches!(action, "cancel-job" | "finish-preview") && !view::hex(&value, 32) {
             self.revoke_needed = true; return;
         }
         if self.releases.iter().any(|r| r.context == context && r.action == action && r.value == value) { return; }
         if self.releases.len() >= 4 { self.revoke_needed = true; return; }
-        self.releases.push_back(Release { context, edits, action, value });
+        self.releases.push_back(Release { context, epoch, edits, action, value });
     }
     fn retire(&mut self) {
         if let Some(d) = self.decode.take() {
             d.decoder.cancel();
             let action = if d.sampler.is_some() { "cancel-job" } else { "finish-preview" };
             let value = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
-            self.release(d.context, d.edits, action, value);
+            self.release(d.context, d.epoch, d.edits, action, value);
             // poll joins only after the decoder thread and its children have exited.
             self.retiring.push(d.decoder);
         }
@@ -668,9 +891,11 @@ impl VideoHost {
     /// Drop only review authority. Submitted writes and active decoding continue.
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
         self.cancel_batch();
+        if self.size_state == 1 { self.stop_size(); }
+        if matches!(self.play_state, 1..=3) { self.stop_playback(ui, 0); }
         self.invalidate_pending_review();
         if let Some(r) = self.review.take() {
-            self.release(r.context, r.edits, "cancel-review", r.token);
+            self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
         }
         self.clear_review(ui);
     }
@@ -692,12 +917,14 @@ impl VideoHost {
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
         self.epoch = self.epoch.wrapping_add(1);
-        if let Some(r) = self.review.take() { self.release(r.context, r.edits, "cancel-review", r.token); }
+        self.refresh_after_release = None;
+        self.stop_size(); self.stop_playback(ui, 0);
+        if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
         self.cancel_batch();
         self.retire();
         if !self.faulted && !self.revoke_needed {
             if let Some(ctx) = self.context.clone() {
-                self.release(ctx, Edits::read(ui), "leave", String::new());
+                self.release(ctx, self.epoch, Edits::read(ui), "leave", String::new());
             }
         }
         self.context = None; self.grant = None; self.bound.clear(); self.view = None; self.baseline = None;
@@ -720,6 +947,7 @@ impl VideoHost {
         s.set_v_catalog(slint::ModelRc::default()); s.set_v_sync_maps(slint::ModelRc::default());
         s.set_v_storage_items(slint::ModelRc::default());
         Edits::clear(ui);
+        self.render_media(ui);
         // An already submitted write remains pending until its reply is drained.
     }
 
@@ -866,6 +1094,7 @@ impl VideoHost {
 
     fn send_release(&mut self, ui: &DeskWindow, worker: &mut Worker) {
         if self.revoke_needed || self.faulted || self.pending.is_some() || self.decode.is_some()
+            || self.probe.is_some() || !self.retiring_probes.is_empty() || self.play_decode.is_some()
             || !self.retiring.is_empty() || worker.busy() { return; }
         let Some(r) = self.releases.front() else { return; };
         let d = ui.global::<Desk>();
@@ -878,7 +1107,7 @@ impl VideoHost {
         match worker.submit("workspace_video", params) {
             Ok(id) => {
                 let r = self.releases.pop_front().unwrap();
-                self.pending = Some(Pending { id, context:r.context, epoch:self.epoch, action:r.action.into(),
+                self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
                     confirmation:None, storage_review:None, release:true, batch:None });
             }
@@ -937,6 +1166,41 @@ impl VideoHost {
         }
         if current.is_none() || current != self.context { return true; }
         if self.faulted || self.revoke_needed { return true; }
+        // Stop and cancel remain available while a probe or decoder is busy.
+        if action == "cancel-size" && value.is_empty() {
+            if self.size_state == 1 { self.stop_size(); }
+            return true;
+        }
+        if action == "preview-stop" && value.is_empty() {
+            if matches!(self.play_state, 1..=3) { self.stop_playback(ui, 0); }
+            return true;
+        }
+        if matches!(action, "preview-pause" | "preview-resume" | "preview-seek") {
+            let valid = self.playback.as_ref().is_some_and(|r| self.media_current(ui, &r.scope)
+                && self.view.as_ref().is_some_and(|v| r.job.valid(&r.scope.grant.context, &r.scope.grant, &r.scope.edits, v)));
+            if !valid {
+                if self.playback.is_some() { self.stop_playback(ui, 5); }
+                return true;
+            }
+            if let Some(run) = self.playback.as_mut() {
+                let now = Instant::now();
+                match action {
+                    "preview-pause" if value.is_empty() && self.play_state == 2 => {
+                        run.player.pause(now); self.play_state = 3;
+                    }
+                    "preview-resume" if value.is_empty() && self.play_state == 3 => {
+                        run.player.play(now); self.play_state = if run.player.paused() { 3 } else { 2 };
+                    }
+                    "preview-seek" if matches!(self.play_state, 2 | 3) => {
+                        if let Some(ratio) = value.parse::<f64>().ok().filter(|r| r.is_finite() && (0.0..=1.0).contains(r)) {
+                            if run.player.seek(ratio, now) { run.last_frame = None; }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
         if action == "batch-cancel" && value.is_empty() {
             // Only the pre-submission fingerprint can be cancelled.
             self.cancel_batch();
@@ -944,6 +1208,10 @@ impl VideoHost {
         }
         if action == "draft-changed" {
             let edits = Edits::read(ui);
+            if self.probe.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope)) { self.stop_size(); }
+            if self.play_decode.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
+                || self.playback.as_ref().is_some_and(|r| !self.media_current(ui, &r.scope))
+            { self.stop_playback(ui, 5); }
             if self.batch.as_ref().is_some_and(|w| w.edits != edits || w.draft != batch_draft(ui)) {
                 self.cancel_batch();
             }
@@ -978,13 +1246,37 @@ impl VideoHost {
             return true;
         }
         if self.busy() { return true; }
+        if action == "read-size" && value.is_empty() {
+            if self.review.is_none() && self.media_scope(ui).is_some() && tools().is_some() {
+                self.size_display = None; self.size_cancelled = false;
+                if self.submit(ui, worker, "read-size", "", json!({}), false, None, None) {
+                    self.size_state = 1;
+                } else { self.size_state = 3; }
+            } else { self.size_state = 3; Self::error(ui); }
+            return true;
+        }
+        if action == "preview-play" && value.is_empty() {
+            let ready = self.review.is_none() && self.media_scope(ui).is_some_and(|scope|
+                self.view.as_ref().is_some_and(|v| v.region_authorized)
+                    && supported_interval(&scope.edits.clip_start, &scope.edits.clip_end).is_some())
+                && tools().is_some();
+            if ready {
+                self.play_cancelled = false;
+                if self.submit(ui, worker, "seek", "0", json!({}), false, None, None) {
+                    self.seek = Some(Seek { position:0.0, playback:true }); self.play_state = 1;
+                    self.last_frame = None; Self::clear_preview(ui);
+                    ui.global::<Studio>().set_v_prediction_current(false);
+                } else { self.play_state = 5; }
+            } else { self.play_state = 5; Self::error(ui); }
+            return true;
+        }
         if matches!(action, "review-area" | "seek" | "predict" | "analyze") && mask_pending(&Edits::read(ui)) {
             self.last_frame = None; Self::clear_preview(ui);
             ui.global::<Studio>().set_v_prediction_current(false); mask_notice(ui); return true;
         }
         if action == "discard-draft" {
             if self.dirty {
-                if let Some(r) = self.review.take() { self.release(r.context, r.edits, "cancel-review", r.token); }
+                if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
                 self.grant = None; self.bound.clear(); self.last_frame = None; self.links = [None, None, None];
                 self.clear_review(ui); Self::clear_preview(ui); Edits::clear(ui);
                 ui.global::<Studio>().set_v_batch_paths("".into());
@@ -1004,11 +1296,11 @@ impl VideoHost {
         if action == "confirm-review" {
             let Some(r) = self.review.take() else { Self::error(ui); return true; };
             if r.kind == "review-area" && mask_pending(&Edits::read(ui)) {
-                self.release(r.context, r.edits, "cancel-review", r.token);
+                self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); mask_notice(ui); return true;
             }
             if r.kind == "review-area" && supported_interval(&r.edits.clip_start, &r.edits.clip_end).is_none() {
-                self.release(r.context, r.edits, "cancel-review", r.token);
+                self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); interval_error(ui); return true;
             }
             let valid = matches!(r.kind.as_str(), "review-area" | "reload" | "merge" |
@@ -1020,7 +1312,7 @@ impl VideoHost {
                 && r.storage.as_ref().map_or(true, |st| self.view.as_ref()
                     .is_some_and(|v| Self::storage_current(v, &r.context, st)));
             if !valid {
-                self.release(r.context, r.edits, "cancel-review", r.token);
+                self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); Self::error(ui); return true;
             }
             let payload = r.trusted_sha.as_ref().map_or_else(|| json!({}), |sha| json!({"trusted_sha256":sha}));
@@ -1030,7 +1322,7 @@ impl VideoHost {
                     p.confirmation = Some(r.kind); p.storage_review = r.storage;
                 }
             } else {
-                self.release(r.context, r.edits, "cancel-review", r.token);
+                self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 Self::error(ui);
             }
             return true;
@@ -1079,7 +1371,7 @@ impl VideoHost {
                     else { Self::error(ui); return true; };
                 self.last_frame = None; Self::clear_preview(ui);
                 ui.global::<Studio>().set_v_prediction_current(false);
-                self.seek = Some(Seek { position });
+                self.seek = Some(Seek { position, playback:false });
                 let _ = self.submit(ui, worker, "seek", value, json!({}), false, None, None);
             }
             "refresh" => { let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None); }
@@ -1255,18 +1547,24 @@ impl VideoHost {
         if p.action == "analyze" {
             let id = v.and_then(|v| v.extra.get("job")).and_then(|j| j.get("job_id"))
                 .and_then(Value::as_str).filter(|id| view::hex(id, 32));
-            if let Some(id) = id { self.release(p.context.clone(), p.edits.clone(), "cancel-job", id.into()); }
+            if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", id.into()); }
+            else { self.revoke_needed = true; }
+        } else if p.action == "read-size" {
+            self.size_state = if self.size_cancelled { 0 } else { 3 };
+            let id = v.and_then(|v| v.extra.get("size_job")).and_then(|j| j.get("job_id"))
+                .and_then(Value::as_str).filter(|id| view::hex(id, 32));
+            if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id.into()); }
             else { self.revoke_needed = true; }
         } else if p.action == "seek" {
             if let Some(job) = v.and_then(|v| v.extra.get("preview_job")) {
                 if let Some(id) = job.get("job_id").and_then(Value::as_str).filter(|id| view::hex(id,32)) {
-                    self.release(p.context.clone(), p.edits.clone(), "finish-preview", id.into());
+                    self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id.into());
                 } else { self.revoke_needed = true; }
             } else if v.is_none() { self.revoke_needed = true; }
         }
         if let Some(c) = v.and_then(|v| v.extra.get("confirmation")) {
             if let Some(token) = c.get("token").and_then(Value::as_str).filter(|t| view::hex(t,32)) {
-                self.release(p.context.clone(), p.edits.clone(), "cancel-review", token.into());
+                self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-review", token.into());
             } else { self.revoke_needed = true; }
         }
     }
@@ -1274,7 +1572,7 @@ impl VideoHost {
     fn finish_decoder(&mut self, d: Decode) {
         let action = if d.sampler.is_some() { "cancel-job" } else { "finish-preview" };
         let value = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
-        self.release(d.context, d.edits, action, value);
+        self.release(d.context, d.epoch, d.edits, action, value);
     }
 
     pub(super) fn tick(&mut self, ui: &DeskWindow, worker: &mut Worker) {
@@ -1322,7 +1620,27 @@ impl VideoHost {
                 let v = raw.and_then(View::parse);
                 let valid = p.epoch == self.epoch && self.context.as_ref() == Some(&p.context)
                     && active.as_ref() == Some(&p.context);
-                if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
+                let availability_reply = self.availability_refresh_id == Some(p.id);
+                if availability_reply { self.availability_refresh_id = None; }
+                if availability_reply {
+                    // A refresh is read-only and scoped to the exact page generation.
+                    // Never paint an old view or restore a discarded draft.
+                    if valid && !self.faulted && !self.revoke_needed {
+                        if p.edits != Edits::read(ui) {
+                            self.refresh_after_release = Some((p.context.clone(), p.epoch));
+                        } else {
+                            let old_status = self.view.as_ref().map(|old| old.status.clone());
+                            let updated = v.as_ref().is_some_and(|fresh|
+                                self.view.as_mut().is_some_and(|old| old.update_availability(fresh)));
+                            if !updated { self.revoke_needed = true; Self::error(ui); }
+                            else if old_status.as_deref() == Some(ui.global::<Studio>().get_v_status().to_string().as_str()) {
+                                if let Some(old) = self.view.as_ref() {
+                                    ui.global::<Studio>().set_v_status(old.status.as_str().into());
+                                }
+                            }
+                        }
+                    }
+                } else if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
                     // This status is meaningful only for the two add operations.
                     // Even a malformed placement must never be treated as a success.
                     if v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) && p.write {
@@ -1331,13 +1649,21 @@ impl VideoHost {
                     self.revoke_needed = true;
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
-                } else if v.as_ref().is_some_and(|v| revoked_status(v.status_code)
+                } else if v.as_ref().is_some_and(|v| (v.extra.contains_key("size_job") && p.action != "read-size")
+                    || revoked_status(v.status_code)
                     || (v.status_code == view::StatusCode::Busy && v.stop_jobs.is_empty())) {
                     if p.write { self.uncertain_write(ui, &p); }
                     self.revoke_needed = true;
                 } else if p.release {
                     if !released && !v.as_ref().is_some_and(Self::release_ok) { self.revoke_needed = true; }
-                    else { self.show_preview(ui); }
+                    else {
+                        self.show_preview(ui);
+                        if released && valid && !self.faulted && !self.revoke_needed {
+                            // The service acknowledges the lease without returning a view.
+                            // Refresh once, after all local work has joined and released.
+                            self.refresh_after_release = Some((p.context.clone(), p.epoch));
+                        }
+                    }
                 } else if v.as_ref().is_some_and(|v| !v.stop_jobs.is_empty()) {
                     if p.write { self.uncertain_write(ui, &p); self.revoke_needed = true; }
                     else if let Some(v) = v.as_ref() { self.observe_stops(v); }
@@ -1427,11 +1753,13 @@ impl VideoHost {
                             } else { self.grant = None; Self::error(ui); }
                         }
                         self.view = Some(v.clone());
-                        if p.action == "analyze" {
+                        if p.action == "read-size" {
+                            self.start_size_reply(ui, &p, &v);
+                        } else if p.action == "analyze" {
                             let job = v.extra.get("job").cloned().and_then(|j| serde_json::from_value::<Job>(j).ok());
                             let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id, 32));
                             if !job.is_some_and(|j| self.start_decode(ui, j, None)) {
-                                if let Some(id) = id { self.release(p.context.clone(), p.edits.clone(), "cancel-job", id); }
+                                if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", id); }
                                 else { self.revoke_needed = true; }
                                 Self::error(ui);
                             }
@@ -1441,12 +1769,23 @@ impl VideoHost {
                                     let job = serde_json::from_value::<Job>(raw.clone()).ok();
                                     let id = job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
                                     let at = v.extra.get("preview_at_ms").and_then(Value::as_u64);
-                                    if !job.is_some_and(|j| self.start_preview(ui, j, seek.position, at)) {
-                                        if let Some(id) = id { self.release(p.context.clone(), p.edits.clone(), "finish-preview", id); }
+                                    let ok = if seek.playback {
+                                        !self.play_cancelled && job.is_some_and(|j| self.start_playback_reply(ui, &p, j, at))
+                                    } else {
+                                        job.is_some_and(|j| self.start_preview(ui, j, seek.position, at))
+                                    };
+                                    if !ok {
+                                        if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "finish-preview", id); }
                                         else { self.revoke_needed = true; }
-                                        Self::error(ui);
+                                        if seek.playback { self.play_state = if self.play_cancelled { 0 } else { 5 }; }
+                                        if !seek.playback || !self.play_cancelled { Self::error(ui); }
                                     }
-                                } else if v.extra.contains_key("preview_at_ms") { self.revoke_needed = true; }
+                                } else {
+                                    if seek.playback { self.play_state = 5; self.revoke_needed = true; }
+                                    else if v.extra.contains_key("preview_at_ms") { self.revoke_needed = true; }
+                                }
+                            } else {
+                                self.abandon_reply(&p, Some(&v));
                             }
                         } else if matches!(p.action.as_str(), "pause" | "resume") {
                             let expected = p.action == "pause";
@@ -1468,6 +1807,7 @@ impl VideoHost {
             }
         }
         if self.revoke_needed && !self.faulted { self.fail_closed(ui); }
+        self.poll_media(ui);
         if self.pending.is_none() && !self.revoke_needed && !self.faulted {
             // Bound UI work even when the decoder channel is full.
             for _ in 0..8 {
@@ -1492,11 +1832,11 @@ impl VideoHost {
                                 payload["complete"] = json!(true); payload["processed_frames"] = json!(processed);
                                 payload["frames"] = json!(frames);
                                 if !self.submit(ui, worker, "ingest", "", payload, true, None, Some(job.clone())) {
-                                    self.release(d.context, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
+                                    self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
                                 }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
-                                self.release(d.context, d.edits, "cancel-job", id); Self::error(ui);
+                                self.release(d.context, d.epoch, d.edits, "cancel-job", id); Self::error(ui);
                             }
                         } else {
                             let id = d.job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
@@ -1505,7 +1845,7 @@ impl VideoHost {
                                 self.preview_result = Some(PreviewResult { context:d.context.clone(), epoch:d.epoch,
                                     edits:d.edits.clone(), job, feature, image });
                             } else { Self::error(ui); }
-                            if let Some(id) = id { self.release(d.context, d.edits, "finish-preview", id); }
+                            if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
                             else { self.revoke_needed = true; }
                         }
                         break;
@@ -1524,6 +1864,23 @@ impl VideoHost {
         // revoke_required() and then calls engine_revoked(); other workers may
         // remain alive while this window continues.
         self.send_release(ui, worker);
+        if let Some((ctx, epoch)) = self.refresh_after_release.as_ref() {
+            if self.faulted || self.revoke_needed || *epoch != self.epoch
+                || self.context.as_ref() != Some(ctx) || active.as_ref() != Some(ctx)
+            {
+                self.refresh_after_release = None;
+            }
+        }
+        if self.refresh_after_release.is_some() && self.pending.is_none() && self.releases.is_empty()
+            && self.decode.is_none() && self.retiring.is_empty() && self.probe.is_none()
+            && self.retiring_probes.is_empty() && self.play_decode.is_none() && self.playback.is_none()
+            && self.review.is_none() && !self.needs_enter && !worker.busy()
+        {
+            self.refresh_after_release = None;
+            if self.submit(ui, worker, "refresh", "", json!({}), false, None, None) {
+                self.availability_refresh_id = self.pending.as_ref().map(|p| p.id);
+            } else { self.revoke_needed = true; }
+        }
         if !self.faulted && self.needs_enter && self.pending.is_none() && self.releases.is_empty() && self.retiring.is_empty()
             && !self.revoke_needed && !worker.busy() && self.context.is_some() {
             self.needs_enter = false; self.last_lang = Some(ui.global::<Desk>().get_lang());
@@ -1561,7 +1918,7 @@ impl VideoHost {
             }
             let current = Edits::read(ui);
             if self.review.as_ref().is_some_and(|r| r.edits != current) {
-                if let Some(r) = self.review.take() { self.release(r.context, r.edits, "cancel-review", r.token); }
+                if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
                 self.clear_review(ui);
             }
             if self.last_frame.as_ref().is_some_and(|(_,_,e)| *e != current) {
@@ -1578,6 +1935,7 @@ impl VideoHost {
             if query_changed && !self.faulted && !busy && self.review.is_none() && !worker.busy() {
                 let _ = self.submit(ui, worker, "refresh", "", json!({}), false, None, None);
             }
+            self.render_media(ui);
             let lang = ui.global::<Desk>().get_lang();
             if !self.faulted && self.last_lang != Some(lang) && !busy && self.review.is_none() && !worker.busy() {
                 self.last_lang = Some(lang);
@@ -1606,29 +1964,83 @@ mod tests {
         let clip = "a".repeat(32);
         let game = "b".repeat(32);
         let path = "/local/clip.mp4";
-        let value = json!({
+        // Keep each json! invocation small enough for the default recursion limit.
+        let mut value = json!({
             "clips":[{"title":"Clip 1","path":path,"start":"0","end":"1000","status":""}],
             "masks":[], "observations":[], "configurations":[], "catalog":[], "sync_maps":[],
             "storage_items":[{"title":clip,"path":path,"size":"42","references":"1","delete_token":"",
-                "clip_sha256":"e".repeat(64)}],
+                "clip_sha256":"e".repeat(64)}]
+        });
+        value.as_object_mut().unwrap().extend(json!({
             "clip_index":0,"mask_index":-1,"observation_index":-1,"configuration_index":-1,
             "catalog_index":-1,"sync_index":-1,"storage_index":0,"position":0.0,"time_label":"",
             "region_summary":"","region_authorized":false,"status":"","status_code":"confirm",
             "storage_recoveries":[],"manual_recovery_required":false,"stop_jobs":[],
-            "progress_label":"","progress":0.0,
+            "progress_label":"","progress":0.0
+        }).as_object().unwrap().clone());
+        value.as_object_mut().unwrap().extend(json!({
             "verified":true,"busy":false,"paused":false,"can_edit":true,"can_analyze":false,
             "can_pause":false,"can_resume":false,"can_cancel":false,"can_review":false,
             "can_configure":false,"can_transfer":false,"can_relink":false,"can_unlink":true,
-            "can_clear_cache":true,"can_delete_original":true,
+            "can_clear_cache":true,"can_delete_original":true
+        }).as_object().unwrap().clone());
+        value.as_object_mut().unwrap().extend(json!({
             "confirmation":{"kind":"review-delete","token":token,
                 "details":{"game_id":game,"clip_id":clip,"path":path,"index":0,"stage":stage}},
             "review_stage":stage,"review_kind":"delete_source","review_token":token,"review_path":path,
             "review_detail":""
-        });
+        }).as_object().unwrap().clone());
         value
     }
     fn storage_fixture(stage: u8, token: &str) -> View {
         View::parse(storage_value(stage, token)).unwrap()
+    }
+
+    #[test]
+    fn release_refresh_restores_capabilities_without_replacing_the_view() {
+        let mut old = storage_fixture(1, &"c".repeat(32));
+        old.busy = true; old.can_edit = false; old.can_analyze = false; old.can_transfer = false;
+        let mut fresh = storage_fixture(1, &"c".repeat(32));
+        fresh.status_code = view::StatusCode::Ready;
+        fresh.extra.remove("confirmation");
+        fresh.extra.insert("review_stage".into(), json!(0));
+        fresh.can_edit = true; fresh.can_analyze = true; fresh.can_transfer = true;
+        let original_token = old.extra.get("review_token").cloned();
+        assert!(old.update_availability(&fresh));
+        assert!(!old.busy && old.can_edit && old.can_analyze && old.can_transfer);
+        assert_eq!(old.extra.get("review_token").cloned(), original_token);
+        assert!(old.extra.contains_key("confirmation"));
+
+        fresh.busy = true;
+        assert!(!old.update_availability(&fresh));
+        fresh.busy = false;
+        fresh.storage_items[0].clip_sha256 = "f".repeat(64);
+        assert!(!old.update_availability(&fresh));
+        fresh.storage_items[0].clip_sha256 = old.storage_items[0].clip_sha256.clone();
+        fresh.extra.insert("confirmation".into(), json!({}));
+        assert!(!old.update_availability(&fresh));
+    }
+
+    #[test]
+    fn release_keeps_the_original_page_generation() {
+        let mut host = VideoHost::default();
+        let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
+        host.epoch = 8;
+        host.release(ctx, 7, Edits::default(), "finish-preview", "c".repeat(32));
+        assert_eq!(host.releases.front().map(|r| r.epoch), Some(7));
+        assert!(host.refresh_after_release.is_none());
+    }
+
+    #[test]
+    fn size_reply_shape_is_exact() {
+        let mut value = storage_value(1, &"c".repeat(32));
+        value["size_job"] = json!({"job_id":"d".repeat(32), "game_id":"b".repeat(32),
+            "clip_id":"a".repeat(32), "clip_sha256":"e".repeat(64)});
+        assert!(View::parse(value.clone()).is_some());
+        let mut wrong = value.clone(); wrong["size_job"]["extra"] = json!(true);
+        assert!(View::parse(wrong).is_none());
+        let mut wrong = value; wrong["size_job"]["clip_sha256"] = json!("not a digest");
+        assert!(View::parse(wrong).is_none());
     }
 
     #[test]
@@ -1668,10 +2080,10 @@ mod tests {
         let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
         let mut host = VideoHost::default();
         host.revoke_needed = true;
-        for _ in 0..100 { host.release(ctx.clone(), Edits::default(), "cancel-job", String::new()); }
+        for _ in 0..100 { host.release(ctx.clone(), 0, Edits::default(), "cancel-job", String::new()); }
         assert!(host.releases.is_empty() && host.pending.is_none());
         host.revoke_needed = false; host.faulted = true;
-        host.release(ctx, Edits::default(), "finish-preview", "c".repeat(32));
+        host.release(ctx, 0, Edits::default(), "finish-preview", "c".repeat(32));
         assert!(host.releases.is_empty() && host.pending.is_none());
     }
 

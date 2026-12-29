@@ -1,6 +1,7 @@
 //! ShadowPlayer native desktop entry point.
 //! OpenAI-Codex_native111_shell
 //! OpenAI-Codex_native111_rgb_cross
+//! OpenAI-Codex_EditorWire36
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -17,6 +18,7 @@ mod rgb_interop;
 mod shell;
 mod worker;
 mod workspace;
+mod workspace_pages;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

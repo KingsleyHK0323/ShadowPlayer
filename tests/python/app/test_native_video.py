@@ -304,7 +304,7 @@ class NativeVideoTests(unittest.TestCase):
 
     def test_real_batch_validates_every_file_before_one_write(self):
         with TemporaryDirectory() as root:
-            directory = Path(root)
+            directory = Path(root).resolve(strict=True)
             repository = StudioRepository(directory, registered_roots=(directory,))
             game = repository.create_game("Synthetic batch")
             paths = [directory / "one.avi", directory / "two.avi"]
@@ -467,11 +467,22 @@ class NativeVideoTests(unittest.TestCase):
         self.call("relink", payload={"clip_sha256": SHA, "path": "/private/clip.mp4"})
         first = self.call("review-area", edits=AREA)
         self.call("confirm-review", first["confirmation"]["token"], edits=AREA)
-        self.assertIn("job", self.call("analyze", edits=AREA))
+        job = self.call("analyze", edits=AREA)["job"]
         # Editing the bound region, path or range revokes the active job.
         for changed in ({**AREA, "region_right": "90"}, {"video_path": "/private/other.mp4"},
                         {"clip_start": "0", "clip_end": "900"}):
-            self.call("refresh", edits=changed)
+            view = self.call("refresh", edits=changed)
+            if job is not None:
+                self.assertEqual(view["stop_jobs"], [{"job_id": job["job_id"], "kind": "analysis"}])
+                self.assertTrue(self.storage.leases)
+                # The synthetic decoder has now stopped. Only its own acknowledgement releases it.
+                self.assertEqual(self.call("cancel-job", "b" * 32), {"released": False})
+                self.assertTrue(self.storage.leases)
+                self.assertEqual(self.call("cancel-job", job["job_id"]), {"released": True})
+                self.assertFalse(self.storage.leases)
+                job = None
+            else:
+                self.assertEqual(view["stop_jobs"], [])
             self.assertNotIn("job", self.call("analyze", edits=AREA))
             first = self.call("review-area", edits=AREA)
             view = self.call("confirm-review", first["confirmation"]["token"], edits=AREA)
@@ -486,7 +497,7 @@ class NativeVideoTests(unittest.TestCase):
 
     def test_real_repository_uses_game_scoped_knowledge(self):
         with TemporaryDirectory() as root:
-            directory = Path(root)
+            directory = Path(root).resolve(strict=True)
             repository = StudioRepository(directory, registered_roots=(directory,))
             media = directory / "synthetic.avi"
             media.write_bytes(synthetic_avi())
@@ -501,8 +512,9 @@ class NativeVideoTests(unittest.TestCase):
                     "edits": edits or {}, "language": "en-US", "game_id": game,
                     "payload": payload or {}}, repository=repository)
 
-            call("add-clip", {"video_path": str(media), "clip_start": "0",
-                              "clip_end": "1000"}, {"clip_sha256": digest})
+            added = call("add-clip", {"video_path": str(media), "clip_start": "0",
+                                      "clip_end": "1000"}, {"clip_sha256": digest})
+            self.assertEqual(added["status_code"], "saved")
             first = call("review-area", AREA)
             call("confirm-review", AREA, value=first["confirmation"]["token"])
             job = call("analyze", AREA)["job"]
@@ -707,7 +719,7 @@ class NativeVideoTests(unittest.TestCase):
 
     def test_restart_relinks_two_clips_without_losing_the_first_binding(self):
         with TemporaryDirectory() as root:
-            directory = Path(root)
+            directory = Path(root).resolve(strict=True)
             repository = StudioRepository(directory, registered_roots=(directory,))
             game = repository.create_game("Synthetic")
             media = []
@@ -751,7 +763,7 @@ class NativeVideoTests(unittest.TestCase):
 
     def test_relink_rejects_invalid_new_source_before_repository_write(self):
         with TemporaryDirectory() as root:
-            directory = Path(root)
+            directory = Path(root).resolve(strict=True)
             repository = StudioRepository(directory, registered_roots=(directory,))
             game = repository.create_game("Synthetic")
             source = directory / "source.avi"
@@ -767,12 +779,13 @@ class NativeVideoTests(unittest.TestCase):
                     "payload": payload or {}}, repository=repository)
 
             self.video = NativeVideo(clock=lambda: self.now)
-            call("add-clip", edits={"video_path": str(source), "clip_start": "0",
-                                   "clip_end": "1000"}, payload={"clip_sha256": digest})
-            self.video.close()
+            added = call("add-clip", edits={"video_path": str(source), "clip_start": "0",
+                                            "clip_end": "1000"}, payload={"clip_sha256": digest})
+            self.assertEqual(added["status_code"], "saved")
+            self.assertEqual(self.video.close(), [])
             source.rename(directory / "moved.mp4")
             self.video = NativeVideo(clock=lambda: self.now)
-            call("select-storage", "0")
+            self.assertEqual(call("select-storage", "0")["storage_index"], 0)
             before = repository.read(game, "video")
             view = call("relink", payload={"path": str(bad), "clip_sha256": digest})
             self.assertEqual(view["status_code"], "changed")
@@ -904,6 +917,132 @@ class NativeVideoTests(unittest.TestCase):
         self.call("confirm-review", first["token"], edits={"transfer_path": "/export/video.spvideo"},
                   payload={"trusted_sha256": first["trusted_sha256"]})
         self.assertEqual(self.storage.attested, [])
+
+
+    # OpenAI-Codex_SizeServiceU: Size reads use the selected binding, without a region grant.
+    def size_fixture(self):
+        self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        return {"video_path": "/private/clip.mp4", "clip_start": "0", "clip_end": "1000",
+                "region_left": "", "region_top": "", "region_right": "", "region_bottom": "",
+                "mask_left": "", "mask_top": "", "mask_right": "", "mask_bottom": "",
+                "annotation_time": "", "catalog_query": ""}
+
+    def test_size_read_uses_selected_binding_without_region_or_write(self):
+        edits = self.size_fixture()
+        writes = self.repo.writes
+        state = self.repo.read(GAME, "video")
+        clip = state[1]["clips"][0]
+        view = self.call("read-size", edits=edits)
+        job = view["size_job"]
+        self.assertEqual(set(job), {"job_id", "game_id", "clip_id", "clip_sha256"})
+        self.assertEqual((job["game_id"], job["clip_id"], job["clip_sha256"]), (GAME, clip["id"], SHA))
+        self.assertEqual(self.storage.leases, {(GAME, clip["id"])})
+        self.assertFalse(view["region_authorized"])
+        self.assertIsNone(self.video._permit)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(self.repo.read(GAME, "video"), state)
+        self.assertTrue(self.call("refresh", edits=edits)["busy"])
+        self.assertEqual(self.call("finish-preview", job["job_id"], edits=edits), {"released": True})
+        self.assertFalse(self.storage.leases)
+        self.assertEqual(self.call("finish-preview", job["job_id"]), {"released": False})
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_size_read_rejects_wrong_draft_source_game_and_payload(self):
+        with self.assertRaises(ValueError):
+            self.call("read-size", edits={"video_path": "/private/clip.mp4"})
+        edits = self.size_fixture()
+        writes = self.repo.writes
+        for changes in ({"video_path": "/other/clip.mp4"}, {"clip_start": "1"},
+                        {"clip_end": ""}, {"mask_left": "1"}):
+            with self.subTest(changes=changes):
+                view = self.call("read-size", edits={**edits, **changes})
+                self.assertEqual(view["status_code"], "changed")
+                self.assertNotIn("size_job", view)
+                self.assertFalse(self.storage.leases)
+        self.assertNotIn("size_job", self.call("read-size", "0", edits=edits))
+        self.assertNotIn("size_job", self.call("read-size", edits=edits, payload={"path": "/other"}))
+        with self.assertRaises(ValueError):
+            self.call("read-size", edits=edits, game=OTHER)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertFalse(self.storage.leases)
+
+    def test_size_read_replay_and_revocation_hold_lease_until_join(self):
+        edits = self.size_fixture()
+        writes = self.repo.writes
+        job = self.call("read-size", edits=edits)["size_job"]
+        with self.assertRaises(ValueError):
+            self.call("read-size", edits=edits)
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("finish-preview", "b" * 32), {"released": False})
+        self.assertEqual(self.call("cancel-job", job["job_id"]), {"released": False})
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("finish-preview", job["job_id"], edits=edits), {"released": True})
+        self.assertFalse(self.storage.leases)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_size_read_draft_or_binding_loss_requests_stop_without_releasing(self):
+        edits = self.size_fixture()
+        writes = self.repo.writes
+        job = self.call("read-size", edits=edits)["size_job"]
+        view = self.call("refresh", edits={**edits, "mask_top": "3"})
+        self.assertEqual(view["stop_jobs"], [{"job_id": job["job_id"], "kind": "preview"}])
+        self.assertTrue(self.storage.leases)
+        self.call("finish-preview", job["job_id"])
+        job = self.call("read-size", edits=edits)["size_job"]
+        self.storage.bound.clear()
+        view = self.call("refresh", edits=edits)
+        self.assertEqual(view["stop_jobs"], [{"job_id": job["job_id"], "kind": "preview"}])
+        self.assertTrue(self.storage.leases)
+        self.call("finish-preview", job["job_id"])
+        self.assertFalse(self.storage.leases)
+        self.assertEqual(self.repo.writes, writes)
+
+
+    def test_size_read_uses_selected_clip_not_the_first_or_editor_path(self):
+        edits = self.size_fixture()
+        self.call("add-clip", edits={"video_path": "/private/second.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": "b" * 64})
+        first = self.repo.read(GAME, "video")[1]["clips"][0]
+        second = self.repo.read(GAME, "video")[1]["clips"][1]
+        self.call("select-clip", "0")
+        writes = self.repo.writes
+        self.assertNotIn("size_job", self.call("read-size", edits={**edits, "video_path": second["path"]}))
+        job = self.call("read-size", edits=edits)["size_job"]
+        self.assertEqual((job["clip_id"], job["clip_sha256"]), (first["id"], first["sha256"]))
+        self.assertEqual(self.storage.leases, {(GAME, first["id"])})
+        self.call("finish-preview", job["job_id"])
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_size_binding_check_failure_requests_stop_without_unlocking(self):
+        from shadowplayer_worker.workspace.video_storage_io import StorageError
+
+        edits = self.size_fixture()
+        job = self.call("read-size", edits=edits)["size_job"]
+        with patch.object(self.storage, "handle", side_effect=StorageError("usage_unverified")):
+            view = self.call("refresh", edits=edits)
+        self.assertEqual(view["stop_jobs"], [{"job_id": job["job_id"], "kind": "preview"}])
+        self.assertTrue(self.storage.leases)
+        self.call("finish-preview", job["job_id"])
+        self.assertFalse(self.storage.leases)
+
+
+    # OpenAI-Codex_SizeServiceU: Old join acknowledgements cannot release a newer decoder.
+    def test_join_acknowledgement_is_exact_and_cannot_release_a_new_job(self):
+        self.authorize()
+        first = self.call("analyze", edits=AREA)["job"]["job_id"]
+        stopped = self.call("cancel-job")
+        self.assertEqual(stopped["job_control"], {"job_id": first, "cancelled": True})
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("cancel-job", first), {"released": True})
+        second = self.call("analyze", edits=AREA)["job"]["job_id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.call("cancel-job", first), {"released": False})
+        self.assertEqual(self.call("cancel-job", second, game="f" * 32), {"released": False})
+        self.assertEqual(self.call("finish-preview", second), {"released": False})
+        self.assertTrue(self.storage.leases)
+        self.assertEqual(self.call("cancel-job", second), {"released": True})
+        self.assertFalse(self.storage.leases)
 
 
 if __name__ == "__main__":

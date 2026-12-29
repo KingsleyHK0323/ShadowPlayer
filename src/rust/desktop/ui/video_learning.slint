@@ -39,6 +39,7 @@ component VideoButton inherits FocusScope {
     accessible-label: root.caption;
     changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
     changed available => { if (!root.available) { root.down-key = ""; } }
+    changed caption => { root.down-key = ""; }
     key-pressed(event) => {
         if (root.available && root.has-focus && (event.text == Key.Return || event.text == " ")) {
             if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
@@ -92,7 +93,99 @@ component VideoHeading inherits Text {
     wrap: word-wrap;
 }
 
-component VideoField inherits VerticalLayout {
+ // Playback is separate from the analysis job controls. OpenAI-Codex_VS_Designer01
+ component VideoPlayback inherits VerticalLayout {
+     in property <int> preview-state: 0;
+     in property <bool> can-play: false;
+     in property <bool> can-pause: false;
+     in property <bool> can-resume: false;
+     in property <bool> can-stop: false;
+     in property <bool> authorized: false;
+     in property <bool> mask-pending: false;
+     in property <bool> blocked: false;
+     in property <bool> busy: false;
+     in property <float> position: 0;
+     in property <string> time-label: "";
+     callback request(string, string);
+     property <bool> active: (root.preview-state == 1) || (root.preview-state == 2) || (root.preview-state == 3);
+     spacing: 6px;
+     VideoHeading { text: Desk.tx("Local preview", "Local preview", "本機預覽", "本機預覽", "本地预览"); }
+     VideoCopy {
+         text: Desk.tx("Masked preview only. No sound or learning data.",
+             "Masked preview only. No sound or learning data.",
+             "僅預覽遮罩後畫面，不播放聲音，也不產生學習資料。",
+             "僅預覽遮罩後畫面，不播放聲音，也不產生學習資料。",
+             "仅预览遮罩后的画面，不播放声音，也不生成学习数据。");
+     }
+     if !root.authorized : VideoCopy {
+         text: Desk.tx("Review and authorize the area before playing a preview.",
+             "Review and authorise the area before playing a preview.",
+             "播放預覽前，請先檢視並授權範圍。", "播放預覽前，請先檢視並授權範圍。",
+             "播放预览前，请先查看并授权范围。");
+     }
+     if root.mask-pending : VideoCopy {
+         text: Desk.tx("Add or clear the unfinished mask in Clips first.",
+             "Add or clear the unfinished mask in Clips first.",
+             "請先在片段頁新增遮罩或清空未完成的遮罩欄。",
+             "請先在片段頁新增遮罩或清空未完成的遮罩欄。",
+             "请先在片段页添加遮罩或清空未完成的遮罩栏。");
+         color: #ffce8d;
+     }
+     if root.preview-state != 0 : VideoCopy {
+         text: root.preview-state == 1 ? Desk.tx("Preparing and verifying preview…", "Preparing and verifying preview…", "正在準備及核實預覽…", "正在準備及核實預覽…", "正在准备并核实预览…") :
+               root.preview-state == 2 ? Desk.tx("Playing masked preview", "Playing masked preview", "正在播放遮罩預覽", "正在播放遮罩預覽", "正在播放遮罩预览") :
+               root.preview-state == 3 ? Desk.tx("Preview paused", "Preview paused", "預覽已暫停", "預覽已暫停", "预览已暂停") :
+               root.preview-state == 4 ? Desk.tx("Preview finished", "Preview finished", "預覽已結束", "預覽已結束", "预览已结束") :
+               Desk.tx("Preview unavailable. Check the clip and area authorization before trying again.",
+                   "Preview unavailable. Check the clip and area authorisation before trying again.",
+                   "無法預覽。請核對片段及範圍授權後再試。", "無法預覽。請核對片段及範圍授權後再試。",
+                   "无法预览。请核对片段及范围授权后再试。");
+         color: root.preview-state == 5 ? #ffce8d : #a8bbc5;
+     }
+     if root.time-label != "" : VideoCopy { text: root.time-label; }
+     Slider {
+         minimum: 0;
+         maximum: 1;
+         value: max(0, min(1, root.position));
+         enabled: !root.blocked && (((root.preview-state == 2) || (root.preview-state == 3)) || (((root.preview-state == 0) || (root.preview-state == 4)) && !root.busy));
+         accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
+         changed(value) => {
+             if (!root.blocked) {
+                 if ((root.preview-state == 2) || (root.preview-state == 3)) {
+                     root.request("preview-seek", "\{value}");
+                 } else if (!root.busy && ((root.preview-state == 0) || (root.preview-state == 4))) {
+                     root.request("seek", "\{value}");
+                 }
+             }
+         }
+     }
+     // Keep the playback control mounted as its action changes.
+     VideoButton {
+         caption: root.preview-state == 2 ? Desk.tx("Pause preview", "Pause preview", "暫停預覽", "暫停預覽", "暂停预览") :
+                  root.preview-state == 3 ? Desk.tx("Resume preview", "Resume preview", "繼續預覽", "繼續預覽", "继续预览") :
+                  Desk.tx("Play preview", "Play preview", "播放預覽", "播放預覽", "播放预览");
+         primary: (root.preview-state != 2) && (root.preview-state != 3);
+         available: root.preview-state == 2 ? (root.can-pause && !root.blocked) :
+                    root.preview-state == 3 ? (root.can-resume && !root.blocked) :
+                    (!root.active && root.can-play && root.authorized && !root.blocked && !root.busy);
+         invoke => {
+             if (root.preview-state == 2 && root.can-pause && !root.blocked) {
+                 root.request("preview-pause", "");
+             } else if (root.preview-state == 3 && root.can-resume && !root.blocked) {
+                 root.request("preview-resume", "");
+             } else if (!root.active && root.can-play && root.authorized && !root.blocked && !root.busy) {
+                 root.request("preview-play", "");
+             }
+         }
+     }
+     if root.active || root.can-stop : VideoButton {
+         caption: Desk.tx("Stop preview", "Stop preview", "停止預覽", "停止預覽", "停止预览");
+         available: root.can-stop;
+         invoke => { root.request("preview-stop", ""); }
+     }
+ }
+
+ component VideoField inherits VerticalLayout {
     in property <string> caption;
     in property <bool> available: true;
     in-out property <string> value;
@@ -252,6 +345,16 @@ export component VideoLearning inherits Rectangle {
     in property <int> batch-count: 0;
     in property <bool> batch-checking: false;
     in property <bool> batch-can-cancel: false;
+    in property <bool> can-read-size: false;
+    in property <int> frame-width: 0;
+    in property <int> frame-height: 0;
+    in property <int> size-state: 0;
+    in property <bool> can-play-preview: false;
+    in property <int> preview-state: 0;
+    in property <bool> can-pause-preview: false;
+    in property <bool> can-resume-preview: false;
+    in property <bool> can-stop-preview: false;
+    property <bool> preview-active: (root.preview-state == 1) || (root.preview-state == 2) || (root.preview-state == 3);
     // request(name, argument) is an intent; the host validates every operation.
     callback request(string, string);
     property <int> section: 0;
@@ -286,9 +389,19 @@ export component VideoLearning inherits Rectangle {
     function send(name: string, value: string) {
         if (name != "add-mask") { root.mask-add-count = -1; }
         // Stop and cancel carry no draft. All other requests belong to the current game.
-        if (name == "cancel-job" || (root.draft-current &&
+        if ((name == "cancel-size" && root.size-state == 1) ||
+            (name == "preview-stop" && root.can-stop-preview) ||
+            name == "cancel-job" || (root.draft-current &&
             (!root.can-discard-draft || name == "discard-draft" || name == "cancel-review"))) {
             root.request(name, value);
+        }
+    }
+    // Leaving a tab stops local preview work before showing another section.
+    function open-section(index: int) {
+        if (index != root.section && (!root.preview-active || root.can-stop-preview)) {
+            if (root.preview-active) { root.send("preview-stop", ""); }
+            if (root.size-state == 1) { root.send("cancel-size", ""); }
+            root.section = index;
         }
     }
     property <bool> area-edited: true;
@@ -404,7 +517,15 @@ export component VideoLearning inherits Rectangle {
         if !root.draft-current : VideoCopy {
             text: Desk.tx("Waiting for this game's video workspace.", "Waiting for this game's video workspace.", "正在等待此遊戲的影片工作區。", "正在等待此遊戲的影片工作區。", "正在等待此游戏的视频工作区。");
         }
-        if !root.draft-current && root.busy : VideoButton {
+        if (!root.draft-current || root.clip-index < 0) && root.size-state == 1 : VideoButton {
+            caption: Desk.tx("Cancel size read", "Cancel size read", "取消讀取尺寸", "取消讀取尺寸", "取消读取尺寸");
+            invoke => { root.send("cancel-size", ""); }
+        }
+        if (!root.draft-current || root.clip-index < 0) && root.can-stop-preview : VideoButton {
+            caption: Desk.tx("Stop preview", "Stop preview", "停止預覽", "停止預覽", "停止预览");
+            invoke => { root.send("preview-stop", ""); }
+        }
+        if !root.draft-current && root.busy && !root.preview-active && root.size-state != 1 : VideoButton {
             caption: Desk.tx("Cancel job", "Cancel job", "取消工作", "取消工作", "取消任务");
             available: root.can-cancel;
             invoke => { root.send("cancel-job", ""); }
@@ -433,12 +554,12 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Clips", "Clips", "片段", "片段", "片段");
                         primary: root.section == 0;
-                        invoke => { root.section = 0; }
+                        invoke => { root.open-section(0); }
                     }
                     VideoButton {
                         caption: Desk.tx("Review", "Review", "審閱", "檢視", "审阅");
                         primary: root.section == 1;
-                        invoke => { root.section = 1; }
+                        invoke => { root.open-section(1); }
                     }
                 }
                 HorizontalLayout {
@@ -446,12 +567,12 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Setup", "Setup", "配置", "配置", "配置");
                         primary: root.section == 2;
-                        invoke => { root.section = 2; }
+                        invoke => { root.open-section(2); }
                     }
                     VideoButton {
                         caption: Desk.tx("Storage", "Storage", "儲存管理", "儲存管理", "存储管理");
                         primary: root.section == 3;
-                        invoke => { root.section = 3; }
+                        invoke => { root.open-section(3); }
                     }
                 }
                 if !root.verified : VideoCopy {
@@ -468,7 +589,7 @@ export component VideoLearning inherits Rectangle {
                         background: #8eeaf1;
                     }
                 }
-                if root.busy || root.paused : HorizontalLayout {
+                if (root.busy || root.paused) && !root.preview-active && root.size-state != 1 : HorizontalLayout {
                     spacing: 6px;
                     VideoButton {
                         caption: Desk.tx("Pause", "Pause", "暫停", "暫停", "暂停");
@@ -540,22 +661,58 @@ export component VideoLearning inherits Rectangle {
                     if root.clips.length == 0 : VideoCopy {
                         text: Desk.tx("No clips yet. Add a local video and its time range.", "No clips yet. Add a local video and its time range.", "尚無片段。請新增本機影片及起訖時間。", "尚無片段。請新增本機影片及起訖時間。", "暂无片段。请添加本地视频及起止时间。");
                     }
-                    if root.has-preview && !root.mask-draft : Image {
+                    if root.has-preview && root.region-authorized && !root.area-edited && !root.mask-draft && root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
                         image-fit: contain;
                     }
-                    if root.clip-index >= 0 : VideoCopy { text: root.time-label; }
-                    if root.clip-index >= 0 : Slider {
-                        minimum: 0;
-                        maximum: 1;
-                        value: max(0, min(1, root.position));
-                        enabled: !root.busy && !root.mask-draft;
-                        accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
-                        changed(value) => { if (!root.mask-draft && !root.busy) { root.send("seek", "\{value}"); } }
+                    if root.clip-index >= 0 : VideoPlayback {
+                        preview-state: root.preview-state;
+                        can-play: root.can-play-preview;
+                        can-pause: root.can-pause-preview;
+                        can-resume: root.can-resume-preview;
+                        can-stop: root.can-stop-preview;
+                        authorized: root.region-authorized;
+                        mask-pending: root.mask-draft;
+                        blocked: root.mask-draft || root.area-edited || root.review-pending || Desk.confirming;
+                        busy: root.busy;
+                        position: root.position;
+                        time-label: root.time-label;
+                        request(name, value) => { root.send(name, value); }
                     }
                     if root.clip-index >= 0 : VerticalLayout {
                         spacing: 8px;
+                        VideoHeading { text: Desk.tx("Video size", "Video size", "影片尺寸", "影片尺寸", "视频尺寸"); }
+                        VideoCopy {
+                            text: Desk.tx("Read the selected clip's dimensions for pixel coordinates. This does not authorize or play the clip.",
+                                "Read the selected clip's dimensions for pixel coordinates. This does not authorise or play the clip.",
+                                "讀取所選片段尺寸以填寫像素座標。此操作不會授權或播放片段。",
+                                "讀取所選片段尺寸以填寫像素座標。此操作不會授權或播放片段。",
+                                "读取所选片段尺寸以填写像素坐标。此操作不会授权或播放片段。");
+                        }
+                        if root.size-state != 1 : VideoButton {
+                            caption: Desk.tx("Read video size", "Read video size", "讀取影片尺寸", "讀取影片尺寸", "读取视频尺寸");
+                            available: root.can-read-size && !root.busy && !root.mask-draft && !root.review-pending && !Desk.confirming;
+                            invoke => { root.send("read-size", ""); }
+                        }
+                        if root.size-state == 1 : VideoButton {
+                            caption: Desk.tx("Cancel size read", "Cancel size read", "取消讀取尺寸", "取消讀取尺寸", "取消读取尺寸");
+                            invoke => { root.send("cancel-size", ""); }
+                        }
+                        if root.size-state == 1 : VideoCopy {
+                            text: Desk.tx("Reading video size…", "Reading video size…", "正在讀取影片尺寸…", "正在讀取影片尺寸…", "正在读取视频尺寸…");
+                        }
+                        if root.size-state == 2 && !root.mask-draft && root.frame-width > 0 && root.frame-height > 0 : VideoCopy {
+                            text: "\{root.frame-width} × \{root.frame-height} px";
+                        }
+                        if root.size-state == 3 : VideoCopy {
+                            text: Desk.tx("Size unavailable. Check or reselect the clip before trying again.",
+                                "Size unavailable. Check or reselect the clip before trying again.",
+                                "無法取得尺寸。請核對或重新選取片段後再試。",
+                                "無法取得尺寸。請核對或重新選取片段後再試。",
+                                "无法获取尺寸。请核对或重新选择片段后再试。");
+                            color: #ffce8d;
+                        }
                         VideoHeading { text: Desk.tx("Authorized area and masks", "Authorized area and masks", "授權區域與遮罩", "授權範圍與遮罩", "授权区域与遮罩"); }
                         VideoCopy { text: Desk.tx("Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "Set the visible rectangle and masks for this selected clip. Review the exact area before authorizing.", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "為所選片段設定可見範圍與遮罩，檢視實際範圍後再授權。", "为所选片段设置可见范围与遮罩，查看实际范围后再授权。"); }
                         VideoCopy {
@@ -654,19 +811,24 @@ export component VideoLearning inherits Rectangle {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Review observations", "Review observations", "審閱觀察結果", "檢視觀察結果", "审阅观察结果"); }
                     VideoCopy { text: Desk.tx("Suggestions remain unconfirmed until you choose a decision.", "Suggestions remain unconfirmed until you choose a decision.", "建議須由你決定後才會確認。", "建議須由你決定後才會確認。", "建议须由你决定后才会确认。"); }
-                    if root.has-preview && !root.mask-draft : Image {
+                    if root.has-preview && root.region-authorized && !root.area-edited && !root.mask-draft && root.preview-state != 1 && root.preview-state != 4 && root.preview-state != 5 : Image {
                         source: root.preview;
                         height: min(260px, root.width * 0.5);
                         image-fit: contain;
                     }
-                    if root.clip-index >= 0 : VideoCopy { text: root.time-label; }
-                    if root.clip-index >= 0 : Slider {
-                        minimum: 0;
-                        maximum: 1;
-                        value: max(0, min(1, root.position));
-                        enabled: !root.busy && !root.mask-draft;
-                        accessible-label: Desk.tx("Seek in clip", "Seek in clip", "片段時間軸", "片段時間軸", "片段时间轴");
-                        changed(value) => { if (!root.mask-draft && !root.busy) { root.send("seek", "\{value}"); } }
+                    if root.clip-index >= 0 : VideoPlayback {
+                        preview-state: root.preview-state;
+                        can-play: root.can-play-preview;
+                        can-pause: root.can-pause-preview;
+                        can-resume: root.can-resume-preview;
+                        can-stop: root.can-stop-preview;
+                        authorized: root.region-authorized;
+                        mask-pending: root.mask-draft;
+                        blocked: root.mask-draft || root.area-edited || root.review-pending || Desk.confirming;
+                        busy: root.busy;
+                        position: root.position;
+                        time-label: root.time-label;
+                        request(name, value) => { root.send(name, value); }
                     }
                     for observation[index] in root.observations : VideoRow {
                         title: observation.title;

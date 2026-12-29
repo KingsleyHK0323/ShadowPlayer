@@ -882,6 +882,10 @@ jobs:
             src/rust/desktop/examples/first_journey.rs
             tests/python/integration/verify_native_journey.py
             tests/python/integration/test_verify_native_journey.py
+            # OpenAI-Codex_JourneyGateU: require the hosted video journey inputs.
+            src/rust/desktop/examples/support/video_journey.rs
+            tests/python/integration/verify_journey_video.py
+            tests/python/integration/test_verify_journey_video.py
             packaging/linux/dependencies.py
             packaging/linux/build.py
             packaging/linux/inventory.py

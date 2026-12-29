@@ -6,6 +6,7 @@ a private, caller-provisioned source directory and a cooperative writer lock.
 """
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_WinStorageU
 # OpenAI-Codex_VideoResultBounded58
 
 from contextlib import contextmanager, nullcontext
@@ -13,6 +14,7 @@ import ctypes
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -32,10 +34,14 @@ from .video_storage import (
 class StorageError(Exception):
     """A bounded error code; recovery_name identifies a retained staging file."""
 
-    def __init__(self, code: str, recovery_name: str | None = None):
+    def __init__(self, code: str, recovery_name: str | None = None, *,
+                 phase: str | None = None, cause_phase: str | None = None):
         super().__init__(code)
         self.code = code
         self.recovery_name = recovery_name
+        # Fixed internal phase codes contain no OS messages or paths.
+        self.phase = phase
+        self.cause_phase = cause_phase
 
 
 @dataclass(frozen=True)
@@ -193,7 +199,18 @@ def _linux_dir(path: str):
         os.close(fd)
 
 
-def _windows_handle_path(handle, file: FileEvidence) -> None:
+def _windows_relative_name_matches(path: str, previous: str, name: str) -> bool:
+    # Only same-directory renames on the originally verified volume are valid.
+    current, old = PureWindowsPath(path), PureWindowsPath(previous)
+    if (not current.is_absolute() or len(current.drive) != 2
+            or str(current.parent) != str(old.parent) or current.drive != old.drive
+            or not name.startswith("\\") or name.startswith("\\\\")
+            or "/" in name or "\0" in name or any(p in (".", "..", "") for p in name[1:].split("\\"))):
+        return False
+    return ntpath.normcase(name) == ntpath.normcase(str(current)[len(current.drive):])
+
+
+def _windows_handle_path(handle, file: FileEvidence, *, renamed_from: str | None = None) -> None:
     from ctypes import wintypes
 
     path = PureWindowsPath(file.path)
@@ -213,16 +230,32 @@ def _windows_handle_path(handle, file: FileEvidence) -> None:
     get_info.restype = wintypes.BOOL
     info = AttributeTagInfo()
     if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)) or info.FileAttributes & 0x410:
-        raise StorageError("file_identity")
+        raise StorageError("file_identity", phase="windows_attributes")
+    if renamed_from is not None:
+        # FileNameInfo queries the held handle without reopening a DELETE-access
+        # file. Initial open already verified the volume; only same-directory
+        # renames are permitted. A stale or ambiguous name fails closed.
+        buffer = ctypes.create_string_buffer(4 + 32768 * 2)
+        if not get_info(handle, 2, buffer, len(buffer)):
+            raise StorageError("file_identity", phase="windows_name")
+        length = int.from_bytes(buffer.raw[:4], "little")
+        if not 0 < length <= len(buffer) - 4 or length % 2:
+            raise StorageError("file_identity", phase="windows_name")
+        try:
+            name = ctypes.string_at(ctypes.addressof(buffer) + 4, length).decode("utf-16-le")
+        except UnicodeError:
+            raise StorageError("file_identity", phase="windows_name") from None
+        if not _windows_relative_name_matches(file.path, renamed_from, name):
+            raise StorageError("file_identity", phase="windows_name")
+        return
     final = kernel.GetFinalPathNameByHandleW
     final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
     final.restype = wintypes.DWORD
     buffer = ctypes.create_unicode_buffer(32768)
     length = final(handle, buffer, len(buffer), 0)
     if (not 0 < length < len(buffer) or not buffer.value.startswith("\\\\?\\")
-            or os.path.normcase(buffer.value[4:]) != os.path.normcase(file.path)):
-        raise StorageError("file_identity")
-
+            or ntpath.normcase(buffer.value[4:]) != ntpath.normcase(file.path)):
+        raise StorageError("file_identity", phase="windows_path")
 
 def _windows_open(file: FileEvidence, deleting: bool) -> int:
     import msvcrt
@@ -327,9 +360,13 @@ def _windows_rename(fd: int, destination: str) -> None:
         _fields_ = [("ReplaceIfExists", ctypes.c_ubyte), ("RootDirectory", wintypes.HANDLE),
                     ("FileNameLength", wintypes.DWORD), ("FileName", wintypes.WCHAR * 1)]
 
+    path = PureWindowsPath(destination)
+    if not path.is_absolute() or len(path.drive) != 2:
+        raise StorageError("invalid_path")
     encoded = destination.encode("utf-16-le")
     offset = RenameInfo.FileName.offset
-    buffer = ctypes.create_string_buffer(offset + len(encoded))
+    # FileNameLength excludes the terminating WCHAR.
+    buffer = ctypes.create_string_buffer(max(ctypes.sizeof(RenameInfo), offset + len(encoded) + 2))
     info = ctypes.cast(buffer, ctypes.POINTER(RenameInfo)).contents
     info.ReplaceIfExists = 0
     info.RootDirectory = None
@@ -354,12 +391,13 @@ def _same_file(left: FileEvidence, right: FileEvidence) -> bool:
             or (left.platform, _path_key(left)) == (right.platform, _path_key(right)))
 
 
-def _check_open_path(fd: int, parent: int | None, file: FileEvidence) -> None:
+def _check_open_path(fd: int, parent: int | None, file: FileEvidence, *,
+                     renamed_from: str | None = None) -> None:
     _verify_fd(fd, file)
     if parent is None:
         # Recheck the held handle without reopening a DELETE-access file.
         import msvcrt
-        _windows_handle_path(msvcrt.get_osfhandle(fd), file)
+        _windows_handle_path(msvcrt.get_osfhandle(fd), file, renamed_from=renamed_from)
         return
     else:
         with _linux_dir(str(Path(file.path).parent)) as current:
@@ -472,10 +510,11 @@ class _StagedFile:
         self.verify()
 
     def check_current(self):
-        _check_open_path(self.fd, self.parent, self.staged if self.moved else self.file)
+        _check_open_path(self.fd, self.parent, self.staged if self.moved else self.file,
+                         renamed_from=self.file.path if self.moved else None)
 
     def verify(self):
-        _check_open_path(self.fd, self.parent, self.staged)
+        _check_open_path(self.fd, self.parent, self.staged, renamed_from=self.file.path)
 
     def restore(self):
         self.verify()
@@ -485,7 +524,7 @@ class _StagedFile:
             _rename_no_replace(self.parent, Path(self.staged.path).name,
                                self.parent, Path(self.file.path).name)
         self.moved = False
-        _check_open_path(self.fd, self.parent, self.file)
+        _check_open_path(self.fd, self.parent, self.file, renamed_from=self.staged.path)
 
     def finish(self):
         self.verify()
@@ -678,20 +717,26 @@ class VideoStorageService:
                         raise
                     except Exception:
                         raise StorageError("intent_state_unknown", intent.staging_path) from None
+                    phase = "stage_move"
                     try:
                         if self._clock() >= pending.deadline:
                             raise StorageError("expired")
                         staged.move()
+                        phase = "stage_record"
                         _transition(tx, intent, "prepared", "staged")
+                        phase = "result_check"
                         recheck_result()
                         if receipt is not None and tx.verify_result(intent.reference_id) != receipt:
                             raise StorageError("independent_result_unverified")
                         if self._clock() >= pending.deadline:
                             raise StorageError("expired")
+                        phase = "commit"
                         tx.commit(revision, intent.reference_id, intent.action, intent_id=intent.intent_id)
                         if _intent_state(tx, intent) != "committed":
                             raise StorageError("intent_state_unknown", intent.staging_path)
                     except Exception as error:
+                        if phase == "stage_move" and staged.moved:
+                            phase = "stage_verify"
                         # A commit can raise after becoming durable. Never guess its outcome.
                         try:
                             state = _intent_state(tx, intent)
@@ -703,13 +748,15 @@ class VideoStorageService:
                                 try:
                                     staged.restore()
                                 except (OSError, StorageError):
-                                    raise StorageError("recovery_required", intent.staging_path) from None
+                                    raise StorageError("recovery_required", intent.staging_path,
+                                                       phase="restore", cause_phase=phase) from None
                             try:
                                 _transition(tx, intent, state, "restored" if moved else "aborted")
                             except Exception:
                                 raise StorageError("original_preserved_intent_pending", intent.staging_path) from None
                             if moved:
-                                raise StorageError("original_restored", intent.staging_path) from None
+                                raise StorageError("original_restored", intent.staging_path,
+                                                   phase=phase) from None
                             if isinstance(error, StorageError):
                                 raise error
                             raise StorageError("operation_aborted") from None
@@ -719,7 +766,8 @@ class VideoStorageService:
                         recheck_result()
                         staged.finish()
                     except (OSError, StorageError):
-                        raise StorageError("committed_stage_retained", intent.staging_path) from None
+                        raise StorageError("committed_stage_retained", intent.staging_path,
+                                           phase="final_remove") from None
             try:
                 _transition(tx, intent, "committed", "finalized")
             except Exception:

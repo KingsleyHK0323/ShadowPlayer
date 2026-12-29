@@ -132,6 +132,7 @@ class NativeStudio:
         self._video = None
         self._game = ""
         self._video_enabled = False
+        self._retiring = False
         self._migration = None
         self._records = None
         self._language = "en-US"
@@ -162,22 +163,42 @@ class NativeStudio:
         if self._records is not None:
             self._records.revoke()
 
+    # OpenAI-Codex_LeaseStudioU: Retain the service until its joined worker acknowledges the lease.
+    def _retire_video(self):
+        self._video_enabled = False
+        if self._video is None:
+            self._retiring = False
+            return False
+        self._retiring = True
+        jobs = self._video.close()
+        _check(type(jobs) is list and len(jobs) <= 1 and all(
+            type(job) is dict and set(job) == {"job_id", "kind"}
+            and type(job["job_id"]) is str and _TICKET.fullmatch(job["job_id"])
+            and job["kind"] in ("preview", "analysis") for job in jobs))
+        if jobs:
+            return True
+        self._video = None
+        self._retiring = False
+        return False
+
+    def _video_idle(self):
+        if self._retire_video():
+            raise ValueError("studio_busy")
+
     def revoke(self):
         """Revoke transient approvals while retaining an unsaved knowledge draft."""
         self.revoke_records()
         self._migration = None
-        self._video_enabled = False
-        if self._video is not None:
-            self._video.close()
-            self._video = None
         if self._knowledge is not None:
             # A review token is a one-use permission, not the editor draft.
             self._knowledge._review = None
+        self._video_idle()
 
     def ensure_switch(self):
         if self._dirty():
             self.revoke()
             raise ValueError("studio_dirty")
+        self._video_idle()
 
     def unbind(self):
         self.ensure_switch()
@@ -185,7 +206,13 @@ class NativeStudio:
 
     def close(self):
         """End the session without saving or deleting user data."""
-        self.revoke()
+        try:
+            self.revoke()
+        except ValueError as error:
+            if error.args != ("studio_busy",):
+                raise
+            # A live host may still deliver the exact join acknowledgement.
+            return
         self._knowledge = None
         self._repository = None
         self._key = None
@@ -223,14 +250,12 @@ class NativeStudio:
             self._video_enabled = True
             return
         _check(not self._dirty())
+        self._video_idle()
         service = self._knowledge_service()
         result = service.handle("workspace_knowledge", {
             "action": "game", "value": game, "edits": {}, "query": "", "filter": 0,
             "language": self._language}, repository=self._repository)
         _check(result.get("game_id") == game and game in self._games())
-        if self._video is not None:
-            self._video.close()
-            self._video = None
         self._game = game
         self._video_enabled = True
 
@@ -284,6 +309,10 @@ class NativeStudio:
         return view
 
     def control(self, action, value, confirmed, root, check_root):
+        if self._retiring:
+            raise ValueError("studio_busy")
+        if action in ("records-save", "migration-apply"):
+            self._video_idle()
         if action not in ("records-save", "records-cancel"):
             self.revoke_records()
         if action not in ("migration-apply", "migration-cancel"):
@@ -347,27 +376,27 @@ class NativeStudio:
     def delegate(self, op, params):
         self.revoke_records()
         self._migration = None
+        if self._retiring:
+            # Only a joined worker's exact acknowledgement can release the retained service.
+            _check(op == "workspace_video" and type(params) is dict
+                   and params.get("game_id") == self._game
+                   and params.get("action") in ("finish-preview", "cancel-job")
+                   and type(params.get("value")) is str and _TICKET.fullmatch(params["value"])
+                   and params.get("payload") == {})
+            result = self._video.handle(op, params, repository=self._repository)
+            if type(result) is dict and result == {"released": True}:
+                self._video_idle()
+            return result
         if op == "workspace_knowledge":
-            if self._video is not None:
-                self._video.close()
-                self._video = None
-            self._video_enabled = False
+            self._video_idle()
             service = self._knowledge_service()
             result = service.handle(op, params, repository=self._repository)
             game = result.get("game_id")
             games = self._games()
             if (type(game) is str and game and game in games
                     and not service._uncertain and service._notice not in ("failed", "invalid", "stale")):
-                if game != self._game and self._video is not None:
-                    self._video.close()
-                    self._video = None
                 self._game = game
                 self._video_enabled = True
-            else:
-                self._video_enabled = False
-                if self._video is not None:
-                    self._video.close()
-                    self._video = None
             return result
         _check(op == "workspace_video" and type(params) is dict and self._video_enabled
                and self._game and params.get("game_id") == self._game and self._game in self._games())
@@ -379,3 +408,4 @@ class NativeStudio:
 
 # OpenAI-Codex_StudioHost56
 # OpenAI-Codex_LegacyRecordsHost
+# OpenAI-Codex_LeaseStudioU

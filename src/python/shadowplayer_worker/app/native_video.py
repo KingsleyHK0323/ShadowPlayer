@@ -337,6 +337,8 @@ class NativeVideo:
         self._storage = storage if storage is not None else NativeVideoStorage(use_leases=VideoUseLeases())
         self._storage_pending = None
         self._uses = {}
+        # OpenAI-Codex_SizeServiceU: A size read uses the same joined preview lease.
+        self._size_job = None
         self._clock = clock
         self._game_id = None
         self._revision = None
@@ -371,6 +373,8 @@ class NativeVideo:
             return False
         use["lease"].__exit__(None, None, None)
         del self._uses[job_id]
+        if self._size_job == job_id:
+            self._size_job = None
         return True
 
     def _attest(self, repository, game, clip_id, review):
@@ -531,6 +535,7 @@ class NativeVideo:
         for use in self._uses.values():
             use["cancelled"] = True
         self._job = None
+        self._size_job = None
         self._pending = None
         self._permit = None
         self._review_path = ""
@@ -559,6 +564,18 @@ class NativeVideo:
     def _live(self, game, clip):
         key = self._area_key(game, clip)
         return key is not None and key == self._permit
+
+    @staticmethod
+    def _size_matches(edits, clip):
+        # The editor fields can confirm the selected source but never select a path.
+        if (not clip or not clip["path"] or edits.get("video_path") != clip["path"]
+                or any(edits.get("mask_" + side, "") for side in ("left", "top", "right", "bottom"))):
+            return False
+        try:
+            return (_time(edits.get("clip_start", "")) == clip["start"]
+                    and _time(edits.get("clip_end", "")) == clip["end"])
+        except (ValueError, TypeError, OverflowError):
+            return False
 
     def _switch(self, game):
         if self._game_id != game:
@@ -778,7 +795,18 @@ class NativeVideo:
         for v in edits.values():
             _text(v)
         _need(type(payload) is dict and len(_canonical(payload)) <= _LIMIT)
-        _need(any(type(g) is dict and g.get("id") == game for g in repository.games()))
+        known_game = any(type(g) is dict and g.get("id") == game for g in repository.games())
+        if not known_game and action in ("finish-preview", "cancel-job") and value:
+            return {"released": False}
+        _need(known_game)
+        # A size read cannot switch sessions or accept another operation before its join.
+        if (self._size_job is not None and not (action in ("finish-preview", "cancel-job") and value)
+                and (game != self._game_id or action not in ("refresh", "leave"))):
+            self._revoke()
+            raise ValueError("changed")
+        if action == "read-size" and (game != self._game_id or self._revision is None):
+            self._revoke()
+            raise ValueError("changed")
         # These acknowledgements are sent only after the host has joined the decoder.
         # A late acknowledgement must not switch the active game or release another job.
         if action == "ingest" and self._game_id != game:
@@ -787,12 +815,13 @@ class NativeVideo:
             return {"released": released, "discarded": True}
         if action in ("finish-preview", "cancel-job") and value:
             if payload or not self._finish_use(game, value, "preview" if action == "finish-preview" else "analysis"):
+                if self._size_job is not None:
+                    self._revoke()
                 return {"released": False}
-            if self._game_id != game:
-                return {"released": True}
             if self._job and self._job["job_id"] == value:
                 self._job = None
-            action, value = "refresh", ""
+            # A join acknowledgement never returns a view or changes the active game.
+            return {"released": True}
         self._switch(game)
         self._expire()
         if self._storage_pending and action not in ("refresh", "confirm-review", "cancel-review"):
@@ -840,6 +869,17 @@ class NativeVideo:
         self._revision = revision
         state = _state(json.loads(_canonical(raw)) if raw is not None else _empty())
         clip = self._current(state)
+        if self._size_job is not None:
+            valid = action == "refresh" and self._size_matches(edits, clip)
+            if valid:
+                try:
+                    binding = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
+                    info = binding.get("info", {})
+                    valid = binding.get("status") == "ok" and info.get("bound") is True and info.get("path") == clip["path"]
+                except (StorageError, ValueError, OSError, TypeError, AttributeError):
+                    valid = False
+            if not valid:
+                self._revoke()
         if self._permit and clip:
             try:
                 same_area = (not any(k.startswith("region_") for k in edits)
@@ -986,6 +1026,18 @@ class NativeVideo:
                         self._selected["mask"] = -1
                         self._selected["observation"] = -1
                         self._position = 0.0
+                elif action == "read-size":
+                    no_payload()
+                    _need(value == "")
+                    clip = current()
+                    if not self._size_matches(edits, clip):
+                        self._revoke()
+                        raise ValueError("changed")
+                    job_id = _new_id()
+                    self._acquire(repository, game, clip["id"], job_id, "preview")
+                    self._size_job = job_id
+                    extra["size_job"] = {"job_id": job_id, "game_id": game, "clip_id": clip["id"],
+                                         "clip_sha256": clip["sha256"]}
                 elif action == "seek":
                     no_payload()
                     position = float(value)
@@ -1310,3 +1362,5 @@ class NativeVideo:
             extra = {}
         view = self._view(state, knowledge, language, extra)
         return self._storage_view(repository, game, state, language, view)
+
+# OpenAI-Codex_SizeServiceU

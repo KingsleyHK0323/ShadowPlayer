@@ -5,6 +5,7 @@ and must bind only these returned sources after that transaction succeeds.
 """
 
 # OpenAI-Codex_VideoBatchBackend
+# OpenAI-Codex_BatchLockU
 
 from contextlib import contextmanager, ExitStack, nullcontext
 import os
@@ -62,9 +63,26 @@ def _key(path):
     return str(path).casefold() if os.name == "nt" else str(path)
 
 
-def _stamp(info):
+class _BatchError(ValueError):
+    """Expose only a fixed, path-free validation stage."""
+
+    def __init__(self, stage):
+        super().__init__("invalid_batch")
+        self.stage = stage
+
+
+def _stamp(info, *, windows=None):
+    # Windows path stat and fstat may expose different ctime meanings.
+    # Compare creation time across APIs and track each API's ctime separately.
+    windows = os.name == "nt" if windows is None else windows
+    clock = getattr(info, "st_birthtime_ns", None) if windows else info.st_ctime_ns
+    _require(type(clock) is int)
     return (info.st_dev, info.st_ino, info.st_size, info.st_nlink,
-            info.st_mtime_ns, info.st_ctime_ns)
+            info.st_mtime_ns, clock)
+
+
+def _stable(info, stamp, ctime, *, windows=None):
+    return _stamp(info, windows=windows) == stamp and info.st_ctime_ns == ctime
 
 
 def _evidence(path, digest):
@@ -75,7 +93,7 @@ def _evidence(path, digest):
     file = FileEvidence(str(path), info.st_dev, info.st_ino, info.st_size, digest,
                         info.st_nlink, True, False, "windows" if os.name == "nt" else "posix")
     _identity(file)
-    return file, _stamp(info)
+    return file, (_stamp(info), info.st_ctime_ns)
 
 
 @contextmanager
@@ -97,16 +115,22 @@ def _windows_lease(file):
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
     handle = create(None, 1, 1, "Local\\ShadowPlayer.VideoUse." + _digest(_identity(file)))
-    _require(bool(handle))
+    if not handle:
+        raise StorageError("usage_unverified")
     acquired = False
     try:
-        acquired = wait(handle, 0) == 0
-        _require(acquired)
+        result = wait(handle, 0)
+        if result == 258:
+            raise StorageError("source_in_use")
+        if result != 0:
+            raise StorageError("usage_unverified")
+        acquired = True
         yield
     finally:
-        if acquired:
-            release(handle, 1, None)
-        close(handle)
+        released = not acquired or bool(release(handle, 1, None))
+        closed = bool(close(handle))
+        if not released or not closed:
+            raise StorageError("usage_unverified")
 
 
 @contextmanager
@@ -116,15 +140,40 @@ def _verified_header(file, stamp):
     lock = _windows_lease(file) if os.name == "nt" else nullcontext()
     with lock, _open_verified(file) as (fd, parent):
         if parent is not None:
+            import errno
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise StorageError("source_in_use") from None
+                raise StorageError("usage_unverified") from None
         try:
-            _require(_same_stat(os.fstat(fd), file) and _stamp(os.fstat(fd)) == stamp)
-            _require(_header_ok(os.read(fd, 12)) and _stamp(os.fstat(fd)) == stamp)
-            yield fd, parent
+            info = os.fstat(fd)
+            if not _same_stat(info, file) or _stamp(info) != stamp[0]:
+                raise _BatchError("handle")
+            fd_ctime = info.st_ctime_ns
+            if not _header_ok(os.read(fd, 12)):
+                raise _BatchError("header")
+            info = os.fstat(fd)
+            if not _stable(info, stamp[0], fd_ctime):
+                raise _BatchError("handle")
+            yield fd, parent, fd_ctime
         finally:
             if parent is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _check_opened(file, stamp, fd, parent, fd_ctime):
+    path = Path(file.path)
+    _components(path)
+    if parent is not None:
+        with _linux_dir(str(path.parent)) as current:
+            old, new = os.fstat(parent), os.fstat(current)
+            _require((old.st_dev, old.st_ino) == (new.st_dev, new.st_ino))
+    handle_info, path_info = os.fstat(fd), path.lstat()
+    _require(_same_stat(handle_info, file) and _stable(handle_info, stamp[0], fd_ctime)
+             and _same_stat(path_info, file) and _stable(path_info, stamp[0], stamp[1]))
 
 
 def _header_ok(head):
@@ -141,6 +190,7 @@ def checked_batch(payload, *, start_ms, end_ms, existing, use_leases, single=Fal
     code before yielding. Exceptions from the caller's transaction propagate.
     """
     with ExitStack() as stack:
+        stage = "request"
         try:
             _require(type(start_ms) is int and type(end_ms) is int
                      and 0 <= start_ms < end_ms <= 3_600_000 and end_ms - start_ms <= 120_000)
@@ -178,23 +228,31 @@ def checked_batch(payload, *, start_ms, end_ms, existing, use_leases, single=Fal
 
             files, identities, opened = [], set(), []
             for path, digest in requests:
+                stage = "source"
                 file, stamp = _evidence(path, digest)
                 identity = _identity(file)
                 _require(identity not in identities)
                 identities.add(identity)
-                fd, parent = stack.enter_context(_verified_header(file, stamp))
+                stage = "open"
+                fd, parent, fd_ctime = stack.enter_context(_verified_header(file, stamp))
                 files.append(file)
-                opened.append((file, stamp, fd, parent))
+                opened.append((file, stamp, fd, parent, fd_ctime))
             # A later source must not have displaced an earlier source.
-            for file, stamp, fd, parent in opened:
-                path = Path(file.path)
-                _components(path)
-                if parent is not None:
-                    with _linux_dir(str(path.parent)) as current:
-                        old, new = os.fstat(parent), os.fstat(current)
-                        _require((old.st_dev, old.st_ino) == (new.st_dev, new.st_ino))
-                _require(_same_stat(os.fstat(fd), file) and _stamp(os.fstat(fd)) == stamp
-                         and _same_stat(path.lstat(), file) and _stamp(path.lstat()) == stamp)
-        except (OSError, ValueError, TypeError, OverflowError, StorageError):
-            raise ValueError("invalid_batch") from None
+            stage = "recheck"
+            for item in opened:
+                _check_opened(*item)
+        except _BatchError:
+            raise
+        except StorageError as exc:
+            if str(exc) in ("source_in_use", "usage_unverified"):
+                raise
+            raise _BatchError(stage) from None
+        except (OSError, ValueError, TypeError, OverflowError):
+            raise _BatchError(stage) from None
         yield tuple(files)
+        # A transaction may have run while the handles were held.
+        try:
+            for item in opened:
+                _check_opened(*item)
+        except (OSError, ValueError, TypeError, OverflowError, StorageError):
+            raise StorageError("registry_changed") from None

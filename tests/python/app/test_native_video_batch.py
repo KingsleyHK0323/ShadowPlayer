@@ -1,12 +1,14 @@
 """Synthetic checks for the explicitly selected video batch contract."""
 
 # OpenAI-Codex_VideoBatchBackend
+# OpenAI-Codex_BatchLockU
 
 from hashlib import sha256
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 try:
     from shadowplayer_worker.app import native_video_batch as batch
     from shadowplayer_worker.workspace.video_registry import VideoUseLeases
+    from shadowplayer_worker.workspace.video_storage_io import StorageError
 finally:
     sys.path.pop(0)
 
@@ -39,10 +42,31 @@ class NativeVideoBatchTests(unittest.TestCase):
         args.update(overrides)
         return batch.checked_batch(payload, **args)
 
-    def rejected(self, payload, **overrides):
-        with self.assertRaisesRegex(ValueError, "^invalid_batch$"):
+    def rejected(self, payload, *, stage=None, **overrides):
+        with self.assertRaisesRegex(ValueError, "^invalid_batch$") as error:
             with self.checked(payload, **overrides):
                 self.fail("An invalid batch must not be exposed")
+        if stage is not None:
+            self.assertEqual(error.exception.stage, stage)
+
+    def test_windows_path_and_handle_clocks_are_independently_stable(self):
+        fields = dict(st_dev=1, st_ino=2, st_size=20, st_nlink=1,
+                      st_mtime_ns=30, st_birthtime_ns=10)
+        path = SimpleNamespace(**fields, st_ctime_ns=10)
+        handle = SimpleNamespace(**fields, st_ctime_ns=25)
+        stamp = batch._stamp(path, windows=True)
+        self.assertEqual(stamp, batch._stamp(handle, windows=True))
+        self.assertTrue(batch._stable(path, stamp, 10, windows=True))
+        self.assertTrue(batch._stable(handle, stamp, 25, windows=True))
+        for original in (path, handle):
+            for field in ("st_ctime_ns", "st_birthtime_ns", "st_mtime_ns", "st_ino",
+                          "st_size", "st_nlink"):
+                with self.subTest(field=field, source=original.st_ctime_ns):
+                    changed = SimpleNamespace(**dict(vars(original), **{field: getattr(original, field) + 1}))
+                    self.assertFalse(batch._stable(changed, stamp, original.st_ctime_ns, windows=True))
+        del path.st_birthtime_ns
+        with self.assertRaisesRegex(ValueError, "^invalid_batch$"):
+            batch._stamp(path, windows=True)
 
     def test_distinct_files_same_digest_and_single_commit(self):
         commits = []
@@ -95,7 +119,9 @@ class NativeVideoBatchTests(unittest.TestCase):
                 self.assertEqual(len(files), 2)
             self.assertEqual(verify.call_count, 2)
         with self.checked(self.request()):
-            self.rejected(self.request())
+            with self.assertRaisesRegex(StorageError, "^source_in_use$"):
+                with self.checked(self.request()):
+                    self.fail("A conflicting lease must not be exposed")
         with self.checked(self.request()) as files:
             self.assertEqual(len(files), 2)
 
@@ -128,11 +154,11 @@ class NativeVideoBatchTests(unittest.TestCase):
     def test_bad_digest_or_header_prevents_the_whole_batch(self):
         request = self.request()
         request["clips"][1]["clip_sha256"] = "0" * 64
-        self.rejected(request)
+        self.rejected(request, stage="open")
         self.paths[1].write_bytes(b"not a video header")
         request = self.request()
         request["clips"][1]["clip_sha256"] = sha256(self.paths[1].read_bytes()).hexdigest()
-        self.rejected(request)
+        self.rejected(request, stage="header")
         # A failed batch must release the first lease.
         self.paths[1].write_bytes(self.data)
         with self.checked(self.request()) as files:
@@ -160,16 +186,45 @@ class NativeVideoBatchTests(unittest.TestCase):
             self.assertEqual(len(files), 2)
 
     def test_replaced_earlier_file_is_rejected_before_yield(self):
-        # Model a replacement after the first lease without touching real media.
-        original = batch._evidence
-        def changed(path, digest):
-            file, stamp = original(path, digest)
-            if path == self.paths[1]:
-                self.paths[0].write_bytes(b"changed")
-            return file, stamp
+        if os.name != "nt":
+            # POSIX permits changing the first file while its descriptor is open.
+            original_evidence = batch._evidence
+            def replace(path, digest):
+                file, stamp = original_evidence(path, digest)
+                if path == self.paths[1]:
+                    self.paths[0].write_bytes(b"changed")
+                return file, stamp
 
-        with patch.object(batch, "_evidence", side_effect=changed):
-            self.rejected(self.request())
+            with patch.object(batch, "_evidence", side_effect=replace):
+                self.rejected(self.request(), stage="recheck")
+            return
+        # Windows may deny writes while the verified handle is open.
+        original = batch._check_opened
+        def changed(file, *args):
+            original(file, *args)
+            if file.path == str(self.paths[0]):
+                raise ValueError("synthetic_identity_change")
+
+        with patch.object(batch, "_check_opened", side_effect=changed):
+            self.rejected(self.request(), stage="recheck")
+        with self.checked(self.request()) as files:
+            self.assertEqual(len(files), 2)
+
+    def test_identity_drift_after_yield_is_not_reported_as_success(self):
+        original = batch._check_opened
+        calls = []
+        def changed(*args):
+            if len(calls) == 2:
+                raise ValueError("synthetic_identity_change")
+            calls.append(args[0].path)
+            return original(*args)
+
+        with patch.object(batch, "_check_opened", side_effect=changed):
+            with self.assertRaisesRegex(StorageError, "^registry_changed$"):
+                with self.checked(self.request()) as files:
+                    self.assertEqual(len(files), 2)
+        with self.checked(self.request()) as files:
+            self.assertEqual(len(files), 2)
 
 
 if __name__ == "__main__":

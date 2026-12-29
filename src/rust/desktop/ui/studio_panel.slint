@@ -101,6 +101,16 @@ export global Studio {
     in-out property <int> v-batch-count: 0;
     in-out property <bool> v-batch-checking: false;
     in-out property <bool> v-batch-can-cancel: false;
+    // Size and playback state are supplied by the host.
+    in-out property <bool> v-can-read-size: false;
+    in-out property <int> v-frame-width: 0;
+    in-out property <int> v-frame-height: 0;
+    in-out property <int> v-size-state: 0;
+    in-out property <bool> v-can-play-preview: false;
+    in-out property <int> v-preview-state: 0;
+    in-out property <bool> v-can-pause-preview: false;
+    in-out property <bool> v-can-resume-preview: false;
+    in-out property <bool> v-can-stop-preview: false;
     in-out property <int> v-review-stage : 0;
     in-out property <int> v-review-response: 0;
     in-out property <string> v-review-kind : "";
@@ -505,6 +515,15 @@ export component StudioPanel inherits Rectangle {
                 batch-count: Studio.v-batch-count;
                 batch-checking: Studio.v-batch-checking;
                 batch-can-cancel: Studio.v-batch-can-cancel;
+                can-read-size: Studio.v-can-read-size;
+                frame-width: Studio.v-frame-width;
+                frame-height: Studio.v-frame-height;
+                size-state: Studio.v-size-state;
+                can-play-preview: Studio.v-can-play-preview;
+                preview-state: Studio.v-preview-state;
+                can-pause-preview: Studio.v-can-pause-preview;
+                can-resume-preview: Studio.v-can-resume-preview;
+                can-stop-preview: Studio.v-can-stop-preview;
                 review-stage : Studio.v-review-stage;
                 review-response: Studio.v-review-response;
                 review-kind : Studio.v-review-kind;

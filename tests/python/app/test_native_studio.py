@@ -325,7 +325,108 @@ class StudioHostTests(unittest.TestCase):
         self.assertEqual(backup.read_bytes(), original)
 
 
+    # OpenAI-Codex_LeaseStudioU: Keep the real video close/ack contract in the synthetic host.
+    def leased_studio(self, kind):
+        from contextlib import contextmanager
+        from shadowplayer_worker.app.native_video import NativeVideo
+
+        first, second = self.open_games()
+        self.control("select", first)
+        studio = self.host._studio
+        events = []
+
+        class Storage:
+            @contextmanager
+            def use(self, repository, game, clip):
+                events.append("acquired")
+                try:
+                    yield
+                finally:
+                    events.append("released")
+
+            def revoke(self):
+                events.append("revoked")
+
+        video = NativeVideo(storage=Storage())
+        video._game_id = first
+        video._acquire(studio._repository, first, "synthetic", "a" * 32, kind)
+        studio._video, studio._video_enabled = video, True
+        return first, second, studio, video, events
+
+    def video_ack(self, game, action, job):
+        return self.host.handle("workspace_video", dict(
+            action=action, value=job, edits={}, language="en-US", game_id=game, payload={}))
+
+    def test_retirement_blocks_switch_and_writes_until_exact_join(self):
+        for kind, action in (("preview", "finish-preview"), ("analysis", "cancel-job")):
+            with self.subTest(kind=kind):
+                # Each iteration starts with an independent host session.
+                self.host.close()
+                self.host = NativeWorkspace()
+                self.addCleanup(self.host.close)
+                first, second, studio, video, events = self.leased_studio(kind)
+                with self.assertRaises(ValueError):
+                    self.control("revoke")
+                self.assertIs(studio._video, video)
+                self.assertTrue(studio._retiring)
+                self.assertNotIn("released", events)
+                with self.assertRaises(ValueError):
+                    self.control("select", second)
+                with self.assertRaises(ValueError):
+                    self.workspace("root_open", str(self.other))
+                with self.assertRaises(ValueError):
+                    self.control("migration-apply", "b" * 32, True)
+                self.assertEqual(self.host._root(), self.root)
+                self.assertEqual(studio._game, first)
+                wrong_kind = "cancel-job" if kind == "preview" else "finish-preview"
+                self.assertEqual(self.video_ack(first, wrong_kind, "a" * 32), {"released": False})
+                self.assertEqual(self.video_ack(first, action, "b" * 32), {"released": False})
+                with self.assertRaises(ValueError):
+                    self.video_ack(second, action, "a" * 32)
+                self.assertNotIn("released", events)
+                self.assertEqual(self.video_ack(first, action, "a" * 32), {"released": True})
+                self.assertEqual(events.count("released"), 1)
+                self.assertIsNone(studio._video)
+                self.assertFalse(studio._retiring)
+                self.assertEqual(self.control("select", second)["game_id"], second)
+                with self.assertRaises(ValueError):
+                    self.video_ack(first, action, "a" * 32)
+
+    def test_idle_revoke_and_pending_close_preserve_session_until_ack(self):
+        first, second, studio, video, events = self.leased_studio("preview")
+        repository = studio._repository
+        studio.close()
+        self.assertIs(studio._repository, repository)
+        self.assertIs(studio._video, video)
+        self.assertTrue(studio._retiring)
+        self.assertEqual(self.video_ack(first, "finish-preview", "a" * 32), {"released": True})
+        self.assertEqual(events.count("released"), 1)
+        self.assertEqual(self.control("revoke")["status"], "revoked")
+        self.assertEqual(self.control("select", second)["game_id"], second)
+        studio.close()
+        self.assertIsNone(studio._repository)
+
+    def test_retiring_video_does_not_dispatch_knowledge_or_reacquire(self):
+        from unittest.mock import patch
+
+        first, _, studio, video, events = self.leased_studio("preview")
+        with self.assertRaises(ValueError):
+            studio.revoke()
+        with patch.object(studio, "_knowledge_service") as knowledge:
+            with self.assertRaises(ValueError):
+                self.knowledge("new-game")
+            knowledge.assert_not_called()
+        with patch.object(studio, "_video_service") as acquire:
+            with self.assertRaises(ValueError):
+                self.video(first)
+            acquire.assert_not_called()
+        self.assertIs(studio._video, video)
+        self.assertNotIn("released", events)
+        self.assertEqual(self.video_ack(first, "finish-preview", "a" * 32), {"released": True})
+
+
 # OpenAI-Codex_StudioHost56
 if __name__ == "__main__":
     unittest.main()
 # OpenAI-Codex_LegacyRecordsHost
+# OpenAI-Codex_LeaseStudioU

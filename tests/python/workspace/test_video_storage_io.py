@@ -1,6 +1,7 @@
 """Synthetic storage checks and hosted-only temporary-file removal tests."""
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_WinStorageU
 # OpenAI-Codex_VideoResultBounded58
 
 from contextlib import closing, contextmanager, nullcontext
@@ -145,6 +146,23 @@ class StoragePlanTests(unittest.TestCase):
     def delete(self):
         first = self.service.begin("video", "delete_source")
         return self.service.confirm(first.token, True)
+
+    def test_windows_renamed_name_is_bound_to_the_same_directory(self):
+        # Open-handle names are volume-relative, including the leading separator.
+        old = r"C:\Media\Clip.mp4"
+        new = r"C:\Media\.shadowplayer-stage-0123"
+        matches = storage._windows_relative_name_matches
+        self.assertTrue(matches(new, old, r"\Media\.SHADOWPLAYER-stage-0123"))
+        self.assertTrue(matches(old, new, r"\media\clip.MP4"))
+        for path, previous, name in (
+                (new, old, r"\Other\.shadowplayer-stage-0123"),
+                (new, old, r"\Media\..\Media\.shadowplayer-stage-0123"),
+                (new, old, r"\\Media\.shadowplayer-stage-0123"),
+                (new, r"D:\Media\Clip.mp4", r"\Media\.shadowplayer-stage-0123"),
+                (new, r"C:\Other\Clip.mp4", r"\Media\.shadowplayer-stage-0123"),
+                (new, old, r"\Media\Clip.mp4")):
+            with self.subTest(name=name):
+                self.assertFalse(matches(path, previous, name))
 
     def test_two_separate_one_use_confirmations_and_revalidation(self):
         first = self.service.begin("video", "delete_source")
@@ -431,6 +449,30 @@ class HostedStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(storage.StorageError, "original_restored"):
             self.service.confirm(second.token, True)
         self.assertEqual(self.inspect(self.source), original)
+        self.assertEqual(self.registry.commits, [])
+
+    def test_restore_refuses_a_new_file_after_staging(self):
+        self.registry.verify_result = self.verify
+        original = self.source.read_bytes()
+
+        def collide(*args, **kwargs):
+            # This is a new fixture, never an overwrite of the staged original.
+            with self.source.open("xb") as replacement:
+                replacement.write(b"new")
+            raise RuntimeError("injected_commit_failure")
+
+        first = self.service.begin("video", "delete_source")
+        second = self.service.confirm(first.token, True)
+        with patch.object(self.registry, "commit", side_effect=collide):
+            with self.assertRaisesRegex(storage.StorageError, "recovery_required") as caught:
+                self.service.confirm(second.token, True)
+        self.assertEqual(caught.exception.phase, "restore")
+        self.assertEqual(caught.exception.cause_phase, "commit")
+        intent, state = self.service.recovery_items()[0]
+        self.assertEqual(state, "staged")
+        self.assertEqual(self.source.read_bytes(), b"new")
+        self.assertEqual(Path(intent.staging_path).read_bytes(), original)
+        self.assertTrue(self.result.exists())
         self.assertEqual(self.registry.commits, [])
 
     def test_restore_never_overwrites_a_new_file(self):

@@ -926,28 +926,97 @@ export component WorkspacePage inherits Rectangle {
                             font-size: 14px;
                         }
                         if Desk.recovery-active: RecoveryReference { }
-                        Rectangle {
-                            height: 240px;
-                            background: #101a21;
-                            border-width: editor.has-focus ? 2px : 1px;
-                            border-color: editor.has-focus ? #8eeaf1 : #354650;
-                            border-radius: 5px;
-                            editor := TextInput {
-                                x: 10px; y: 10px;
-                                width: parent.width - 20px;
-                                height: parent.height - 20px;
-                                text: Desk.document;
-                                color: #eef5fa;
-                                font-size: 15px;
-                                single-line: false;
-                                read-only: Desk.busy || Desk.confirming || Desk.transfer-review != "";
-                                wrap: char-wrap;
-                                vertical-alignment: top;
-                                accessible-label: Desk.tx("JSON document", "JSON document", "JSON 原文", "JSON 原文", "JSON 原文");
-                                edited => {
-                                    if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "") {
-                                        Desk.document = self.text;
-                                        Desk.action("edit", self.text);
+                        // OpenAI-Codex_EditorUI36: Paging changes the visible slice, not the saved document.
+                        page-section := VerticalLayout {
+                            spacing: 6px;
+                            property <string> navigation-from: "";
+                            property <string> current-token: Desk.editor-page-id;
+                            changed current-token => {
+                                if (page-section.navigation-from != "" && page-section.current-token != "" && page-section.current-token != page-section.navigation-from) {
+                                    page-section.navigation-from = "";
+                                    editor-scroll.viewport-y = 0px;
+                                    if ((previous-page.has-focus || next-page.has-focus) && !Desk.busy && !Desk.confirming && Desk.transfer-review == "") {
+                                        editor.focus();
+                                        editor.set-selection-offsets(0, 0);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: Desk.tx("Bytes", "Bytes", "位元組", "位元組", "字节") + " · "
+                                    + (Desk.editor-page-end > Desk.editor-page-start ? "\{Desk.editor-page-start + 1}–\{Desk.editor-page-end}" : "0")
+                                    + " / \{Desk.editor-total-bytes}";
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Desk.tx("Pages share one draft. Save separately.", "Pages share one draft. Save separately.", "各頁共用同一份草稿，請另行儲存。", "各頁共用同一份草稿，請另外儲存。", "各页共用同一份草稿，请另行保存。");
+                                color: #a8bbc5;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                previous-page := WorkButton {
+                                    label: Desk.tx("Previous page", "Previous page", "上一頁", "上一頁", "上一页");
+                                    available: Desk.editor-page-id != "" && Desk.editor-has-previous;
+                                    invoke => {
+                                        if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "" && Desk.editor-page-id != "" && Desk.editor-has-previous) {
+                                            page-section.navigation-from = Desk.editor-page-id;
+                                            Desk.action("editor-previous", Desk.editor-page-id);
+                                        }
+                                    }
+                                }
+                                next-page := WorkButton {
+                                    label: Desk.tx("Next page", "Next page", "下一頁", "下一頁", "下一页");
+                                    available: Desk.editor-page-id != "" && Desk.editor-has-next;
+                                    invoke => {
+                                        if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "" && Desk.editor-page-id != "" && Desk.editor-has-next) {
+                                            page-section.navigation-from = Desk.editor-page-id;
+                                            Desk.action("editor-next", Desk.editor-page-id);
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                height: 240px;
+                                background: #101a21;
+                                border-width: editor.has-focus ? 2px : 1px;
+                                border-color: editor.has-focus ? #8eeaf1 : #354650;
+                                border-radius: 5px;
+                                measure := Text {
+                                    visible: false;
+                                    width: max(1px, editor-scroll.width - 38px);
+                                    text: Desk.editor-page-text + "\n ";
+                                    font-size: 15px;
+                                    wrap: char-wrap;
+                                }
+                                editor-scroll := ScrollView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    viewport-height: max(240px, measure.preferred-height + 24px);
+                                    Rectangle {
+                                        width: max(1px, editor-scroll.width - 18px);
+                                        height: max(240px, measure.preferred-height + 24px);
+                                        editor := TextInput {
+                                            x: 10px; y: 10px;
+                                            width: max(1px, parent.width - 20px);
+                                            height: parent.height - 20px;
+                                            text <=> Desk.editor-page-text;
+                                            color: #eef5fa;
+                                            font-size: 15px;
+                                            single-line: false;
+                                            read-only: Desk.busy || Desk.confirming || Desk.transfer-review != "" || Desk.editor-page-id == "";
+                                            wrap: char-wrap;
+                                            vertical-alignment: top;
+                                            accessible-label: Desk.tx("JSON document page", "JSON document page", "JSON 原文頁面", "JSON 原文頁面", "JSON 原文页面");
+                                            edited => {
+                                                page-section.navigation-from = "";
+                                                if (!Desk.busy && !Desk.confirming && Desk.transfer-review == "" && Desk.editor-page-id != "") {
+                                                    Desk.action("edit-page", Desk.editor-page-id + ":" + self.text);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1232,3 +1301,4 @@ export component WorkspacePage inherits Rectangle {
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_Focus49P
 // OpenAI-Codex_WorkspaceHints49
+// OpenAI-Codex_EditorUI36
