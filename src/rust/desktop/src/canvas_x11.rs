@@ -1,5 +1,6 @@
 //! Scoped X11 pen evidence for the focused teaching window.
 //! OpenAI-Codex_PenSignalX
+//! OpenAI-Codex_PenImportZ
 
 use slint::winit_030::{winit, WinitWindowAccessor};
 use std::ffi::{c_char, c_void, CStr};
@@ -8,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use x11rb::protocol::xproto::ConnectionExt;
 use x11rb::{connection::Connection, protocol::{xinput, xproto::AtomEnum, Event}, rust_connection::RustConnection};
 
 const MAX_AGE: Duration = Duration::from_millis(50);

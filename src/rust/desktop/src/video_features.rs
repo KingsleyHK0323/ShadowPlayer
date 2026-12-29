@@ -1,7 +1,11 @@
 //! Masked, bounded video features. No source pixels are serialized.
 //! OpenAI-Codex_VideoCore52
+//! OpenAI-Codex_SceneCueZ
 
 use serde::{Deserialize, Serialize};
+
+#[path = "video_region_cue.rs"]
+mod region_cue;
 
 pub const MAX_PIXELS: u64 = 8_294_400;
 pub const PREVIEW_EDGE: u32 = 320;
@@ -88,6 +92,36 @@ impl FrameFeature {
     }
 }
 
+/// A local estimate in crop pixels, available only for a verified pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionCue {
+    pub dx_px: i32,
+    pub dy_px: i32,
+    pub change_milli: u16,
+    pub elapsed_ms: u64,
+}
+
+impl RegionCue {
+    /// Validate a local cue before presenting it for the same crop geometry.
+    pub fn valid_for(self, rect: Rect) -> bool {
+        let cw = rect.w / 16;
+        let ch = rect.h / 16;
+        rect.w >= 64 && rect.h >= 64
+            && (self.dx_px != 0 || self.dy_px != 0)
+            && self.dx_px.unsigned_abs() <= cw * 2 && self.dy_px.unsigned_abs() <= ch * 2
+            && self.dx_px.unsigned_abs() % cw == 0 && self.dy_px.unsigned_abs() % ch == 0
+            && (1..=1000).contains(&self.change_milli) && (1..=250).contains(&self.elapsed_ms)
+    }
+}
+
+/// Caller-owned, nonzero epochs unique to a session and its current authorization.
+/// Never reuse an epoch after revocation or across clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionScope {
+    pub session: u64,
+    pub authorization: u64,
+}
+
 pub struct MaskedPreview {
     pub width: u32,
     pub height: u32,
@@ -98,12 +132,30 @@ pub struct FeatureFrame {
     pub feature: FrameFeature,
     pub candidate_change: bool,
     pub preview: Option<MaskedPreview>,
+    /// Local review only. This is deliberately outside the serialized FrameFeature.
+    pub region_cue: Option<RegionCue>,
+}
+
+// The legacy grid and the local cue share the same observation boundary.
+struct ScopedObservation {
+    scope: RegionScope,
+    source: (u32, u32),
+    rect: Rect,
+    masks: Vec<Rect>,
+}
+
+impl ScopedObservation {
+    fn matches(&self, scope: RegionScope, source: (u32, u32), rect: Rect, masks: &[Rect]) -> bool {
+        self.scope == scope && self.source == source && self.rect == rect && self.masks.as_slice() == masks
+    }
 }
 
 #[derive(Default)]
 pub struct FeatureExtractor {
     previous: Option<[u8; 64]>,
     last_ms: Option<u64>,
+    scoped: Option<ScopedObservation>,
+    region: region_cue::RegionState,
 }
 
 fn displacement(previous: &[u8; 64], current: &[u8; 64], rect: Rect) -> (Option<i32>, Option<i32>) {
@@ -145,18 +197,71 @@ fn displacement(previous: &[u8; 64], current: &[u8; 64], rect: Rect) -> (Option<
 }
 
 impl FeatureExtractor {
-    /// Consume a cropped RGB frame. Masks use source coordinates. The buffer is
-    /// masked before any reduction or preview is produced and never returned.
-    pub fn push(&mut self, at_ms: u64, mut rgb: Vec<u8>, source: (u32, u32),
+    fn clear_observations(&mut self) {
+        self.previous = None;
+        self.last_ms = None;
+        self.scoped = None;
+        self.region.clear();
+    }
+
+    /// Drop all observations and timestamps when authorization is revoked.
+    pub fn reset_region_cue(&mut self) { self.clear_observations(); }
+
+    /// Consume a cropped RGB frame. Masks use source coordinates. Unscoped frames
+    /// never produce a region cue. The buffer is masked and never returned.
+    pub fn push(&mut self, at_ms: u64, rgb: Vec<u8>, source: (u32, u32),
         rect: Rect, masks: &[Rect], preview: bool) -> Result<FeatureFrame, &'static str>
     {
+        self.push_inner(at_ms, rgb, source, rect, masks, preview, None)
+    }
+
+    /// The host must supply fresh epochs for the currently authorized clip and
+    /// call reset_region_cue on revocation. No scope is inferred from geometry.
+    pub fn push_scoped(&mut self, at_ms: u64, rgb: Vec<u8>, source: (u32, u32),
+        rect: Rect, masks: &[Rect], preview: bool, scope: RegionScope) -> Result<FeatureFrame, &'static str>
+    {
+        self.push_inner(at_ms, rgb, source, rect, masks, preview, Some(scope))
+    }
+
+    fn push_inner(&mut self, at_ms: u64, mut rgb: Vec<u8>, source: (u32, u32),
+        rect: Rect, masks: &[Rect], preview: bool, scope: Option<RegionScope>) -> Result<FeatureFrame, &'static str>
+    {
+        if scope.is_some_and(|s| s.session == 0 || s.authorization == 0) {
+            self.clear_observations();
+            return Err("invalid_frame");
+        }
+        // A boundary also invalidates observations when the new frame is invalid.
+        // Never retain or compare an unbounded mask list.
+        let same_scope = match (self.scoped.as_ref(), scope) {
+            (None, None) => true,
+            (Some(old), Some(scope)) => masks.len() <= 64 && old.matches(scope, source, rect, masks),
+            _ => false,
+        };
+        if !same_scope { self.clear_observations(); }
+        // Bound and validate masks before retaining any of them.
         if source.0 == 0 || source.1 == 0 || u64::from(source.0) * u64::from(source.1) > MAX_PIXELS
             || !rect.valid_for(source.0, source.1) || masks.len() > 64
             || masks.iter().any(|m| !m.valid_for(source.0, source.1))
-            || self.last_ms.is_some_and(|last| at_ms < last)
-        { return Err("invalid_frame"); }
+        {
+            self.region.clear();
+            return Err("invalid_frame");
+        }
         let expected = u64::from(rect.w) * u64::from(rect.h) * 3;
-        if expected != rgb.len() as u64 { return Err("invalid_frame"); }
+        if expected != rgb.len() as u64 {
+            self.region.clear();
+            return Err("invalid_frame");
+        }
+        // Save the new scope only after all frame and mask validation succeeds.
+        if !same_scope {
+            if let Some(scope) = scope {
+                self.scoped = Some(ScopedObservation { scope, source, rect, masks: masks.to_vec() });
+            }
+        }
+        if self.last_ms.is_some_and(|last| at_ms < last) {
+            self.region.clear();
+            return Err("invalid_frame");
+        }
+        let mut region_grid = scope.and_then(|s| region_cue::GridBuilder::new(rect, s));
         for mask in masks {
             let left = rect.x.max(mask.x);
             let top = rect.y.max(mask.y);
@@ -176,9 +281,11 @@ impl FeatureExtractor {
                 let i = ((y as usize * rect.w as usize) + x as usize) * 3;
                 let cell = ((u64::from(y) * 8 / u64::from(rect.h)) * 8
                     + u64::from(x) * 8 / u64::from(rect.w)) as usize;
-                sums[cell] += (u64::from(rgb[i]) * 77 + u64::from(rgb[i + 1]) * 150
+                let pixel_luma = (u64::from(rgb[i]) * 77 + u64::from(rgb[i + 1]) * 150
                     + u64::from(rgb[i + 2]) * 29) >> 8;
+                sums[cell] += pixel_luma;
                 counts[cell] += 1;
+                if let Some(grid) = region_grid.as_mut() { grid.add(x, y, pixel_luma as u8); }
             }
         }
         let mut luma = [0u8; 64];
@@ -206,16 +313,59 @@ impl FeatureExtractor {
             }
             Some(MaskedPreview { width, height, rgb: pixels })
         } else { None };
+        let region_cue = match (region_grid, scope) {
+            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope),
+            _ => { self.region.clear(); None }
+        };
         self.previous = Some(luma);
         self.last_ms = Some(at_ms);
         Ok(FeatureFrame { feature: FrameFeature { at_ms, luma, change_milli, dx, dy },
-            candidate_change: change_milli >= CHANGE_THRESHOLD, preview })
+            candidate_change: change_milli >= CHANGE_THRESHOLD, preview, region_cue })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn observation_boundaries_reset_legacy_grid_and_time() {
+        let rect = Rect { x: 0, y: 0, w: 8, h: 8 };
+        let scope = RegionScope { session: 1, authorization: 2 };
+        let mask = [Rect { x: 0, y: 0, w: 4, h: 8 }];
+        let rgb = |v| vec![v; 8 * 8 * 3];
+        let initial = |frame: FeatureFrame| {
+            assert_eq!((frame.feature.change_milli, frame.feature.dx, frame.feature.dy), (0, None, None));
+            assert!(frame.region_cue.is_none());
+        };
+        let mut e = FeatureExtractor::default();
+        initial(e.push(800, rgb(255), (8, 8), rect, &[], false).unwrap());
+        assert_eq!(e.push(850, rgb(0), (8, 8), rect, &[], false).unwrap().feature.change_milli, 1000);
+        initial(e.push_scoped(20, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
+        assert_eq!(e.push_scoped(30, rgb(0), (8, 8), rect, &[], false, scope).unwrap().feature.change_milli, 1000);
+        assert!(e.push_scoped(29, rgb(255), (8, 8), rect, &[], false, scope).is_err());
+        initial(e.push_scoped(10, rgb(255), (8, 8), rect, &mask, scope).unwrap());
+        initial(e.push_scoped(9, rgb(255), (9, 8), rect, &mask, scope).unwrap());
+        let shifted = Rect { x: 1, w: 7, ..rect };
+        initial(e.push_scoped(8, vec![255; 7 * 8 * 3], (9, 8), shifted, &mask, false, scope).unwrap());
+        initial(e.push(7, rgb(255), (8, 8), rect, &[], false).unwrap());
+        assert_eq!(e.push(8, rgb(0), (8, 8), rect, &[], false).unwrap().feature.change_milli, 1000);
+        assert!(e.push(7, rgb(255), (8, 8), rect, &[], false).is_err());
+        e.reset_region_cue();
+        initial(e.push(1, rgb(255), (8, 8), rect, &[], false).unwrap());
+        initial(e.push_scoped(0, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
+        let invalid = RegionScope { authorization: 0, ..scope };
+        assert!(e.push_scoped(1, rgb(0), (8, 8), rect, &[], false, invalid).is_err());
+        initial(e.push_scoped(0, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
+        assert!(e.push_scoped(50, vec![0; 1], (8, 8), rect, &[], false, scope).is_err());
+        assert!(e.push_scoped(49, rgb(0), (8, 8), rect, &[], false, scope).is_err());
+        let too_many = vec![rect; 65];
+        assert!(e.push_scoped(51, rgb(0), (8, 8), rect, &too_many, false, scope).is_err());
+        initial(e.push_scoped(0, rgb(0), (8, 8), rect, &[], false, scope).unwrap());
+        let other = RegionScope { session: 2, ..scope };
+        assert!(e.push_scoped(100, vec![0; 1], (8, 8), rect, &[], false, other).is_err());
+        initial(e.push_scoped(0, rgb(255), (8, 8), rect, &[], false, scope).unwrap());
+    }
+
 
     #[test]
     fn masks_precede_features_and_preview() {

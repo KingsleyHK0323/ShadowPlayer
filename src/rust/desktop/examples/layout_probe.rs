@@ -2,6 +2,7 @@
 //! OpenAI-Codex_LayoutCoverage
 //! OpenAI-Codex_DraftJourneyY
 //! OpenAI-Codex_native111_view_probe, OpenAI-Codex_native111_layout_evidence
+//! OpenAI-Codex_FirstLaunchProbeZ
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use slint::platform::WindowEvent;
@@ -230,6 +231,17 @@ fn dispatch_probe_key(ui: &DeskWindow, text: &str) {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: text.into() });
 }
 
+// Anchor traversal to exposed shell focus and the complete navigation sequence.
+#[derive(Clone, Copy)]
+enum HomePhase {
+    SeekLanguage(u8),
+    Activate(u8),
+    Check(u8),
+    ReturnLanguage(u8),
+    LanguageOpened,
+    LanguageClosed,
+}
+
 #[derive(Clone, Copy)]
 enum KeyboardPhase {
     TabFocused,
@@ -331,6 +343,7 @@ enum Phase {
     Inspect(Case),
     CheckAction(Case),
     Keyboard(Case, KeyboardPhase),
+    Home(Case, HomePhase),
     Rate(Case, RatePhase),
 }
 
@@ -379,6 +392,29 @@ struct Probe {
     terminal: Option<(&'static str, Case)>,
     keyboard_state: Option<(bool, bool)>,
     rate_state: Option<RateDraftState>,
+    home_training_ready: Option<bool>,
+}
+
+fn home_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
+             code: &'static str, case: Case) {
+    let desk = ui.global::<Desk>();
+    if let Some(ready) = probe.home_training_ready.take() {
+        desk.set_training_ready(ready);
+        desk.set_paused(false);
+    }
+    actions.borrow_mut().clear();
+    fail(probe, code, case);
+}
+
+// The navigation items precede the home content in both shell layouts.
+// Check their actual callbacks before treating any following control as a home step.
+fn home_action(index: u8) -> Option<(&'static str, &'static str)> {
+    match index {
+        0 => Some(("stop", "")),
+        1..=8 => Some(("page", ["0", "1", "2", "3", "4", "5", "6", "7"][(index - 1) as usize])),
+        9..=13 => Some(("page", ["2", "3", "2", "5", "1"][(index - 9) as usize])),
+        _ => None,
+    }
 }
 
 fn fail(probe: &mut Probe, code: &'static str, case: Case) {
@@ -455,6 +491,7 @@ fn main() {
         terminal: None,
         keyboard_state: None,
         rate_state: None,
+        home_training_ready: None,
     }));
     let weak = ui.as_weak();
     let state = probe.clone();
@@ -537,6 +574,19 @@ fn main() {
                     state.phase = Phase::Rate(case, RatePhase::Resume);
                     return;
                 }
+                if scale == 1.0 && case.language == 0 && case.view == 0 {
+                    if !desk.get_trained() || desk.get_running() || desk.get_paused()
+                        || desk.get_busy() || desk.get_confirming() || !desk.get_consented()
+                        || ui.get_language_panel_open() || ui.get_status_panel_open()
+                    {
+                        fail(&mut state, "home-initial-state", case);
+                        return;
+                    }
+                    state.home_training_ready = Some(desk.get_training_ready());
+                    desk.set_training_ready(true);
+                    state.phase = Phase::Home(case, HomePhase::SeekLanguage(0));
+                    return;
+                }
                 if scale == 1.0 && !case.wide && case.language == 0 && case.view == 0 {
                     if !ui.get_shell_focus_ready() {
                         fail(&mut state, "keyboard-shell-focus", case);
@@ -554,6 +604,101 @@ fn main() {
                 ui.window().dispatch_event(WindowEvent::KeyPressed { text: "\u{1b}".into() });
                 ui.window().dispatch_event(WindowEvent::KeyReleased { text: "\u{1b}".into() });
                 state.phase = Phase::CheckAction(case);
+            }
+            Phase::Home(case, step) => {
+                let desk = ui.global::<Desk>();
+                if state.home_training_ready.is_none() || desk.get_page() != 0
+                    || !desk.get_trained() || !desk.get_training_ready() || desk.get_running()
+                    || desk.get_busy() || desk.get_confirming() || !desk.get_consented()
+                {
+                    home_fail(&ui, &mut state, &actions, "home-context", case);
+                    return;
+                }
+                match step {
+                    HomePhase::SeekLanguage(count) | HomePhase::ReturnLanguage(count) => {
+                        if !actions.borrow().is_empty() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || desk.get_paused()
+                        {
+                            home_fail(&ui, &mut state, &actions, "home-focus-context", case);
+                        } else if ui.get_language_trigger_focused() {
+                            if matches!(step, HomePhase::SeekLanguage(_)) {
+                                dispatch_probe_key(&ui, "\t");
+                                state.phase = Phase::Home(case, HomePhase::Activate(0));
+                            } else {
+                                dispatch_probe_key(&ui, "\n");
+                                state.phase = Phase::Home(case, HomePhase::LanguageOpened);
+                            }
+                        } else if count >= 48 {
+                            home_fail(&ui, &mut state, &actions, "home-language-anchor", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Home(case, if matches!(step, HomePhase::SeekLanguage(_)) {
+                                HomePhase::SeekLanguage(count + 1)
+                            } else { HomePhase::ReturnLanguage(count + 1) });
+                        }
+                    }
+                    HomePhase::Activate(index) => {
+                        if !actions.borrow().is_empty() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || desk.get_paused()
+                        {
+                            home_fail(&ui, &mut state, &actions, "home-activation-context", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\n");
+                            state.phase = Phase::Home(case, HomePhase::Check(index));
+                        }
+                    }
+                    HomePhase::Check(index) => {
+                        let matches_action = {
+                            let events = actions.borrow();
+                            match (events.as_slice(), home_action(index)) {
+                                ([(op, value)], Some((expected_op, expected_value))) =>
+                                    op == expected_op && value == expected_value,
+                                _ => false,
+                            }
+                        };
+                        if !matches_action || ui.get_language_panel_open() || ui.get_status_panel_open()
+                            || desk.get_paused() != (index == 0)
+                        {
+                            home_fail(&ui, &mut state, &actions, "home-action-sequence", case);
+                            return;
+                        }
+                        actions.borrow_mut().clear();
+                        if index == 0 { desk.set_paused(false); }
+                        if index < 13 {
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Home(case, HomePhase::Activate(index + 1));
+                        } else {
+                            state.phase = Phase::Home(case, HomePhase::ReturnLanguage(0));
+                        }
+                    }
+                    HomePhase::LanguageOpened => {
+                        if !actions.borrow().is_empty() || !ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || desk.get_paused()
+                        {
+                            home_fail(&ui, &mut state, &actions, "home-return-panel", case);
+                        } else {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::Home(case, HomePhase::LanguageClosed);
+                        }
+                    }
+                    HomePhase::LanguageClosed => {
+                        if !actions.borrow().is_empty() || ui.get_language_panel_open()
+                            || ui.get_status_panel_open() || !ui.get_shell_focus_ready() || desk.get_paused()
+                        {
+                            home_fail(&ui, &mut state, &actions, "home-return-focus", case);
+                            return;
+                        }
+                        if let Some(ready) = state.home_training_ready.take() { desk.set_training_ready(ready); }
+                        if !case.wide {
+                            state.keyboard_state = Some((desk.get_running(), desk.get_paused()));
+                            dispatch_probe_key(&ui, "\t");
+                            state.phase = Phase::Keyboard(case, KeyboardPhase::TabFocused);
+                        } else {
+                            dispatch_probe_key(&ui, "\u{1b}");
+                            state.phase = Phase::CheckAction(case);
+                        }
+                    }
+                }
             }
             Phase::Keyboard(case, step) => {
                 let desk = ui.global::<Desk>();

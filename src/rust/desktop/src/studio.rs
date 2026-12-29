@@ -4,6 +4,7 @@
 //! OpenAI-Codex_BatchShell52
 //! OpenAI-Codex_RecordsReasonV
 //! OpenAI-Codex_TimingWireX
+//! OpenAI-Codex_DraftLanguageZ
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -497,7 +498,10 @@ impl Studio {
     }
 
     pub(super) fn language_changed(&mut self, ui: &DeskWindow) {
-        if self.tab == 1 { self.knowledge.language_changed(); }
+        if self.tab == 1 && !self.closing && self.scope.is_some() {
+            self.knowledge.language_changed();
+            self.knowledge.refresh_suspended_notice(ui, &self.game);
+        }
         if self.tab == 2 && self.video_draft.is_some() {
             ui.global::<StudioState>().set_v_status(text(ui.global::<Desk>().get_lang(), "draft"));
         }

@@ -1,3 +1,4 @@
+// OpenAI-Codex_SceneCueHostZ
 // OpenAI-Codex_InventoryHostY
 //! OpenAI-Codex_MomentHostX
 //! Local video host. The shared engine owns evidence and persistence.
@@ -31,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 use std::path::{Path, PathBuf};
-use video_features::FrameFeature;
+use video_features::{FrameFeature, RegionCue, RegionScope};
 use std::thread::{self, JoinHandle};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -518,7 +519,8 @@ fn reference_reply(old: &View, fresh: &View, target: &ReferenceTarget) -> bool {
 struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
-    reference: Option<ReferenceTarget>,
+    reference: Option<ReferenceTarget>, cue_scope: Option<RegionScope>, ingest_cues: Vec<Option<RegionCue>>,
+    ingest_first_ms: Option<u64>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
     batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
 }
@@ -527,7 +529,18 @@ struct Pending {
 #[derive(Clone)]
 struct DecodedEvidence {
     grant: Grant, epoch: u64, job: Job, interval: (u64, u64), area_revision: i64, at_ms: u64,
-    metrics: (u16, Option<i32>, Option<i32>),
+    metrics: (u16, Option<i32>, Option<i32>), cue: Option<(RegionScope, Option<RegionCue>, u64)>,
+}
+
+// A local epoch is tied to one authorized analysis and is never reused by this host.
+struct CueSession {
+    scope: RegionScope, context: Context, epoch: u64, grant: Grant, job: Job, revision: i64,
+}
+
+fn cue_valid(cue: RegionCue, at: u64, interval: (u64, u64), rect: [u32; 4]) -> bool {
+    let rect = Rect { x:rect[0], y:rect[1], w:rect[2], h:rect[3] };
+    cue.valid_for(rect) && at < interval.1
+        && at.checked_sub(cue.elapsed_ms).is_some_and(|start| start >= interval.0 && start < at)
 }
 
 fn scope_revision(v: &View) -> Option<i64> {
@@ -556,12 +569,25 @@ fn row_time(row: &view::Entry) -> Option<u64> {
     time.parse().ok()
 }
 
+// Local cues are not part of the ingest wire and must align with this decode only.
+fn cue_batch_valid(scope: Option<RegionScope>, first: Option<u64>, times: &[u64],
+                   cues: &[Option<RegionCue>], interval: (u64, u64), rect: [u32; 4]) -> bool {
+    let Some(scope) = scope else { return first.is_none() && cues.is_empty(); };
+    let Some(first) = first else { return false; };
+    scope.session != 0 && scope.authorization != 0 && first >= interval.0 && first < interval.1
+        && times.len() == cues.len() && times.iter().zip(cues).all(|(&at, cue)| {
+            at >= first && at < interval.1 && cue.map_or(true, |c|
+                cue_valid(c, at, interval, rect) && at.checked_sub(c.elapsed_ms).is_some_and(|t| t >= first))
+        })
+}
+
 fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Option<Vec<DecodedEvidence>> {
     let job = p.job.as_ref()?;
     let interval = supported_interval(&p.edits.clip_start, &p.edits.clip_end)?;
     let revision = scope_revision(old)?;
     let retained = fresh.extra.get("analysis_counts")?.get("retained")?.as_u64()?;
-    if p.action != "ingest" || !p.write || fresh.status_code != view::StatusCode::Analyzed
+    if !cue_batch_valid(p.cue_scope, p.ingest_first_ms, &p.ingest_times, &p.ingest_cues, interval, job.rect)
+        || p.action != "ingest" || !p.write || fresh.status_code != view::StatusCode::Analyzed
         || scope_revision(fresh) != Some(revision) || retained != p.ingest_times.len() as u64
         || p.ingest_times.is_empty() || p.ingest_times.len() > job.review_budget
         || p.ingest_metrics.len() != p.ingest_times.len()
@@ -569,8 +595,10 @@ fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Optio
         || p.ingest_times.windows(2).any(|w| w[0] >= w[1])
         || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
     { return None; }
-    Some(p.ingest_times.iter().zip(&p.ingest_metrics).map(|(at_ms, metrics)| DecodedEvidence { grant:grant.clone(), epoch:p.epoch,
-        job:job.clone(), interval, area_revision:revision, at_ms:*at_ms, metrics:*metrics }).collect())
+    Some(p.ingest_times.iter().zip(&p.ingest_metrics).enumerate().map(|(i, (at_ms, metrics))| DecodedEvidence {
+        grant:grant.clone(), epoch:p.epoch, job:job.clone(), interval, area_revision:revision, at_ms:*at_ms, metrics:*metrics,
+        cue:p.cue_scope.and_then(|scope| p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))),
+    }).collect())
 }
 
 fn annotation_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant,
@@ -653,7 +681,7 @@ struct Review {
 struct Decode {
     decoder: VideoDecoder, context: Context, epoch: u64, edits: Edits,
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
-    feature: Option<FrameFeature>,
+    feature: Option<FrameFeature>, cue_scope: Option<RegionScope>, first_frame_ms: Option<u64>,
 }
 struct Seek { position: f64, playback: bool }
 
@@ -696,6 +724,7 @@ pub(super) struct VideoHost {
     invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>, decoded_evidence: Vec<DecodedEvidence>,
     observation_scope: Option<Edits>, observation_clear_needed: bool, observation_lang: Option<i32>,
     moment_choice: Option<MomentChoice>, published_moments: Vec<(usize, view::Moment)>, moment_lang: Option<i32>,
+    published_cues: Vec<view::LocalCue>, cue_serial: u64, cue_session: Option<CueSession>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
     seek: Option<Seek>, paused: bool,
@@ -725,6 +754,7 @@ impl VideoHost {
     /// Called by the shell after it has cancelled the old connection once.
     pub(super) fn engine_revoked(&mut self, ui: &DeskWindow) -> bool {
         if !self.revoke_required() { return false; }
+        self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]); View::clear_reference(ui);
         self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
@@ -738,10 +768,16 @@ impl VideoHost {
 
     // Only newly returned proposals from a verified ingest can be associated with
     // its exact source and mask scope. Older or imported rows have no such proof.
-    fn remember_ingest(&mut self, p: &Pending, fresh: &View) {
+    fn remember_ingest(&mut self, ui: &DeskWindow, p: &Pending, fresh: &View) {
         let (Some(old), Some(grant)) = (self.view.as_ref(), self.grant.as_ref()) else { return; };
         if self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch { return; }
-        let Some(decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
+        let Some(mut decoded) = decoded_ingest(p, old, fresh, grant) else { return; };
+        let cue_current = self.cue_session_current(ui) && self.cue_session.as_ref().is_some_and(|s|
+            Some(s.scope) == p.cue_scope && s.context == p.context && s.epoch == p.epoch
+                && s.grant == *grant && p.job.as_ref().is_some_and(|j|
+                    j.job_id == s.job.job_id && j.scope_id == s.job.scope_id
+                        && j.authorization_id == s.job.authorization_id));
+        if !cue_current { for d in &mut decoded { d.cue = None; } }
         retain_evidence(&mut self.review_evidence, &p.context, Some(grant), fresh);
         // Repeated ingests of the same frame do not create a second authority.
         for d in decoded {
@@ -826,12 +862,57 @@ impl VideoHost {
             .map(|(i, m)| (i, m.clone())).collect()
     }
 
+    fn cue_session_current(&self, ui: &DeskWindow) -> bool {
+        let (Some(session), Some(media), Some(v)) =
+            (self.cue_session.as_ref(), self.media_scope(ui), self.view.as_ref()) else { return false; };
+        session.scope.session != 0 && session.scope.authorization != 0
+            && session.context == media.grant.context && session.epoch == media.epoch
+            && session.grant == media.grant && scope_revision(v) == Some(session.revision)
+            && session.job.valid(&session.context, &session.grant, &media.edits, v)
+    }
+
+    fn clear_cues(&mut self, ui: &DeskWindow) {
+        self.cue_session = None;
+        for d in &mut self.decoded_evidence { d.cue = None; }
+        self.published_cues.clear(); self.published_moments.clear(); self.moment_lang = None;
+        View::paint_moments(ui, &[]);
+    }
+
+    fn local_cue(&self, ui: &DeskWindow, moment: &view::Moment) -> view::LocalCue {
+        // No local proof means no extra text. A verified noninitial frame may lack a cue.
+        let resolve = || -> Option<view::LocalCue> {
+            if !self.cue_session_current(ui) { return None; }
+            let session = self.cue_session.as_ref()?;
+            let media = self.media_scope(ui)?;
+            let v = self.view.as_ref()?;
+            let mut matches = self.decoded_evidence.iter().filter(|d|
+                d.matches(&session.context, session.epoch, &session.grant, &media.edits, v, moment.frame_ms)
+                    && d.job.job_id == session.job.job_id && d.job.scope_id == session.job.scope_id
+                    && d.job.authorization_id == session.job.authorization_id);
+            let d = matches.next()?;
+            if matches.next().is_some() || d.metrics != (moment.change_milli, moment.dx, moment.dy) { return None; }
+            let (scope, cue, first) = d.cue?;
+            if scope != session.scope || moment.frame_ms < first { return None; }
+            if moment.frame_ms == first { return cue.is_none().then_some(view::LocalCue::NoHistory); }
+            match cue {
+                Some(c) if cue_valid(c, moment.frame_ms, d.interval, d.job.rect)
+                    && moment.frame_ms.checked_sub(c.elapsed_ms).is_some_and(|t| t >= first) =>
+                        Some(view::LocalCue::Estimate(c)),
+                None => Some(view::LocalCue::Unknown),
+                _ => None,
+            }
+        };
+        resolve().unwrap_or(view::LocalCue::NoHistory)
+    }
+
     fn render_moments(&mut self, ui: &DeskWindow) {
+        if self.cue_session.is_some() && !self.cue_session_current(ui) { self.clear_cues(ui); }
         let rows = self.available_moments(ui);
+        let cues: Vec<_> = rows.iter().map(|(_, m)| self.local_cue(ui, m)).collect();
         let lang = ui.global::<Desk>().get_lang();
-        if self.published_moments != rows || self.moment_lang != Some(lang) {
-            View::paint_moments(ui, &rows.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>());
-            self.published_moments = rows; self.moment_lang = Some(lang);
+        if self.published_moments != rows || self.published_cues != cues || self.moment_lang != Some(lang) {
+            View::paint_moments_with_cues(ui, &rows.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>(), &cues);
+            self.published_moments = rows; self.published_cues = cues; self.moment_lang = Some(lang);
         }
         if self.moment_choice.as_ref().is_some_and(|c|
             self.grant.as_ref() != Some(&c.grant) || self.epoch != c.epoch
@@ -1078,6 +1159,7 @@ impl VideoHost {
     }
 
     fn fail_closed(&mut self, ui: &DeskWindow) {
+        self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
         self.revoke_needed = true;
@@ -1221,6 +1303,7 @@ impl VideoHost {
             "无法核实视频操作，请重新查看所选项目。"));
     }
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
+        self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
         self.retire();
@@ -1442,6 +1525,7 @@ impl VideoHost {
 
     /// Drop only review authority. Submitted writes and active decoding continue.
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.clear_cues(ui);
         self.clear_moment(ui);
         self.invalidate_observation(ui);
         self.cancel_batch();
@@ -1471,6 +1555,7 @@ impl VideoHost {
     }
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
+        self.clear_cues(ui);
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
         View::clear_recovery(ui); View::clear_reference(ui);
@@ -1540,7 +1625,7 @@ impl VideoHost {
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None });
         true
     }
 
@@ -1650,8 +1735,10 @@ impl VideoHost {
     fn start_decode(&mut self, ui: &DeskWindow, job: Job, preview: Option<u64>) -> bool {
         let Some(context) = self.context.clone() else { return false; };
         let (Some(grant), Some(v)) = (self.grant.as_ref(), self.view.as_ref()) else { return false; };
+        let grant = (*grant).clone();
         let edits = Edits::read(ui);
-        if !job.valid(&context, grant, &edits, v) { return false; }
+        if !job.valid(&context, &grant, &edits, v) { return false; }
+        let revision = scope_revision(v);
         let (Some(tools), Some(file), Some(expected)) =
             (tools(), local_video_path(&grant.path), digest(&grant.digest)) else { return false; };
         let Some((start, end)) = supported_interval(&edits.clip_start, &edits.clip_end) else { return false; };
@@ -1665,12 +1752,25 @@ impl VideoHost {
         let request = DecodeRequest { file, expected_sha256:expected, start_ms:from, end_ms:to,
             rect:rect(job.rect), masks:job.masks.iter().copied().map(rect).collect(),
             previews:preview.is_some(), timeout:Duration::from_secs(if preview.is_some() { 30 } else { 300 }) };
-        // A seek may need an earlier masked frame to compute the target's change.
-        let decoder = if preview.is_some() {
-            VideoDecoder::start_preview(tools, request, start)
-        } else { VideoDecoder::start(tools, request) };
+        let cue_scope = if preview.is_none() {
+            let Some(_) = revision else { return false; };
+            self.clear_cues(ui);
+            let Some(serial) = self.cue_serial.checked_add(1) else { return false; };
+            self.cue_serial = serial;
+            // Both nonzero epochs are unique to this analysis and its verified grant.
+            Some(RegionScope { session:serial, authorization:serial })
+        } else { None };
+        let decoder = match cue_scope {
+            Some(scope) => VideoDecoder::start_scoped(tools, request, scope),
+            None => VideoDecoder::start_preview(tools, request, start),
+        };
         let Ok(decoder) = decoder else { return false; };
-        self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job), sampler, preview:None, feature:None });
+        if let (Some(scope), Some(revision)) = (cue_scope, revision) {
+            self.cue_session = Some(CueSession { scope, context:context.clone(), epoch:self.epoch,
+                grant, job:job.clone(), revision });
+        }
+        self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job),
+            sampler, preview:None, feature:None, cue_scope, first_frame_ms:None });
         Self::clear_preview(ui);
         true
     }
@@ -1700,7 +1800,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -1798,6 +1898,7 @@ impl VideoHost {
             return true;
         }
         if action == "draft-changed" {
+            if self.cue_session.is_some() && !self.cue_session_current(ui) { self.clear_cues(ui); }
             let edits = Edits::read(ui);
             if self.pending.as_ref().is_some_and(|p| p.reference.is_some() && p.edits != edits) {
                 self.revoke_needed = true;
@@ -2087,6 +2188,8 @@ impl VideoHost {
                         && Edits::read(ui).video_path == g.path)) {
                     Self::error(ui); return true;
                 }
+                // A new region review cannot retain the previous authorization's cues.
+                self.clear_cues(ui);
                 self.last_frame = None;
                 ui.global::<Studio>().set_v_prediction_current(false); Self::clear_preview(ui);
                 let _ = self.submit(ui, worker, action, "", json!({}), false, None, None);
@@ -2109,6 +2212,8 @@ impl VideoHost {
                         interval_error(ui); return true;
                     }
                     if self.grant.is_none() { Self::error(ui); return true; }
+                    // Starting a new analysis invalidates the previous local cue history.
+                    self.clear_cues(ui);
                 }
                 if matches!(action, "save-annotation" | "save-configuration") && !self.links.iter().any(Option::is_some) {
                     Self::error(ui); return true;
@@ -2286,7 +2391,9 @@ impl VideoHost {
             let s = ui.global::<Studio>();
             s.set_v_annotation_time("".into()); s.set_v_annotation_input_time("".into());
         }
-        if binding_changed { self.review_evidence.clear(); self.decoded_evidence.clear(); }
+        if binding_changed {
+            self.clear_cues(ui); self.review_evidence.clear(); self.decoded_evidence.clear();
+        }
         if let Some(ctx) = self.context.as_ref() {
             retain_evidence(&mut self.review_evidence, ctx, self.grant.as_ref(), v);
             let grant = self.grant.as_ref();
@@ -2497,7 +2604,7 @@ impl VideoHost {
                         if p.write && !(p.storage_review.as_ref().is_some_and(|r| r.kind == "review-delete" && r.stage == 1)) {
                             self.mark_committed(&p);
                         }
-                        if p.action == "ingest" { self.remember_ingest(&p, &v); }
+                        if p.action == "ingest" { self.remember_ingest(ui, &p, &v); }
                         if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
                         if p.action == "check-reference" {
@@ -2635,7 +2742,13 @@ impl VideoHost {
                     Some(DecoderEvent::Frame(frame)) => {
                         let d = self.decode.as_mut().unwrap();
                         if let Some(sampler) = d.sampler.as_mut() {
-                            if !sampler.push(frame.feature) { self.retire(); Self::error(ui); break; }
+                            if d.first_frame_ms.is_none() {
+                                if frame.region_cue.is_some() { self.retire(); Self::error(ui); break; }
+                                d.first_frame_ms = Some(frame.feature.at_ms);
+                            }
+                            if !sampler.push_with_cue(frame.feature, frame.region_cue) {
+                                self.retire(); Self::error(ui); break;
+                            }
                         } else if d.preview.is_none() && frame.preview.is_some() {
                             d.feature = Some(frame.feature); d.preview = frame.preview;
                         }
@@ -2643,7 +2756,7 @@ impl VideoHost {
                     Some(DecoderEvent::Finished) => {
                         let mut d = self.decode.take().unwrap();
                         if let Some(sampler) = d.sampler.take() {
-                            if let (Some(job), Some((processed, frames))) = (d.job.as_ref(), sampler.finish()) {
+                            if let (Some(job), Some((processed, frames, cues))) = (d.job.as_ref(), sampler.finish_with_cues()) {
                                 let mut payload = job.payload();
                                 payload["complete"] = json!(true); payload["processed_frames"] = json!(processed);
                                 payload["frames"] = json!(frames);
@@ -2653,6 +2766,9 @@ impl VideoHost {
                                 } else if let Some(p) = self.pending.as_mut() {
                                     p.ingest_times = times;
                                     p.ingest_metrics = frames.iter().map(|f| (f.change_milli, f.dx, f.dy)).collect();
+                                    p.cue_scope = d.cue_scope;
+                                    p.ingest_first_ms = d.first_frame_ms;
+                                    p.ingest_cues = cues;
                                 }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
@@ -2788,6 +2904,33 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_cues_require_same_scope_geometry_and_time() {
+        let scope = RegionScope { session:1, authorization:2 };
+        let cue = RegionCue { dx_px:8, dy_px:-8, change_milli:125, elapsed_ms:40 };
+        let interval = (0, 1000);
+        let rect = [0, 0, 128, 128];
+        let times = [0, 500];
+        let cues = [None, Some(cue)];
+        assert!(cue_batch_valid(Some(scope), Some(0), &times, &cues, interval, rect));
+        assert!(cue_batch_valid(None, None, &times, &[], interval, rect));
+        assert!(!cue_batch_valid(Some(RegionScope { session:0, ..scope }), Some(0), &times, &cues, interval, rect));
+        assert!(!cue_batch_valid(Some(scope), None, &times, &cues, interval, rect));
+        assert!(!cue_batch_valid(None, Some(0), &times, &cues, interval, rect));
+        assert!(!cue_batch_valid(Some(scope), Some(0), &times, &cues[..1], interval, rect));
+        assert!(!cue_batch_valid(Some(scope), Some(0), &times, &cues, interval, [0, 0, 64, 48]));
+        for invalid in [
+            RegionCue { elapsed_ms:0, ..cue }, RegionCue { elapsed_ms:251, ..cue },
+            RegionCue { dx_px:9, ..cue }, RegionCue { change_milli:1001, ..cue },
+            RegionCue { dx_px:0, dy_px:0, ..cue },
+        ] {
+            assert!(!cue_batch_valid(Some(scope), Some(0), &times, &[None, Some(invalid)], interval, rect));
+        }
+        assert!(!cue_batch_valid(Some(scope), Some(490), &times[1..], &[Some(cue)], interval, rect));
+        assert!(!cue_batch_valid(Some(scope), Some(0), &times, &cues, (0, 500), rect));
+    }
+
     #[test]
     #[cfg(any(windows, target_os = "linux"))]
     fn video_paths_share_batch_policy_without_restricting_exports() {
@@ -3306,7 +3449,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None,
         }
     }
 
@@ -3364,7 +3507,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;

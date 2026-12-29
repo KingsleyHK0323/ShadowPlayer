@@ -473,7 +473,6 @@ class StudioRepositoryTests(unittest.TestCase):
             self.repo.read_import(str(alias))
 
 
-@unittest.skipUnless(_HOSTED, "Store56 integration requires the hosted test environment")
     def test_restore_publishes_one_verified_game_without_source_history(self):
         game = "123e4567e89b42d3a456426614174000"
         value = _restored_knowledge(game)
@@ -595,6 +594,110 @@ class StudioRepositoryTests(unittest.TestCase):
         self.assertFalse((self.root / repo._NAMESPACE / game).exists())
 
 
+    # OpenAI-Codex_RestoreTestsZ: An uninitialized peer must be locked before publication.
+    # OpenAI-Codex_RestoreTestsZ: Generated IDs must not collide with any registered root.
+    def test_blank_creation_rejects_a_peer_game_id(self):
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        peer_repo = repo.StudioRepository(peer, registered_roots=(peer,))
+        existing = peer_repo.create_game("Peer")
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        with patch.object(repo.uuid, "uuid4", return_value=repo.uuid.UUID(hex=existing)):
+            with self.assertRaises(repo.WorkspaceConflict):
+                registered.create_game("Collision")
+        self.assertEqual(registered.games(), [])
+        self.assertEqual(peer_repo.games(), [{"id": existing, "name": "Peer"}])
+
+    def test_creation_rejects_a_locked_uninitialized_registered_root(self):
+        import threading
+
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        peer_repo = repo.StudioRepository(peer, registered_roots=(peer,))
+        ready, release = threading.Event(), threading.Event()
+        errors = []
+
+        def hold_peer():
+            try:
+                with repo._root_lock(peer, repo._directory_id(peer)):
+                    ready.set()
+                    if not release.wait(15):
+                        errors.append("timeout")
+            except Exception as error:
+                errors.append(error)
+                ready.set()
+
+        thread = threading.Thread(target=hold_peer, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(10))
+            self.assertEqual(errors, [])
+            game = "123e4567e89b42d3a456426614174000"
+            with self.assertRaises(repo.WorkspaceConflict):
+                registered.create_game("Blocked")
+            with self.assertRaises(repo.WorkspaceConflict):
+                registered.create_game_from_knowledge("Blocked", game, _restored_knowledge(game))
+            with self.assertRaises(repo.WorkspaceConflict):
+                peer_repo.create_game("Blocked peer")
+            self.assertFalse((self.root / repo._NAMESPACE).exists())
+            self.assertFalse((peer / repo._NAMESPACE).exists())
+        finally:
+            release.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        created = registered.create_game("After release")
+        self.assertEqual(registered.create_game_from_knowledge(
+            "Restored", game, _restored_knowledge(game)), game)
+        self.assertEqual({row["id"] for row in registered.games()}, {created, game})
+        self.assertFalse((peer / repo._NAMESPACE).exists())
+
+    def test_creation_holds_peer_lock_through_publication(self):
+        import threading
+
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        publish = registered._publish_game
+
+        def probe_peer():
+            result = []
+
+            def probe():
+                try:
+                    with repo._root_lock(peer, repo._directory_id(peer)):
+                        result.append("acquired")
+                except repo.WorkspaceConflict:
+                    result.append("blocked")
+                except Exception as error:
+                    result.append(error)
+
+            thread = threading.Thread(target=probe, daemon=True)
+            thread.start()
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(result, ["blocked"])
+
+        def guarded_publish(*args):
+            probe_peer()
+            result = publish(*args)
+            probe_peer()
+            return result
+
+        with patch.object(registered, "_publish_game", side_effect=guarded_publish):
+            first = registered.create_game("Created")
+            game = "123e4567e89b42d3a456426614174000"
+            self.assertEqual(registered.create_game_from_knowledge(
+                "Restored", game, _restored_knowledge(game)), game)
+        self.assertEqual({row["id"] for row in registered.games()}, {first, game})
+        self.assertFalse((peer / repo._NAMESPACE).exists())
+
+# OpenAI-Codex_RestoreTestsZ: Keep all filesystem integration checks hosted-only.
+@unittest.skipUnless(_HOSTED, "Store56 integration requires the hosted test environment")
 class StoreIntegrationTests(unittest.TestCase):
     def test_restored_game_has_only_session_and_knowledge_audit(self):
         import sqlite3

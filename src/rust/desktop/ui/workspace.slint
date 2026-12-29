@@ -1,3 +1,4 @@
+// OpenAI-Codex_FirstLaunchZ
 // OpenAI-Codex_WorkspaceUI
 // OpenAI-Codex_WorkspaceFormsN
 // OpenAI-Codex_WorkspaceControlsO
@@ -615,6 +616,30 @@ export component WorkspacePage inherits Rectangle {
                                 : Desk.tx("New ZIP path", "New ZIP path", "新 ZIP 路徑", "新 ZIP 路徑", "新 ZIP 路径");
                             color: #a8bbc5;
                             font-size: 14px;
+                        }
+                        Text {
+                            text: Desk.tx("Enter an absolute local file path ending in .zip. Load an existing ZIP, or export to a new file. Existing files are never overwritten.", "Enter an absolute local file path ending in .zip. Load an existing ZIP, or export to a new file. Existing files are never overwritten.", "請輸入以 .zip 結尾的本機檔案絕對路徑。載入現有 ZIP，或匯出至新檔案。匯出不會覆寫現有檔案。", "請輸入以 .zip 結尾的本機檔案絕對路徑。載入現有 ZIP，或匯出至新檔案。匯出不會覆寫現有檔案。", "请输入以 .zip 结尾的本地文件绝对路径。载入现有 ZIP，或导出到新文件。导出不会覆盖现有文件。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: Desk.tx("Examples only. Replace the placeholders with your own folder and file names.", "Examples only. Replace the placeholders with your own folder and file names.", "以下僅為範例，請將佔位文字換成自己的資料夾及檔名。", "以下僅為範例，請將佔位文字換成自己的資料夾及檔名。", "以下仅为示例，请将占位文字换成自己的文件夹和文件名。");
+                            color: #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Windows: C:\\<folder>\\<name>.zip";
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
+                        }
+                        Text {
+                            text: "Linux: /home/<user>/<name>.zip";
+                            color: #eef5fa;
+                            font-size: 14px;
+                            wrap: char-wrap;
                         }
                         WorkField {
                             label: Desk.tx("Full ZIP path", "Full ZIP path", "完整 ZIP 路徑", "完整 ZIP 路徑", "完整 ZIP 路径");

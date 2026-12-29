@@ -2,6 +2,7 @@
 
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_MomentServiceX
+OpenAI-Codex_TimingInsightZ
 """
 
 from __future__ import annotations
@@ -259,6 +260,67 @@ def _anchors(book, state, clip_id):
     return rows
 
 
+_TIMING = (
+    "Human annotation timing (not measured key presses; equal may be the default): "
+    "earlier={earlier}, same={same}, later={later}, range={low:+d}..{high:+d} ms",
+    "Human annotation timing (not measured key presses; equal may be the default): "
+    "earlier={earlier}, same={same}, later={later}, range={low:+d}..{high:+d} ms",
+    "人工標註時間比較（非實際按鍵量測，同刻可能是預設時間）："
+    "較早={earlier}，同刻={same}，較晚={later}，範圍={low:+d}..{high:+d} 毫秒",
+    "人工標註時間比較（非實際按鍵量測，同刻可能是預設時間）："
+    "較早={earlier}，同刻={same}，較晚={later}，範圍={low:+d}..{high:+d} 毫秒",
+    "人工标注时间比较（非实际按键测量，同刻可能是默认时间）："
+    "较早={earlier}，同刻={same}，较晚={later}，范围={low:+d}..{high:+d} 毫秒",
+)
+
+
+def _timing_counts(book, state, features, clip, scope, selected_link):
+    """Compare recorded local reviews, never sync anchors or predicted inputs."""
+    if selected_link.binding_id is None:
+        return None
+    by_evidence = {f.evidence_id: f for f in features}
+    latest = {r["proposal_id"]: r for r in state["book"]["reviews"]}
+    target = tuple(getattr(selected_link, k) for k in _KINDS)
+    at_times = {}
+    for truth in book.confirmed_truths():
+        review = latest.get(truth.proposal_id)
+        if (review is None or review["sequence"] != truth.review_sequence
+                or review["reviewer_id"] != "local_user"
+                or review["decision"] not in ("confirm", "correct")):
+            continue
+        f = by_evidence.get(truth.evidence_id)
+        if (f is None or f.clip_id != clip["id"] or f.clip_sha256 != clip["sha256"]
+                or f.scope_id != scope.id or f.masks != tuple(tuple(r) for r in clip["masks"])):
+            continue
+        evidence = book.get_evidence(truth.evidence_id)
+        at = f.frame.at_ms
+        if (evidence is None or evidence.scope_id != scope.id
+                or not scope.start_ms <= at < scope.end_ms
+                or (evidence.start_ms, evidence.end_ms) not in (
+                    (at, at + 1), annotation_window(at, scope.start_ms, scope.end_ms))
+                or not evidence.start_ms <= truth.link.input_ms < evidence.end_ms):
+            continue
+        label = tuple(getattr(truth.link, k) for k in _KINDS)
+        # Keep conflicting labels and offsets until the entire timestamp is checked.
+        at_times.setdefault(at, set()).add((label, truth.link.input_ms - at))
+    offsets = []
+    for values in at_times.values():
+        if len(values) == 1:
+            label, offset = next(iter(values))
+            if label == target:
+                offsets.append(offset)
+    if len(offsets) < 2:
+        return None
+    return {"earlier": sum(v < 0 for v in offsets), "same": sum(v == 0 for v in offsets),
+            "later": sum(v > 0 for v in offsets), "low": min(offsets), "high": max(offsets)}
+
+
+def _append_timing(description, line):
+    # Optional information must never displace an otherwise valid review.
+    if line is None or len(description) + 1 + len(line) > 4096:
+        return description
+    return description + "\n" + line
+
 def selected_evidence(*, book, state, features, clip, proposal, knowledge,
                       language, game_id, revision) -> dict:
     """Build a bounded display and a comparison receipt for one selected proposal.
@@ -314,6 +376,12 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
                        and area["authorization_id"] == scope.authorization_id
                        and _rect(area["rect"]) == scope.rect and masks == f.masks
                        and start <= link.input_ms < end)
+        # Only the selected current scope can contribute historical comparisons.
+        counts = (_timing_counts(book, state, features, clip, scope, link)
+                  if can_correct else None)
+        line = (_TIMING[_LANGUAGES.index(language)].format(**counts)
+                if counts is not None else None)
+        description = _append_timing(description, line)
         state_bytes = _canonical(state)
         _need(len(state_bytes) <= _LIMIT)
         receipt = hashlib.sha256(_canonical({

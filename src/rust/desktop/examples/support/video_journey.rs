@@ -182,19 +182,50 @@ fn observations(ui: &DeskWindow, entry: &str) -> Option<Vec<(String, String, Str
 }
 
 // Parse the English projection emitted by studio_video_view::Moment::row.
-fn moment_change(detail: &str) -> Option<u16> {
-    let (change, movement) = detail.strip_prefix("Image change: ")?.split_once(" / 1000 · ")?;
-    let value = change.parse::<u16>().ok()?;
-    if value > 1000 || value.to_string() != change { return None; }
+// OpenAI-Codex_SceneCueHostZ
+// Parse the complete English detail. Local estimates are optional and never trusted as input.
+fn moment_change(detail: &str, at: u64, size: (u32, u32)) -> Option<u16> {
+    fn unsigned(s: &str) -> Option<u64> {
+        let n = s.parse::<u64>().ok()?;
+        (n.to_string() == s).then_some(n)
+    }
+    fn signed(s: &str) -> Option<i32> {
+        let n = s.parse::<i32>().ok()?;
+        (format!("{n:+}") == s && (-65535..=65535).contains(&n)).then_some(n)
+    }
+    let (base, local) = match detail.split_once(" · Central region ") {
+        Some((base, suffix)) => (base, Some(suffix)),
+        None => (detail, None),
+    };
+    let (change, movement) = base.strip_prefix("Image change: ")?.split_once(" / 1000 · ")?;
+    let value = u16::try_from(unsigned(change)?).ok()?;
+    if value > 1000 { return None; }
     if movement != "Image-wide displacement cannot be estimated" {
         let (horizontal, vertical) = movement.split_once(" · ")?;
-        let displacement = |text: &str, prefix: &str| -> Option<i32> {
-            let number = text.strip_prefix(prefix)?.strip_suffix(" pixels")?;
-            let n = number.parse::<i32>().ok()?;
-            ((-65535..=65535).contains(&n) && format!("{n:+}") == number).then_some(n)
-        };
-        displacement(horizontal, "Estimated image-wide horizontal displacement: ")?;
-        displacement(vertical, "Estimated image-wide vertical displacement: ")?;
+        signed(horizontal.strip_prefix("Estimated image-wide horizontal displacement: ")?
+            .strip_suffix(" pixels")?)?;
+        signed(vertical.strip_prefix("Estimated image-wide vertical displacement: ")?
+            .strip_suffix(" pixels")?)?;
+    }
+    if let Some(local) = local {
+        if local == "cannot be confirmed" {
+            if at == 0 { return None; }
+        } else {
+            let (times, rest) = local.strip_prefix("estimate ")?.split_once(" ms · ")?;
+            let (start, end) = times.split_once('→')?;
+            let (start, end) = (unsigned(start)?, unsigned(end)?);
+            if end != at || start >= end || end - start > 250 || size.0 < 64 || size.1 < 64 {
+                return None;
+            }
+            let (x, rest) = rest.strip_prefix("Horizontal: ")?.split_once(" pixels · Vertical: ")?;
+            let (y, change) = rest.split_once(" pixels · Image change: ")?;
+            let (x, y) = (signed(x)?, signed(y)?);
+            let change = unsigned(change.strip_suffix(" / 1000")?)?;
+            let (cw, ch) = (size.0 / 16, size.1 / 16);
+            if (x == 0 && y == 0) || x.unsigned_abs() > cw.checked_mul(2)?
+                || y.unsigned_abs() > ch.checked_mul(2)? || x.unsigned_abs() % cw != 0
+                || y.unsigned_abs() % ch != 0 || !(1..=1000).contains(&change) { return None; }
+        }
     }
     Some(value)
 }
@@ -207,11 +238,11 @@ fn moment_index(ui: &DeskWindow, at: &str) -> Option<usize> {
     let mut selected = None;
     for (i, expected) in ["0", "500"].iter().enumerate() {
         let row = rows.row_data(i)?;
-        let change = moment_change(row.detail.as_str())?;
+        let change = moment_change(row.detail.as_str(), expected.parse().ok()?, (64, 48))?;
         if row.title.as_str() != *expected || row.status.as_str() != "Annotation window: 0–999 ms"
             || (i == 0 && (change != 0 || row.detail.as_str()
                 != "Image change: 0 / 1000 · Image-wide displacement cannot be estimated"))
-            || (i == 1 && change == 0) { return None; }
+            || (i == 1 && (change == 0 || !row.detail.as_str().ends_with(" · Central region cannot be confirmed"))) { return None; }
         if *expected == at { selected = Some(i); }
     }
     selected
@@ -717,5 +748,35 @@ pub(super) fn run(zip: PathBuf) {
     } else {
         eprintln!("SHADOWPLAYER_JOURNEY_FAILED {}", probe.failure.unwrap_or("video_exit"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod scene_cue_detail_tests {
+    use super::moment_change;
+
+    #[test]
+    fn checks_complete_local_estimates_and_legacy_detail() {
+        let base = "Image change: 0 / 1000 · Image-wide displacement cannot be estimated";
+        let estimate = format!("{base} · Central region estimate 460→500 ms · Horizontal: +8 pixels · Vertical: -8 pixels · Image change: 125 / 1000");
+        assert_eq!(moment_change(base, 0, (64, 48)), Some(0));
+        assert_eq!(moment_change(&format!("{base} · Central region cannot be confirmed"), 500, (64, 48)), Some(0));
+        assert_eq!(moment_change(&estimate, 500, (128, 128)), Some(0));
+        assert_eq!(moment_change(&estimate, 500, (64, 48)), None);
+        assert_eq!(moment_change(&estimate, 501, (128, 128)), None);
+        assert_eq!(moment_change(&format!("{base} · Central region cannot be confirmed"), 0, (64, 48)), None);
+        for invalid in [
+            estimate.replace("460→500", "500→500"),
+            estimate.replace("460→500", "249→500"),
+            estimate.replace("+8 pixels", "8 pixels"),
+            estimate.replace("+8 pixels", "+9 pixels"),
+            estimate.replace("-8 pixels", "-24 pixels"),
+            estimate.replace("125 / 1000", "1001 / 1000"),
+            estimate.replace("125 / 1000", "0125 / 1000"),
+            format!("{estimate} extra"),
+            format!("{base} · Central region cannot be confirmed extra"),
+        ] {
+            assert_eq!(moment_change(&invalid, 500, (128, 128)), None);
+        }
     }
 }

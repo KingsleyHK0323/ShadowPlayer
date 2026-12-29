@@ -2,6 +2,7 @@
 
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_MomentServiceX
+OpenAI-Codex_TimingInsightZ
 """
 
 from copy import deepcopy
@@ -63,6 +64,45 @@ def fixture():
     return book, state, features, a, b, knowledge
 
 
+def timing_fixture(rows):
+    from shadowplayer_worker.app.native_video_moments import annotation_window
+
+    book = EvidenceBook()
+    scopes = {
+        "A": AuthorizedScope("scopeA", "clipA", "authA", 0, 5000, (0, 0, 64, 48)),
+        "B": AuthorizedScope("scopeB", "clipB", "authB", 0, 5000, (0, 0, 64, 48)),
+        "old": AuthorizedScope("scopeOld", "clipA", "authOld", 0, 5000, (0, 0, 80, 60)),
+    }
+    for scope in scopes.values():
+        book.add_scope(scope)
+    features = []
+    masks = ((0, 0, 8, 8),)
+    for index, (which, at, input_ms, binding, decision, reviewer) in enumerate(rows):
+        scope = scopes[which]
+        eid, pid = "e" + str(index), "p" + str(index)
+        book.add_evidence(Evidence(eid, scope.id, *annotation_window(at, 0, 5000)))
+        link = InputLink(binding, "obj1", input_ms, "card1")
+        book.add_proposal(Proposal(pid, eid, "local_model", link))
+        if decision is not None:
+            book.review(pid, reviewer, decision, at)
+        digest = ("b" if which == "B" else "a") * 64
+        features.append(FeatureEvidence(eid, scope.clip_id, digest, scope.id, masks,
+                                        Frame(at, (at % 256,) * 64, 0, None, None)))
+    clips = []
+    for key, digest in (("A", "a"), ("B", "b")):
+        scope = scopes[key]
+        clips.append({"id": scope.clip_id, "sha256": digest * 64, "path": "private-source-path",
+                      "start": 0, "end": 5000, "masks": [list(r) for r in masks],
+                      "area": {"scope_id": scope.id, "authorization_id": scope.authorization_id,
+                               "rect": list(scope.rect)}})
+    features = tuple(features)
+    state = {"version": 1, "clips": clips, "book": json.loads(book.to_json()),
+             "features": [f._data() for f in features], "configurations": [], "sync": []}
+    knowledge = {"binding_id": {"bind1": "First", "bind2": "Second"},
+                 "object_id": {"obj1": "Object"}, "card_id": {"card1": "Card"}}
+    return book, state, features, book.get_proposal("p0"), book.get_proposal("p1"), knowledge
+
+
 def select(data, **overrides):
     book, state, features, a, _b, knowledge = data
     args = dict(book=book, state=state, features=features, clip=state["clips"][0],
@@ -96,6 +136,72 @@ class VideoReviewProjectionTests(unittest.TestCase):
         state["book"] = json.loads(bad.to_json())
         with self.assertRaises(ValueError):
             select((bad, state, features, bad.get_proposal("propA"), bad.get_proposal("propB"), knowledge))
+
+    def test_timing_uses_only_distinct_confirmed_matching_frames(self):
+        data = timing_fixture([
+            ("A", 1000, 1000, "bind1", "confirm", "local_user"),
+            ("A", 0, 0, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind1", "confirm", "local_user"),
+            ("A", 3000, 3100, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind1", "confirm", "local_user"),
+        ])
+        for lang in ("en-US", "en-GB", "zh-HK", "zh-TW", "zh-CN"):
+            with self.subTest(lang=lang):
+                text = select(data, language=lang)["description"]
+                self.assertIn("-100", text)
+                self.assertIn("+100", text)
+                self.assertIn("earlier=1, same=2, later=1" if lang.startswith("en-")
+                              else "同刻=2", text)
+                self.assertIn("not measured key presses" if lang.startswith("en-")
+                              else ("非实际按键测量" if lang == "zh-CN" else "非實際按鍵量測"), text)
+                self.assertNotIn("private-source-path", text)
+
+    def test_timing_conflicts_cross_scope_and_untrusted_reviews_do_not_vote(self):
+        base = [
+            ("A", 1000, 1000, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind1", "confirm", "local_user"),
+        ]
+        extras = [
+            ("A", 2000, 2000, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind2", "confirm", "local_user"),
+        ]
+        for conflict in extras:
+            with self.subTest(conflict=conflict):
+                text = select(timing_fixture(base + [conflict]))["description"]
+                self.assertNotIn("Human annotation timing", text)
+        for extra in [
+            ("B", 2000, 1900, "bind1", "confirm", "local_user"),
+            ("old", 2000, 1900, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind1", "reject", "local_user"),
+            ("A", 2000, 1900, "bind1", None, "local_user"),
+            ("A", 2000, 1900, "bind1", "confirm", "imported"),
+            ("A", 2000, 1900, "unknown", "confirm", "local_user"),
+            ("A", 2000, 1900, None, "confirm", "local_user"),
+        ]:
+            with self.subTest(extra=extra):
+                text = select(timing_fixture([base[0], extra]))["description"]
+                self.assertNotIn("Human annotation timing", text)
+
+    def test_timing_uses_latest_correction_and_rejection(self):
+        data = timing_fixture([
+            ("A", 1000, 1000, "bind1", "confirm", "local_user"),
+            ("A", 2000, 1900, "bind2", "confirm", "local_user"),
+        ])
+        book, state = data[:2]
+        book.review("p1", "local_user", "correct", 2000, InputLink("bind1", "obj1", 2100, "card1"))
+        state["book"] = json.loads(book.to_json())
+        self.assertIn("earlier=0, same=1, later=1", select(data)["description"])
+        book.review("p1", "local_user", "reject", 2000)
+        state["book"] = json.loads(book.to_json())
+        self.assertNotIn("Human annotation timing", select(data)["description"])
+
+    def test_optional_timing_does_not_displace_a_full_description(self):
+        from shadowplayer_worker.app.native_video_review import _append_timing
+
+        full = "x" * 4096
+        self.assertEqual(_append_timing(full, "summary"), full)
+        self.assertEqual(_append_timing("x" * 4088, "summary"), "x" * 4088 + "\nsummary")
+        self.assertEqual(_append_timing(full, None), full)
 
     def test_only_selected_clip_in_persisted_order(self):
         book, state, _features, a, b, _knowledge = fixture()

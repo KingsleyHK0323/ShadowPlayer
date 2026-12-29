@@ -1,3 +1,4 @@
+//! OpenAI-Codex_SceneCueHostZ
 //! OpenAI-Codex_MomentHostX
 //! OpenAI-Codex_InventoryHostY
 //! Strict local video view and Slint projection.
@@ -80,6 +81,9 @@ fn required_i32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D
     Option::<i32>::deserialize(d)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalCue { NoHistory, Unknown, Estimate(super::video_features::RegionCue) }
+
 impl Moment {
     pub fn valid_for(&self, start: u64, end: u64) -> bool {
         let window = (self.frame_ms.saturating_sub(1000).max(start),
@@ -95,7 +99,7 @@ impl Moment {
             }
     }
 
-    fn row(&self, lang: i32) -> VideoEntry {
+    fn row(&self, lang: i32, cue: LocalCue) -> VideoEntry {
         let label = crate::messages::tr(lang, "Image change", "Image change", "畫面變化", "畫面變化", "画面变化");
         let movement = match (self.dx, self.dy) {
             (Some(x), Some(y)) => {
@@ -114,8 +118,26 @@ impl Moment {
         };
         let window = crate::messages::tr(lang, "Annotation window", "Annotation window",
             "可標註時間窗", "可標註時間窗", "可标注时间窗");
+        let central = crate::messages::tr(lang, "Central region estimate", "Central region estimate",
+            "中央區域估計", "中央區域估算", "中央区域估计");
+        let unavailable = crate::messages::tr(lang, "Central region cannot be confirmed",
+            "Central region cannot be confirmed", "無法確認中央區域", "無法確認中央區域", "无法确认中央区域");
+        let horizontal = crate::messages::tr(lang, "Horizontal", "Horizontal", "水平", "水平", "水平");
+        let vertical = crate::messages::tr(lang, "Vertical", "Vertical", "垂直", "垂直", "垂直");
+        let unit = crate::messages::tr(lang, "pixels", "pixels", "像素", "像素", "像素");
+        let local = match cue {
+            LocalCue::NoHistory => String::new(),
+            LocalCue::Unknown => format!(" · {unavailable}"),
+            LocalCue::Estimate(c) => match self.frame_ms.checked_sub(c.elapsed_ms) {
+                Some(start) if start < self.frame_ms && c.elapsed_ms <= 250
+                    && (1..=1000).contains(&c.change_milli) && (c.dx_px != 0 || c.dy_px != 0) =>
+                    format!(" · {central} {start}→{} ms · {horizontal}: {:+} {unit} · {vertical}: {:+} {unit} · {label}: {} / 1000",
+                        self.frame_ms, c.dx_px, c.dy_px, c.change_milli),
+                _ => format!(" · {unavailable}"),
+            },
+        };
         VideoEntry { title: self.frame_ms.to_string().into(),
-            detail: format!("{label}: {} / 1000 · {movement}", self.change_milli).into(),
+            detail: format!("{label}: {} / 1000 · {movement}{local}", self.change_milli).into(),
             status: format!("{window}: {}–{} ms", self.start_ms, self.end_ms - 1).into() }
     }
 }
@@ -348,9 +370,17 @@ impl View {
     }
 
     pub(super) fn paint_moments(ui: &DeskWindow, moments: &[Moment]) {
+        Self::paint_moments_with_cues(ui, moments, &[]);
+    }
+
+    pub(super) fn paint_moments_with_cues(ui: &DeskWindow, moments: &[Moment],
+        cues: &[LocalCue]) {
         let lang = ui.global::<Desk>().get_lang();
+        // Mismatched batches never attach a cue to another row.
+        let aligned = cues.len() == moments.len();
         ui.global::<Studio>().set_v_moments(slint::ModelRc::new(slint::VecModel::from(
-            moments.iter().map(|m| m.row(lang)).collect::<Vec<_>>())));
+            moments.iter().enumerate().map(|(i, m)|
+                m.row(lang, if aligned { cues[i] } else { LocalCue::NoHistory })).collect::<Vec<_>>())));
     }
 
     pub(super) fn clear_evidence(ui: &DeskWindow) {
@@ -477,5 +507,39 @@ impl View {
         s.set_v_can_unlink(known && self.cleanup_allowed() && self.can_unlink);
         s.set_v_can_clear_cache(known && self.cleanup_allowed() && self.can_clear_cache);
         s.set_v_can_delete_original(known && self.cleanup_allowed() && self.can_delete_original);
+    }
+}
+
+#[cfg(test)]
+mod scene_cue_rows {
+    use super::{LocalCue, Moment};
+    use super::super::video_features::RegionCue;
+
+    #[test]
+    fn local_details_are_optional_and_localized() {
+        let moment = Moment { frame_ms:500, start_ms:0, end_ms:1000, change_milli:25, dx:None, dy:None };
+        let cue = RegionCue { dx_px:8, dy_px:-8, change_milli:125, elapsed_ms:40 };
+        for (lang, estimate, unknown) in [
+            (0, "Central region estimate", "Central region cannot be confirmed"),
+            (1, "Central region estimate", "Central region cannot be confirmed"),
+            (2, "中央區域估計", "無法確認中央區域"),
+            (3, "中央區域估算", "無法確認中央區域"),
+            (4, "中央区域估计", "无法确认中央区域"),
+        ] {
+            let base = moment.row(lang, LocalCue::NoHistory);
+            let shown = moment.row(lang, LocalCue::Estimate(cue));
+            let missing = moment.row(lang, LocalCue::Unknown);
+            assert!(!base.detail.as_str().contains(estimate));
+            assert!(shown.detail.as_str().contains(estimate));
+            assert!(shown.detail.as_str().contains("460→500 ms"));
+            assert!(shown.detail.as_str().contains("+8"));
+            assert!(shown.detail.as_str().contains("-8"));
+            assert!(missing.detail.as_str().ends_with(unknown));
+            assert_eq!(base.title, shown.title);
+            assert_eq!(base.status, shown.status);
+        }
+        let invalid = RegionCue { elapsed_ms:501, ..cue };
+        assert!(moment.row(0, LocalCue::Estimate(invalid)).detail.as_str()
+            .ends_with("Central region cannot be confirmed"));
     }
 }

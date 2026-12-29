@@ -1,0 +1,420 @@
+//! Bounded, conservative local motion estimates from masked cell averages.
+//! OpenAI-Codex_SceneCueZ
+
+use super::{Rect, RegionCue, RegionScope};
+
+const SIDE: usize = 16;
+const CELLS: usize = SIDE * SIDE;
+const SEARCH: i32 = 2;
+const MAX_GAP_MS: u64 = 250;
+
+pub(super) struct GridBuilder {
+    sums: [u64; CELLS],
+    cell_w: u32,
+    cell_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+}
+
+impl GridBuilder {
+    pub(super) fn new(rect: Rect, scope: RegionScope) -> Option<Self> {
+        if scope.session == 0 || scope.authorization == 0 || rect.w < 64 || rect.h < 64 {
+            return None;
+        }
+        // Center the largest equal-cell grid inside the authorized crop.
+        let cell_w = rect.w / SIDE as u32;
+        let cell_h = rect.h / SIDE as u32;
+        Some(Self { sums: [0; CELLS], cell_w, cell_h,
+            pad_x: (rect.w - cell_w * SIDE as u32) / 2,
+            pad_y: (rect.h - cell_h * SIDE as u32) / 2 })
+    }
+
+    pub(super) fn add(&mut self, x: u32, y: u32, luma: u8) {
+        if x < self.pad_x || y < self.pad_y { return; }
+        let x = x - self.pad_x;
+        let y = y - self.pad_y;
+        if x >= self.cell_w * SIDE as u32 || y >= self.cell_h * SIDE as u32 { return; }
+        let cell = (y / self.cell_h) as usize * SIDE + (x / self.cell_w) as usize;
+        self.sums[cell] += u64::from(luma);
+    }
+
+    fn finish(self, rect: Rect, masks: &[Rect]) -> Grid {
+        let area = u64::from(self.cell_w) * u64::from(self.cell_h);
+        let mut values = [0; CELLS];
+        let mut visible = [true; CELLS];
+        for i in 0..CELLS {
+            values[i] = (self.sums[i] / area) as u8;
+            let x = rect.x + self.pad_x + (i % SIDE) as u32 * self.cell_w;
+            let y = rect.y + self.pad_y + (i / SIDE) as u32 * self.cell_h;
+            // Exclude the entire cell if any of its pixels were masked.
+            visible[i] = !masks.iter().any(|m| x < m.x + m.w && m.x < x + self.cell_w
+                && y < m.y + m.h && m.y < y + self.cell_h);
+        }
+        Grid { values, visible, cell_w: self.cell_w, cell_h: self.cell_h }
+    }
+}
+
+struct Grid {
+    values: [u8; CELLS],
+    visible: [bool; CELLS],
+    cell_w: u32,
+    cell_h: u32,
+}
+
+impl Grid {
+    fn get(&self, x: i32, y: i32) -> Option<u8> {
+        if !(0..SIDE as i32).contains(&x) || !(0..SIDE as i32).contains(&y) {
+            return None;
+        }
+        let i = y as usize * SIDE + x as usize;
+        self.visible[i].then_some(self.values[i])
+    }
+}
+
+type Point = (i32, i32);
+type Match = (Point, u32, i32);
+
+fn texture(grid: &Grid, points: &[Point]) -> bool {
+    if points.len() < 12 { return false; }
+    let Some(sum) = points.iter().try_fold(0i32, |sum, &(x, y)| {
+        Some(sum + i32::from(grid.get(x, y)?))
+    }) else { return false };
+    // A single bright pixel or a flat patch cannot establish a match.
+    let spread: i32 = points.iter().map(|&(x, y)| {
+        (i32::from(grid.get(x, y).unwrap()) * points.len() as i32 - sum).abs()
+    }).sum();
+    let n = points.len() as i32;
+    let mut below = 0;
+    let mut above = 0;
+    for &(x, y) in points {
+        let d = i32::from(grid.get(x, y).unwrap()) * n - sum;
+        if d <= -8 * n { below += 1; }
+        if d >= 8 * n { above += 1; }
+    }
+    spread >= 10 * n * n && below >= 3 && above >= 3
+}
+
+fn distance(a: &Grid, b: &Grid, points: &[Point], delta: Point) -> Option<(u32, i32)> {
+    let mut absolute = 0u32;
+    let mut signed = 0i32;
+    for &(x, y) in points {
+        let d = i32::from(b.get(x + delta.0, y + delta.1)?) - i32::from(a.get(x, y)?);
+        absolute += d.unsigned_abs();
+        signed += d;
+    }
+    let n = points.len() as i32;
+    if n == 0 { return None; }
+    Some((absolute * 1000 / n as u32, signed * 1000 / n))
+}
+
+fn best_match(a: &Grid, b: &Grid, points: &[Point]) -> Option<Match> {
+    if !texture(a, points) { return None; }
+    let mut best: Option<Match> = None;
+    let mut second = u32::MAX;
+    for dy in -SEARCH..=SEARCH {
+        for dx in -SEARCH..=SEARCH {
+            // Missing evidence in any candidate makes uniqueness unprovable.
+            let (score, signed) = distance(a, b, points, (dx, dy))?;
+            if best.is_none_or(|(_, old, _)| score < old) {
+                if let Some((_, old, _)) = best { second = old; }
+                best = Some(((dx, dy), score, signed));
+            } else if score < second {
+                second = score;
+            }
+        }
+    }
+    let found = best?;
+    if second.saturating_sub(found.1) < 2500 { return None; }
+    Some(found)
+}
+
+fn estimate(a: &Grid, b: &Grid, elapsed_ms: u64) -> Option<RegionCue> {
+    let center: Vec<Point> = (6..10).flat_map(|y| (6..10).map(move |x| (x, y))).collect();
+    // Keep the same background support for every offset, including reverse checks.
+    let mut background = Vec::new();
+    for y in 2..14 {
+        for x in 2..14 {
+            if (4..12).contains(&x) && (4..12).contains(&y) { continue; }
+            let safe = (-SEARCH..=SEARCH).all(|dy| (-SEARCH..=SEARCH).all(|dx|
+                a.get(x + dx, y + dy).is_some() && b.get(x + dx, y + dy).is_some()));
+            if safe { background.push((x, y)); }
+        }
+    }
+    if background.len() < 48 { return None; }
+    let (bg, bg_score, bg_light) = best_match(a, b, &background)?;
+    let (back_bg, back_score, back_light) = best_match(b, a, &background)?;
+    // Camera motion, scene changes, and systematic lighting shifts are ambiguous.
+    if bg != (0, 0) || back_bg != (0, 0) || bg_score > 1000 || back_score > 1000
+        || bg_light.unsigned_abs() > 500 || back_light.unsigned_abs() > 500
+    { return None; }
+    let (delta, score, light) = best_match(a, b, &center)?;
+    // A zero grid offset cannot establish motion below the cell resolution.
+    if delta == (0, 0) || score > 8000 || light.unsigned_abs() > 1000 { return None; }
+    let moved: Vec<Point> = center.iter().map(|&(x, y)| (x + delta.0, y + delta.1)).collect();
+    let (reverse, reverse_score, reverse_light) = best_match(b, a, &moved)?;
+    if reverse != (-delta.0, -delta.1) || reverse_score > 8000
+        || reverse_light.unsigned_abs() > 1000
+    { return None; }
+    let (fixed_change, _) = distance(a, b, &center, (0, 0))?;
+    if fixed_change < 2000 { return None; } // Identical or near-identical patches give no cue.
+    let change_milli = (u64::from(fixed_change) / 255).min(1000) as u16;
+    Some(RegionCue { dx_px: delta.0 * a.cell_w as i32, dy_px: delta.1 * a.cell_h as i32,
+        change_milli, elapsed_ms })
+}
+
+struct Sample {
+    at_ms: u64,
+    source: (u32, u32),
+    rect: Rect,
+    masks: Vec<Rect>,
+    scope: RegionScope,
+    grid: Grid,
+}
+
+#[derive(Default)]
+pub(super) struct RegionState {
+    previous: Option<Sample>,
+}
+
+impl RegionState {
+    pub(super) fn clear(&mut self) { self.previous = None; }
+
+    pub(super) fn push(&mut self, builder: GridBuilder, at_ms: u64, source: (u32, u32),
+        rect: Rect, masks: &[Rect], scope: RegionScope) -> Option<RegionCue>
+    {
+        let grid = builder.finish(rect, masks);
+        let mut cue = None;
+        if let Some(old) = &self.previous {
+            if old.scope == scope && old.source == source && old.rect == rect && old.masks.as_slice() == masks {
+                let Some(elapsed) = at_ms.checked_sub(old.at_ms) else {
+                    self.clear();
+                    return None;
+                };
+                if elapsed == 0 {
+                    self.clear();
+                    return None;
+                }
+                if elapsed <= MAX_GAP_MS {
+                    cue = estimate(&old.grid, &grid, elapsed).filter(|cue| cue.valid_for(rect));
+                }
+            }
+        }
+        self.previous = Some(Sample { at_ms, source, rect, masks: masks.to_vec(), scope, grid });
+        cue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GridBuilder;
+    use super::super::{FeatureExtractor, Rect, RegionScope};
+
+    const RECT: Rect = Rect { x: 0, y: 0, w: 160, h: 160 };
+    const SCOPE: RegionScope = RegionScope { session: 1, authorization: 2 };
+
+    fn shade(x: i32, y: i32, salt: u32) -> u8 {
+        let mut n = (x as u32).wrapping_add((y as u32).wrapping_mul(16))
+            .wrapping_add(salt).wrapping_mul(0x9e37_79b9);
+        n ^= n >> 16;
+        n = n.wrapping_mul(0x85eb_ca6b);
+        n ^= n >> 13;
+        (30 + n % 190) as u8
+    }
+
+    fn local(dx: i32, dy: i32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(160 * 160 * 3);
+        for py in 0..160 {
+            for px in 0..160 {
+                let x = px / 10;
+                let y = py / 10;
+                let v = if (6 + dx..10 + dx).contains(&x) && (6 + dy..10 + dy).contains(&y) {
+                    shade(x - dx, y - dy, 337)
+                } else { shade(x, y, 17) };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        rgb
+    }
+
+    fn push(extractor: &mut FeatureExtractor, at: u64, rgb: Vec<u8>, masks: &[Rect], scope: RegionScope)
+        -> super::super::FeatureFrame
+    {
+        extractor.push_scoped(at, rgb, (160, 160), RECT, masks, false, scope).unwrap()
+    }
+
+    #[test]
+    fn estimates_only_unique_reversible_local_motion() {
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (1, -1)] {
+            let mut extractor = FeatureExtractor::default();
+            assert!(push(&mut extractor, 10, local(0, 0), &[], SCOPE).region_cue.is_none());
+            let frame = push(&mut extractor, 110, local(dx, dy), &[], SCOPE);
+            let cue = frame.region_cue.expect("distinct local motion");
+            assert_eq!((cue.dx_px, cue.dy_px, cue.elapsed_ms), (dx * 10, dy * 10, 100));
+            assert!((1..=1000).contains(&cue.change_milli));
+        }
+    }
+
+    #[test]
+    fn masked_pixels_cannot_supply_evidence() {
+        let corner = Rect { x: 0, y: 0, w: 5, h: 5 };
+        let mut a = FeatureExtractor::default();
+        let mut b = FeatureExtractor::default();
+        let altered = |dx: i32, value: u8| {
+            let mut rgb = local(dx, 0);
+            for y in 0..5 { for x in 0..5 {
+                let i = (y * 160 + x) * 3;
+                rgb[i..i + 3].fill(value);
+            }}
+            rgb
+        };
+        push(&mut a, 1, altered(0, 0), &[corner], SCOPE);
+        push(&mut b, 1, altered(0, 255), &[corner], SCOPE);
+        let ca = push(&mut a, 50, altered(1, 0), &[corner], SCOPE).region_cue;
+        let cb = push(&mut b, 50, altered(1, 255), &[corner], SCOPE).region_cue;
+        assert_eq!(ca, cb);
+        assert!(ca.is_some());
+        let center = Rect { x: 61, y: 61, w: 1, h: 1 };
+        assert!(push(&mut a, 100, local(0, 0), &[center], SCOPE).region_cue.is_none());
+        assert!(push(&mut a, 150, local(1, 0), &[center], SCOPE).region_cue.is_none());
+    }
+
+    #[test]
+    fn no_cue_for_repeats_gaps_reversal_or_reset() {
+        let mut e = FeatureExtractor::default();
+        assert!(push(&mut e, 10, local(0, 0), &[], SCOPE).region_cue.is_none());
+        assert!(push(&mut e, 10, local(1, 0), &[], SCOPE).region_cue.is_none());
+        assert!(push(&mut e, 20, local(0, 0), &[], SCOPE).region_cue.is_none());
+        assert!(push(&mut e, 30, local(0, 0), &[], SCOPE).region_cue.is_none());
+        assert!(push(&mut e, 281, local(1, 0), &[], SCOPE).region_cue.is_none());
+        assert!(e.push_scoped(280, local(0, 0), (160, 160), RECT, &[], false, SCOPE).is_err());
+        assert!(push(&mut e, 300, local(0, 0), &[], SCOPE).region_cue.is_none());
+        e.reset_region_cue();
+        assert!(push(&mut e, 320, local(1, 0), &[], SCOPE).region_cue.is_none());
+    }
+
+    #[test]
+    fn rejects_scene_pan_lighting_flat_and_repeating_texture() {
+        let base = local(0, 0);
+        let mut pan = vec![0; base.len()];
+        for y in 0..160 { for x in 0..160 {
+            let dst = (y * 160 + x) * 3;
+            let src = (y * 160 + (x + 150) % 160) * 3;
+            pan[dst..dst + 3].copy_from_slice(&base[src..src + 3]);
+        }}
+        let light: Vec<u8> = base.iter().map(|v| v.saturating_add(12)).collect();
+        let mut repeat = Vec::new();
+        for y in 0..160 { for x in 0..160 {
+            let v = if (x / 10 + y / 10) % 2 == 0 { 50 } else { 180 };
+            repeat.extend_from_slice(&[v, v, v]);
+        }}
+        let shifted_repeat: Vec<u8> = repeat.iter().map(|v| if *v == 50 { 180 } else { 50 }).collect();
+        for (first, second) in [(base.clone(), pan), (base, light),
+            (vec![0; 160 * 160 * 3], vec![0; 160 * 160 * 3]), (repeat.clone(), repeat.clone()), (repeat, shifted_repeat)]
+        {
+            let mut e = FeatureExtractor::default();
+            push(&mut e, 1, first, &[], SCOPE);
+            assert!(push(&mut e, 50, second, &[], SCOPE).region_cue.is_none());
+        }
+    }
+
+    #[test]
+    fn centered_grid_uses_source_mask_boundaries() {
+        use super::super::RegionCue;
+        let rect = Rect { x: 10, y: 20, w: 163, h: 175 };
+        let mut grid = GridBuilder::new(rect, SCOPE).unwrap();
+        assert_eq!((grid.cell_w, grid.cell_h, grid.pad_x, grid.pad_y), (10, 10, 1, 7));
+        for y in 0..rect.h { for x in 0..rect.w {
+            let inside = (1..161).contains(&x) && (7..167).contains(&y);
+            grid.add(x, y, if inside { 80 } else { 255 });
+        }}
+        let outside = Rect { x: 10, y: 26, w: 1, h: 1 };
+        let first = Rect { x: 11, y: 27, w: 1, h: 1 };
+        let last = Rect { x: 170, y: 186, w: 1, h: 1 };
+        let visible = grid.finish(rect, &[outside, first, last]);
+        assert_eq!(visible.values, [80; 256]);
+        assert!(!visible.visible[0] && !visible.visible[255]);
+        assert!(visible.visible[1] && visible.visible[254]);
+        let border = GridBuilder::new(rect, SCOPE).unwrap().finish(rect, &[outside]);
+        assert!(border.visible.iter().all(|v| *v));
+        let full = GridBuilder::new(rect, SCOPE).unwrap().finish(rect, &[rect]);
+        assert!(full.visible.iter().all(|v| !*v));
+        assert!(super::estimate(&full, &full, 10).is_none());
+        let hd = GridBuilder::new(Rect { x: 0, y: 0, w: 1920, h: 1080 }, SCOPE).unwrap();
+        assert_eq!((hd.cell_w, hd.cell_h, hd.pad_x, hd.pad_y), (120, 67, 0, 4));
+        assert!(RegionCue { dx_px: 120, dy_px: 67, change_milli: 1, elapsed_ms: 10 }
+            .valid_for(Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+    }
+
+    #[test]
+    fn unscoped_frames_and_invalid_cues_cannot_be_reused() {
+        use super::super::RegionCue;
+        let mut e = FeatureExtractor::default();
+        push(&mut e, 1, local(0, 0), &[], SCOPE);
+        assert!(e.push(20, local(1, 0), (160, 160), RECT, &[], false).unwrap().region_cue.is_none());
+        assert!(push(&mut e, 40, local(0, 0), &[], SCOPE).region_cue.is_none());
+        let valid = RegionCue { dx_px: 10, dy_px: 0, change_milli: 12, elapsed_ms: 250 };
+        assert!(valid.valid_for(RECT));
+        assert!(!RegionCue { dx_px: 0, ..valid }.valid_for(RECT));
+        assert!(!RegionCue { dx_px: 1, ..valid }.valid_for(RECT));
+        assert!(!RegionCue { elapsed_ms: 251, ..valid }.valid_for(RECT));
+        assert!(!RegionCue { change_milli: 1001, ..valid }.valid_for(RECT));
+        assert!(!valid.valid_for(Rect { w: 1, ..RECT }));
+    }
+
+    #[test]
+    fn scope_geometry_and_mask_changes_never_pair() {
+        let mut e = FeatureExtractor::default();
+        push(&mut e, 1, local(0, 0), &[], SCOPE);
+        let other = RegionScope { authorization: 3, ..SCOPE };
+        assert!(push(&mut e, 30, local(1, 0), &[], other).region_cue.is_none());
+        let other_session = RegionScope { session: 4, ..other };
+        assert!(push(&mut e, 60, local(0, 0), &[], other_session).region_cue.is_none());
+        let mask = [Rect { x: 0, y: 0, w: 1, h: 1 }];
+        assert!(push(&mut e, 90, local(1, 0), &mask, other_session).region_cue.is_none());
+        let larger = (176, 160);
+        assert!(e.push_scoped(120, local(0, 0), larger, RECT, &mask, false, other_session)
+            .unwrap().region_cue.is_none());
+        let shifted = Rect { x: 16, ..RECT };
+        assert!(e.push_scoped(150, local(1, 0), larger, shifted, &mask, false, other_session)
+            .unwrap().region_cue.is_none());
+        let invalid = RegionScope { session: 0, ..other_session };
+        assert!(e.push_scoped(180, local(0, 0), (160, 160), RECT, &[], false, invalid).is_err());
+        assert!(push(&mut e, 210, local(1, 0), &[], other_session).region_cue.is_none());
+    }
+
+    #[test]
+    fn new_authorization_mask_and_earlier_time_never_reuse_bright_frames() {
+        let mut e = FeatureExtractor::default();
+        let first = push(&mut e, 900, local(0, 0), &[], SCOPE);
+        assert_eq!(first.feature.change_milli, 0);
+        let moved = push(&mut e, 950, local(1, 0), &[], SCOPE);
+        assert!(moved.region_cue.is_some());
+        let scope = RegionScope { authorization: 3, ..SCOPE };
+        let mask = [Rect { x: 0, y: 0, w: 5, h: 5 }];
+        let fresh = push(&mut e, 10, local(0, 0), &mask, scope);
+        assert_eq!((fresh.feature.change_milli, fresh.feature.dx, fresh.feature.dy), (0, None, None));
+        assert!(fresh.region_cue.is_none());
+        let next = push(&mut e, 60, local(1, 0), &mask, scope);
+        assert!(next.region_cue.is_some());
+        assert!(e.push_scoped(59, local(0, 0), (160, 160), RECT, &mask, false, scope).is_err());
+        e.reset_region_cue();
+        let reset = push(&mut e, 1, local(0, 0), &mask, scope);
+        assert_eq!((reset.feature.change_milli, reset.feature.dx, reset.feature.dy), (0, None, None));
+        assert!(reset.region_cue.is_none());
+    }
+
+    #[test]
+    fn legacy_features_and_wire_shape_are_unchanged() {
+        let mut scoped = FeatureExtractor::default();
+        let mut legacy = FeatureExtractor::default();
+        for (at, dx) in [(1, 0), (50, 1), (100, -1)] {
+            let frame = scoped.push_scoped(at, local(dx, 0), (160, 160), RECT, &[], true, SCOPE).unwrap();
+            let old = legacy.push(at, local(dx, 0), (160, 160), RECT, &[], true).unwrap();
+            assert_eq!(frame.feature, old.feature);
+            assert_eq!(frame.candidate_change, old.candidate_change);
+            assert_eq!(frame.preview.as_ref().unwrap().rgb, old.preview.as_ref().unwrap().rgb);
+            assert!(old.region_cue.is_none());
+            assert_eq!(serde_json::to_value(&frame.feature).unwrap().as_object().unwrap().len(), 5);
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! Compile the desktop UI and embed the validated source revision.
 //! OpenAI-Codex_native111_shell
+//! OpenAI-Codex_SceneCueDecodeZ
 
 use std::path::{Path, PathBuf};
 
@@ -58,7 +59,40 @@ fn compile_windows_resources() {
     println!("cargo:rustc-link-arg=/MANIFEST:NO");
 }
 
+// Child::main_thread_handle is stable from Rust 1.100. Older Windows builds
+// retain the application UI but reject video subprocesses before launch.
+fn supports_suspended_child(version: &str) -> bool {
+    let Some(token) = version.strip_prefix("rustc ").and_then(|s| s.split_whitespace().next()) else {
+        return false;
+    };
+    let parts: Vec<_> = token.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let (Ok(major), Ok(minor), Ok(_patch)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>(), parts[2].parse::<u32>()) else {
+        return false;
+    };
+    (major, minor) >= (1, 100)
+}
+
+fn configure_video_process_limit() {
+    println!("cargo:rustc-check-cfg=cfg(shadowplayer_suspended_child)");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") { return; }
+    let supported = std::env::var_os("RUSTC")
+        .and_then(|rustc| std::process::Command::new(rustc).arg("--version").output().ok())
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .is_some_and(|version| supports_suspended_child(&version));
+    if supported {
+        println!("cargo:rustc-cfg=shadowplayer_suspended_child");
+    } else {
+        println!("cargo:warning=Windows video decoding requires stable Rust 1.100 or newer");
+    }
+}
+
 fn main() {
+    configure_video_process_limit();
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     let sha = match std::env::var("GITHUB_SHA") {

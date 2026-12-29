@@ -2,11 +2,14 @@
 //! OpenAI-Codex_VideoCore52
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_SceneCueDecodeZ_QA_02
+//! OpenAI-Codex_SceneCueDecodeZ
+//! OpenAI-Codex_SceneCueDecodeZ
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
 
-use super::video_features::{FeatureExtractor, FeatureFrame, Rect, MAX_PIXELS};
+use super::video_features::{FeatureExtractor, FeatureFrame, Rect, RegionScope, MAX_PIXELS};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -83,6 +86,28 @@ fn preview_decode_start(request: &DecodeRequest, scope_start_ms: u64) -> VideoRe
     Ok(scope_start_ms.max(request.start_ms.saturating_sub(1000)))
 }
 
+/// Local cues require a distinct, currently authorized analysis session.
+fn analysis_scope(request: &DecodeRequest, scope: RegionScope) -> VideoResult<RegionScope> {
+    if request.previews || scope.session == 0 || scope.authorization == 0 {
+        return Err("invalid_request");
+    }
+    Ok(scope)
+}
+
+/// Keep scoped analysis separate from the legacy and preview extraction paths.
+fn extract_frame(extractor: &mut FeatureExtractor, request: &DecodeRequest, scope: Option<RegionScope>,
+    at_ms: u64, rgb: Vec<u8>, source: (u32, u32)) -> VideoResult<FeatureFrame>
+{
+    match scope {
+        Some(scope) => {
+            let scope = analysis_scope(request, scope)?;
+            extractor.push_scoped(at_ms, rgb, source, request.rect, &request.masks, false, scope)
+        }
+        None => extractor.push(at_ms, rgb, source, request.rect, &request.masks,
+            request.previews && at_ms >= request.start_ms),
+    }
+}
+
 /// Poll from the UI. Cancellation is asynchronous; dropping joins the bounded
 /// supervisor and reaps its child. The wall deadline includes paused time.
 pub struct VideoDecoder {
@@ -95,28 +120,37 @@ pub struct VideoDecoder {
 impl VideoDecoder {
     pub fn start(tools: VerifiedTools, request: DecodeRequest) -> VideoResult<Self> {
         let decode_start_ms = request.start_ms;
-        Self::start_inner(tools, request, decode_start_ms)
+        Self::start_inner(tools, request, decode_start_ms, None)
     }
 
     /// Warm the masked feature history without publishing frames before the target.
     /// The host supplies the verified left boundary of the authorized scope.
     pub fn start_preview(tools: VerifiedTools, request: DecodeRequest, scope_start_ms: u64) -> VideoResult<Self> {
         let decode_start_ms = preview_decode_start(&request, scope_start_ms)?;
-        Self::start_inner(tools, request, decode_start_ms)
+        Self::start_inner(tools, request, decode_start_ms, None)
     }
 
-    fn start_inner(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64) -> VideoResult<Self> {
+    /// Analyze only the explicitly authorized clip; previews cannot carry cues.
+    pub fn start_scoped(tools: VerifiedTools, request: DecodeRequest, scope: RegionScope) -> VideoResult<Self> {
+        let scope = analysis_scope(&request, scope)?;
+        let decode_start_ms = request.start_ms;
+        Self::start_inner(tools, request, decode_start_ms, Some(scope))
+    }
+
+    fn start_inner(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64,
+        scope: Option<RegionScope>) -> VideoResult<Self> {
         if request.start_ms >= request.end_ms || request.end_ms > MAX_TIMELINE_MS
             || request.end_ms - request.start_ms > MAX_DURATION_MS
             || request.timeout < Duration::from_secs(1) || request.timeout > Duration::from_secs(300)
             || request.masks.len() > 64
         { return Err("invalid_request"); }
+        require_process_limit()?;
         let control = Arc::new(Control { cancelled: AtomicBool::new(false),
             paused: AtomicBool::new(false), deadline: Instant::now() + request.timeout });
         let (send, frames) = mpsc::sync_channel(2);
         let active = Arc::clone(&control);
         let worker = thread::Builder::new().name("video-analysis".into())
-            .spawn(move || decode(tools, request, decode_start_ms, active, send)).map_err(|_| "worker_start")?;
+            .spawn(move || decode(tools, request, decode_start_ms, scope, active, send)).map_err(|_| "worker_start")?;
         Ok(Self { control, frames, worker: Some(worker), terminal: false })
     }
 
@@ -177,6 +211,7 @@ impl VideoProbe {
         {
             return Err("invalid_request");
         }
+        require_process_limit()?;
         let control = Arc::new(Control { cancelled: AtomicBool::new(false),
             paused: AtomicBool::new(false), deadline: Instant::now() + timeout });
         let active = Arc::clone(&control);
@@ -729,50 +764,80 @@ fn tool_path(root: &Path, name: &str, hash: [u8; 32], control: &Control) -> Vide
     Ok(path)
 }
 
-// A watchdog can kill a child even while the decoder is blocked in a pipe read.
+// A watchdog retains the exact child and its limit until exit is observed.
+// If the OS cannot terminate or reap it, ownership remains here.
+fn reap_child(slot: &Mutex<Option<Child>>, memory: &ProbeMemory) {
+    let mut killed = false;
+    loop {
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = slot.as_mut() else { return; };
+        if matches!(child.try_wait(), Ok(Some(_))) { return; }
+        if !killed {
+            if child.kill().is_err() { memory.terminate_job(); }
+            killed = true;
+        }
+        drop(slot);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// The watchdog exists before launch and can terminate the child during pipe reads.
 struct Process {
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     done: Arc<AtomicBool>,
     watchdog: Option<JoinHandle<()>>,
+    memory: Arc<ProbeMemory>,
 }
 
 impl Process {
     fn spawn(mut command: Command, control: Arc<Control>) -> VideoResult<(Self, std::process::ChildStdout, Option<std::process::ChildStderr>)> {
         control.check()?;
-        let mut child = command.stdout(Stdio::piped()).spawn().map_err(|_| "process_start")?;
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill(); let _ = child.wait();
-            return Err("process_start");
-        };
-        let stderr = child.stderr.take();
-        let child = Arc::new(Mutex::new(child));
+        let memory = Arc::new(ProbeMemory::prepare(&mut command)?);
+        let child = Arc::new(Mutex::new(None::<Child>));
         let done = Arc::new(AtomicBool::new(false));
         let watch_child = Arc::clone(&child);
         let watch_done = Arc::clone(&done);
-        let watcher = thread::Builder::new().name("video-watchdog".into()).spawn(move || {
-            while !watch_done.load(Ordering::Acquire) {
-                if control.check().is_err() {
-                    let _ = watch_child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-                    break;
+        let watch_control = Arc::clone(&control);
+        let watch_memory = Arc::clone(&memory);
+        let watchdog = thread::Builder::new().name("video-watchdog".into()).spawn(move || {
+            loop {
+                if watch_done.load(Ordering::Acquire) || watch_control.check().is_err() {
+                    let launched = watch_child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                    if launched {
+                        reap_child(&watch_child, &watch_memory);
+                        break;
+                    }
+                    // Launch may still be inside the operating system.
+                    if watch_done.load(Ordering::Acquire) { break; }
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-        });
-        match watcher {
-            Ok(watchdog) => Ok((Self { child, done, watchdog: Some(watchdog) }, stdout, stderr)),
-            Err(_) => {
-                let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = child.kill(); let _ = child.wait();
-                Err("worker_start")
-            }
-        }
+        }).map_err(|_| "worker_start")?;
+        let process = Self { child, done, watchdog: Some(watchdog), memory };
+        control.check()?;
+        let child = match command.stdout(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(_) => { control.check()?; return Err("process_start"); }
+        };
+        let (stdout, stderr) = {
+            let mut slot = process.child.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(child);
+            let child = slot.as_mut().ok_or("process_start")?;
+            control.check()?;
+            process.memory.activate(child, &control)?;
+            control.check()?;
+            let stdout = child.stdout.take().ok_or("process_start")?;
+            (stdout, child.stderr.take())
+        };
+        Ok((process, stdout, stderr))
     }
 
     fn finish(&mut self, control: &Control) -> VideoResult<()> {
         loop {
             control.check()?;
-            if let Some(status) = self.child.lock().unwrap_or_else(|e| e.into_inner())
-                .try_wait().map_err(|_| "process_wait")? {
+            let status = self.child.lock().unwrap_or_else(|e| e.into_inner())
+                .as_mut().ok_or("process_wait")?.try_wait().map_err(|_| "process_wait")?;
+            if let Some(status) = status {
                 return if status.success() { Ok(()) } else { Err("decode_failed") };
             }
             thread::sleep(Duration::from_millis(10));
@@ -783,14 +848,13 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        if !matches!(child.try_wait(), Ok(Some(_))) { let _ = child.kill(); }
-        let _ = child.wait();
-        drop(child);
+        // The lease must remain live until the child exits. An unresponsive OS
+        // can delay this join; never detach the worker or report a completed exit.
         if let Some(watchdog) = self.watchdog.take() { let _ = watchdog.join(); }
+        // Also cover a watchdog panic or a launch failure before activation.
+        reap_child(&self.child, &self.memory);
     }
 }
-
 
 fn base_command(program: &Path, root: &Path) -> Command {
     let mut command = Command::new(program);
@@ -815,17 +879,26 @@ fn input_options(command: &mut Command, format: &str) {
     }
 }
 
-// Limit the probe process independently of the per-allocation FFprobe limit.
-// Failure to install a platform limit rejects the probe.
-#[cfg(windows)]
-struct ProbeMemory {
-    handle: *mut std::ffi::c_void,
+fn require_process_limit() -> VideoResult<()> {
+    if cfg!(all(windows, not(shadowplayer_suspended_child))) { return Err("windows_rust_version"); }
+    if !cfg!(any(windows, all(target_os = "linux", target_pointer_width = "64"))) {
+        return Err("unsupported_platform");
+    }
+    Ok(())
 }
 
-#[cfg(windows)]
+// Limit every probe and decode process independently of FFmpeg's allocation limit.
+// Failure to establish the limit rejects startup without an unrestricted fallback.
+#[cfg(all(windows, shadowplayer_suspended_child))]
+struct ProbeMemory {
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(all(windows, shadowplayer_suspended_child))]
 impl ProbeMemory {
-    fn prepare(_: &mut Command) -> VideoResult<Self> {
+    fn prepare(command: &mut Command) -> VideoResult<Self> {
         use std::ffi::c_void;
+        use std::os::windows::process::CommandExt;
         #[repr(C)]
         struct Basic {
             process_time: i64, job_time: i64, flags: u32,
@@ -844,7 +917,7 @@ impl ProbeMemory {
         }
         let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
         if handle.is_null() { return Err("probe_memory_limit"); }
-        let guard = Self { handle };
+        let guard = Self { handle: unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(handle) } };
         // PROCESS_MEMORY | ACTIVE_PROCESS | KILL_ON_JOB_CLOSE.
         let mut info: Extended = unsafe { std::mem::zeroed() };
         info.basic.flags = 0x100 | 0x8 | 0x2000;
@@ -855,31 +928,50 @@ impl ProbeMemory {
         {
             return Err("probe_memory_limit");
         }
+        // CREATE_NO_WINDOW | CREATE_SUSPENDED. No child code runs before assignment.
+        command.creation_flags(0x0800_0000 | 0x0000_0004);
         Ok(guard)
     }
 
-    fn attach(&self, process: &Process) -> VideoResult<()> {
+    fn activate(&self, child: &Child, control: &Control) -> VideoResult<()> {
         use std::ffi::c_void;
         use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::ChildExt;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+            fn ResumeThread(thread: *mut c_void) -> u32;
         }
-        let child = process.child.lock().map_err(|_| "probe_memory_limit")?;
-        if unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) } == 0 {
+        control.check()?;
+        if unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), child.as_raw_handle()) } == 0 {
             return Err("probe_memory_limit");
+        }
+        control.check()?;
+        // The thread must have exactly the initial suspend count.
+        if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } != 1 {
+            return Err("process_start");
         }
         Ok(())
     }
+
+    fn terminate_job(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn TerminateJobObject(job: *mut std::ffi::c_void, code: u32) -> i32; }
+        use std::os::windows::io::AsRawHandle;
+        unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1); }
+    }
 }
 
-#[cfg(windows)]
-impl Drop for ProbeMemory {
-    fn drop(&mut self) {
-        #[link(name = "kernel32")]
-        unsafe extern "system" { fn CloseHandle(handle: *mut std::ffi::c_void) -> i32; }
-        unsafe { CloseHandle(self.handle); }
-    }
+
+
+#[cfg(all(windows, not(shadowplayer_suspended_child)))]
+struct ProbeMemory;
+
+#[cfg(all(windows, not(shadowplayer_suspended_child)))]
+impl ProbeMemory {
+    fn prepare(_: &mut Command) -> VideoResult<Self> { Err("windows_rust_version") }
+    fn activate(&self, _: &Child, _: &Control) -> VideoResult<()> { Err("windows_rust_version") }
+    fn terminate_job(&self) {}
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -902,7 +994,8 @@ impl ProbeMemory {
         Ok(Self)
     }
 
-    fn attach(&self, _: &Process) -> VideoResult<()> { Ok(()) }
+    fn activate(&self, _: &Child, control: &Control) -> VideoResult<()> { control.check() }
+    fn terminate_job(&self) {}
 }
 
 #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
@@ -911,7 +1004,8 @@ struct ProbeMemory;
 #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
 impl ProbeMemory {
     fn prepare(_: &mut Command) -> VideoResult<Self> { Err("unsupported_platform") }
-    fn attach(&self, _: &Process) -> VideoResult<()> { Err("unsupported_platform") }
+    fn activate(&self, _: &Child, _: &Control) -> VideoResult<()> { Err("unsupported_platform") }
+    fn terminate_job(&self) {}
 }
 
 fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
@@ -926,9 +1020,7 @@ fn probe_dimensions(program: &Path, root: &Path, file: &mut File, format: &str,
         "stream=index,codec_type,width,height:stream_disposition=attached_pic:format=format_name:chapter=id:program=program_id",
         "-of", "json", "-i", "fd:"]);
     command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::null());
-    let memory = ProbeMemory::prepare(&mut command)?;
     let (mut process, output, _) = Process::spawn(command, Arc::clone(control))?;
-    memory.attach(&process)?;
     let mut bytes = Vec::new();
     output.take(MAX_PROBE + 1).read_to_end(&mut bytes).map_err(|_| "probe_failed")?;
     if bytes.len() as u64 > MAX_PROBE { return Err("probe_limit"); }
@@ -1099,7 +1191,7 @@ fn time_filter(start_ms: u64, end_ms: u64, rect: Rect) -> String {
         rect.w, rect.h, rect.x, rect.y)
 }
 
-fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, control: Arc<Control>,
+fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, scope: Option<RegionScope>, control: Arc<Control>,
     sender: mpsc::SyncSender<FeatureFrame>) -> VideoResult<()>
 {
     control.ready()?;
@@ -1169,8 +1261,7 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, co
             // Warm-up uses the identical masking and extraction path. Its
             // pixels and features never cross the decoder boundary.
             let publish = at_ms >= request.start_ms;
-            let mut frame = extractor.push(at_ms, rgb, (width, height), r, &request.masks,
-                request.previews && publish)?;
+            let mut frame = extract_frame(&mut extractor, &request, scope, at_ms, rgb, (width, height))?;
             if !publish { continue; }
             loop {
                 control.ready()?;
@@ -1206,6 +1297,193 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_and_expired_processes_are_rejected_before_launch() {
+        fn control(cancelled: bool, deadline: Instant) -> Arc<Control> {
+            Arc::new(Control { cancelled: AtomicBool::new(cancelled), paused: AtomicBool::new(false), deadline })
+        }
+        let cancelled = control(true, Instant::now() + Duration::from_secs(30));
+        assert!(matches!(Process::spawn(Command::new("unused"), cancelled), Err("cancelled")));
+        let expired = control(false, Instant::now());
+        assert!(matches!(Process::spawn(Command::new("unused"), expired), Err("timeout")));
+    }
+
+    #[cfg(all(windows, not(shadowplayer_suspended_child)))]
+    #[test]
+    fn old_windows_compiler_rejects_video_start() {
+        let control = Arc::new(Control { cancelled: AtomicBool::new(false), paused: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(30) });
+        assert!(matches!(Process::spawn(Command::new("unused"), control), Err("windows_rust_version")));
+    }
+
+    #[cfg(any(all(windows, shadowplayer_suspended_child), all(target_os = "linux", target_pointer_width = "64")))]
+    #[test]
+    fn synthetic_probe_memory_child() {
+        if std::env::var_os("SHADOWPLAYER_TEST_PROBE_MEMORY_CHILD").is_none() { return; }
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn IsProcessInJob(process: *mut std::ffi::c_void, job: *mut std::ffi::c_void, result: *mut i32) -> i32;
+            }
+            let mut in_job = 0;
+            assert_ne!(unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) }, 0);
+            assert_ne!(in_job, 0);
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            #[repr(C)]
+            struct Limit { current: u64, maximum: u64 }
+            unsafe extern "C" { fn getrlimit(resource: i32, limit: *mut Limit) -> i32; }
+            let mut limit = Limit { current: 0, maximum: 0 };
+            assert_eq!(unsafe { getrlimit(9, &mut limit) }, 0);
+            assert_eq!((limit.current, limit.maximum), (512 * 1024 * 1024, 512 * 1024 * 1024));
+        }
+        // Only the synthetic test child waits on stdin. Production media handles are unchanged.
+        let mut ack = [0u8; 1];
+        std::io::Read::read_exact(&mut std::io::stdin().lock(), &mut ack).unwrap();
+        assert_eq!(ack, [b'G']);
+        println!("PROBE_MEMORY_CHILD_OK");
+    }
+
+    #[cfg(any(all(windows, shadowplayer_suspended_child), all(target_os = "linux", target_pointer_width = "64")))]
+    fn synthetic_command() -> Command {
+        let exe = std::env::current_exe().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::synthetic_probe_memory_child");
+        let mut command = Command::new(exe);
+        command.args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env("SHADOWPLAYER_TEST_PROBE_MEMORY_CHILD", "1")
+            .stdin(Stdio::piped()).stderr(Stdio::null());
+        command
+    }
+
+    #[cfg(any(all(windows, shadowplayer_suspended_child), all(target_os = "linux", target_pointer_width = "64")))]
+    #[test]
+    fn synthetic_child_runs_with_memory_guard() {
+        let command = synthetic_command();
+        let control = Arc::new(Control { cancelled: AtomicBool::new(false), paused: AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(30) });
+        let (mut process, output, _) = Process::spawn(command, Arc::clone(&control)).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Basic {
+                process_time: i64, job_time: i64, flags: u32,
+                min_working_set: usize, max_working_set: usize, active_processes: u32,
+                affinity: usize, priority: u32, scheduling: u32,
+            }
+            #[repr(C)]
+            struct Extended {
+                basic: Basic, io: [u64; 6], process_memory: usize, job_memory: usize,
+                peak_process_memory: usize, peak_job_memory: usize,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn IsProcessInJob(process: *mut std::ffi::c_void, job: *mut std::ffi::c_void, result: *mut i32) -> i32;
+                fn QueryInformationJobObject(job: *mut std::ffi::c_void, class: i32,
+                    info: *mut std::ffi::c_void, size: u32, returned: *mut u32) -> i32;
+            }
+            let slot = process.child.lock().unwrap();
+            let mut in_job = 0;
+            assert_ne!(unsafe { IsProcessInJob(slot.as_ref().unwrap().as_raw_handle(), process.memory.handle.as_raw_handle(), &mut in_job) }, 0);
+            assert_ne!(in_job, 0);
+            let mut info: Extended = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { QueryInformationJobObject(process.memory.handle.as_raw_handle(), 9,
+                &mut info as *mut _ as *mut std::ffi::c_void, std::mem::size_of::<Extended>() as u32,
+                std::ptr::null_mut()) }, 0);
+            assert_eq!(info.basic.flags & (0x100 | 0x8 | 0x2000), 0x100 | 0x8 | 0x2000);
+            assert_eq!(info.process_memory, 512 * 1024 * 1024);
+            assert_eq!(info.basic.active_processes, 1);
+        }
+        // Release the child only after the parent has checked its exact job.
+        let mut input = process.child.lock().unwrap().as_mut().unwrap().stdin.take().unwrap();
+        std::io::Write::write_all(&mut input, b"G").unwrap();
+        drop(input);
+        let mut bytes = Vec::new();
+        output.take(8193).read_to_end(&mut bytes).unwrap();
+        process.finish(&control).unwrap();
+        assert!(bytes.len() <= 8192 && String::from_utf8_lossy(&bytes).contains("PROBE_MEMORY_CHILD_OK"));
+    }
+
+    #[cfg(any(all(windows, shadowplayer_suspended_child), all(target_os = "linux", target_pointer_width = "64")))]
+    #[test]
+    fn synthetic_child_is_reaped_on_deadline_or_cancel() {
+        for cancel in [false, true] {
+            let control = Arc::new(Control { cancelled: AtomicBool::new(false), paused: AtomicBool::new(false),
+                deadline: Instant::now() + Duration::from_secs(if cancel { 30 } else { 5 }) });
+            let (mut process, _output, _) = Process::spawn(synthetic_command(), Arc::clone(&control)).unwrap();
+            assert!(process.child.lock().unwrap().as_mut().unwrap().try_wait().unwrap().is_none());
+            // Keep the test-only pipe open without sending the release byte.
+            if cancel { control.cancelled.store(true, Ordering::Release); }
+            assert_eq!(process.finish(&control), Err(if cancel { "cancelled" } else { "timeout" }));
+            let until = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(status) = process.child.lock().unwrap().as_mut().unwrap().try_wait().unwrap() {
+                    break status;
+                }
+                assert!(Instant::now() < until, "synthetic child did not exit");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert!(!status.success());
+        }
+    }
+
+    #[test]
+    fn scoped_analysis_requires_nonzero_epochs_and_never_previews() {
+        let mut request = DecodeRequest {
+            file: PathBuf::from("synthetic.mp4"), expected_sha256: [0; 32],
+            start_ms: 0, end_ms: 1000, rect: Rect { x: 0, y: 0, w: 160, h: 160 },
+            masks: vec![], previews: false, timeout: Duration::from_secs(30),
+        };
+        let scope = RegionScope { session: 1, authorization: 2 };
+        assert_eq!(analysis_scope(&request, scope), Ok(scope));
+        assert_eq!(analysis_scope(&request, RegionScope { session: 0, ..scope }), Err("invalid_request"));
+        assert_eq!(analysis_scope(&request, RegionScope { authorization: 0, ..scope }), Err("invalid_request"));
+        fn local(dx: i32) -> Vec<u8> {
+            fn shade(x: i32, y: i32, salt: u32) -> u8 {
+                let mut n = (x as u32).wrapping_add((y as u32).wrapping_mul(16))
+                    .wrapping_add(salt).wrapping_mul(0x9e37_79b9);
+                n ^= n >> 16;
+                n = n.wrapping_mul(0x85eb_ca6b);
+                n ^= n >> 13;
+                (30 + n % 190) as u8
+            }
+            let mut rgb = Vec::with_capacity(160 * 160 * 3);
+            for py in 0..160 {
+                for px in 0..160 {
+                    let (x, y) = (px / 10, py / 10);
+                    let v = if (6 + dx..10 + dx).contains(&x) && (6..10).contains(&y) {
+                        shade(x - dx, y, 337)
+                    } else { shade(x, y, 17) };
+                    rgb.extend_from_slice(&[v, v, v]);
+                }
+            }
+            rgb
+        }
+        let mut scoped = FeatureExtractor::default();
+        let mut legacy = FeatureExtractor::default();
+        for (at, dx) in [(10, 0), (110, 1)] {
+            let a = extract_frame(&mut scoped, &request, Some(scope), at, local(dx), (160, 160)).unwrap();
+            let b = extract_frame(&mut legacy, &request, None, at, local(dx), (160, 160)).unwrap();
+            assert_eq!(a.feature, b.feature);
+            assert!(a.preview.is_none() && b.preview.is_none() && b.region_cue.is_none());
+            if at == 10 { assert!(a.region_cue.is_none()); }
+            else {
+                let cue = a.region_cue.unwrap();
+                assert_eq!((cue.dx_px, cue.dy_px, cue.elapsed_ms), (10, 0, 100));
+            }
+        }
+        request.previews = true;
+        assert_eq!(analysis_scope(&request, scope), Err("invalid_request"));
+        assert!(extract_frame(&mut scoped, &request, Some(scope), 120, local(0), (160, 160)).is_err());
+        let mut preview = FeatureExtractor::default();
+        let frame = extract_frame(&mut preview, &request, None, 10, local(0), (160, 160)).unwrap();
+        assert!(frame.preview.is_some() && frame.region_cue.is_none());
+    }
 
     #[test]
     fn preview_history_stays_inside_the_authorized_scope() {

@@ -1,3 +1,4 @@
+// OpenAI-Codex_FirstLaunchZ
 // OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
 
@@ -85,6 +86,8 @@ component HomeStep inherits Rectangle {
     in property <string> description;
     in property <string> button-caption;
     in property <string> destination;
+    in property <string> secondary-caption;
+    in property <string> secondary-destination;
     in property <bool> available: true;
     in property <bool> primary: false;
     property <bool> stacked: self.width < 560px;
@@ -92,7 +95,7 @@ component HomeStep inherits Rectangle {
     border-width: 1px;
     border-color: #26323b;
     border-radius: 6px;
-    preferred-height: max(step-description.y + step-description.preferred-height, open-button.y + open-button.height) + 8px;
+    preferred-height: max(step-description.y + step-description.preferred-height, second-button.y + second-button.height) + 8px;
     step-heading := Text {
         x: 12px;
         y: 8px;
@@ -113,9 +116,20 @@ component HomeStep inherits Rectangle {
         primary: root.primary;
         activated => { Desk.action("page", root.destination); }
     }
+    second-button := DeskButton {
+        x: open-button.x;
+        y: open-button.y + open-button.height + (root.secondary-caption == "" ? 0px : 6px);
+        width: open-button.width;
+        height: root.secondary-caption == "" ? 0px : 44px;
+        visible: root.secondary-caption != "";
+        caption: root.secondary-caption;
+        enabled: root.available && root.secondary-caption != "";
+        primary: root.primary;
+        activated => { if (root.available && root.secondary-caption != "") { Desk.action("page", root.secondary-destination); } }
+    }
     step-description := Text {
         x: 12px;
-        y: root.stacked ? open-button.y + open-button.height + 6px : step-heading.y + step-heading.preferred-height + 3px;
+        y: root.stacked ? second-button.y + second-button.height + 6px : step-heading.y + step-heading.preferred-height + 3px;
         width: root.stacked ? parent.width - 24px : parent.width - 220px;
         text: root.description;
         color: #a8bbc5;
@@ -168,6 +182,8 @@ export component HomePage inherits Rectangle {
                     ? Desk.tx("Session running. Stop on the active page when ready.", "Session running. Stop on the active page when ready.", "本輪進行中。準備好後在目前頁面停止。", "本輪進行中。準備好後在目前頁面停止。", "本轮进行中。准备好后在当前页面停止。")
                     : Desk.busy
                         ? Desk.tx("Working. Wait for this action to finish.", "Working. Wait for this action to finish.", "處理中，請等待這項操作完成。", "處理中，請等待這項操作完成。", "处理中，请等待这项操作完成。")
+                        : Desk.trained && Desk.training-ready
+                            ? Desk.tx("Use the trained model in Imitate, or open Teach to review the current samples and choose whether to train. Opening a page does not train.", "Use the trained model in Imitate, or open Teach to review the current samples and choose whether to train. Opening a page does not train.", "可在模仿頁使用已訓練模型，或開啟示範教學檢視目前樣本並自行決定是否訓練。開啟頁面不會訓練。", "可在模仿頁使用已訓練模型，或開啟示範教學檢視目前樣本並自行決定是否訓練。開啟頁面不會訓練。", "可在模仿页使用已训练模型，或打开示范教学查看当前样本并自行决定是否训练。打开页面不会训练。")
                         : Desk.trained && Desk.samples == 0
                             ? Desk.tx("A model is ready. Open Imitate and select Start imitation.", "A model is ready. Open Imitate and select Start imitation.", "模型已就緒。開啟模仿後，按開始模仿。", "模型已就緒。開啟模仿後，按開始模仿。", "模型已就绪。打开模仿后，按开始模仿。")
                             : Desk.training-ready
@@ -181,6 +197,9 @@ export component HomePage inherits Rectangle {
                 ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
                 : Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
             destination: Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2";
+            secondary-caption: Desk.trained && Desk.training-ready
+                ? Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学") : "";
+            secondary-destination: "2";
             available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
             primary: Desk.training-ready || Desk.trained;
         }

@@ -36,6 +36,7 @@ _DOMAINS = frozenset(("knowledge", "video"))
 _SUFFIXES = frozenset((".json", ".jsonl", ".spvideo", ".spknowledge"))
 _MAX_GAMES = 256
 _WRITER = threading.Lock()
+_CREATION = threading.Lock()  # OpenAI-Codex_RestoreTestsZ: prevent same-thread mutex recursion.
 
 
 def _key(path: Path) -> str:
@@ -484,6 +485,68 @@ def _write_receipt(directory, directory_id, value, previous):
         raise WorkspaceConflict("The recovery receipt could not be verified")
     return actual
 
+def _check_root_ids(roots, identities):
+    if [_directory_id(root) for root in roots] != identities:
+        raise WorkspaceConflict("A registered root changed")
+
+
+# OpenAI-Codex_RestoreTestsZ: Lock the existing root itself before namespace creation.
+@contextmanager
+def _root_lock(root, identity):
+    if _directory_id(root) != identity:
+        raise WorkspaceConflict("The registered root changed")
+    if os.name == "nt":
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        key = hashlib.sha256(f"{identity[0]}:{identity[1]}".encode("ascii")).hexdigest()
+        handle = kernel.CreateMutexW(None, False, "Global\\ShadowPlayer.StudioRoot." + key)
+        if not handle:
+            raise WorkspaceError("The studio root lock is unavailable")
+        acquired = False
+        try:
+            result = kernel.WaitForSingleObject(handle, 0)
+            if result == 0x102:
+                raise WorkspaceConflict("Another studio operation is in progress")
+            if result not in (0, 0x80):
+                raise WorkspaceError("The studio root lock is unavailable")
+            acquired = True
+            if _directory_id(root) != identity:
+                raise WorkspaceConflict("The registered root changed")
+            yield
+        finally:
+            if acquired:
+                kernel.ReleaseMutex(handle)
+            kernel.CloseHandle(handle)
+    elif sys.platform.startswith("linux"):
+        import fcntl
+
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != identity:
+                raise WorkspaceConflict("The registered root changed")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise WorkspaceConflict("Another studio operation is in progress") from None
+            try:
+                if _directory_id(root) != identity:
+                    raise WorkspaceConflict("The registered root changed")
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    else:
+        raise WorkspaceError("Studio root locking is unavailable")
+
+
 class StudioRepository:
     """Use only a specifically registered root and its bounded studio namespace."""
 
@@ -726,26 +789,41 @@ class StudioRepository:
         finally:
             self._namespace_identity = None
 
+    @contextmanager
+    def _creation_roots(self):
+        # Lock all explicitly registered roots, including those without a namespace.
+        # These advisory locks coordinate cooperating Studio creators only.
+        if not _CREATION.acquire(blocking=False):
+            raise WorkspaceConflict("Another studio creation is in progress")
+        try:
+            if any(not root.is_absolute() or ".." in root.parts for root in self._other_roots):
+                raise WorkspaceError("Invalid registered roots")
+            roots = _registered_roots((self._root, *self._other_roots))
+            identities = [_directory_id(root) for root in roots]
+            if len(set(identities)) != len(identities) or identities[0] != self._root_id:
+                raise WorkspaceConflict("Registered game roots changed or overlap")
+            with ExitStack() as locks:
+                for identity, root in sorted(zip(identities, roots)):
+                    locks.enter_context(_root_lock(root, identity))
+                _check_root_ids(roots, identities)
+                yield roots, identities
+                _check_root_ids(roots, identities)
+        finally:
+            _CREATION.release()
+
     def create_game(self, name: str) -> str:
         name = _name(name)
-        with self._guard(create=True):
-            # Only this explicit creation may create the namespace or a game folder.
-            ids = self._game_ids()
-            if len(ids) >= _MAX_GAMES:
-                raise WorkspaceError("The studio game limit was reached")
-            for existing in ids:
-                store, _, _ = self._load(existing)
-                store.close()
-            return self._stage_game(name, uuid.uuid4().hex)
+        with self._creation_roots() as (roots, identities):
+            return self._create_game_checked(name, uuid.uuid4().hex, None, roots, identities)
 
     def create_game_from_knowledge(self, name: str, game_id: str, value: dict) -> str:
         """Publish a new game and its restored knowledge as one exclusive directory."""
         name = _name(name)
         value = _new_knowledge(game_id, value)
-        if any(not root.is_absolute() or ".." in root.parts for root in self._other_roots):
-            raise WorkspaceError("Invalid registered roots")
-        roots = _registered_roots((self._root, *self._other_roots))
-        identities = [_directory_id(root) for root in roots]
+        with self._creation_roots() as (roots, identities):
+            return self._create_game_checked(name, game_id, value, roots, identities)
+
+    def _create_game_checked(self, name, game_id, value, roots, identities):
         if len(set(identities)) != len(identities):
             raise WorkspaceConflict("Registered game roots cannot overlap")
         peers = [StudioRepository(root, registered_roots=roots) for root in roots
@@ -768,7 +846,7 @@ class StudioRepository:
                     store, _, stamp = owner._load(existing)
                     verified.append((owner, existing, stamp))
                     try:
-                        if owner is self and _metadata(store, existing).casefold() == name.casefold():
+                        if value is not None and owner is self and _metadata(store, existing).casefold() == name.casefold():
                             raise WorkspaceConflict("The game name already exists")
                     finally:
                         store.close()
@@ -776,8 +854,7 @@ class StudioRepository:
             def verify_roots():
                 # Reject changed roots, newly created peer namespaces and changed
                 # inventories before the single exclusive publication.
-                if [_directory_id(root) for root in roots] != identities:
-                    raise WorkspaceConflict("A registered root changed")
+                _check_root_ids(roots, identities)
                 self._check_namespace()
                 if set(self._game_ids()) != set(current_ids):
                     raise WorkspaceConflict("The studio games changed")

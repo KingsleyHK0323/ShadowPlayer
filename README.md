@@ -253,6 +253,16 @@ These additions describe isolated source candidates. Integration, hosted accepta
 <!-- Signature: OpenAI-Codex_studio_docs_w -->
 
 
+### Home and local video review
+
+On **Home**, choose **Open Imitate** when a model is ready and select **Start imitation** on the next page. To use new demonstrations, choose **Open Teach**, review the samples and select **Train** when ready. Opening either page does not start a session or train a model. In the native candidate, use **Learning data → Files → ZIP packages → Load ZIP** or **Export ZIP**, then enter the full existing or new ZIP path and review the operation. Export to a new path and keep a separate backup of your workspace.
+
+During authorized local video analysis, a bounded motion cue may describe a change near the center of the selected area. It uses successive decoded frames, which need not be adjacent rows in the review list. Masks and ambiguous or insufficient evidence can leave the cue absent. A short-term estimate cannot identify a character or establish which input actually occurred.
+
+Timing comparisons use locally confirmed human annotations for matching inputs. The offset is the annotated input time minus the frame time. These values are not measured key presses, and the comparison may be absent when there is insufficient consistent evidence.
+
+Each probe or decode process has a separate 512 MiB memory limit. Windows source development requires official stable Rust with rustc 1.100 or newer to enable this workflow. Older builds cannot start the protected video process. End users do not need to install Rust. These candidate changes remain unverified in hosted or real-device acceptance. <!-- OpenAI-Codex_studio_docs_z -->
+
 ## Quick start
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.

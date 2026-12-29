@@ -5,6 +5,7 @@
 # OpenAI-Codex_VideoBatchBinding
 # OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_InventoryRegistryY
+# OpenAI-Codex_InventoryCountZ
 
 import json
 import os
@@ -634,9 +635,14 @@ class NativeVideoStorage:
                                             and name.isprintable() and not any(c in name for c in "/\\\\:")):
                                         suggestion = name
                                         break
-                                if (pending == 0 and source is not None and source.path == clip["path"]
-                                        and source.digest == clip["sha256"]):
-                                    shared = sum(_identity(item) == _identity(source) for _, _, item in rows)
+                                # Inventory can establish a reference count without
+                                # granting a source capability for the selected clip.
+                                verified = next((item for row_ref, row, item in rows if row_ref == ref
+                                                 and row["path"] == clip["path"]
+                                                 and row["sha256"] == clip["sha256"]), None)
+                                if (pending == 0 and verified is not None
+                                        and verified.path == clip["path"] and verified.digest == clip["sha256"]):
+                                    shared = sum(_identity(item) == _identity(verified) for _, _, item in rows)
                         except (StorageError, OSError, ValueError, TypeError, AttributeError):
                             shared, pending, suggestion = None, -1, ""
                     return _reply("ok", info={"path": clip["path"], "bytes": source.size if source else None,

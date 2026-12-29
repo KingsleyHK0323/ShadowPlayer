@@ -8,6 +8,7 @@ OpenAI-Codex_EvidenceServiceW
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
+OpenAI-Codex_VideoServiceFixZ
 """
 import copy
 from contextlib import contextmanager
@@ -445,6 +446,8 @@ class NativeVideoTests(unittest.TestCase):
         job = self.call("analyze", edits=AREA)["job"]
         self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
         self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        original_selection = self.select_evidence()
+        old_receipt = {"proposal_id": original_selection["proposal_id"], "receipt": original_selection["receipt"]}
         revision, state = self.repo.read(GAME, "video")
         book, features, _ = native_video._model(state)
         clip = state["clips"][0]
@@ -456,9 +459,19 @@ class NativeVideoTests(unittest.TestCase):
         changed_book, _, _ = native_video._model(changed)
         self.assertFalse(self.video._moment_verified(GAME, changed_book, clip, feature))
         self.repo.write(GAME, "video", revision, changed, "external")
-        self.call("refresh")
+        refreshed = self.call("refresh")
         self.assertFalse(self.video._local_features)
-        self.storage.bind_source(self.repo, GAME, clip["id"], clip["path"], SHA)
+        self.assertEqual(refreshed["observations"], [])
+        self.assertIsNone(refreshed["selected_evidence"])
+        before = self.repo.writes
+        self.assertNotEqual(self.call("confirm-observation", "0", payload=old_receipt)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before)
+        # Reconnecting the source does not authorize the altered evidence.
+        self.call("select-storage", "0")
+        relinked = self.call("relink", payload={"clip_sha256": SHA, "path": clip["path"]})
+        self.assertEqual(relinked["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before + 1)
+        self.call("select-clip", "0")
         selected = self.select_evidence()
         self.assertFalse(selected["can_confirm"])
         self.assertFalse(selected["can_correct"])
@@ -468,9 +481,9 @@ class NativeVideoTests(unittest.TestCase):
         self.assertNotEqual(result["status_code"], "saved")
         self.assertEqual(self.repo.writes, before)
         token = self.call("review-area", edits=AREA)["confirmation"]["token"]
-        self.call("confirm-review", token, edits=AREA)
+        self.assertTrue(self.call("confirm-review", token, edits=AREA)["region_authorized"])
         job = self.call("analyze", edits=AREA)["job"]
-        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertEqual(self.call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
         result = self.call("save-annotation", edits={"annotation_time": "100",
                            "annotation_value": json.dumps(LINK)})
         self.assertEqual(result["status_code"], "saved")
@@ -1076,11 +1089,21 @@ class NativeVideoTests(unittest.TestCase):
             call("cancel-review", value=first["token"])
             self.assertTrue(original.exists())
             self.assertNotIn("confirmation", call("confirm-review", value=first["token"]))
+            # Rejecting a replay clears volatile inventory. Verify it again
+            # explicitly before requesting a new independent review.
+            self.assertEqual(call("refresh")["reference_pending"], 1)
+            checked = call("check-reference", {"transfer_path": str(other_file)}, {"path": str(other_file)})
+            self.assertEqual((checked["status_code"], checked["reference_pending"]), ("ready", 0))
+            self.assertTrue(checked["can_delete_original"])
+            self.assertEqual(repository.read(game, "video"), before)
             first = call("review-delete", value="0")["confirmation"]
+            self.assertEqual(first["details"]["stage"], 1)
             second = call("confirm-review", value=first["token"])["confirmation"]
             self.assertEqual(second["details"]["stage"], 2)
             self.assertNotEqual(first["token"], second["token"])
             call("cancel-review", value=second["token"])
+            self.assertNotIn("confirmation", call("confirm-review", value=second["token"]))
+            self.assertEqual(repository.read(game, "video"), before)
             self.assertTrue(original.exists())
             self.assertTrue(other_file.exists())
             # Importing a verified archive revokes session bindings and inventory.

@@ -3,6 +3,8 @@
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_RestoreHostY
 //! OpenAI-Codex_SourceCode01
+// OpenAI-Codex_DraftLanguageZ
+// OpenAI-Codex_GameStartGate
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -135,6 +137,18 @@ fn valid_changes(s: &Snapshot) -> bool {
 }
 
 // Audit sequence numbers are display identifiers, never restore targets.
+// Starting a game must not discard an editor, a review or an uncommitted draft.
+fn game_start_request(s: &Snapshot, value: &str, local_edits: bool) -> bool {
+    let identity = if s.game_id.is_empty() {
+        s.section != 5
+    } else {
+        game_id(&s.game_id) && s.games.iter().filter(|g| g.id == s.game_id).count() == 1
+    };
+    value.is_empty() && !local_edits && !s.busy && !s.editing && !s.dirty
+        && !s.reviewing && !s.can_confirm && s.games.len() < 256 && identity
+}
+
+
 fn change_request(s: &Snapshot, action: &str, value: &str) -> bool {
     if action == "section" && value == "5" {
         return !s.game_id.is_empty() && !s.editing && !s.dirty && !s.reviewing
@@ -142,7 +156,8 @@ fn change_request(s: &Snapshot, action: &str, value: &str) -> bool {
     }
     if s.section != 5 { return false; }
     match action {
-        "refresh" | "new-game" | "restore-game" => value.is_empty(),
+        "refresh" => value.is_empty(),
+        "new-game" | "restore-game" => game_start_request(s, value, false),
         "game" => game_id(value) && s.games.iter().any(|g| g.id == value),
         "section" => matches!(value, "0" | "1" | "2" | "3" | "4"),
         "page" => {
@@ -224,7 +239,7 @@ fn game_start_reply(old: &Snapshot, action: &str, next: &Snapshot) -> bool {
         "restore-game" => restore_fields(next) == Some(("", "")),
         _ => false,
     };
-    editor && (old.game_id.is_empty() || old.games.iter().any(|g| g.id == old.game_id))
+    editor && game_start_request(old, "", false)
         && same_games(old, next) && !next.dirty && !next.can_save && !next.reviewing
         && !next.can_confirm && next.review_id.is_empty() && next.review_lines.is_empty()
 }
@@ -272,7 +287,7 @@ fn restore_preview(s: &Snapshot) -> bool { restore_preview_id(s).is_some() }
 
 fn restore_request(s: &Snapshot, action: &str, value: &str, local_edits: bool) -> bool {
     if matches!(action, "new-game" | "restore-game") {
-        return value.is_empty() && !s.dirty && !s.reviewing && !local_edits && s.games.len() < 256;
+        return game_start_request(s, value, local_edits);
     }
     if restore_fields(s).is_none() { return true; }
     match action {
@@ -316,6 +331,15 @@ fn restore_reply_allowed(old: Option<&Snapshot>, action: &str, next: &Snapshot) 
     }
 }
 
+fn visible_suspended_game(suspended: bool, snapshot: Option<&Snapshot>, game: &str, visible: &str) -> bool {
+    suspended && game_id(game) && visible == game && snapshot.is_some_and(|s| s.game_id == game)
+}
+
+fn needs_language_refresh(requested: bool, rendered: Option<&str>, current: &str,
+    suspended: bool, has_edits: bool, draining: bool) -> bool
+{
+    requested && rendered != Some(current) && !suspended && !has_edits && !draining
+}
 fn language(ui: &DeskWindow) -> &'static str {
     match ui.global::<Desk>().get_lang() {
         1 => "en-GB", 2 => "zh-HK", 3 => "zh-TW", 4 => "zh-CN", _ => "en-US",
@@ -344,6 +368,7 @@ fn row(r: &Row) -> KnowledgeRow {
 
 struct Request {
     id: u64,
+    language: &'static str,
     action: String,
     value: String,
     edits: BTreeMap<String, String>,
@@ -356,6 +381,7 @@ pub(super) struct KnowledgeHost {
     edits: BTreeMap<String, String>,
     suspended: bool,
     language_pending: bool,
+    rendered_language: Option<&'static str>,
     failure: Option<bool>,
 }
 
@@ -378,7 +404,17 @@ impl KnowledgeHost {
     pub(super) fn take_failure(&mut self) -> Option<bool> { self.failure.take() }
 
     pub(super) fn language_changed(&mut self) {
-        if self.snapshot.is_some() && !self.suspended { self.language_pending = true; }
+        if !self.suspended && (self.snapshot.is_some() || self.pending.is_some()) {
+            self.language_pending = true;
+        }
+    }
+
+    // A visible suspended draft can be relabelled without republishing its fields.
+    pub(super) fn refresh_suspended_notice(&self, ui: &DeskWindow, game: &str) {
+        let st = ui.global::<Studio>();
+        if visible_suspended_game(self.suspended, self.snapshot.as_ref(), game, st.get_k_game_id().as_str()) {
+            st.set_k_notice(super::text(ui.global::<Desk>().get_lang(), "draft"));
+        }
     }
 
     fn publish(&self, ui: &DeskWindow) {
@@ -459,7 +495,7 @@ impl KnowledgeHost {
         match worker.submit("workspace_knowledge", params) {
             Ok(id) => {
                 self.pending = Some(Request {
-                    id, action: action.into(), value: value.into(), edits: self.edits.clone(),
+                    id, language: language(ui), action: action.into(), value: value.into(), edits: self.edits.clone(),
                 });
                 self.language_pending = false;
                 self.publish(ui);
@@ -584,6 +620,9 @@ impl KnowledgeHost {
             for (key, value) in request.edits {
                 if self.edits.get(&key) == Some(&value) { self.edits.remove(&key); }
             }
+            // A reply may have been produced before the most recent language change.
+            self.rendered_language = Some(request.language);
+            self.language_pending = !self.suspended && !draining && request.language != language(ui);
             self.snapshot = Some(next);
             self.publish(ui);
         }
@@ -591,13 +630,19 @@ impl KnowledgeHost {
             if !self.edits.is_empty() {
                 let _ = self.submit(ui, worker, "edit", "");
             } else if self.language_pending {
-                let _ = self.submit(ui, worker, "refresh", "");
+                let refresh = needs_language_refresh(true, self.rendered_language, language(ui),
+                    self.suspended, !self.edits.is_empty(), draining);
+                self.language_pending = false;
+                if refresh {
+                    let _ = self.submit(ui, worker, "refresh", "");
+                }
             }
         }
     }
 
     pub(super) fn discard_local(&mut self, ui: &DeskWindow) {
         self.snapshot = None;
+        self.rendered_language = None;
         self.pending = None;
         self.edits.clear();
         self.suspended = false;
@@ -642,6 +687,52 @@ mod tests {
             "selected_step": "", "reviewing": false, "review_id": "", "review_title": "",
             "review_lines": [], "can_confirm": false, "notice": ""
         })).unwrap()
+    }
+
+    #[test]
+    fn language_changes_during_initial_load_refresh_only_the_latest_read_only_view() {
+        let mut host = KnowledgeHost::default();
+        host.pending = Some(Request { id: 1, language: "en-US", action: "refresh".into(),
+            value: String::new(), edits: BTreeMap::new() });
+        host.language_changed();
+        assert!(host.language_pending); // No snapshot exists yet.
+        host.language_changed();
+        assert!(needs_language_refresh(true, Some("en-US"), "zh-HK", false, false, false));
+        assert!(!needs_language_refresh(true, Some("en-US"), "en-US", false, false, false));
+        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", true, false, false));
+        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", false, true, false));
+        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", false, false, true));
+        assert!(!needs_language_refresh(false, None, "zh-TW", false, false, false));
+        host.suspended = true;
+        host.language_pending = false;
+        host.language_changed();
+        assert!(!host.language_pending);
+    }
+
+    #[test]
+    fn suspended_draft_notice_uses_all_five_languages() {
+        let expected = [
+            "Draft retained. Copy it before discarding and reopening.",
+            "Draft retained. Copy it before discarding and reopening.",
+            "草稿已保留。捨棄並重新開啟前請先複製。",
+            "草稿已保留。捨棄並重新開啟前請先複製。",
+            "草稿已保留。放弃并重新打开前请先复制。",
+        ];
+        for (lang, message) in expected.iter().enumerate() {
+            assert_eq!(super::super::text(lang as i32, "draft").as_str(), *message);
+        }
+    }
+
+    #[test]
+    fn suspended_language_notice_is_bound_to_the_visible_game() {
+        let snapshot = audit_snapshot(0, &[], false);
+        let game = snapshot.game_id.as_str();
+        assert!(visible_suspended_game(true, Some(&snapshot), game, game));
+        assert!(!visible_suspended_game(false, Some(&snapshot), game, game));
+        assert!(!visible_suspended_game(true, None, game, game));
+        assert!(!visible_suspended_game(true, Some(&snapshot), &"b".repeat(32), game));
+        assert!(!visible_suspended_game(true, Some(&snapshot), game, &"b".repeat(32)));
+        assert!(!visible_suspended_game(true, Some(&snapshot), "", ""));
     }
 
     #[test]
@@ -745,6 +836,38 @@ mod tests {
         assert!(!change_request(&changes, "restore-game", ""));
         editor.game_id = "b".repeat(32);
         assert!(!restore_reply_allowed(Some(&empty), "restore-game", &editor));
+    }
+
+    #[test]
+    fn game_start_rejects_drafts_reviews_and_inconsistent_identity() {
+        let clean = audit_snapshot(0, &[42], false);
+        let editor = restore_snapshot("", "");
+        for action in ["new-game", "restore-game"] {
+            assert!(change_request(&clean, action, ""));
+            assert!(restore_request(&clean, action, "", false));
+            assert!(!restore_request(&clean, action, "", true));
+            assert!(!change_request(&clean, action, "42"));
+            for flag in 0..5 {
+                let mut blocked = clean.clone();
+                match flag {
+                    0 => blocked.editing = true,
+                    1 => blocked.dirty = true,
+                    2 => blocked.reviewing = true,
+                    3 => blocked.busy = true,
+                    _ => blocked.can_confirm = true,
+                }
+                assert!(!change_request(&blocked, action, ""));
+                assert!(!restore_request(&blocked, action, "", false));
+                assert!(!game_start_reply(&blocked, action, &editor));
+            }
+            let mut missing = clean.clone();
+            missing.game_id.clear();
+            assert!(!change_request(&missing, action, ""));
+            missing.game_id = "b".repeat(32);
+            assert!(!change_request(&missing, action, ""));
+            assert!(!restore_request(&missing, action, "", false));
+            assert!(!game_start_reply(&missing, action, &editor));
+        }
     }
 
     #[test]

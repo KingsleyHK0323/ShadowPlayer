@@ -8,6 +8,8 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_BatchLockU
 # OpenAI-Codex_SourceCode03
 # OpenAI-Codex_InventoryRegistryY
+# OpenAI-Codex_InventoryCountZ
+# OpenAI-Codex_SharedReferenceCheck
 
 from contextlib import nullcontext
 from hashlib import sha256
@@ -677,6 +679,34 @@ class ReferenceInventoryTests(unittest.TestCase):
                 self.check(0)
         self.assertEqual(self.info()["reference_pending"], -1)
 
+    def test_selected_inventory_reference_reports_shared_without_granting_access(self):
+        from shadowplayer_worker.app import native_video
+
+        revision, state = self.repo.read(self.games[1], "video")
+        clip = uuid4().hex
+        state["clips"].append({"id": clip, "sha256": self.digests[0], "path": str(self.paths[0]),
+                               "start": 0, "end": 1000, "masks": [], "area": None})
+        native_video._state(state)
+        revision = self.repo.write(self.games[1], "video", revision, state, "Synthetic shared reference")
+
+        # An unverified other path keeps the count unknown.
+        self.check(0, revision=revision)
+        selected = self.storage.handle("info", repository=self.repo, game_id=self.games[1], clip_id=clip)["info"]
+        self.assertEqual(selected["reference_pending"], 1)
+        self.assertIsNone(selected["shared_references"])
+        self.check(2, revision=revision)
+        selected = self.storage.handle("info", repository=self.repo, game_id=self.games[1], clip_id=clip)["info"]
+        self.assertEqual((selected["reference_pending"], selected["shared_references"]), (0, 2))
+        self.assertFalse(selected["bound"])
+        self.assertFalse(selected["result_ready"])
+        self.assertIsNone(selected["bytes"])
+        with self.assertRaisesRegex(StorageError, "source_not_bound"):
+            with self.storage.use(self.repo, self.games[1], clip):
+                self.fail("Inventory must not authorize decoding")
+        denied = self.storage.handle("review-delete", repository=self.repo, game_id=self.games[1], clip_id=clip)
+        self.assertNotEqual(denied["status"], "confirm")
+        self.assertEqual(self.repo.read(self.games[1], "video"), (revision, state))
+
     def test_shared_path_remains_shared_and_is_not_bound_by_inventory(self):
         from shadowplayer_worker.app import native_video
 
@@ -687,6 +717,9 @@ class ReferenceInventoryTests(unittest.TestCase):
         self.repo.write(game, "video", 0, state, "Synthetic")
         self.check(0)
         self.check(2)
+        self.assertIsNone(self.info()["shared_references"])
+        # The new peer also requires an explicit check of its registered path.
+        self.check(1)
         self.assertEqual(self.info()["shared_references"], 2)
         registry, _ = self.storage._registry(self.repo)
         self.assertNotIn(game + "/" + clip, registry.sources)

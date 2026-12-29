@@ -1,14 +1,22 @@
 //! Bounded, deterministic review sampling of a fully processed clip.
 //! OpenAI-Codex_VideoHost52
+//! OpenAI-Codex_SceneCueSamplerZ
 
-use super::video_features::FrameFeature;
+use super::video_features::{FrameFeature, RegionCue};
+
+// Keep the cue with its frame through every selection and fallback.
+#[derive(Clone)]
+struct Sample {
+    frame: FrameFeature,
+    cue: Option<RegionCue>,
+}
 
 pub(super) struct ReviewSampler {
     start: u64, end: u64, budget: usize, count: u64,
-    first: Option<FrameFeature>, last: Option<FrameFeature>, best: Option<FrameFeature>,
-    small: Option<Vec<FrameFeature>>, bins: Vec<Option<FrameFeature>>,
+    first: Option<Sample>, last: Option<Sample>, best: Option<Sample>,
+    small: Option<Vec<Sample>>, bins: Vec<Option<Sample>>,
     // A bounded fallback fills empty time windows in sparse VFR streams.
-    fallback: Vec<FrameFeature>,
+    fallback: Vec<Sample>,
 }
 
 impl ReviewSampler {
@@ -19,28 +27,42 @@ impl ReviewSampler {
             fallback: Vec::with_capacity(budget) })
     }
 
-    fn better(old: &Option<FrameFeature>, new: &FrameFeature) -> bool {
-        old.as_ref().map_or(true, |o| new.change_milli > o.change_milli)
+    fn better(old: &Option<Sample>, new: &Sample) -> bool {
+        old.as_ref().map_or(true, |o| new.frame.change_milli > o.frame.change_milli)
     }
 
     pub fn push(&mut self, frame: FrameFeature) -> bool {
+        self.push_with_cue(frame, None)
+    }
+
+    pub fn push_with_cue(&mut self, frame: FrameFeature, cue: Option<RegionCue>) -> bool {
         if !frame.valid() || frame.at_ms < self.start || frame.at_ms >= self.end
-            || self.last.as_ref().is_some_and(|last| last.at_ms >= frame.at_ms) { return false; }
+            || self.last.as_ref().is_some_and(|last| last.frame.at_ms >= frame.at_ms)
+        { return false; }
+        // A cue describes the interval from the immediately preceding accepted frame.
+        if let Some(cue) = cue {
+            if !(1..=1000).contains(&cue.change_milli) || !(1..=250).contains(&cue.elapsed_ms)
+                || (cue.dx_px == 0 && cue.dy_px == 0)
+                || self.last.as_ref().and_then(|last| frame.at_ms.checked_sub(last.frame.at_ms))
+                    != Some(cue.elapsed_ms)
+            { return false; }
+        }
+        let sample = Sample { frame, cue };
         self.count += 1;
         if let Some(small) = self.small.as_mut() {
-            if small.len() < self.budget { small.push(frame.clone()); } else { self.small = None; }
+            if small.len() < self.budget { small.push(sample.clone()); } else { self.small = None; }
         }
-        if Self::better(&self.best, &frame) { self.best = Some(frame.clone()); }
-        if self.first.is_none() { self.first = Some(frame.clone()); }
-        if let Some(previous) = self.last.replace(frame) {
+        if Self::better(&self.best, &sample) { self.best = Some(sample.clone()); }
+        if self.first.is_none() { self.first = Some(sample.clone()); }
+        if let Some(previous) = self.last.replace(sample) {
             // The first and last frames are always reserved when the budget permits.
             if self.count > 2 && !self.bins.is_empty() {
-                let bin = ((u128::from(previous.at_ms - self.start) * self.bins.len() as u128)
+                let bin = ((u128::from(previous.frame.at_ms - self.start) * self.bins.len() as u128)
                     / u128::from(self.end - self.start)) as usize;
                 if Self::better(&self.bins[bin], &previous) { self.bins[bin] = Some(previous.clone()); }
-                let position = self.fallback.iter().position(|f|
-                    (previous.change_milli, std::cmp::Reverse(previous.at_ms)) >
-                    (f.change_milli, std::cmp::Reverse(f.at_ms))).unwrap_or(self.fallback.len());
+                let rank = (previous.frame.change_milli, std::cmp::Reverse(previous.frame.at_ms));
+                let position = self.fallback.partition_point(|f|
+                    (f.frame.change_milli, std::cmp::Reverse(f.frame.at_ms)) >= rank);
                 if position < self.budget {
                     self.fallback.insert(position, previous);
                     self.fallback.truncate(self.budget);
@@ -51,21 +73,29 @@ impl ReviewSampler {
     }
 
     pub fn finish(self) -> Option<(u64, Vec<FrameFeature>)> {
+        self.finish_with_cues().map(|(count, frames, _)| (count, frames))
+    }
+
+    pub fn finish_with_cues(self) -> Option<(u64, Vec<FrameFeature>, Vec<Option<RegionCue>>)> {
+        fn split(count: u64, samples: Vec<Sample>) -> (u64, Vec<FrameFeature>, Vec<Option<RegionCue>>) {
+            let (frames, cues) = samples.into_iter().map(|s| (s.frame, s.cue)).unzip();
+            (count, frames, cues)
+        }
         if self.count == 0 { return None; }
-        if let Some(small) = self.small { return Some((self.count, small)); }
+        if let Some(small) = self.small { return Some(split(self.count, small)); }
         // One slot cannot contain both endpoints. Earliest wins a change tie.
-        if self.budget == 1 { return Some((self.count, vec![self.best?])); }
+        if self.budget == 1 { return Some(split(self.count, vec![self.best?])); }
         let mut out = vec![self.first?];
         let last = self.last?;
         out.extend(self.bins.into_iter().flatten());
-        for frame in self.fallback {
+        for sample in self.fallback {
             if out.len() >= self.budget - 1 { break; }
-            if !out.iter().any(|f| f.at_ms == frame.at_ms) { out.push(frame); }
+            if !out.iter().any(|s| s.frame.at_ms == sample.frame.at_ms) { out.push(sample); }
         }
         out.push(last);
-        out.sort_by_key(|f| f.at_ms);
+        out.sort_by_key(|s| s.frame.at_ms);
         if out.len() != self.budget { return None; }
-        Some((self.count, out))
+        Some(split(self.count, out))
     }
 }
 
@@ -107,5 +137,149 @@ mod tests {
         let mut sampler = ReviewSampler::new(0, 10, 1).unwrap();
         assert!(sampler.push(frame(1, 0)) && sampler.push(frame(2, 9)) && sampler.push(frame(3, 9)));
         assert_eq!(sampler.finish().unwrap().1[0].at_ms, 2);
+    }
+
+    #[test]
+    fn cue_channel_follows_legacy_selection_for_sparse_dense_and_large_times() {
+        fn cue(elapsed_ms: u64) -> RegionCue {
+            RegionCue { dx_px: 10, dy_px: 0, change_milli: 7, elapsed_ms }
+        }
+        for budget in [1, 2, 4, 12, 48] {
+            for times in [
+                vec![1, 2, 3, 4, 5, 6],
+                (0..300).map(|i| 10 + i * 3).collect::<Vec<u64>>(),
+                vec![1, 2, 3, 900, 901, 999],
+            ] {
+                let mut old = ReviewSampler::new(0, 1000, budget).unwrap();
+                let mut new = ReviewSampler::new(0, 1000, budget).unwrap();
+                let mut previous = None;
+                for &t in &times {
+                    let f = frame(t, ((t * 17) % 1000) as u16);
+                    let c = previous.and_then(|p: u64| t.checked_sub(p))
+                        .filter(|d| *d <= 250).map(cue);
+                    assert!(old.push(f.clone()));
+                    assert!(new.push_with_cue(f, c));
+                    previous = Some(t);
+                }
+                let (count, frames) = old.finish().unwrap();
+                let (new_count, new_frames, cues) = new.finish_with_cues().unwrap();
+                assert_eq!((count, &frames), (new_count, &new_frames));
+                assert_eq!(new_frames.len(), cues.len());
+                for (f, c) in new_frames.iter().zip(cues) {
+                    let i = times.iter().position(|t| *t == f.at_ms).unwrap();
+                    let expected = if i == 0 { None } else {
+                        let gap = times[i] - times[i - 1];
+                        (gap <= 250).then(|| cue(gap))
+                    };
+                    assert_eq!(c, expected);
+                }
+            }
+        }
+        let mut old = ReviewSampler::new(u64::MAX - 100, u64::MAX, 4).unwrap();
+        let mut new = ReviewSampler::new(u64::MAX - 100, u64::MAX, 4).unwrap();
+        for i in 1..=99 {
+            let f = frame(u64::MAX - 100 + i, (i % 31) as u16);
+            assert!(old.push(f.clone()) && new.push_with_cue(f, None));
+        }
+        assert_eq!(old.finish().unwrap().1, new.finish_with_cues().unwrap().1);
+    }
+
+    #[test]
+    fn rejects_bad_cues_and_timestamps_without_advancing() {
+        let mut sampler = ReviewSampler::new(10, 1000, 4).unwrap();
+        let cue = RegionCue { dx_px: 4, dy_px: 0, change_milli: 5, elapsed_ms: 10 };
+        assert!(!sampler.push_with_cue(frame(10, 0), Some(cue)));
+        assert!(sampler.push(frame(10, 0)));
+        assert!(!sampler.push_with_cue(frame(10, 1), Some(cue)));
+        assert!(!sampler.push_with_cue(frame(9, 1), None));
+        assert!(!sampler.push_with_cue(frame(20, 1), Some(RegionCue { elapsed_ms: 9, ..cue })));
+        assert!(!sampler.push_with_cue(frame(20, 1), Some(RegionCue { change_milli: 1001, ..cue })));
+        assert!(!sampler.push_with_cue(frame(20, 1), Some(RegionCue { dx_px: 0, ..cue })));
+        assert!(sampler.push_with_cue(frame(20, 1), Some(cue)));
+        assert!(!sampler.push_with_cue(frame(300, 1), Some(RegionCue { elapsed_ms: 280, ..cue })));
+        assert!(!sampler.push(frame(1000, 1)));
+        let (count, frames, cues) = sampler.finish_with_cues().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), [10, 20]);
+        assert_eq!(cues, [None, Some(cue)]);
+        assert!(ReviewSampler::new(0, 1, 1).unwrap().finish_with_cues().is_none());
+    }
+
+    #[test]
+    fn large_stream_keeps_only_bounded_samples_and_starts_fresh() {
+        let mut sampler = ReviewSampler::new(0, 100_001, 4).unwrap();
+        for t in 0..100_000 {
+            assert!(sampler.push_with_cue(frame(t, (t % 1000) as u16), None));
+        }
+        assert!(sampler.small.is_none());
+        assert!(sampler.fallback.len() <= 4 && sampler.bins.len() <= 4);
+        let (count, frames, cues) = sampler.finish_with_cues().unwrap();
+        assert_eq!(count, 100_000);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(cues, vec![None; 4]);
+        let mut fresh = ReviewSampler::new(0, 10, 1).unwrap();
+        assert!(!fresh.push_with_cue(frame(0, 0), Some(RegionCue {
+            dx_px: 1, dy_px: 0, change_milli: 1, elapsed_ms: 1,
+        })));
+        assert!(fresh.push(frame(0, 0)));
+    }
+
+    // Independent reference for the original frame-only selection policy.
+    fn reference(frames: &[FrameFeature], start: u64, end: u64, budget: usize) -> Vec<FrameFeature> {
+        if frames.len() <= budget { return frames.to_vec(); }
+        if budget == 1 {
+            let mut best = &frames[0];
+            for frame in &frames[1..] {
+                if frame.change_milli > best.change_milli { best = frame; }
+            }
+            return vec![best.clone()];
+        }
+        let mut bins: Vec<Option<FrameFeature>> = vec![None; budget - 2];
+        let interior = &frames[1..frames.len() - 1];
+        if !bins.is_empty() {
+            for frame in interior {
+                let bin = ((u128::from(frame.at_ms - start) * bins.len() as u128)
+                    / u128::from(end - start)) as usize;
+                if bins[bin].as_ref().map_or(true, |old| frame.change_milli > old.change_milli) {
+                    bins[bin] = Some(frame.clone());
+                }
+            }
+        }
+        let mut selected = vec![frames[0].clone()];
+        selected.extend(bins.into_iter().flatten());
+        let mut fallback = interior.to_vec();
+        fallback.sort_by_key(|f| (std::cmp::Reverse(f.change_milli), f.at_ms));
+        for frame in fallback {
+            if selected.len() >= budget - 1 { break; }
+            if !selected.iter().any(|f| f.at_ms == frame.at_ms) { selected.push(frame); }
+        }
+        selected.push(frames.last().unwrap().clone());
+        selected.sort_by_key(|f| f.at_ms);
+        selected
+    }
+
+    #[test]
+    fn cue_sampling_matches_independent_frame_only_reference() {
+        for stride in [1u64, 17, 300] {
+            let frames: Vec<_> = (0u64..1000).map(|i| {
+                let at = i * stride + if i >= 500 { 1000 } else { 0 };
+                frame(at, ((i.wrapping_mul(73) ^ (i >> 3)) % 1001) as u16)
+            }).collect();
+            let end = frames.last().unwrap().at_ms + 1;
+            for budget in [1, 2, 3, 8, 48] {
+                let mut sampler = ReviewSampler::new(0, end, budget).unwrap();
+                for (i, frame) in frames.iter().enumerate() {
+                    let gap = if i == 0 { None } else { Some(frame.at_ms - frames[i - 1].at_ms) };
+                    let cue = gap.filter(|d| *d <= 250).map(|elapsed_ms| RegionCue {
+                        dx_px: -4, dy_px: 0, change_milli: 10, elapsed_ms,
+                    });
+                    assert!(sampler.push_with_cue(frame.clone(), cue));
+                }
+                let (count, chosen, cues) = sampler.finish_with_cues().unwrap();
+                assert_eq!(count, frames.len() as u64);
+                assert_eq!(chosen, reference(&frames, 0, end, budget));
+                assert_eq!(chosen.len(), cues.len());
+            }
+        }
     }
 }

@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Home guidance and local video cues
+
+- Clarify when to open Teach or Imitate and where to load or export a learning ZIP in the native candidate.
+- Describe bounded central-area motion cues from successive decoded frames, which may differ from displayed review rows. Missing or ambiguous evidence can leave the cue absent. Human timing comparisons do not measure actual input.
+- Document the per-process 512 MiB probe and decode limit and the Windows source requirement for official stable rustc 1.100 or newer. End users do not need Rust. Hosted and real-device acceptance remain unverified. <!-- OpenAI-Codex_studio_docs_z -->
+
 ## Unreleased — Studio backup restoration, reference checks and rate drafts
 
 - Describe creating a separate game from a knowledge backup, including manual fields, catalogue cards and bindings under a new unique ID. The original remains available. Cancellation creates no game, including in an empty workspace.
