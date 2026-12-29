@@ -4,6 +4,7 @@
 //! OpenAI-Codex_SceneCueHostZ
 //! OpenAI-Codex_AreaHostAI
 //! OpenAI-Codex_MomentHostX
+//! OpenAI-Codex_TraceViewAN
 //! OpenAI-Codex_InventoryHostY
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
@@ -89,6 +90,7 @@ fn required_i32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D
 pub(super) enum LocalCue {
     NoHistory, Unknown, Estimate(super::video_features::RegionCue),
     Patches(Option<super::video_features::RegionCue>, super::video_features::PatchCues),
+    Trace(Option<super::video_features::RegionCue>, super::video_features::PatchCues, super::video_features::CenterTrace),
 }
 
 impl Moment {
@@ -138,12 +140,15 @@ impl Moment {
             "僅為局部畫面估計，無法識別人物或物件。",
             "僅為局部畫面估算，無法識別人物或物件。",
             "仅为局部画面估计，无法识别人物或物体。");
-        let (cue, patches) = match cue {
-            LocalCue::Patches(central, patches) => (central.map_or(LocalCue::Unknown, LocalCue::Estimate), patches),
-            cue => (cue, super::video_features::PatchCues::default()),
+        let (cue, patches, trace) = match cue {
+            LocalCue::Trace(central, patches, trace) =>
+                (central.map_or(LocalCue::Unknown, LocalCue::Estimate), patches, Some(trace)),
+            LocalCue::Patches(central, patches) =>
+                (central.map_or(LocalCue::Unknown, LocalCue::Estimate), patches, None),
+            cue => (cue, super::video_features::PatchCues::default(), None),
         };
         let local = match cue {
-            LocalCue::Patches(..) | LocalCue::NoHistory => String::new(),
+            LocalCue::Patches(..) | LocalCue::Trace(..) | LocalCue::NoHistory => String::new(),
             LocalCue::Unknown => format!(" · {unavailable}"),
             LocalCue::Estimate(c) => match self.frame_ms.checked_sub(c.elapsed_ms) {
                 Some(start) if start < self.frame_ms && c.elapsed_ms <= 250
@@ -166,8 +171,25 @@ impl Moment {
             patch_text.push_str(&format!(" · {patch_label} · {grid_label}: ({}, {}) · {start}→{} ms · {horizontal}: {:+} {unit} · {vertical}: {:+} {unit} · {label}: {} / 1000 · {disclaimer}",
                 patch.grid_x, patch.grid_y, self.frame_ms, c.dx_px, c.dy_px, c.change_milli));
         }
+        // OpenAI-Codex_TraceViewAN: Crop and step geometry are checked by the sampler.
+        let mut trace_text = String::new();
+        if let Some(t) = trace {
+            let elapsed = t.at_ms.checked_sub(t.first_ms);
+            let steps = u64::from(t.frames.saturating_sub(1));
+            if t.at_ms == self.frame_ms && (3..=18000).contains(&t.frames)
+                && elapsed.is_some_and(|d| (steps..=steps * 250).contains(&d))
+            {
+                let title = crate::messages::tr(lang, "Center texture movement estimate", "Center texture movement estimate",
+                    "中央紋理移動估計", "中央紋理移動估算", "中央纹理移动估计");
+                let frames = crate::messages::tr(lang, "frames", "frames", "幀", "格", "帧");
+                let axes = crate::messages::tr(lang, "right/down positive", "right/down positive",
+                    "向右／下為正", "向右／下為正", "向右／下为正");
+                trace_text = format!(" · {title} · {}→{} ms · {} {frames} · dx {:+} / dy {:+} {unit} ({axes}) · {disclaimer}",
+                    t.first_ms, t.at_ms, t.frames, t.dx_px, t.dy_px);
+            }
+        }
         VideoEntry { title: self.frame_ms.to_string().into(),
-            detail: format!("{label}: {} / 1000 · {movement}{local}{patch_text}", self.change_milli).into(),
+            detail: format!("{label}: {} / 1000 · {movement}{local}{patch_text}{trace_text}", self.change_milli).into(),
             status: format!("{window}: {}–{} ms", self.start_ms, self.end_ms - 1).into() }
     }
 }
@@ -1032,7 +1054,41 @@ mod video_locale_tests {
 #[cfg(test)]
 mod scene_cue_rows {
     use super::{LocalCue, Moment};
-    use super::super::video_features::{PatchCue, PatchCues, RegionCue};
+    use super::super::video_features::{CenterTrace, PatchCue, PatchCues, RegionCue};
+
+    #[test]
+    fn trace_preserves_local_cues_and_localizes_the_estimate() {
+        let moment = Moment { frame_ms: 500, start_ms: 0, end_ms: 1000, change_milli: 25, dx: None, dy: None };
+        let motion = RegionCue { dx_px: 8, dy_px: -8, change_milli: 125, elapsed_ms: 40 };
+        let patches = PatchCues([Some(PatchCue { grid_x: 2, grid_y: 3, motion }), None]);
+        let trace = CenterTrace { first_ms: 400, at_ms: 500, frames: 3, dx_px: 0, dy_px: -8 };
+        for (lang, title, axes) in [
+            (0, "Center texture movement estimate", "right/down positive"),
+            (1, "Center texture movement estimate", "right/down positive"),
+            (2, "中央紋理移動估計", "向右／下為正"),
+            (3, "中央紋理移動估算", "向右／下為正"),
+            (4, "中央纹理移动估计", "向右／下为正"),
+        ] {
+            let base = moment.row(lang, LocalCue::Patches(Some(motion), patches));
+            let row = moment.row(lang, LocalCue::Trace(Some(motion), patches, trace));
+            assert_eq!(base.title, row.title);
+            assert_eq!(base.status, row.status);
+            assert!(row.detail.as_str().starts_with(base.detail.as_str()));
+            for text in [title, axes, "400→500 ms", "3", "+0", "-8"] {
+                assert!(row.detail.as_str().contains(text));
+            }
+            let unknown = moment.row(lang, LocalCue::Trace(None, patches, trace));
+            assert!(unknown.detail.as_str().contains(title));
+            assert!(unknown.detail.as_str().contains("(2, 3)"));
+        }
+        let zero = CenterTrace { dx_px: 0, dy_px: 0, ..trace };
+        assert!(moment.row(0, LocalCue::Trace(None, PatchCues::default(), zero)).detail.as_str().contains("dx +0 / dy +0"));
+        for bad in [CenterTrace { at_ms: 499, ..trace }, CenterTrace { frames: 2, ..trace },
+            CenterTrace { first_ms: 501, ..trace }, CenterTrace { first_ms: 499, ..trace }] {
+            assert_eq!(moment.row(0, LocalCue::Trace(Some(motion), patches, bad)).detail,
+                moment.row(0, LocalCue::Patches(Some(motion), patches)).detail);
+        }
+    }
 
     #[test]
     fn patches_are_localized_and_do_not_change_the_moment() {

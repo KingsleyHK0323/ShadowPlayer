@@ -76,8 +76,13 @@ export component SettingsHeading inherits Text {
     wrap: word-wrap;
 }
 
-export component LanguageChoices inherits VerticalLayout {
-    spacing: 5px;
+export component LanguageChoices inherits Rectangle {
+    // OpenAI-Codex_FirstScreenAN: Arrange the same five choices in reading order.
+    property <int> choice-columns: root.width >= 800px ? 3 : root.width >= 440px ? 2 : 1;
+    property <length> choice-width: max(0px, (root.width - (root.choice-columns - 1) * 5px) / root.choice-columns);
+    min-height: root.choice-columns == 3 ? 93px : root.choice-columns == 2 ? 142px : 240px;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
     callback chosen();
     callback applied();
     // OpenAI-Codex_LanguageSettingsAH: Notify only after a changed language is applied.
@@ -91,30 +96,50 @@ export component LanguageChoices inherits VerticalLayout {
         root.chosen();
     }
     SettingsAction {
+        x: 0px;
+        y: 0px;
+        width: root.choice-width;
+        height: 44px;
         caption: "English (US)";
         selected: Desk.lang == 0;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(0); }
     }
     SettingsAction {
+        x: root.choice-columns >= 2 ? root.choice-width + 5px : 0px;
+        y: root.choice-columns >= 2 ? 0px : 49px;
+        width: root.choice-width;
+        height: 44px;
         caption: "English (UK)";
         selected: Desk.lang == 1;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(1); }
     }
     SettingsAction {
+        x: root.choice-columns == 3 ? 2 * (root.choice-width + 5px) : 0px;
+        y: root.choice-columns == 3 ? 0px : root.choice-columns == 2 ? 49px : 98px;
+        width: root.choice-width;
+        height: 44px;
         caption: "繁體中文（香港）";
         selected: Desk.lang == 2;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(2); }
     }
     SettingsAction {
+        x: root.choice-columns == 3 ? 0px : root.choice-columns == 2 ? root.choice-width + 5px : 0px;
+        y: root.choice-columns >= 2 ? 49px : 147px;
+        width: root.choice-width;
+        height: 44px;
         caption: "繁體中文（台灣）";
         selected: Desk.lang == 3;
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(3); }
     }
     SettingsAction {
+        x: root.choice-columns == 3 ? root.choice-width + 5px : 0px;
+        y: root.choice-columns == 3 ? 49px : root.choice-columns == 2 ? 98px : 196px;
+        width: root.choice-width;
+        height: 44px;
         caption: "简体中文";
         selected: Desk.lang == 4;
         available: !Desk.busy && !Desk.confirming;

@@ -73,6 +73,83 @@ impl Grid {
 }
 
 type Point = (i32, i32);
+
+ // OpenAI-Codex_CenterTraceAN: Keep only the initial texture and bounded coordinates.
+ #[derive(Default)]
+ enum TraceState {
+     #[default]
+     Fresh,
+     Tracking { first_ms: u64, last_ms: u64, frames: u32, pos: Point, origin: [u8; 16] },
+     Stopped,
+ }
+
+ fn patch_values(grid: &Grid, pos: Point) -> Option<[u8; 16]> {
+     let mut values = [0; 16];
+     for y in 0..4 { for x in 0..4 {
+         values[(y * 4 + x) as usize] = grid.get(pos.0 + x, pos.1 + y)?;
+     }}
+     Some(values)
+ }
+
+ fn search_points(pos: Point) -> Vec<Point> {
+     (0..4).flat_map(|y| (0..4).map(move |x| (pos.0 + x, pos.1 + y))).collect()
+ }
+
+ fn complete_search(grid: &Grid, pos: Point) -> bool {
+     (-SEARCH..=SEARCH).all(|dy| (-SEARCH..=SEARCH).all(|dx|
+         patch_values(grid, (pos.0 + dx, pos.1 + dy)).is_some()))
+ }
+
+ impl TraceState {
+     fn stop(&mut self) { *self = Self::Stopped; }
+
+     fn advance(&mut self, old: Option<(&Grid, u64)>, grid: &Grid, at: u64, rect: Rect)
+         -> Option<super::CenterTrace>
+     {
+         let state = std::mem::replace(self, Self::Stopped);
+         match state {
+             Self::Fresh => {
+                 let pos = (6, 6);
+                 if !complete_search(grid, pos) || !texture(grid, &search_points(pos)) { return None; }
+                 let origin = patch_values(grid, pos)?;
+                 *self = Self::Tracking { first_ms: at, last_ms: at, frames: 1, pos, origin };
+                 None
+             }
+             Self::Tracking { first_ms, last_ms, frames, pos, origin } => {
+                 let (previous, previous_ms) = old?;
+                 if previous_ms != last_ms || !(1..=250).contains(&at.checked_sub(last_ms)?)
+                     || frames >= 18000 || !stable_background(previous, grid)
+                     || !complete_search(previous, pos) || !complete_search(grid, pos)
+                 { return None; }
+                 let points = search_points(pos);
+                 let (delta, score, light) = best_match(previous, grid, &points)?;
+                 if score > 8000 || light.unsigned_abs() > 1000 { return None; }
+                 let next = (pos.0 + delta.0, pos.1 + delta.1);
+                 if !(2..=10).contains(&next.0) || !(2..=10).contains(&next.1)
+                     || !complete_search(grid, next) { return None; }
+                 let (reverse, reverse_score, reverse_light) = best_match(grid, previous, &search_points(next))?;
+                 if reverse != (-delta.0, -delta.1) || reverse_score > 8000
+                     || reverse_light.unsigned_abs() > 1000
+                     || !patch_consistent(previous, grid, &points, delta) { return None; }
+                 let current = patch_values(grid, next)?;
+                 // The initial texture bounds drift even after many individually plausible matches.
+                 if current.iter().zip(origin).any(|(a,b)| a.abs_diff(b) > 16)
+                     || current.iter().zip(origin).map(|(a,b)| u32::from(a.abs_diff(b))).sum::<u32>() > 80
+                 { return None; }
+                 let frames = frames.checked_add(1)?;
+                 let dx = i64::from(next.0 - 6).checked_mul(i64::from(grid.cell_w))?;
+                 let dy = i64::from(next.1 - 6).checked_mul(i64::from(grid.cell_h))?;
+                 let trace = super::CenterTrace { first_ms, at_ms: at, frames,
+                     dx_px: i32::try_from(dx).ok()?, dy_px: i32::try_from(dy).ok()? };
+                 if frames >= 3 && !trace.valid_for(rect, at, first_ms) { return None; }
+                 *self = Self::Tracking { first_ms, last_ms: at, frames, pos: next, origin };
+                 (frames >= 3).then_some(trace)
+             }
+             Self::Stopped => None,
+         }
+     }
+ }
+
 type Match = (Point, u32, i32);
 
 fn texture(grid: &Grid, points: &[Point]) -> bool {
@@ -272,26 +349,30 @@ struct Sample {
 #[derive(Default)]
 pub(super) struct RegionState {
     previous: Option<Sample>,
+    trace: TraceState,
 }
 
 impl RegionState {
-    pub(super) fn clear(&mut self) { self.previous = None; }
+    pub(super) fn clear(&mut self) { self.previous = None; self.trace = TraceState::Fresh; }
 
     pub(super) fn push(&mut self, builder: GridBuilder, at_ms: u64, source: (u32, u32),
-        rect: Rect, masks: &[Rect], scope: RegionScope) -> (Option<RegionCue>, PatchCues)
+        rect: Rect, masks: &[Rect], scope: RegionScope, trace_enabled: bool) -> (Option<RegionCue>, PatchCues, Option<super::CenterTrace>)
     {
         let grid = builder.finish(rect, masks);
+        let trace = if trace_enabled {
+            self.trace.advance(self.previous.as_ref().map(|s| (&s.grid, s.at_ms)), &grid, at_ms, rect)
+        } else { self.trace.stop(); None };
         let mut cue = None;
         let mut patches = PatchCues::default();
         if let Some(old) = &self.previous {
             if old.scope == scope && old.source == source && old.rect == rect && old.masks.as_slice() == masks {
                 let Some(elapsed) = at_ms.checked_sub(old.at_ms) else {
-                    self.clear();
-                    return (None, PatchCues::default());
+                    self.previous = None; self.trace.stop();
+                    return (None, PatchCues::default(), None);
                 };
                 if elapsed == 0 {
-                    self.clear();
-                    return (None, PatchCues::default());
+                    self.previous = None; self.trace.stop();
+                    return (None, PatchCues::default(), None);
                 }
                 if elapsed <= MAX_GAP_MS {
                     cue = estimate(&old.grid, &grid, elapsed).filter(|cue| cue.valid_for(rect));
@@ -300,7 +381,7 @@ impl RegionState {
             }
         }
         self.previous = Some(Sample { at_ms, source, rect, masks: masks.to_vec(), scope, grid });
-        (cue, patches)
+        (cue, patches, trace)
     }
 }
 
@@ -341,6 +422,111 @@ mod tests {
     {
         extractor.push_scoped(at, rgb, (160, 160), RECT, masks, false, scope).unwrap()
     }
+
+    // OpenAI-Codex_CenterTraceAN: A stopped trace cannot reattach within the scope.
+    #[test]
+    fn continuous_center_texture_and_stationary_texture() {
+        for dx in [0, 1] {
+            let mut e = FeatureExtractor::default();
+            assert!(push(&mut e, 0, local(0, 0), &[], SCOPE).center_trace.is_none());
+            assert!(push(&mut e, 100, local(dx, 0), &[], SCOPE).center_trace.is_none());
+            let t = push(&mut e, 200, local(2 * dx, 0), &[], SCOPE).center_trace.unwrap();
+            assert_eq!((t.first_ms, t.at_ms, t.frames, t.dx_px, t.dy_px), (0, 200, 3, 20 * dx, 0));
+            assert!(t.valid_for(RECT, 200, 0));
+            assert!(!t.valid_for(RECT, 201, 0));
+            assert!(!t.valid_for(RECT, 200, 1));
+        }
+    }
+
+    #[test]
+    fn trace_stops_for_the_extractor_lifetime() {
+        let mask = [Rect { x: 60, y: 60, w: 1, h: 1 }];
+        for failure in 0..5 {
+            let mut e = FeatureExtractor::default();
+            push(&mut e, 0, local(0, 0), &[], SCOPE);
+            push(&mut e, 100, local(1, 0), &[], SCOPE);
+            match failure {
+                0 => { push(&mut e, 100, local(1, 0), &[], SCOPE); }
+                1 => { assert!(e.push_scoped(99, local(1, 0), (160, 160), RECT, &[], false, SCOPE).is_err()); }
+                2 => { push(&mut e, 351, local(1, 0), &[], SCOPE); }
+                3 => { push(&mut e, 150, vec![0; 160 * 160 * 3], &[], SCOPE); }
+                _ => { push(&mut e, 150, local(1, 0), &mask, SCOPE); }
+            }
+            // A mask change is a new boundary, so test the same masked scope separately.
+            let masks = if failure == 4 { &mask[..] } else { &[][..] };
+            for at in [400, 500, 600] {
+                let f = push(&mut e, at, local(0, 0), masks, SCOPE);
+                assert!(f.center_trace.is_none());
+            }
+            e.reset_region_cue();
+            assert!(push(&mut e, 0, local(0, 0), &[], SCOPE).center_trace.is_none());
+        }
+        let mut e = FeatureExtractor::default();
+        push(&mut e, 0, local(0, 0), &mask, SCOPE);
+        for at in [100, 200, 300] {
+            assert!(push(&mut e, at, local(0, 0), &mask, SCOPE).center_trace.is_none());
+        }
+        let fresh = RegionScope { authorization: 9, ..SCOPE };
+        for at in [0, 100] { assert!(push(&mut e, at, local(0, 0), &[], fresh).center_trace.is_none()); }
+        assert!(push(&mut e, 200, local(0, 0), &[], fresh).center_trace.is_none());
+        let mut new_decode = FeatureExtractor::default();
+        for at in [0, 100] { assert!(push(&mut new_decode, at, local(0, 0), &[], fresh).center_trace.is_none()); }
+        assert!(push(&mut new_decode, 200, local(0, 0), &[], fresh).center_trace.is_some());
+    }
+
+    // OpenAI-Codex_CenterTraceAN: A decode cannot regain trace eligibility after a boundary.
+    #[test]
+    fn invalid_first_frame_cannot_enable_trace_later() {
+        let mut e = FeatureExtractor::default();
+        assert!(e.push_scoped(0, local(0, 0), (160, 160), RECT, &[], false,
+            RegionScope { authorization: 0, ..SCOPE }).is_err());
+        for at in [0, 100, 200] {
+            assert!(push(&mut e, at, local(0, 0), &[], SCOPE).center_trace.is_none());
+        }
+    }
+    #[test]
+    fn trace_cannot_reattach_after_boundary() {
+        let other = RegionScope { authorization: 9, ..SCOPE };
+        let mask = [Rect { x: 0, y: 0, w: 1, h: 1 }];
+        for boundary in 0..7 {
+            let mut e = FeatureExtractor::default();
+            push(&mut e, 0, local(0, 0), &[], SCOPE);
+            push(&mut e, 100, local(1, 0), &[], SCOPE);
+            match boundary {
+                0 => { e.push(150, local(0, 0), (160, 160), RECT, &[], false).unwrap(); }
+                1 => { push(&mut e, 150, local(0, 0), &[], other); }
+                2 => { e.reset_region_cue(); }
+                3 => { e.push_scoped(150, local(0, 0), (160, 160), RECT, &[], true, SCOPE).unwrap(); }
+                4 => { assert!(e.push_scoped(150, vec![0; 1], (160, 160), RECT, &[], false, SCOPE).is_err()); }
+                5 => { push(&mut e, 150, local(0, 0), &mask, SCOPE); }
+                _ => { assert!(e.push_scoped(150, local(0, 0), (160, 160), RECT, &[], false,
+                    RegionScope { authorization: 0, ..SCOPE }).is_err()); }
+            }
+            for at in [200, 300, 400] {
+                assert!(push(&mut e, at, local(0, 0), &[], SCOPE).center_trace.is_none());
+            }
+            let mut fresh = FeatureExtractor::default();
+            for at in [0, 100] { assert!(push(&mut fresh, at, local(0, 0), &[], SCOPE).center_trace.is_none()); }
+            assert!(push(&mut fresh, 200, local(0, 0), &[], SCOPE).center_trace.is_some());
+        }
+    }
+
+    #[test]
+    fn trace_rejects_preview_ambiguous_and_invalid_contract() {
+        let mut e = FeatureExtractor::default();
+        e.push_scoped(0, local(0, 0), (160, 160), RECT, &[], true, SCOPE).unwrap();
+        for at in [100, 200, 300] { assert!(push(&mut e, at, local(0, 0), &[], SCOPE).center_trace.is_none()); }
+        e.reset_region_cue();
+        for at in [0, 100, 200] {
+            assert!(push(&mut e, at, vec![80; 160 * 160 * 3], &[], SCOPE).center_trace.is_none());
+        }
+        let t = super::super::CenterTrace { first_ms: 0, at_ms: 200, frames: 3, dx_px: 10, dy_px: 0 };
+        assert!(t.valid_for(RECT, 200, 0));
+        assert!(!super::super::CenterTrace { dx_px: 1, ..t }.valid_for(RECT, 200, 0));
+        assert!(!super::super::CenterTrace { dx_px: 50, ..t }.valid_for(RECT, 200, 0));
+        assert!(!super::super::CenterTrace { at_ms: 501, ..t }.valid_for(RECT, 501, 0));
+    }
+
 
     #[test]
     fn estimates_only_unique_reversible_local_motion() {

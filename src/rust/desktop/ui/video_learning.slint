@@ -257,7 +257,8 @@ component VideoLinkPicker inherits VerticalLayout {
     callback request(string, string);
     spacing: 6px;
     VideoHeading { text: Desk.tx("Choose linked names", "Choose linked names", "選擇關聯名稱", "選擇關聯名稱", "选择关联名称"); }
-    VideoCopy { text: Desk.tx("Select a control, object or card from Game data. Leave unused links empty.", "Select a control, object or card from Game data. Leave unused links empty.", "從遊戲資料選取控制、物件或卡片；未使用的關聯可留空。", "從遊戲資料選取控制、物件或卡片；未使用的關聯可留空。", "从游戏数据选择控制、对象或卡片；未使用的关联可留空。"); }
+    // OpenAI-Codex_TraceHelpAN: Explain the minimum link requirement.
+    VideoCopy { text: Desk.tx("To add or correct an annotation, select at least one control, object or card. Leave the others empty if unused.", "To add or correct an annotation, select at least one control, object or card. Leave the others empty if unused.", "新增或更正標註時，至少選一個控制、物件或卡片；其餘可留空。", "新增或修正標註時，至少選一個控制、物件或卡片；其餘可留空。", "新增或更正标注时，至少选择一个控制、对象或卡片；其余可留空。"); }
     VideoCopy { text: Desk.tx("Control", "Control", "控制", "控制", "控制") + ": " + root.binding-label; }
     VideoCopy { text: Desk.tx("Object", "Object", "物件", "物件", "对象") + ": " + root.object-label; }
     VideoCopy { text: Desk.tx("Card", "Card", "卡片", "卡片", "卡片") + ": " + root.card-label; }
@@ -289,7 +290,7 @@ component VideoLinkPicker inherits VerticalLayout {
     if root.entries.length == 0 : VideoCopy {
         text: root.query != ""
             ? Desk.tx("No matches. Clear the search to see all names.", "No matches. Clear the search to see all names.", "找不到相符名稱。請清除搜尋以查看所有名稱。", "找不到相符名稱。請清除搜尋以查看所有名稱。", "没有匹配项。请清除搜索以查看所有名称。")
-            : Desk.tx("Add names in Game data first.", "Add names in Game data first.", "請先在遊戲資料新增名稱。", "請先在遊戲資料新增名稱。", "请先在游戏数据添加名称。");
+            : Desk.tx("Add a control, object or card in Game data first.", "Add a control, object or card in Game data first.", "請先在遊戲資料新增控制、物件或卡片。", "請先在遊戲資料新增控制、物件或卡片。", "请先在游戏数据添加控制、对象或卡片。");
     }
 }
 
@@ -1140,6 +1141,15 @@ export component VideoLearning inherits Rectangle {
                             "逐幀分析，只保留代表影格供覆核。建議屬推測，並非實際按鍵記錄，請自行核對。",
                             "逐幀分析，只保留代表影格供檢視。建議屬推測，並非實際按鍵記錄，請自行核對。",
                             "逐帧分析，只保留代表画面供审阅。建议是推测，并非实际按键记录，请自行核对。");
+                        wrap: word-wrap;
+                    }
+                    // OpenAI-Codex_TraceHelpAN: Explain the limits of local texture tracking.
+                    VideoCopy {
+                        text: Desk.tx("Center the character or object in the selected crop on the first frame. Reliable tracking may estimate texture displacement. Unreliable tracking shows no continuous estimate. Tracking does not identify the subject.",
+                            "Centre the character or object in the selected crop on the first frame. Reliable tracking may estimate texture displacement. Unreliable tracking shows no continuous estimate. Tracking does not identify the subject.",
+                            "首幀請將角色或物件置於所選裁切的正中央。可靠追蹤時才可能估算紋理位移。追蹤不可靠時不顯示連續估算。追蹤不會識別身分。",
+                            "第一影格請將角色或物件置於所選裁切的正中央。可靠追蹤時才可能估算紋理位移。追蹤不可靠時不顯示連續估算。追蹤不會識別身分。",
+                            "首帧请将角色或物体置于所选裁剪的正中央。可靠跟踪时才可能估算纹理位移。跟踪不可靠时不显示连续估算。跟踪不会识别身份。");
                         wrap: word-wrap;
                     }
                     VideoButton {

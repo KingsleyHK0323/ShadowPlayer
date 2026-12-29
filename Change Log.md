@@ -2,6 +2,9 @@
 
 ## Unreleased — Compact Files, input sources and video corrections
 
+- Explain the initial center crop and the three-frame requirement for local texture displacement. Tracking may stop on insufficient evidence or a discontinuity. The estimate does not identify a subject or input and is excluded from export and automatic learning.
+- Clarify annotation links to Game data and independent import into an empty database for the same game. Interleaved review order is preserved for an empty destination; merging nonempty databases may reorder reviews or reject conflicts. Import restores no original video or permissions. <!-- OpenAI-Codex_docs_app_an -->
+
 - Keep migration and records tools reachable in short Files layouts. Scroll focused controls into view and clarify the shared mouse/touchpad pointer and system-identified pen.
 - Preserve time correction drafts on verified expiry and require a fresh mapping selection. Inspect the workspace and original or staging files after an uncertain write; do not retry directly.
 - Add synthetic multi-source merge and fresh-reader coverage for independent video exports. Cross-process reading and human acceptance remain pending. <!-- OpenAI-Codex_doc_app_am -->

@@ -588,7 +588,7 @@ class VideoContractTests(unittest.TestCase):
             binary = root / "example"
             binary.write_bytes(b"synthetic executable")
             cases = (
-                (0, "progress\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", None),
+                (0, "progress\n" + build.CENTER_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", None),
                 (0, build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
                 (0, build.MOTION_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
                 (0, build.VIDEO_QA_OK + "\n" + build.MOTION_QA_OK + "\n", "", "stage=terminal, case=unknown"),
@@ -621,10 +621,74 @@ class VideoContractTests(unittest.TestCase):
                         self.assertEqual(captured.getvalue(), "")
                     else:
                         build.run_video_qa(binary, root, {})
-                        self.assertEqual(captured.getvalue(), build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n")
+                        self.assertEqual(captured.getvalue(), build.CENTER_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n")
                     self.assertEqual(run.call_args.kwargs["timeout"], 480)
 
     # OpenAI-Codex_MotionBuildAK: Exercise only synthetic data and mocked tools.
+    # OpenAI-Codex_CenterBuildAN: Check fixed synthetic frames without invoking FFmpeg.
+    def test_center_frames_match_continuous_scene(self):
+        data = build.center_frames()
+        size = 160 * 160 * 4
+        self.assertEqual(len(data), size * 4)
+        frames = [data[i * size:(i + 1) * size] for i in range(4)]
+
+        def pixel(frame, x, y):
+            offset = ((y * 10) * 160 + x * 10) * 4
+            return frame[offset:offset + 4]
+
+        self.assertEqual(frames[2], frames[3])
+        self.assertNotEqual(frames[0], frames[1])
+        self.assertNotEqual(frames[1], frames[2])
+        self.assertEqual(pixel(frames[0], 6, 6), pixel(frames[1], 7, 6))
+        self.assertEqual(pixel(frames[0], 6, 6), pixel(frames[2], 8, 6))
+        self.assertEqual(pixel(frames[0], 0, 0), bytes((145, 145, 145, 0)))
+        self.assertEqual(pixel(frames[0], 6, 6), bytes((88, 88, 88, 0)))
+        self.assertEqual(pixel(frames[1], 6, 6), bytes((115, 115, 115, 0)))
+
+    def test_center_fixture_requires_verified_tool_and_fresh_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            build_dir = temp / "shadowplayer-video-build"
+            build_dir.mkdir()
+            tools = temp / "shadowplayer-video-verified/VideoTools"
+            tools.mkdir(parents=True)
+            tool = tools / "ffmpeg"
+            hashes = {"ffmpeg": hashlib.sha256(b"synthetic tool").hexdigest(), "ffprobe": "b" * 64}
+            with patch.object(build.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    build.make_center_fixture(temp, "linux", hashes, {})
+                tool.write_bytes(b"changed tool")
+                with self.assertRaises(ValueError):
+                    build.make_center_fixture(temp, "linux", hashes, {})
+                tool.write_bytes(b"synthetic tool")
+                target = build_dir / "synthetic-center.mkv"
+                target.write_bytes(b"occupied")
+                with self.assertRaises(ValueError):
+                    build.make_center_fixture(temp, "linux", hashes, {})
+                run.assert_not_called()
+                self.assertEqual(target.read_bytes(), b"occupied")
+
+    def test_center_marker_requires_exact_unique_terminal_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binary = root / "example"
+            binary.write_bytes(b"synthetic executable")
+            c, m, v = build.CENTER_QA_OK, build.MOTION_QA_OK, build.VIDEO_QA_OK
+            for lines, valid in (((c, m, v), True), ((m, v), False), ((c, c, m, v), False),
+                                 ((m, c, v), False), ((c + " private", m, v), False),
+                                 ((c, m, v, "extra"), False)):
+                result = SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
+                captured = StringIO()
+                with self.subTest(valid=valid, lines=lines), redirect_stdout(captured), \
+                        patch.object(build.subprocess, "run", return_value=result):
+                    if valid:
+                        build.run_video_qa(binary, root, {})
+                        self.assertEqual(captured.getvalue(), "\n".join((c, m, v)) + "\n")
+                    else:
+                        with self.assertRaises(ValueError):
+                            build.run_video_qa(binary, root, {})
+                        self.assertEqual(captured.getvalue(), "")
+
     def test_motion_frames_match_patch_scene(self):
         data = build.motion_frames()
         size = 160 * 160 * 4

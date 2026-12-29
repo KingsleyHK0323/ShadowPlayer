@@ -241,6 +241,10 @@ export component StudioPanel inherits Rectangle {
     changed video-eligible => { if (root.video-eligible) { root.video-opened = true; } }
     // OpenAI-Codex_ShortStudioAM: Layout changes never replace the workspace.
     property <bool> short-files: root.height < 300px;
+    // OpenAI-Codex_FilesSizeAN: Derive the standard height from root inputs only.
+    property <bool> standard-tools-inline: root.width - 16px >= 560px && !root.migration-open;
+    property <length> standard-tools-height: (root.migration-open ? 64px + min(220px, root.height * 0.4) :
+        (root.standard-tools-inline ? 0px : 56px)) + 48px + (root.records-open ? 8px + min(220px, root.height * 0.4) : 0px);
     property <bool> tools-visible: Studio.tab == 0 && root.has-root && !Studio.m-reviewing && !root.records-review-active;
     property <bool> compact-tool: root.short-files && root.tools-visible && (root.migration-open || root.records-open);
     property <bool> migration-open: false;
@@ -308,7 +312,7 @@ export component StudioPanel inherits Rectangle {
             visible: !root.records-review-active && !(root.short-files && (Studio.m-reviewing || (Studio.tab == 2 && Studio.v-review-stage != 0)));
             min-height: 0px;
             preferred-height: root.compact-tool ? 0px : (!self.visible ? 0px :
-                48px + (root.tools-visible && !root.short-files ? 8px + files-tools.height : 0px));
+                48px + (root.tools-visible && !root.short-files ? 8px + root.standard-tools-height : 0px));
             vertical-stretch: root.compact-tool ? 1 : 0;
             if !root.records-review-active && !(root.short-files && (root.compact-tool || Studio.m-reviewing)) : HorizontalLayout {
                     x: 0px;
@@ -345,9 +349,8 @@ export component StudioPanel inherits Rectangle {
                 x: root.short-files && !root.compact-tool ? max(0px, (parent.width - 6px) * 0.54 + 6px) : 0px;
                 y: root.short-files ? 0px : 56px;
                 width: root.short-files && !root.compact-tool ? max(0px, (parent.width - 6px) * 0.46) : parent.width;
-                property <bool> side-by-side: root.short-files || (self.width >= 560px && !root.migration-open);
-                height: root.short-files ? (root.compact-tool ? parent.height : 48px) :
-                    records-trigger.y + 48px + (root.records-open ? 8px + min(220px, root.height * 0.4) : 0px);
+                property <bool> side-by-side: root.short-files || root.standard-tools-inline;
+                height: root.short-files ? (root.compact-tool ? parent.height : 48px) : root.standard-tools-height;
                 migration-trigger := DeskButton {
                     x: 0px;
                     y: 0px;

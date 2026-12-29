@@ -3,6 +3,7 @@
 OpenAI-Codex_SourceCode02
 """
 from dataclasses import FrozenInstanceError, replace
+import hashlib
 import json
 import unittest
 
@@ -69,6 +70,52 @@ class VideoLearningTests(unittest.TestCase):
         self.assertEqual(restored.predict(self.query(), self.scope, ()).status, "insufficient")
         with self.assertRaises(ValueError):
             VideoModel.from_bytes(data)
+
+    def test_empty_and_identical_merges_preserve_interleaved_reviews(self):
+        # OpenAI-Codex_ReviewOrderAN: Preserve imported review order and bytes.
+        a = self.add(1, decision=None)
+        b = self.add(2, decision=None)
+        c = self.add(3, label="right", decision=None)
+        self.book.review("p2", "human", "confirm", 3000)
+        self.book.review("p1", "human", "confirm", 3001)
+        self.book.review("p1", "human", "correct", 3002, InputLink("right", "object", 100))
+        self.book.review("p2", "human", "reject", 3003)
+        self.book.review("p3", "human", "confirm", 3004)
+        model = VideoModel(self.book, (a, b, c))
+        original = model.to_bytes()
+        imported = VideoModel.from_bytes(original, trusted_reviews=True)
+        empty = VideoModel(EvidenceBook(), ())
+        expected = model.predict(self.query(), self.scope, self.masks)
+        self.assertEqual((expected.status, expected.label, expected.support),
+                         ("predicted", ("right", "object", None), 2))
+        for merged in (empty.merge(model), model.merge(empty), model.merge(imported),
+                       imported.merge(model), empty.merge(empty).merge(imported).merge(imported)):
+            self.assertEqual(merged.to_bytes(), original)
+            self.assertEqual(hashlib.sha256(merged.to_bytes()).digest(), hashlib.sha256(original).digest())
+            self.assertEqual(merged.predict(self.query(), self.scope, self.masks), expected)
+        # The returned model owns its own book even on the empty fast path.
+        copied = empty.merge(model)
+        copied._book.review("p1", "human", "reject", 4000)
+        self.assertEqual(model.to_bytes(), original)
+
+    def test_merge_fast_paths_do_not_hide_conflicts(self):
+        a = self.add(1, decision=None)
+        b = self.add(2, decision=None)
+        self.book.review("p1", "human", "confirm", 3000)
+        other = EvidenceBook.from_json(self.book.to_json())
+        self.book.review("p2", "human", "confirm", 3001)
+        other.review("p2", "human", "reject", 3002)
+        left, right = VideoModel(self.book, (a, b)), VideoModel(other, (a, b))
+        for first, second in ((left, right), (right, left)):
+            with self.assertRaisesRegex(ValueError, "review_conflict"):
+                first.merge(second)
+        altered = replace(a, frame=replace(a.frame, luma=(31,) * 64))
+        with self.assertRaisesRegex(ValueError, "feature_conflict"):
+            VideoModel(EvidenceBook(), ()).merge(left).merge(VideoModel(self.book, (altered,)))
+        scope_only = EvidenceBook()
+        scope_only.add_scope(replace(self.scope, rect=(0, 0, 80, 80)))
+        with self.assertRaisesRegex(ValueError, "identity_conflict"):
+            VideoModel(scope_only, ()).merge(left)
 
     def test_merge_deduplicates_and_preserves_corrections(self):
         a = self.add(1)

@@ -171,6 +171,28 @@ pub struct MaskedPreview {
     pub rgb: Vec<u8>,
 }
 
+/// Local texture displacement from the first authorized frame. Never serialized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CenterTrace {
+    pub first_ms: u64, pub at_ms: u64, pub frames: u32, pub dx_px: i32, pub dy_px: i32,
+}
+
+impl CenterTrace {
+    pub fn valid_for(self, rect: Rect, at_ms: u64, first_ms: u64) -> bool {
+        let (cw, ch) = (i64::from(rect.w / 16), i64::from(rect.h / 16));
+        if rect.w < 64 || rect.h < 64 || self.at_ms != at_ms || self.first_ms != first_ms
+            || !(3..=18000).contains(&self.frames) || cw == 0 || ch == 0 { return false; }
+        let Some(elapsed) = self.at_ms.checked_sub(self.first_ms) else { return false; };
+        let steps = u64::from(self.frames - 1);
+        if elapsed < steps || elapsed > steps * 250 { return false; }
+        let (dx, dy) = (i64::from(self.dx_px), i64::from(self.dy_px));
+        if dx % cw != 0 || dy % ch != 0 { return false; }
+        let (x, y) = (dx / cw, dy / ch);
+        (2..=10).contains(&(6 + x)) && (2..=10).contains(&(6 + y))
+            && x.unsigned_abs() <= steps * 2 && y.unsigned_abs() <= steps * 2
+    }
+}
+
 pub struct FeatureFrame {
     pub feature: FrameFeature,
     pub candidate_change: bool,
@@ -179,6 +201,8 @@ pub struct FeatureFrame {
     pub region_cue: Option<RegionCue>,
     /// Local multi-region estimates, separate from the wire feature.
     pub patches: PatchCues,
+    /// Local continuous texture estimate, outside the wire feature.
+    pub center_trace: Option<CenterTrace>,
 }
 
 // The legacy grid and the local cue share the same observation boundary.
@@ -201,6 +225,8 @@ pub struct FeatureExtractor {
     last_ms: Option<u64>,
     scoped: Option<ScopedObservation>,
     region: region_cue::RegionState,
+    // OpenAI-Codex_CenterTraceAN: Once revoked, tracing requires a new extractor.
+    trace_blocked: bool,
 }
 
 fn displacement(previous: &[u8; 64], current: &[u8; 64], rect: Rect) -> (Option<i32>, Option<i32>) {
@@ -249,8 +275,8 @@ impl FeatureExtractor {
         self.region.clear();
     }
 
-    /// Drop all observations and timestamps when authorization is revoked.
-    pub fn reset_region_cue(&mut self) { self.clear_observations(); }
+    /// Drop observations and permanently disable tracing for this extractor on revocation.
+    pub fn reset_region_cue(&mut self) { self.clear_observations(); self.trace_blocked = true; }
 
     /// Consume a cropped RGB frame. Masks use source coordinates. Unscoped frames
     /// never produce a region cue. The buffer is masked and never returned.
@@ -271,7 +297,9 @@ impl FeatureExtractor {
     fn push_inner(&mut self, at_ms: u64, mut rgb: Vec<u8>, source: (u32, u32),
         rect: Rect, masks: &[Rect], preview: bool, scope: Option<RegionScope>) -> Result<FeatureFrame, &'static str>
     {
+        if preview || scope.is_none() { self.trace_blocked = true; }
         if scope.is_some_and(|s| s.session == 0 || s.authorization == 0) {
+            self.trace_blocked = true;
             self.clear_observations();
             return Err("invalid_frame");
         }
@@ -282,17 +310,22 @@ impl FeatureExtractor {
             (Some(old), Some(scope)) => masks.len() <= 64 && old.matches(scope, source, rect, masks),
             _ => false,
         };
-        if !same_scope { self.clear_observations(); }
+        if !same_scope {
+            if self.scoped.is_some() { self.trace_blocked = true; }
+            self.clear_observations();
+        }
         // Bound and validate masks before retaining any of them.
         if source.0 == 0 || source.1 == 0 || u64::from(source.0) * u64::from(source.1) > MAX_PIXELS
             || !rect.valid_for(source.0, source.1) || masks.len() > 64
             || masks.iter().any(|m| !m.valid_for(source.0, source.1))
         {
+            self.trace_blocked = true;
             self.region.clear();
             return Err("invalid_frame");
         }
         let expected = u64::from(rect.w) * u64::from(rect.h) * 3;
         if expected != rgb.len() as u64 {
+            self.trace_blocked = true;
             self.region.clear();
             return Err("invalid_frame");
         }
@@ -303,6 +336,7 @@ impl FeatureExtractor {
             }
         }
         if self.last_ms.is_some_and(|last| at_ms < last) {
+            self.trace_blocked = true;
             self.region.clear();
             return Err("invalid_frame");
         }
@@ -358,14 +392,14 @@ impl FeatureExtractor {
             }
             Some(MaskedPreview { width, height, rgb: pixels })
         } else { None };
-        let (region_cue, patches) = match (region_grid, scope) {
-            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope),
-            _ => { self.region.clear(); (None, PatchCues::default()) }
+        let (region_cue, patches, center_trace) = match (region_grid, scope) {
+            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope, !preview && !self.trace_blocked),
+            _ => { self.region.clear(); (None, PatchCues::default(), None) }
         };
         self.previous = Some(luma);
         self.last_ms = Some(at_ms);
         Ok(FeatureFrame { feature: FrameFeature { at_ms, luma, change_milli, dx, dy },
-            candidate_change: change_milli >= CHANGE_THRESHOLD, preview, region_cue, patches })
+            candidate_change: change_milli >= CHANGE_THRESHOLD, preview, region_cue, patches, center_trace })
     }
 }
 

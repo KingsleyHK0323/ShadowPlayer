@@ -159,9 +159,16 @@ export component HomePage inherits Rectangle {
             wrap: word-wrap;
         }
         Text {
-            text: Desk.tx("In Signal Catch, ShadowPlayer learns locally from your inputs without controlling other windows.", "In Signal Catch, ShadowPlayer learns locally from your inputs without controlling other windows.", "在 Signal Catch 中，ShadowPlayer 在本機學習你的操作，不會控制其他視窗。", "在 Signal Catch 中，ShadowPlayer 在本機學習你的操作，不會控制其他視窗。", "在 Signal Catch 中，ShadowPlayer 在本地学习你的操作，不会控制其他窗口。");
+            text: Desk.tx("Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本地学习你的操作，不会控制其他窗口。");
             color: #a8bbc5;
             font-size: 16px;
+            wrap: word-wrap;
+        }
+        // OpenAI-Codex_FirstScreenAN: Show the replacement notice before the steps.
+        if Desk.samples > 0 : Text {
+            text: Desk.tx("New teaching replaces samples only on its first valid input.", "New teaching replaces samples only on its first valid input.", "新示範的首次有效輸入才會取代目前樣本。", "新示範的首次有效輸入才會取代目前樣本。", "新示范的首次有效输入才会替换当前样本。");
+            color: #ffce8d;
+            font-size: 14px;
             wrap: word-wrap;
         }
         HomeStep {
@@ -213,15 +220,9 @@ export component HomePage inherits Rectangle {
         }
         HomeStep {
             heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
-            description: Desk.tx("After training, use Learning data → Files → Export ZIP. Choose a new path and confirm.", "After training, use Learning data → Files → Export ZIP. Choose a new path and confirm.", "訓練後，到「學習資料 → 檔案 → 匯出 ZIP」。選擇新路徑並確認。", "訓練後，到「學習資料 → 檔案 → 匯出 ZIP」。選擇新路徑並確認。", "训练后，打开“学习数据 → 文件 → 导出 ZIP”。选择新路径并确认。");
+            description: Desk.tx("After training: Learning data → Files → Export ZIP. Enter a new path and confirm.", "After training: Learning data → Files → Export ZIP. Enter a new path and confirm.", "訓練後：學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "訓練後：學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "训练后：学习数据 → 文件 → 导出 ZIP。输入新路径并确认。");
             button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
             destination: "5";
-        }
-        if Desk.samples > 0 : Text {
-            text: Desk.tx("Current samples stay until the first valid input of a new teaching session replaces them.", "Current samples stay until the first valid input of a new teaching session replaces them.", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "当前样本会保留至新一轮示范的首次有效输入，届时才会替换。");
-            color: #ffce8d;
-            font-size: 14px;
-            wrap: word-wrap;
         }
         if Desk.trained && Desk.samples > 0 && !Desk.training-ready : Text {
             text: Desk.tx("Imitate can still use the existing model. New samples update it only after Train.", "Imitate can still use the existing model. New samples update it only after Train.", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用现有模型。新样本须经训练才会更新模型。");

@@ -34,6 +34,7 @@ import zipfile
 # OpenAI-Codex_journey_verifier_r
 
 if __package__:
+    from . import verify_cold_video as cold
     from . import verify_journey_editor as editor
     from . import verify_journey_video as media
     from . import verify_native_desktop as qa
@@ -42,6 +43,7 @@ else:
     # Isolated Python omits the script directory. Import only the checked sibling.
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
     try:
+        import verify_cold_video as cold
         import verify_journey_editor as editor
         import verify_journey_video as media
         import verify_native_desktop as qa
@@ -822,7 +824,7 @@ def verify_studio(home, deadline):
 # OpenAI-Codex_JourneyEnvAL: Exception details never enter public failure codes.
 DIAGNOSTIC_PHASES = frozenset((
     "preflight", "copy", "profile", "teach", "replay", "studio",
-    "video_prepare", "video", "video_verify", "editor_prepare", "editor",
+    "video_prepare", "video", "video_verify", "video_cold", "editor_prepare", "editor",
     "editor_verify", "archive", "final", "unknown",
 ))
 
@@ -890,6 +892,20 @@ def verify_hosted_media(executable, bundle, home, child_env, env, system, deadli
         run_phase(probe, "video", studio_environment(child_env, system), system, deadline)
     with diagnostic_phase("video_verify"):
         media.verify_media(home, evidence, deadline, journey)
+    return evidence
+
+
+# OpenAI-Codex_ColdWireAN: Verify cold sessions without changing the original tree.
+def verify_hosted_cold(bundle, home, environment, system, deadline, evidence, engine_hash):
+    """Run the packaged cold check after the hosted video result was verified."""
+    journey = sys.modules[__name__]
+    within_budget(deadline)
+    original = tree_manifest(home / "studio", deadline)
+    cold.verify_cold_video(bundle=bundle, home=home, environment=environment, system=system,
+                           deadline=deadline, journey=journey, evidence=evidence, engine_hash=engine_hash)
+    qa.require(tree_manifest(home / "studio", deadline) == original, "cold_video_original_changed")
+    media.verify_media(home, evidence, deadline, journey)
+    within_budget(deadline)
 
 
 def verify_hosted_editor(home, child_env, system, deadline, probe):
@@ -958,7 +974,9 @@ def verify(executable):
     with diagnostic_phase("studio"):
         verify_hosted_studio(home, child_env, system, deadline, sandbox_probe, archive_hash)
     with diagnostic_phase("video"):
-        verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
+        evidence = verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
+    with diagnostic_phase("video_cold"):
+        verify_hosted_cold(bundle, home, env, system, deadline, evidence, engine_hash)
     with diagnostic_phase("editor"):
         verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
     with diagnostic_phase("archive"):

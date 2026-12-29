@@ -3,6 +3,7 @@
 //! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_CenterDecodeAN
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
 //!
@@ -489,6 +490,41 @@ fn verify_motion(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
     Ok(())
 }
 
+// OpenAI-Codex_CenterDecodeAN: Verify the hosted center texture without retaining pixels.
+fn verify_center(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
+    let file = fixtures.join("synthetic-center.mkv");
+    let hash = fingerprint_source(&file, TIMEOUT).map_err(|_| "motion")?;
+    let dimensions = run_probe(&file, root, hashes, hash, false).map_err(|_| "motion")?;
+    if dimensions != (VideoDimensions { width: 160, height: 160 }) { return Err("motion"); }
+
+    let frames = motion_frames(&file, root, hashes, hash, 0, 400, vec![])?;
+    if !motion_times(&frames, &[0, 100, 200, 300]) || !no_motion_history(&frames[0])
+        || frames[0].center_trace.is_some() || frames[1].center_trace.is_some()
+    { return Err("motion"); }
+    for (index, at, count) in [(2, 200, 3), (3, 300, 4)] {
+        let Some(trace) = frames[index].center_trace else { return Err("motion"); };
+        if !trace.valid_for(MOTION_RECT, at, 0) || trace.frames != count
+            || trace.dx_px != 20 || trace.dy_px != 0
+        { return Err("motion"); }
+    }
+
+    // The full initial center is masked before extraction.
+    let center_mask = Rect { x: 60, y: 60, w: 40, h: 40 };
+    let masked = motion_frames(&file, root, hashes, hash, 0, 400, vec![center_mask])?;
+    if !motion_times(&masked, &[0, 100, 200, 300]) || !no_motion_history(&masked[0])
+        || masked.iter().any(|frame| frame.center_trace.is_some())
+    { return Err("motion"); }
+
+    // A new half-open clip has only two frames and cannot inherit the earlier trace.
+    let clip = motion_frames(&file, root, hashes, hash, 100, 300, vec![])?;
+    if !motion_times(&clip, &[100, 200]) || !no_motion_history(&clip[0])
+        || clip.iter().any(|frame| frame.center_trace.is_some())
+        || clip[0].feature.luma != frames[1].feature.luma
+        || clip[1].feature.luma != frames[2].feature.luma
+    { return Err("motion"); }
+    Ok(())
+}
+
 fn acceptance() -> QaResult<()> {
     let (fixtures, root, hashes) = hosted_inputs()?;
     println!("VIDEO_DECODE_QA_ENV_OK");
@@ -499,6 +535,8 @@ fn acceptance() -> QaResult<()> {
         println!("VIDEO_DECODE_QA_CASE_OK case={} frames=2 clip_frames=1", index + 1);
     }
     verify_motion(&fixtures, &root, hashes).map_err(|_| "motion")?;
+    verify_center(&fixtures, &root, hashes).map_err(|_| "motion")?;
+    println!("VIDEO_CENTER_QA_OK frames=4 dx_px=20 dy_px=0 masked=0 clip_frames=2");
     println!("VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2");
     Ok(())
 }

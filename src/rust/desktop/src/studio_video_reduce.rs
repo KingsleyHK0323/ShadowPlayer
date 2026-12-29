@@ -2,8 +2,9 @@
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_SceneCueSamplerZ
 //! OpenAI-Codex_AreaSampleAI
+//! OpenAI-Codex_CenterSampleAN
 
-use super::video_features::{FrameFeature, PatchCues, RegionCue};
+use super::video_features::{CenterTrace, FrameFeature, PatchCues, Rect, RegionCue};
 
 // Keep the cue with its frame through every selection and fallback.
 #[derive(Clone)]
@@ -11,6 +12,7 @@ struct Sample {
     frame: FrameFeature,
     cue: Option<RegionCue>,
     patches: PatchCues,
+    trace: Option<CenterTrace>,
 }
 
 pub(super) struct ReviewSampler {
@@ -19,6 +21,9 @@ pub(super) struct ReviewSampler {
     small: Option<Vec<Sample>>, bins: Vec<Option<Sample>>,
     // A bounded fallback fills empty time windows in sparse VFR streams.
     fallback: Vec<Sample>,
+    // An unknown or invalid trace cannot resume within this decoder lifetime.
+    trace_stopped: bool,
+    trace_rect: Option<Rect>,
 }
 
 impl ReviewSampler {
@@ -26,7 +31,7 @@ impl ReviewSampler {
         if start >= end || !(1..=48).contains(&budget) { return None; }
         Some(Self { start, end, budget, count: 0, first: None, last: None, best: None,
             small: Some(Vec::with_capacity(budget)), bins: vec![None; budget.saturating_sub(2)],
-            fallback: Vec::with_capacity(budget) })
+            fallback: Vec::with_capacity(budget), trace_stopped: false, trace_rect: None })
     }
 
     fn better(old: &Option<Sample>, new: &Sample) -> bool {
@@ -47,17 +52,80 @@ impl ReviewSampler {
     }
 
     pub fn push_with_patches(&mut self, frame: FrameFeature, cue: Option<RegionCue>, patches: PatchCues) -> bool {
+        let accepted = self.push_inner(frame, cue, patches, None, None);
+        // Legacy callers do not supply a trace or authorize its continuation.
+        if accepted { self.trace_stopped = true; }
+        accepted
+    }
+
+    // Open a trace only with the same authorized crop on every decoded frame.
+    pub fn push_with_trace(&mut self, frame: FrameFeature, cue: Option<RegionCue>, patches: PatchCues,
+                           trace: Option<CenterTrace>, rect: Rect) -> bool {
+        self.push_inner(frame, cue, patches, trace, Some(rect))
+    }
+
+    fn push_inner(&mut self, frame: FrameFeature, cue: Option<RegionCue>, patches: PatchCues,
+                  trace: Option<CenterTrace>, rect: Option<Rect>) -> bool {
         if !frame.valid() || frame.at_ms < self.start || frame.at_ms >= self.end
             || self.last.as_ref().is_some_and(|last| last.frame.at_ms >= frame.at_ms)
-        { return false; }
+        {
+            // A rejected decoded frame breaks continuity even if the caller continues.
+            self.trace_stopped = true;
+            return false;
+        }
         // Compare against the preceding decoded frame, never a retained review bin.
-        // The caller validates crop geometry and the current authorization scope.
         let gap = self.last.as_ref().and_then(|last| frame.at_ms.checked_sub(last.frame.at_ms));
         if cue.is_some_and(|c| !Self::interval_cue(c, gap))
             || (patches.0[0].is_none() && patches.0[1].is_some())
             || patches.0.iter().flatten().any(|p| !Self::interval_cue(p.motion, gap))
-        { return false; }
-        let sample = Sample { frame, cue, patches };
+        {
+            // A rejected decoded frame breaks continuity even if the caller continues.
+            self.trace_stopped = true;
+            return false;
+        }
+        if !rect.is_some_and(|r| r.w >= 64 && r.h >= 64 && r.valid_for(u32::MAX, u32::MAX))
+            || (self.count > 0 && self.trace_rect != rect)
+        {
+            self.trace_stopped = true;
+        }
+        if self.count == 0 { self.trace_rect = rect; }
+        let trace = if self.trace_stopped {
+            None
+        } else {
+            let ordinal = self.count.checked_add(1);
+            let continuous = gap.map_or(true, |d| (1..=250).contains(&d));
+            if !continuous {
+                self.trace_stopped = true;
+                None
+            } else if ordinal.is_some_and(|n| n <= 2) {
+                // A trace cannot exist until the third actual decoded frame.
+                if trace.is_some() { self.trace_stopped = true; }
+                None
+            } else {
+                let valid = trace.is_some_and(|t| {
+                    let Some(first) = self.first.as_ref() else { return false };
+                    let Some(rect) = rect else { return false };
+                    let Some(n) = ordinal else { return false };
+                    let Some(steps) = n.checked_sub(1) else { return false };
+                    let Some(elapsed) = t.at_ms.checked_sub(t.first_ms) else { return false };
+                    let Some(max_elapsed) = steps.checked_mul(250) else { return false };
+                    (3..=18_000).contains(&n) && u64::from(t.frames) == n
+                        && t.valid_for(rect, frame.at_ms, first.frame.at_ms)
+                        && t.first_ms == first.frame.at_ms && t.at_ms == frame.at_ms
+                        && (steps..=max_elapsed).contains(&elapsed)
+                        && self.last.as_ref().and_then(|last| last.trace).map_or(n == 3, |previous| {
+                            let dx = i64::from(t.dx_px) - i64::from(previous.dx_px);
+                            let dy = i64::from(t.dy_px) - i64::from(previous.dy_px);
+                            dx.abs() <= i64::from(rect.w / 16) * 2
+                                && dy.abs() <= i64::from(rect.h / 16) * 2
+                        })
+                });
+                if !valid { self.trace_stopped = true; }
+                if valid { trace } else { None }
+            }
+        };
+        // Trace failures never reject a valid frame or change its other cues.
+        let sample = Sample { frame, cue, patches, trace };
         self.count += 1;
         if let Some(small) = self.small.as_mut() {
             if small.len() < self.budget { small.push(sample.clone()); } else { self.small = None; }
@@ -91,16 +159,24 @@ impl ReviewSampler {
     }
 
     pub fn finish_with_patches(self) -> Option<(u64, Vec<FrameFeature>, Vec<Option<RegionCue>>, Vec<PatchCues>)> {
-        fn split(count: u64, samples: Vec<Sample>) -> (u64, Vec<FrameFeature>, Vec<Option<RegionCue>>, Vec<PatchCues>) {
+        self.finish_with_trace().map(|(count, frames, cues, patches, _)| (count, frames, cues, patches))
+    }
+
+    pub fn finish_with_trace(self) -> Option<(u64, Vec<FrameFeature>, Vec<Option<RegionCue>>,
+                                              Vec<PatchCues>, Vec<Option<CenterTrace>>)> {
+        fn split(count: u64, samples: Vec<Sample>) -> (u64, Vec<FrameFeature>, Vec<Option<RegionCue>>,
+                                                        Vec<PatchCues>, Vec<Option<CenterTrace>>) {
             let mut frames = Vec::with_capacity(samples.len());
             let mut cues = Vec::with_capacity(samples.len());
             let mut patches = Vec::with_capacity(samples.len());
+            let mut traces = Vec::with_capacity(samples.len());
             for sample in samples {
                 frames.push(sample.frame);
                 cues.push(sample.cue);
                 patches.push(sample.patches);
+                traces.push(sample.trace);
             }
-            (count, frames, cues, patches)
+            (count, frames, cues, patches, traces)
         }
         if self.count == 0 { return None; }
         if let Some(small) = self.small { return Some(split(self.count, small)); }
@@ -123,6 +199,7 @@ impl ReviewSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rect() -> Rect { Rect { x: 0, y: 0, w: 160, h: 160 } }
     fn frame(at_ms: u64, change: u16) -> FrameFeature {
         FrameFeature { at_ms, luma: [0; 64], change_milli: change, dx: None, dy: None }
     }
@@ -312,6 +389,193 @@ mod tests {
         }
     }
 
+    // OpenAI-Codex_CenterSampleAN: Trace data follows the selected frame only.
+    fn trace(first_ms: u64, at_ms: u64, frames: u32, dx_px: i32, dy_px: i32) -> CenterTrace {
+        CenterTrace { first_ms, at_ms, frames, dx_px, dy_px }
+    }
+
+    #[test]
+    fn traces_follow_unchanged_selection_for_vfr_sparse_and_full_budgets() {
+        for length in [1usize, 2, 3, 8, 300] {
+            let mut times = Vec::new();
+            let mut t = 100u64;
+            for i in 0..length {
+                times.push(t);
+                t += 1 + (i as u64 % 80);
+            }
+            let end = times.last().unwrap() + 1;
+            let frames: Vec<_> = times.iter().enumerate()
+                .map(|(i, &at)| frame(at, ((i * 73 ^ (i >> 3)) % 1001) as u16)).collect();
+            for budget in [1, 2, 4, 48] {
+                let mut sampler = ReviewSampler::new(0, end, budget).unwrap();
+                for (i, f) in frames.iter().enumerate() {
+                    let center = (i >= 2).then(|| trace(times[0], f.at_ms, (i + 1) as u32,
+                        ((i as i32 - 1).min(4)) * 10, 0));
+                    let cue = if i == 0 { None } else {
+                        Some(RegionCue { dx_px: 4, dy_px: 0, change_milli: 7,
+                            elapsed_ms: times[i] - times[i - 1] })
+                    };
+                    assert!(sampler.push_with_trace(f.clone(), cue, PatchCues::default(), center, rect()));
+                }
+                let (count, selected, cues, patches, traces) = sampler.finish_with_trace().unwrap();
+                assert_eq!(count, length as u64);
+                assert_eq!(selected, reference(&frames, 0, end, budget));
+                assert_eq!(selected.len(), cues.len());
+                assert_eq!(selected.len(), patches.len());
+                assert_eq!(selected.len(), traces.len());
+                for ((f, cue), center) in selected.iter().zip(cues).zip(traces) {
+                    let i = times.iter().position(|at| *at == f.at_ms).unwrap();
+                    assert_eq!(center, (i >= 2).then(|| trace(times[0], f.at_ms, (i + 1) as u32,
+                        ((i as i32 - 1).min(4)) * 10, 0)));
+                    assert_eq!(cue.map(|c| c.elapsed_ms),
+                        (i > 0).then(|| times[i] - times[i - 1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_missing_trace_never_reconnects_or_discards_frames() {
+        let times = [100u64, 101, 110, 125, 140, 150];
+        let bad = [
+            None,
+            Some(trace(99, 125, 4, 20, 0)),
+            Some(trace(100, 124, 4, 20, 0)),
+            Some(trace(100, 125, 3, 20, 0)),
+            Some(trace(100, 125, 5, 20, 0)),
+        ];
+        for invalid in bad {
+            let mut sampler = ReviewSampler::new(0, 200, 48).unwrap();
+            for (i, &at) in times.iter().enumerate() {
+                let center = match i {
+                    0 | 1 => None,
+                    3 => invalid,
+                    _ => Some(trace(100, at, (i + 1) as u32, 0, 0)),
+                };
+                assert!(sampler.push_with_trace(frame(at, 0), None, PatchCues::default(), center, rect()));
+            }
+            let (count, frames, _, _, traces) = sampler.finish_with_trace().unwrap();
+            assert_eq!(count, 6);
+            assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), times);
+            assert_eq!(traces, [None, None, Some(trace(100, 110, 3, 0, 0)), None, None, None]);
+        }
+    }
+
+    #[test]
+    fn gaps_early_traces_legacy_calls_and_frame_limit_stop_only_the_trace() {
+        let mut gap = ReviewSampler::new(0, 1000, 48).unwrap();
+        for (i, at) in [10u64, 20, 30, 281, 290].into_iter().enumerate() {
+            let center = (i >= 2).then(|| trace(10, at, (i + 1) as u32, 0, 0));
+            assert!(gap.push_with_trace(frame(at, 0), None, PatchCues::default(), center, rect()));
+        }
+        assert_eq!(gap.finish_with_trace().unwrap().4,
+            [None, None, Some(trace(10, 30, 3, 0, 0)), None, None]);
+        let mut early = ReviewSampler::new(0, 100, 4).unwrap();
+        assert!(early.push_with_trace(frame(1, 0), None, PatchCues::default(), Some(trace(1, 1, 1, 0, 0)), rect()));
+        assert!(early.push_with_trace(frame(2, 0), None, PatchCues::default(), None, rect()));
+        assert!(early.push_with_trace(frame(3, 0), None, PatchCues::default(), Some(trace(1, 3, 3, 0, 0)), rect()));
+        assert_eq!(early.finish_with_trace().unwrap().4, [None, None, None]);
+        let mut legacy = ReviewSampler::new(0, 100, 4).unwrap();
+        assert!(legacy.push(frame(1, 0)));
+        assert!(legacy.push_with_trace(frame(2, 0), None, PatchCues::default(), None, rect()));
+        assert!(legacy.push_with_trace(frame(3, 0), None, PatchCues::default(), Some(trace(1, 3, 3, 0, 0)), rect()));
+        assert_eq!(legacy.finish_with_trace().unwrap().4, [None, None, None]);
+        let mut limit = ReviewSampler::new(0, 18_002, 1).unwrap();
+        for at in 1..=18_001u64 {
+            let center = (at >= 3).then(|| trace(1, at, at as u32, 0, 0));
+            assert!(limit.push_with_trace(frame(at, 0), None, PatchCues::default(), center, rect()));
+            if at == 18_000 { assert!(limit.last.as_ref().unwrap().trace.is_some()); }
+        }
+        assert!(limit.last.as_ref().unwrap().trace.is_none());
+        assert!(limit.trace_stopped);
+        assert_eq!(limit.finish_with_trace().unwrap().0, 18_001);
+    }
+    #[test]
+    fn rejected_timestamps_and_cues_cannot_reconnect_a_trace() {
+        for invalid in [0u8, 1, 2] {
+            let mut sampler = ReviewSampler::new(0, 100, 8).unwrap();
+            for at in 1..=3 {
+                let center = (at == 3).then(|| trace(1, at, 3, 0, 0));
+                assert!(sampler.push_with_trace(frame(at, 0), None, PatchCues::default(), center, rect()));
+            }
+            let (at, cue) = match invalid {
+                0 => (3, None),
+                1 => (2, None),
+                _ => (4, Some(RegionCue { dx_px: 4, dy_px: 0, change_milli: 5, elapsed_ms: 2 })),
+            };
+            assert!(!sampler.push_with_trace(frame(at, 0), cue, PatchCues::default(), None, rect()));
+            assert!(sampler.push_with_trace(frame(5, 0), None, PatchCues::default(), Some(trace(1, 5, 4, 0, 0)), rect()));
+            let (count, frames, _, _, traces) = sampler.finish_with_trace().unwrap();
+            assert_eq!(count, 4);
+            assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), [1, 2, 3, 5]);
+            assert_eq!(traces, [None, None, Some(trace(1, 3, 3, 0, 0)), None]);
+        }
+    }
+
+    #[test]
+    fn trace_geometry_and_steps_stop_without_changing_samples() {
+        let crop = rect();
+        // The first visible trace spans two steps from the initial center.
+        let cases = [
+            (Some(trace(10, 40, 4, 60, 0)), crop), // Outside the crop center bounds.
+            (Some(trace(10, 40, 4, 30, 0)), crop), // Three cells since the prior trace.
+            (Some(trace(10, 40, 4, 1, 0)), crop), // Not a whole cell.
+            (Some(trace(10, 40, 4, i32::MIN, i32::MAX)), crop),
+            (Some(trace(10, 40, 4, 10, 0)), Rect { x: 1, ..crop }),
+            (Some(trace(10, 40, 4, 10, 0)), Rect { w: 320, ..crop }),
+        ];
+        for (bad, changed_crop) in cases {
+            let mut sampler = ReviewSampler::new(0, 100, 8).unwrap();
+            let mut legacy = ReviewSampler::new(0, 100, 8).unwrap();
+            let centers = [None, None, Some(trace(10, 30, 3, 0, 0)), bad,
+                Some(trace(10, 50, 5, 0, 0))];
+            for (i, at) in [10, 20, 30, 40, 50].into_iter().enumerate() {
+                let f = frame(at, 1);
+                let cue = (i > 0).then_some(RegionCue {
+                    dx_px: 4, dy_px: 0, change_milli: 2, elapsed_ms: 10,
+                });
+                assert!(legacy.push_with_cue(f.clone(), cue));
+                let r = if i == 3 { changed_crop } else { crop };
+                assert!(sampler.push_with_trace(f, cue, PatchCues::default(), centers[i], r));
+            }
+            let (count, frames, cues, patches, traces) = sampler.finish_with_trace().unwrap();
+            let (old_count, old_frames, old_cues) = legacy.finish_with_cues().unwrap();
+            assert_eq!((count, frames, cues), (old_count, old_frames, old_cues));
+            assert_eq!(patches, vec![PatchCues::default(); 5]);
+            assert_eq!(traces, [None, None, Some(trace(10, 30, 3, 0, 0)), None, None]);
+        }
+    }
+
+    #[test]
+    fn trace_accepts_zero_and_two_cell_steps_but_never_restarts() {
+        let mut sampler = ReviewSampler::new(0, 100, 8).unwrap();
+        let crop = rect();
+        for (at, center) in [
+            (10, None), (20, None), (30, Some(trace(10, 30, 3, 20, -20))),
+            (40, Some(trace(10, 40, 4, 40, -40))),
+            (50, Some(trace(10, 50, 5, 20, -20))),
+            (60, Some(trace(10, 60, 6, 0, 0))),
+            (70, None), (80, Some(trace(10, 80, 8, 0, 0))),
+        ] {
+            assert!(sampler.push_with_trace(frame(at, 0), None, PatchCues::default(), center, crop));
+        }
+        assert_eq!(sampler.finish_with_trace().unwrap().4, [
+            None, None, Some(trace(10, 30, 3, 20, -20)), Some(trace(10, 40, 4, 40, -40)),
+            Some(trace(10, 50, 5, 20, -20)), Some(trace(10, 60, 6, 0, 0)), None, None,
+        ]);
+    }
+
+    #[test]
+    fn invalid_initial_crop_or_trace_cannot_start_later() {
+        for crop in [Rect { w: 0, ..rect() }, Rect { x: u32::MAX, ..rect() }] {
+            let mut sampler = ReviewSampler::new(0, 100, 8).unwrap();
+            assert!(sampler.push_with_trace(frame(10, 0), None, PatchCues::default(), None, crop));
+            assert!(sampler.push_with_trace(frame(20, 0), None, PatchCues::default(), None, rect()));
+            assert!(sampler.push_with_trace(frame(30, 0), None, PatchCues::default(),
+                Some(trace(10, 30, 3, 0, 0)), rect()));
+            assert_eq!(sampler.finish_with_trace().unwrap().4, [None, None, None]);
+        }
+    }
     // Independent reference for the original frame-only selection policy.
     fn reference(frames: &[FrameFeature], start: u64, end: u64, budget: usize) -> Vec<FrameFeature> {
         if frames.len() <= budget { return frames.to_vec(); }

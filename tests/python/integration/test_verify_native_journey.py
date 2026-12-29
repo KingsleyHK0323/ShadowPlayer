@@ -6,7 +6,7 @@
 # OpenAI-Codex_editor_wire_v
 # OpenAI-Codex_JourneySignalAK
 
-from contextlib import nullcontext, redirect_stderr
+from contextlib import ExitStack, nullcontext, redirect_stderr
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import hashlib
@@ -959,7 +959,7 @@ class NativeJourneyVerifierTests(unittest.TestCase):
         with patch.object(journey.media, "prepare_media", side_effect=prepare), \
                 patch.object(journey, "run_phase", side_effect=phase), \
                 patch.object(journey.media, "verify_media", side_effect=verify):
-            journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe)
+            self.assertIs(journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe), evidence)
         self.assertEqual(calls, ["prepare", "phase", "verify"])
 
         with patch.object(journey.media, "prepare_media", return_value=evidence), \
@@ -968,6 +968,95 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             with self.assertRaises(journey.qa.Failure):
                 journey.verify_hosted_media(executable, bundle, home, child_env, env, "linux", deadline, probe)
             verify_media.assert_not_called()
+
+    # OpenAI-Codex_ColdWireAN: Check the cold hook and its failure boundary.
+    def test_hosted_cold_preserves_original_and_budget(self):
+        bundle, home = Path("synthetic/bundle"), Path("synthetic/home")
+        evidence, engine_hash = object(), (7, "b" * 64)
+        environment = {"HOME": "synthetic"}
+        deadline = time.monotonic() + 30
+        original = {"game": "original"}
+        with patch.object(journey, "tree_manifest", side_effect=[original, original]) as manifest, \
+                patch.object(journey.cold, "verify_cold_video") as cold, \
+                patch.object(journey.media, "verify_media") as media:
+            journey.verify_hosted_cold(bundle, home, environment, "linux", deadline, evidence, engine_hash)
+            self.assertEqual(manifest.call_count, 2)
+            manifest.assert_called_with(home / "studio", deadline)
+            cold.assert_called_once_with(bundle=bundle, home=home, environment=environment, system="linux",
+                                         deadline=deadline, journey=journey, evidence=evidence,
+                                         engine_hash=engine_hash)
+            media.assert_called_once_with(home, evidence, deadline, journey)
+        with patch.object(journey, "tree_manifest", side_effect=[original, {"game": "changed"}]), \
+                patch.object(journey.cold, "verify_cold_video"), \
+                patch.object(journey.media, "verify_media") as media:
+            with self.assertRaisesRegex(journey.qa.Failure, "cold_video_original_changed"):
+                journey.verify_hosted_cold(bundle, home, environment, "linux", deadline, evidence, engine_hash)
+            media.assert_not_called()
+        with patch.object(journey, "tree_manifest", return_value=original), \
+                patch.object(journey.cold, "verify_cold_video", side_effect=journey.qa.Failure("cold_video_failure")), \
+                patch.object(journey.media, "verify_media") as media:
+            with self.assertRaisesRegex(journey.qa.Failure, "cold_video_failure"):
+                journey.verify_hosted_cold(bundle, home, environment, "linux", deadline, evidence, engine_hash)
+            media.assert_not_called()
+
+    def test_hosted_cold_expiry_and_redaction(self):
+        args = (Path("synthetic/bundle"), Path("synthetic/home"), {}, "linux")
+        with patch.object(journey, "tree_manifest") as manifest, \
+                patch.object(journey.cold, "verify_cold_video") as cold:
+            with self.assertRaises(journey.qa.Failure) as failure:
+                journey.verify_hosted_cold(*args, time.monotonic() - 1, object(), (1, "b" * 64))
+            self.assertEqual(failure.exception.code, "journey_timeout")
+            manifest.assert_not_called()
+            cold.assert_not_called()
+        with patch.object(journey, "tree_manifest", side_effect=OSError("private-path")):
+            with self.assertRaises(journey.qa.Failure) as failure:
+                with journey.diagnostic_phase("video_cold"):
+                    journey.verify_hosted_cold(*args, time.monotonic() + 30, object(), (1, "b" * 64))
+            self.assertEqual(failure.exception.code, "verification_video_cold_io")
+
+    def test_hosted_cold_runs_between_verified_video_and_editor(self):
+        events = []
+        evidence = object()
+        receipt = (7, "b" * 64)
+        with ExitStack() as stack:
+            def stub(obj, name, **kwargs):
+                return stack.enter_context(patch.object(obj, name, **kwargs))
+
+            stub(journey, "approved_target", return_value=(Path("synthetic"), "a" * 40))
+            stub(journey.qa, "installation_files", return_value=Path("synthetic/engine"))
+            stub(journey, "approved_probe", return_value=(Path("synthetic/probe"), "b" * 64))
+            stub(journey, "verify_probe")
+            stub(journey, "file_copy_or_hash", return_value=receipt)
+            stub(journey.tempfile, "mkdtemp", return_value="synthetic/shadowplayer-journey-test")
+            stub(journey, "owned_directory")
+            stub(journey, "tree_manifest", return_value={})
+            stub(journey, "child_environment", return_value={})
+            stub(journey, "archive_digest", return_value="c" * 64)
+            stub(journey, "require_archive_unchanged")
+            stub(journey, "verify_hosted_windows_profile")
+            stub(journey, "verify_engine_profile")
+            stub(journey.os.path, "lexists", return_value=False)
+            stub(journey, "run_phase", side_effect=lambda probe, phase, *args: events.append(phase))
+            stub(journey, "verify_hosted_studio", side_effect=lambda *args: events.append("studio"))
+
+            def video(*args):
+                events.append("video")
+                return evidence
+
+            stub(journey, "verify_hosted_media", side_effect=video)
+            cold = stub(journey, "verify_hosted_cold", side_effect=lambda *args: events.append("cold"))
+            editor = stub(journey, "verify_hosted_editor", side_effect=lambda *args: events.append("editor"))
+            journey.verify(Path("synthetic/app"))
+            self.assertEqual(events, ["teach", "replay", "studio", "video", "cold", "editor"])
+            self.assertIs(cold.call_args.args[-2], evidence)
+            self.assertEqual(cold.call_args.args[-1], receipt)
+            events.clear()
+            editor.reset_mock()
+            cold.side_effect = journey.qa.Failure("cold_video_failure")
+            with self.assertRaisesRegex(journey.qa.Failure, "cold_video_failure"):
+                journey.verify(Path("synthetic/app"))
+            self.assertEqual(events, ["teach", "replay", "studio", "video"])
+            editor.assert_not_called()
 
     def test_studio_environment_is_scoped_to_the_probe(self):
         original = {"HOME": "synthetic", "SHADOWPLAYER_JOURNEY": "1"}

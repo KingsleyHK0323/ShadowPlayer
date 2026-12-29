@@ -226,7 +226,15 @@ class Prediction:
 
 def _merge_books(left: EvidenceBook, right: EvidenceBook) -> EvidenceBook:
     # Reconcile only identical records and prefix-compatible review histories.
-    a, b = json.loads(left.to_json()), json.loads(right.to_json())
+    # OpenAI-Codex_ReviewOrderAN: Preserve the complete review sequence when
+    # importing an identical or wholly empty book. Revalidate and copy it.
+    left_json, right_json = left.to_json(), right.to_json()
+    a, b = json.loads(left_json), json.loads(right_json)
+    groups = ("scopes", "evidence", "proposals", "reviews")
+    if left_json == right_json or all(not a[group] for group in groups):
+        return EvidenceBook.from_json(right_json)
+    if all(not b[group] for group in groups):
+        return EvidenceBook.from_json(left_json)
     result = {"version": 1}
     for group in ("scopes", "evidence", "proposals"):
         merged = {}

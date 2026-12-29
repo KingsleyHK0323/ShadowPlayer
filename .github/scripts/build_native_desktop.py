@@ -584,6 +584,7 @@ def video_inputs(root: Path, temp: Path, platform: str) -> dict[str, str]:
 
 
 # OpenAI-Codex_MotionBuildAK: Mirror the synthetic Rust patch scene in packed BGR0.
+CENTER_QA_OK = "VIDEO_CENTER_QA_OK frames=4 dx_px=20 dy_px=0 masked=0 clip_frames=2"
 MOTION_QA_OK = "VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2"
 MOTION_MAX_BYTES = 1024 * 1024
 
@@ -614,6 +615,21 @@ def motion_frames() -> bytes:
     return bytes(frames)
 
 
+# OpenAI-Codex_CenterBuildAN: Mirror the fixed continuous center scene.
+def center_frames() -> bytes:
+    """Return four fixed 160x160 BGR0 center frames at 10 Hz."""
+    frames = bytearray()
+    for dx in (0, 1, 2, 2):
+        for py in range(160):
+            y = py // 10
+            for px in range(160):
+                x = px // 10
+                value = (_motion_shade(x - dx, y, 337) if 6 + dx <= x < 10 + dx and 6 <= y < 10
+                         else _motion_shade(x, y, 17))
+                frames.extend((value, value, value, 0))
+    return bytes(frames)
+
+
 def _motion_ffmpeg(temp: Path, platform: str, hashes: dict[str, str]):
     require(temp.is_absolute() and platform in ("win32", "linux")
             and type(hashes) is dict and set(hashes) == {"ffmpeg", "ffprobe"}
@@ -634,19 +650,20 @@ def _motion_ffmpeg(temp: Path, platform: str, hashes: dict[str, str]):
     return path, identity
 
 
-def make_motion_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
+def _make_temporal_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str], kind: str) -> Path:
     """Create only the fixed hosted fixture from verified FFmpeg, without exposing tool output."""
     try:
+        require(kind in ("motion", "center"), "Invalid motion fixture kind")
         ffmpeg, identity = _motion_ffmpeg(temp, platform, hashes)
         directory = temp / "shadowplayer-video-build"
         initial = probe_stat(directory, directory=True)
-        destination = directory / "synthetic-motion.mkv"
+        destination = directory / ("synthetic-motion.mkv" if kind == "motion" else "synthetic-center.mkv")
         require(not os.path.lexists(destination), "Motion fixture already exists")
         args = [str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
                 "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", "160x160",
                 "-framerate", "10", "-i", "pipe:0", "-frames:v", "4", "-an", "-c:v",
                 "ffv1", "-pix_fmt", "bgr0", "-threads", "1", "-f", "matroska", "pipe:1"]
-        frames = motion_frames()
+        frames = motion_frames() if kind == "motion" else center_frames()
         # Recheck immediately before and after execution. No tool output is logged.
         require(_motion_ffmpeg(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
         result = subprocess.run(args, input=frames, cwd=directory, env=child_environment(env),
@@ -671,6 +688,14 @@ def make_motion_fixture(temp: Path, platform: str, hashes: dict[str, str], env: 
         return destination
     except (OSError, subprocess.SubprocessError):
         raise ContractError("Motion fixture failed") from None
+
+
+def make_motion_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
+    return _make_temporal_fixture(temp, platform, hashes, env, "motion")
+
+
+def make_center_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
+    return _make_temporal_fixture(temp, platform, hashes, env, "center")
 
 
 def _video_qa_case(lines: list[str]) -> str:
@@ -703,10 +728,12 @@ def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
                              stderr[-1] if stderr else "")
         stage = match.group(1) if match and match.group(1) in VIDEO_QA_STAGES else "terminal"
         raise ContractError(f"Video decode QA failed (stage={stage}, case={_video_qa_case(lines)})")
+    center = [line for line in lines if line.startswith("VIDEO_CENTER_QA")]
     motion = [line for line in lines if line.startswith("VIDEO_MOTION_QA")]
-    require(len(lines) >= 2 and lines[-2:] == [MOTION_QA_OK, VIDEO_QA_OK]
-            and motion == [MOTION_QA_OK] and lines.count(VIDEO_QA_OK) == 1,
+    require(len(lines) >= 3 and lines[-3:] == [CENTER_QA_OK, MOTION_QA_OK, VIDEO_QA_OK]
+            and center == [CENTER_QA_OK] and motion == [MOTION_QA_OK] and lines.count(VIDEO_QA_OK) == 1,
             "Video decode QA failed (stage=terminal, case=unknown)")
+    print(CENTER_QA_OK)
     print(MOTION_QA_OK)
     print(VIDEO_QA_OK)
 
@@ -810,6 +837,7 @@ def main() -> None:
         "video_decode_qa.exe" if sys.platform == "win32" else "video_decode_qa")
     contained(regular(qa), temp / "shadowplayer-package-target")
     make_motion_fixture(temp, sys.platform, video_hashes, env)
+    make_center_fixture(temp, sys.platform, video_hashes, env)
     run_video_qa(qa, desktop, env)
     journey, journey_digest = journey_handoff(temp, sys.platform)
     binary = temp / "shadowplayer-package-target/release" / (

@@ -73,9 +73,14 @@ export component ConsentPage inherits Rectangle {
         }
     }
 
-    scroll := ScrollView {
+    // OpenAI-Codex_FirstScreenAN: Keep Cancel outside the scrolling notice.
+    VerticalLayout {
         width: parent.width;
         height: parent.height;
+        spacing: 0px;
+        scroll := ScrollView {
+        vertical-stretch: 1;
+        min-height: 0px;
         // OpenAI-Codex_native111_consent_surface: Use the current ScrollView content properties.
         content-width: self.width;
         content-height: max(self.height, content.preferred-height);
@@ -139,17 +144,22 @@ export component ConsentPage inherits Rectangle {
                 SettingsText {
                     text: Desk.tx("ShadowPlayer can capture a source you authorize and use input you explicitly enable. Review the notice before continuing. Network access and updates require separate permission.", "ShadowPlayer can capture a source you authorize and use input you explicitly enable. Review the notice before continuing. Network access and updates require separate permission.", "ShadowPlayer 可擷取你授權的來源，並使用你明確啟用的輸入。繼續前請閱讀告示。網絡存取及更新需要另行同意。", "ShadowPlayer 可擷取你授權的來源，並使用你明確啟用的輸入。繼續前請閱讀告示。網路存取與更新需要另行同意。", "ShadowPlayer 可采集你授权的来源，并使用你明确启用的输入。继续前请阅读告知。网络访问和更新需要另行同意。");
                 }
-                SettingsAction {
-                    caption: root.language-open ? Desk.tx("Close language choices", "Close language choices", "關閉語言選項", "關閉語言選項", "关闭语言选项") : Desk.tx("Choose a language", "Choose a language", "選擇語言", "選擇語言", "选择语言");
-                    activated => { root.language-open = !root.language-open; }
+                // OpenAI-Codex_FirstScreenAN: Keep disclosure actions together.
+                HorizontalLayout {
+                    spacing: 6px;
+                    vertical-stretch: 0;
+                    SettingsAction {
+                        caption: root.language-open ? Desk.tx("Close language choices", "Close language choices", "關閉語言選項", "關閉語言選項", "关闭语言选项") : Desk.tx("Choose a language", "Choose a language", "選擇語言", "選擇語言", "选择语言");
+                        activated => { root.language-open = !root.language-open; }
+                    }
+                    SettingsAction {
+                        caption: root.notice-open ? Desk.tx("Hide full notice", "Hide full notice", "收合完整告示", "收合完整告知", "收起完整告知") : Desk.tx("Show full notice", "Show full notice", "展開完整告示", "展開完整告示", "展开完整告知");
+                        selected: root.notice-open;
+                        activated => { root.notice-open = !root.notice-open; }
+                    }
                 }
                 if root.language-open: LanguageChoices {
                     chosen => { root.language-open = false; }
-                }
-                SettingsAction {
-                    caption: root.notice-open ? Desk.tx("Hide full notice", "Hide full notice", "收合完整告示", "收合完整告示", "收起完整告知") : Desk.tx("Show full notice", "Show full notice", "展開完整告示", "展開完整告示", "展开完整告知");
-                    selected: root.notice-open;
-                    activated => { root.notice-open = !root.notice-open; }
                 }
                 if root.notice-open: VerticalLayout {
                     spacing: 8px;
@@ -197,18 +207,31 @@ export component ConsentPage inherits Rectangle {
                     checked <=> root.remember-checked;
                     available: !Desk.busy && !Desk.confirming;
                 }
-                SettingsAction {
-                    caption: Desk.tx("Continue", "Continue", "繼續", "繼續", "继续");
-                    primary: true;
-                    available: root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming;
-                    activated => {
-                        if (root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming) {
-                            Desk.action("accept", Desk.preference-payload(root.remember-checked));
-                        }
+            }
+        }
+        }
+        // OpenAI-Codex_FirstScreenAN: Keep the decision controls in view.
+        if !Desk.profile-ready || !Desk.reset-required: Rectangle {
+            height: 52px;
+            if Desk.profile-ready && !Desk.reset-required: SettingsAction {
+                x: 16px;
+                y: 4px;
+                width: max(0px, (parent.width - 38px) / 2);
+                height: 44px;
+                caption: Desk.tx("Continue", "Continue", "繼續", "繼續", "继续");
+                primary: true;
+                available: root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming;
+                activated => {
+                    if (root.terms-checked && Desk.profile-ready && !Desk.busy && !Desk.confirming) {
+                        Desk.action("accept", Desk.preference-payload(root.remember-checked));
                     }
                 }
             }
-            if !Desk.profile-ready || !Desk.reset-required: SettingsAction {
+            SettingsAction {
+                x: Desk.profile-ready && !Desk.reset-required ? parent.width / 2 + 3px : 16px;
+                y: 4px;
+                width: max(0px, Desk.profile-ready && !Desk.reset-required ? (parent.width - 38px) / 2 : parent.width - 32px);
+                height: 44px;
                 caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
                 activated => { Desk.action("decline", ""); }
                 init => { self.focus(); }
