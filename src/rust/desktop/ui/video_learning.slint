@@ -1461,6 +1461,9 @@ export component VideoLearning inherits Rectangle {
                     }
                     if ((root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && !root.evidence-submitted) ||
                         (root.evidence-current && root.correction-open)) : annotation-editor := FocusScope {
+                        // OpenAI-Codex_AnnotationTabAY: Keep Escape routing without a container tab stop.
+                        focus-on-tab-navigation: false;
+                        focus-on-click: false;
                         preferred-height: editor-layout.preferred-height;
                         function cancel-correction() {
                             // Clear the local link selections only while this correction is current.

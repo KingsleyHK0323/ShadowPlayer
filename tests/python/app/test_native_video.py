@@ -733,13 +733,55 @@ class NativeVideoTests(unittest.TestCase):
         self.assertTrue(self.call("confirm-review", token, edits=AREA)["region_authorized"])
         job = self.call("analyze", edits=AREA)["job"]
         self.assertEqual(self.call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
-        duplicate = self.call("save-annotation", edits={"annotation_time": "100",
-                              "annotation_value": json.dumps(LINK)})
-        self.assertEqual(duplicate["status_code"], "annotation_exists")
-        result = self.call("save-annotation", edits={"annotation_time": "100",
-                           "annotation_value": json.dumps({"binding_id": None, "object_id": OBJECT, "card_id": CARD})})
+        # OpenAI-Codex_AnnotationReceiptAY: A new scope creates distinct evidence.
+        _, fresh = self.repo.read(GAME, "video")
+        fresh_book, fresh_features, _ = native_video._model(fresh)
+        scope_id = fresh["clips"][0]["area"]["scope_id"]
+        matching = [f for f in fresh_features if f.scope_id == scope_id and f.frame.at_ms == 100]
+        self.assertEqual(len(matching), 1)
+        new_feature = matching[0]
+        old_window = changed_book.get_evidence(feature.evidence_id)
+        new_window = fresh_book.get_evidence(new_feature.evidence_id)
+        self.assertNotEqual(new_feature.evidence_id, feature.evidence_id)
+        self.assertNotEqual(new_feature.scope_id, feature.scope_id)
+        self.assertEqual((old_window.start_ms, old_window.end_ms), (100, 101))
+        self.assertEqual((new_window.start_ms, new_window.end_ms), (0, 1000))
+        self.assertTrue(self.video._moment_verified(GAME, fresh_book, fresh["clips"][0], new_feature))
+        self.assertFalse(self.video._moment_verified(GAME, fresh_book, fresh["clips"][0], feature))
+        snapshot, writes = self.repo.read(GAME, "video"), self.repo.writes
+        self.assertNotEqual(self.call("confirm-observation", "0", payload=old_receipt)["status_code"], "saved")
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes), (snapshot, writes))
+
+        edits = {"annotation_time": "100", "annotation_value": json.dumps(LINK)}
+        prior_ids = {p["id"] for p in snapshot[1]["book"]["proposals"]}
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, writes + 1)
+        saved = self.repo.read(GAME, "video")
+        added = [p for p in saved[1]["book"]["proposals"] if p["id"] not in prior_ids]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0]["evidence_id"], new_feature.evidence_id)
+        attested = list(self.storage.attested)
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "annotation_exists")
+        self.assertEqual((self.repo.read(GAME, "video"), self.repo.writes, self.storage.attested),
+                         (saved, writes + 1, attested))
+        other_edits = {"annotation_time": "100",
+                       "annotation_value": json.dumps({"binding_id": None, "object_id": OBJECT, "card_id": CARD})}
+        self.assertEqual(self.call("save-annotation", edits=other_edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, writes + 2)
+        _, after = self.repo.read(GAME, "video")
+        other_added = [p for p in after["book"]["proposals"]
+                       if p["id"] not in {q["id"] for q in saved[1]["book"]["proposals"]}]
+        self.assertEqual(len(other_added), 1)
+        self.assertEqual(other_added[0]["evidence_id"], new_feature.evidence_id)
+        rows = self.call("refresh")["observations"]
+        indices = [i for i, row in enumerate(rows) if row["title"] == other_added[0]["id"]]
+        self.assertEqual(len(indices), 1)
+        selected = self.select_evidence(indices[0])
+        self.assertTrue(selected["can_confirm"])
+        result = self.call("confirm-observation", str(indices[0]), payload={
+            "proposal_id": selected["proposal_id"], "receipt": selected["receipt"]})
         self.assertEqual(result["status_code"], "saved")
-        self.assertTrue(self.select_evidence(1)["can_confirm"])
+        self.assertEqual(self.repo.writes, writes + 3)
 
     def test_window_validation_rejects_nonstandard_and_wrong_scope(self):
         self.authorize()

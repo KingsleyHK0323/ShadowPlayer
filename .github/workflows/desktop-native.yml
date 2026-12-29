@@ -210,7 +210,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libfontconfig1 fonts-noto-cjk \
-            libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev
+            libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev sway xwayland x11-utils dbus-x11 libxcb1 libxcb-res0
           command -v pkg-config >/dev/null
           pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
           pkg-config --libs --cflags fontconfig
@@ -426,6 +426,23 @@ jobs:
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
 
       # OpenAI-Codex_StudioArtifactAA: allow the 600s Studio watchdog to report before the 610s outer timeout.
+      - name: Build native shell probe on Ubuntu
+        if: ${{ runner.os == 'Linux' }}
+        working-directory: src/rust/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          # OpenAI-Codex_NativeSwayCIAY
+          cargo build --release --locked --offline --example linux_shell_probe
+
+      - name: Verify native shell under headless Sway
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=5s 215s bash .github/desktop/run_native_sway.sh
+
       - name: Verify Studio layout at each Linux scale
         if: ${{ runner.os == 'Linux' }}
         shell: bash

@@ -58,22 +58,37 @@ fn cases() -> VecDeque<Case> {
     result
 }
 
-// OpenAI-Codex_AnnotationProbeAQ: Match the selected catalog row before accepting annotation input.
-fn annotation_link_current(ui: &DeskWindow) -> bool {
+// OpenAI-Codex_AnnotationProbeAY: Report only fixed categories, never catalog contents.
+fn annotation_link_failure(ui: &DeskWindow) -> Option<&'static str> {
     let studio = ui.global::<Studio>();
     let desk = ui.global::<Desk>();
     let catalog = studio.get_v_catalog();
-    studio.get_tab() == 2 && desk.get_page() == 5 && !desk.get_confirming() && !desk.get_busy()
-        && studio.get_k_game_id().as_str() == GAME && studio.get_v_draft_owner().as_str() == GAME
-        && studio.get_v_game_selected() && studio.get_v_verified() && studio.get_v_can_edit()
-        && studio.get_v_region_authorized() && !studio.get_v_busy() && !studio.get_v_can_discard_draft()
-        && studio.get_v_review_stage() == 0 && studio.get_v_clip_index() == 0
-        && studio.get_v_binding_index() == 0 && studio.get_v_binding_label().as_str() == CONTROL_TITLE
-        && studio.get_v_object_index() == -1 && studio.get_v_card_index() == -1
-        && studio.get_v_can_compose() && catalog.row_count() == 1
-        && catalog.row_data(0).is_some_and(|row| row.status.as_str() == "binding_id"
-            && row.detail.as_str() == CONTROL_ID && row.title.as_str() == CONTROL_TITLE)
+    if studio.get_tab() != 2 || desk.get_page() != 5 || desk.get_confirming() || desk.get_busy() {
+        Some("annotation-context")
+    } else if studio.get_k_game_id().as_str() != GAME || studio.get_v_draft_owner().as_str() != GAME
+        || !studio.get_v_game_selected() {
+        Some("annotation-owner")
+    } else if !studio.get_v_verified() || !studio.get_v_can_edit()
+        || !studio.get_v_region_authorized() || studio.get_v_busy()
+        || studio.get_v_can_discard_draft() || studio.get_v_review_stage() != 0 {
+        Some("annotation-authorization")
+    } else if studio.get_v_clip_index() != 0 || studio.get_v_binding_index() != 0
+        || studio.get_v_binding_label().as_str() != CONTROL_TITLE
+        || studio.get_v_object_index() != -1 || studio.get_v_card_index() != -1 {
+        Some("annotation-selection")
+    } else if catalog.row_count() != 1 || !catalog.row_data(0).is_some_and(|row|
+        row.status.as_str() == "binding_id" && row.detail.as_str() == CONTROL_ID
+            && row.title.as_str() == CONTROL_TITLE) {
+        Some("annotation-catalog")
+    } else if !studio.get_v_can_compose() {
+        Some("annotation-compose")
+    } else { None }
 }
+
+fn annotation_link_current(ui: &DeskWindow) -> bool {
+    annotation_link_failure(ui).is_none()
+}
+
 
 // Only invented display data enters Slint. No source files or real paths are opened.
 fn configure(ui: &DeskWindow, case: Case) {
@@ -1204,8 +1219,10 @@ fn main() {
             | (Phase::CheckConfirm(_), 3 | 7) | (Phase::CheckMigrationOpen(_, _), 5)
             | (Phase::TabToTarget(_, 26), 8) | (Phase::TabToTarget(_, 21), 9)
             | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToSave(_, 7), 11));
-        let capture_failure = if evidence_point && case.view == 11 && (!annotation_link_current(&ui) || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200") {
-            Some("annotation-focus")
+        let capture_failure = if evidence_point && case.view == 11 && annotation_link_failure(&ui).is_some() {
+            annotation_link_failure(&ui)
+        } else if evidence_point && case.view == 11 && ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
+            Some("annotation-evidence-time")
         } else if s.started.elapsed() <= Duration::from_secs(600)
             && evidence_point && retained_case(case)
         {
@@ -1566,12 +1583,15 @@ fn main() {
                     let events = std::mem::take(&mut *actions.borrow_mut());
                     let studio = ui.global::<Studio>();
                     let moments = studio.get_v_moments();
-                    if events.len() != 1 || events[0] != "video-select-moment:0"
-                        || !annotation_link_current(&ui)
-                        || !studio.get_v_annotation_time().is_empty() || moments.row_count() != 1
-                        || moments.row_data(0).map(|row| row.title.to_string()).as_deref() != Some("1200")
-                    {
-                        Some("annotation-focus")
+                    if events.len() != 1 || events[0] != "video-select-moment:0" {
+                        Some("annotation-moment-action")
+                    } else if let Some(code) = annotation_link_failure(&ui) {
+                        Some(code)
+                    } else if !studio.get_v_annotation_time().is_empty() {
+                        Some("annotation-moment-time")
+                    } else if moments.row_count() != 1
+                        || moments.row_data(0).map(|row| row.title.to_string()).as_deref() != Some("1200") {
+                        Some("annotation-moment-row")
                     } else {
                         // Emulate only the host's response to the observed selection.
                         studio.set_v_annotation_time("1200".into());
@@ -1583,9 +1603,12 @@ fn main() {
                 }
                 Phase::TabToSave(_, n) => {
                     // The selected catalog row and Clear linked names add two focus stops.
-                    if !actions.borrow().is_empty() || !annotation_link_current(&ui)
-                        || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
-                        Some("unexpected-key-action")
+                    if !actions.borrow().is_empty() {
+                        Some("annotation-tab-action")
+                    } else if let Some(code) = annotation_link_failure(&ui) {
+                        Some(code)
+                    } else if ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
+                        Some("annotation-tab-time")
                     } else if n == 7 {
                         // Check the rendered target before sending the one existing Enter.
                         if let Err(code) = annotation_target_visible(&ui, case, scale) {
@@ -1647,9 +1670,12 @@ fn main() {
                 }
                 Phase::CheckAnnotation(_) => {
                     let events = std::mem::take(&mut *actions.borrow_mut());
-                    if events.len() != 1 || events[0] != "video-save-annotation"
-                        || !annotation_link_current(&ui) || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
-                        Some("annotation-focus")
+                    if events.len() != 1 || events[0] != "video-save-annotation" {
+                        Some("annotation-save-action")
+                    } else if let Some(code) = annotation_link_failure(&ui) {
+                        Some(code)
+                    } else if ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
+                        Some("annotation-save-time")
                     } else {
                         // The existing add-annotation action is already checked. Supply one
                         // synthetic observation only now, so its row cannot change the earlier traversal.
@@ -1685,7 +1711,8 @@ fn main() {
                     let seek = |step| Phase::Correction(case, step, n + 1);
                     match step {
                         CorrectionStep::SeekRow => {
-                            if unexpected || open || draft { Some("correction-row-state") }
+                            if unexpected { Some("correction-row-unexpected") }
+                            else if open || draft { Some("correction-row-state") }
                             else if focus == 4 {
                                 key(&ui, "\n"); s.phase = next(CorrectionStep::RowReply); None
                             } else if n >= 96 { Some("correction-row-focus") }
@@ -1693,9 +1720,10 @@ fn main() {
                         }
                         CorrectionStep::RowReply => {
                             let received = std::mem::take(&mut *actions.borrow_mut());
-                            if received.len() != 1 || received[0] != "video-select-observation:0"
-                                || !annotation_link_current(&ui) {
+                            if received.len() != 1 || received[0] != "video-select-observation:0" {
                                 Some("correction-row-action")
+                            } else if let Some(code) = annotation_link_failure(&ui) {
+                                Some(code)
                             } else {
                                 // Only acknowledge the exact selected row after the real UI callback.
                                 studio.set_v_observation_index(0);
@@ -1707,7 +1735,9 @@ fn main() {
                             }
                         }
                         CorrectionStep::SeekTrigger => {
-                            if unexpected || !current || open || draft { Some("correction-trigger-state") }
+                            if unexpected { Some("correction-trigger-action") }
+                            else if !current { Some("correction-trigger-evidence") }
+                            else if open || draft { Some("correction-trigger-state") }
                             else if focus == 1 {
                                 key(&ui, "\n"); s.phase = next(CorrectionStep::Opened); None
                             } else if n >= 96 { Some("correction-trigger-focus") }
@@ -1716,7 +1746,12 @@ fn main() {
                         CorrectionStep::Opened | CorrectionStep::Reopened | CorrectionStep::FinalOpened => {
                             if unexpected || !current || !open || draft || focus != 5
                                 || !studio.get_v_annotation_input_time().is_empty() {
-                                Some("correction-open")
+                                Some(if unexpected { "correction-open-action" }
+                                    else if !current { "correction-open-evidence" }
+                                    else if !open { "correction-open-state" }
+                                    else if draft { "correction-open-draft" }
+                                    else if focus != 5 { "correction-open-focus" }
+                                    else { "correction-open-time" })
                             } else {
                                 let value = match step {
                                     CorrectionStep::Opened => "1350",
@@ -1734,7 +1769,11 @@ fn main() {
                         CorrectionStep::TypedEscape => {
                             if unexpected || !current || !open || !draft || focus != 5
                                 || !studio.get_v_annotation_input_time().is_empty() {
-                                Some("correction-draft")
+                                Some(if unexpected { "correction-escape-action" }
+                                    else if !current { "correction-escape-evidence" }
+                                    else if !open || !draft { "correction-escape-draft" }
+                                    else if focus != 5 { "correction-escape-focus" }
+                                    else { "correction-escape-time" })
                             } else {
                                 key(&ui, "\u{1b}"); s.phase = next(CorrectionStep::EscapeClosed); None
                             }
@@ -1742,7 +1781,11 @@ fn main() {
                         CorrectionStep::EscapeClosed | CorrectionStep::CancelClosed => {
                             if unexpected || !current || open || draft || focus != 1
                                 || !studio.get_v_annotation_input_time().is_empty() {
-                                Some("correction-cancel")
+                                Some(if unexpected { "correction-cancel-action" }
+                                    else if !current { "correction-cancel-evidence" }
+                                    else if open || draft { "correction-cancel-state" }
+                                    else if focus != 1 { "correction-cancel-focus" }
+                                    else { "correction-cancel-time" })
                             } else {
                                 key(&ui, "\n");
                                 s.phase = next(if step == CorrectionStep::EscapeClosed {
@@ -1781,16 +1824,23 @@ fn main() {
                         CorrectionStep::ToSave => {
                             if unexpected || !current || !open || !draft || focus != 3
                                 || !studio.get_v_annotation_input_time().is_empty() {
-                                Some("correction-save-focus")
+                                Some(if unexpected { "correction-save-pending-action" }
+                                    else if !current { "correction-save-evidence" }
+                                    else if !open || !draft { "correction-save-state" }
+                                    else if focus != 3 { "correction-save-focus" }
+                                    else { "correction-save-time" })
                             } else {
                                 key(&ui, "\n"); s.phase = next(CorrectionStep::Saved); None
                             }
                         }
                         CorrectionStep::Saved => {
                             let received = std::mem::take(&mut *actions.borrow_mut());
-                            if received.len() != 1 || received[0] != "video-correct-observation:0"
-                                || !current || studio.get_v_annotation_input_time().as_str() != "1500" {
+                            if received.len() != 1 || received[0] != "video-correct-observation:0" {
                                 Some("correction-save-action")
+                            } else if !current {
+                                Some("correction-save-evidence")
+                            } else if studio.get_v_annotation_input_time().as_str() != "1500" {
+                                Some("correction-save-time")
                             } else {
                                 s.count += 1; s.phase = Phase::Configure; None
                             }

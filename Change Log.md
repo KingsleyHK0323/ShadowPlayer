@@ -2,6 +2,9 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Define a separate hosted headless Sway probe for six Slint pages, focus, window size and content visibility on Winit Wayland and XWayland at 125% and 150%. Keep the existing Tk XWayland check separate.
+- Limit duplicate manual video annotation checks to the same evidence and complete input mapping. New authorization creates new evidence, so old receipts cannot be reused. <!-- OpenAI-Codex_docs_as -->
+
 - Require verified Windows Installer identity, version, publisher and current-user scope when a machine-visible uninstall entry shares the product GUID. Stop on machine, managed, other-account, restricted or ambiguous results without scanning other accounts' files. Add isolated hosted fixtures separating redirected Windows folders from default directories. These fixtures do not verify deletion on a real machine. <!-- OpenAI-Codex_docs_as -->
 
 - Offer **Use existing model** on Home when the current round lacks samples or action variety. Imitation still starts only when requested.
