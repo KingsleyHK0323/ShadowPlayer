@@ -9,6 +9,7 @@
 //! OpenAI-Codex_windows_journey_audit
 //! OpenAI-Codex_StudioJourneyR
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_FirstExportAO
 //! OpenAI-Codex_ZipJourneyAI
 //! OpenAI-Codex_editor_wire_v
 
@@ -354,6 +355,17 @@ fn journey_zip_manifest(bytes: &[u8]) -> Option<serde_json::Value> {
         || bytes.get(30..43)? != b"manifest.json"
     { return None; }
     serde_json::from_slice(bytes.get(43..43usize.checked_add(size)?)?).ok()
+}
+
+// OpenAI-Codex_FirstExportAO: Export from this fresh journey has one confirmation.
+fn export_prompt_matches(ui: &DeskWindow, path: &str) -> bool {
+    let desk = ui.global::<Desk>();
+    matches!(desk.get_lang(), 0 | 1) && desk.get_page() == 5
+        && desk.get_trained() && !desk.get_busy() && !desk.get_error() && desk.get_confirming()
+        && desk.get_prompt().to_string() == "Confirm local ZIP export"
+        && desk.get_confirm_label().to_string() == "Confirm"
+        && desk.get_prompt_detail().to_string() == format!(
+            "Write the current trained examples to a new local ZIP. Existing files will not be overwritten.\n{path}")
 }
 
 fn zip_preview_detail(ui: &DeskWindow, path: &str, file: &[u8]) -> Option<String> {
@@ -913,25 +925,32 @@ impl Journey {
             Phase::ExportPrompt => {
                 if desk.get_confirming() {
                     if !absent(&self.zip) { self.fail(ui, "export_early"); return; }
+                    if !export_prompt_matches(ui, &path) { self.fail(ui, "export"); return; }
                     self.go(Phase::CancelExport);
                     action(ui, "confirm", "no");
-                }
+                } else if desk.get_error() { self.fail(ui, "export"); }
             }
             Phase::CancelExport => {
                 if desk.get_confirming() || desk.get_busy() { return; }
                 if !absent(&self.zip) { self.fail(ui, "cancel_wrote"); return; }
+                if desk.get_error() || desk.get_page() != 5 || !matches!(desk.get_lang(), 0 | 1)
+                    || !desk.get_trained()
+                { self.fail(ui, "export"); return; }
                 self.go(Phase::ExportAgain);
                 action(ui, "export", &path);
             }
             Phase::ExportAgain => {
                 if desk.get_confirming() {
                     if !absent(&self.zip) { self.fail(ui, "export_early"); return; }
+                    if !export_prompt_matches(ui, &path) { self.fail(ui, "export"); return; }
                     self.go(Phase::Exporting);
                     action(ui, "confirm", "yes");
-                }
+                } else if desk.get_error() { self.fail(ui, "export"); }
             }
             Phase::Exporting => {
-                if desk.get_busy() || desk.get_confirming() { return; }
+                if desk.get_busy() { return; }
+                // No second export confirmation is authorized by this journey.
+                if desk.get_confirming() { self.fail(ui, "export"); return; }
                 if desk.get_status().to_string() == "Local ZIP exported." {
                     match journey_zip_bytes(&self.zip) {
                         Ok(bytes) => self.begin_language(ui, Phase::ExportLanguage, Some(bytes)),

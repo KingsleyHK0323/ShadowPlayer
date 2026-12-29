@@ -10,6 +10,7 @@
 //! OpenAI-Codex_EditorWire36
 //! OpenAI-Codex_ZipGateAI
 //! OpenAI-Codex_DraftLedgerAK
+//! OpenAI-Codex_EditorConfirmAO
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -465,6 +466,26 @@ fn document_kind(s: &Snapshot) -> i32 {
         .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonl"))
     { 1 } else { 0 }
 }
+
+// OpenAI-Codex_EditorConfirmAO: Display only the validated, selected text document.
+fn text_prompt_location<'a>(s: &'a Snapshot, op: &str) -> Option<(&'a str, &'a str)> {
+    if !matches!(op, "save" | "reload-file" | "discard")
+        || !valid_snapshot(s) || s.root_index < 0 || s.file_index < 0
+        || s.workspace_path.is_empty() || s.file_name.is_empty() || document_kind(s) != 1
+    {
+        return None;
+    }
+    Some((&s.workspace_path, &s.file_name))
+}
+
+fn append_text_prompt_location(ui: &DeskWindow, op: &str, snapshot: Option<&Snapshot>) {
+    if let Some((root, file)) = snapshot.and_then(|s| text_prompt_location(s, op)) {
+        let desk = ui.global::<Desk>();
+        let detail = desk.get_prompt_detail();
+        desk.set_prompt_detail(format!("{detail}\n{root}\n{file}").into());
+    }
+}
+
 
 fn created_form_matches(previous: Option<&Snapshot>, next: &Snapshot, op: &str, value: &str) -> bool {
     let kind = match op { "new-json" => 1, "new-db" => 2, _ => return false };
@@ -1542,6 +1563,7 @@ impl Workspace {
             } else if !confirmed && (self.dirty() || record_dirty) {
                 self.prompt = Some((op.to_owned(), value.to_owned()));
                 prompt_for(ui, op, value, true);
+                append_text_prompt_location(ui, op, self.snapshot.as_ref().filter(|_| self.session_valid));
             } else if confirmed {
                 self.prompt = None;
                 self.review_proof = None;
@@ -1623,6 +1645,7 @@ impl Workspace {
         } else if must_confirm {
             self.prompt = Some((op.to_owned(), value.to_owned()));
             prompt_for(ui, op, value, self.dirty());
+            append_text_prompt_location(ui, op, self.snapshot.as_ref().filter(|_| self.session_valid));
             if organization_op(op) {
                 self.organization_proof = self.organization_proof(op, value);
                 let desk = ui.global::<Desk>();
@@ -2274,6 +2297,30 @@ mod tests {
         workspace.reset_pages();
         workspace
     }
+
+    #[test]
+    fn text_prompt_location_requires_the_current_selected_text_file() {
+        let workspace = paged_workspace("data.jsonl", "{}");
+        let snapshot = workspace.snapshot.as_ref().unwrap();
+        for op in ["save", "reload-file", "discard"] {
+            assert_eq!(text_prompt_location(snapshot, op), Some(("/game", "data.jsonl")));
+        }
+        for op in ["record-save", "record-discard", "rename-file", "export"] {
+            assert_eq!(text_prompt_location(snapshot, op), None);
+        }
+        let mut invalid = snapshot.clone();
+        invalid.file_index = -1;
+        assert_eq!(text_prompt_location(&invalid, "discard"), None);
+        invalid = snapshot.clone();
+        invalid.file_name = "other.jsonl".into();
+        assert_eq!(text_prompt_location(&invalid, "save"), None);
+        invalid = snapshot.clone();
+        invalid.workspace_path.clear();
+        assert_eq!(text_prompt_location(&invalid, "reload-file"), None);
+        let database = paged_workspace("data.sqlite3", "{}");
+        assert_eq!(text_prompt_location(database.snapshot.as_ref().unwrap(), "save"), None);
+    }
+
 
     #[test]
     fn page_widget_preserves_unedited_utf8_and_line_endings() {

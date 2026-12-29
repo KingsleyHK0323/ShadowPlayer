@@ -9,7 +9,7 @@ and must bind only these returned sources after that transaction succeeds.
 
 from contextlib import contextmanager, ExitStack, nullcontext
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import stat
 import sys
@@ -18,7 +18,7 @@ import unicodedata
 from shadowplayer_worker.workspace.learning_workspace import _reject_sensitive_relative
 from shadowplayer_worker.workspace.studio_repository import _components
 from shadowplayer_worker.workspace.video_registry import VideoUseLeases, _digest
-from shadowplayer_worker.workspace.video_storage import FileEvidence, _identity
+from shadowplayer_worker.workspace.video_storage import FileEvidence, _identity, windows_component_valid
 from shadowplayer_worker.workspace.video_storage_io import (
     StorageError, _linux_dir, _open_verified, _same_stat,
 )
@@ -34,6 +34,14 @@ def _require(condition):
         raise ValueError("invalid_batch")
 
 
+# OpenAI-Codex_VideoPathsAO: Check the original spelling before pathlib normalizes it.
+def _windows_parts(value):
+    _require(type(value) is str and _WINDOWS_DRIVE.match(value) is not None)
+    parts = re.split(r"[/\\]", value[3:])
+    _require(all(windows_component_valid(part) for part in parts))
+    return parts
+
+
 def _path(value, *, video):
     # Validate the spelling before pathlib can collapse dot components.
     _require(type(value) is str and 0 < len(value) <= 4096)
@@ -41,11 +49,7 @@ def _path(value, *, video):
              and not any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in value)
              and not any(c in value for c in '*?[]"') and "://" not in value)
     if os.name == "nt":
-        _require(_WINDOWS_DRIVE.match(value) is not None)
-        parts = re.split(r"[/\\]", value[3:])
-        _require(all(p and p not in (".", "..") and ":" not in p
-                     and not p.endswith((" ", ".")) and not PureWindowsPath(p).is_reserved()
-                     and not any(c in p for c in '<>|') for p in parts))
+        parts = _windows_parts(value)
     elif sys.platform.startswith("linux"):
         _require(value.startswith("/") and not value.startswith("//") and ":" not in value)
         parts = value[1:].split("/")

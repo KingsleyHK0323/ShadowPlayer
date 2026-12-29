@@ -4,6 +4,7 @@
 //! OpenAI-Codex_FrameMonotonicAB
 //! OpenAI-Codex_SceneCueTestAA
 //! OpenAI-Codex_AreaCueAI
+//! OpenAI-Codex_PreviewTypeAO
 
 use serde::{Deserialize, Serialize};
 
@@ -393,7 +394,7 @@ impl FeatureExtractor {
             Some(MaskedPreview { width, height, rgb: pixels })
         } else { None };
         let (region_cue, patches, center_trace) = match (region_grid, scope) {
-            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope, !preview && !self.trace_blocked),
+            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope, preview.is_none() && !self.trace_blocked),
             _ => { self.region.clear(); (None, PatchCues::default(), None) }
         };
         self.previous = Some(luma);

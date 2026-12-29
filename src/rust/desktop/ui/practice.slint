@@ -962,7 +962,7 @@ export component PracticePage inherits Rectangle {
             y: root.side-by-side ? (root.show-directions ? 56px : 0px) : direction-slot.y + direction-slot.height + 4px;
             width: max(0px, parent.width - self.x);
             height: max(0px, parent.height - self.y);
-            min-height: 0px;
+            // OpenAI-Codex_PracticeSizeAO: Height is calculated from the available area.
             content-width: self.width;
             content-height: max(self.height, input-content.preferred-height); // OpenAI-Codex_VS_Designer02
             input-content := VerticalLayout {

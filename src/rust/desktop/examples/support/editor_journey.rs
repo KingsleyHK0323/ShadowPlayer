@@ -1,6 +1,8 @@
 //! Hosted editor journey through the normal shell and workspace worker.
 //! OpenAI-Codex_editor_journey_v
 //! OpenAI-Codex_EditorBorrowX
+//! OpenAI-Codex_EditorConfirmAO
+//! OpenAI-Codex_EditorLocationAP
 //!
 //! This probe accepts only the fixed synthetic fixture in the isolated home.
 //! It never prints paths, document text, or worker replies.
@@ -130,6 +132,36 @@ impl Stage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind { Save, Discard, Reload }
+
+// OpenAI-Codex_EditorConfirmAO: Match the actual English workspace prompt.
+fn prompt_text_matches(kind: PromptKind, title: &str, detail: &str, button: &str, root: &str) -> bool {
+    let (expected_title, expected_detail) = match kind {
+        PromptKind::Save => ("Confirm overwrite",
+            "The selected document will be written. A recovery copy is retained by the workspace service. The editor also contains unsaved changes."),
+        PromptKind::Discard => ("Discard unsaved changes?",
+            "The current editor draft will be discarded if this action succeeds."),
+        PromptKind::Reload => ("Reload the selected file?",
+            "Read the selected file again. No changes will be written."),
+    };
+    title == expected_title && detail == format!("{expected_detail}\n{root}\n{TARGET}") && button == "Confirm"
+}
+
+fn current_prompt(ui: &DeskWindow, kind: PromptKind, page_id: &str, root: &Path) -> bool {
+    let desk = ui.global::<Desk>();
+    let workspace_path = desk.get_workspace_path();
+    // Match the displayed location to the synthetic workspace and selected file.
+    desk.get_confirming() && desk.get_page() == 5 && desk.get_lang() == 0
+        && Path::new(workspace_path.as_str()) == root
+        && desk.get_file_name().as_str() == TARGET && file_index(ui, TARGET).is_some()
+        && !page_id.is_empty() && desk.get_editor_page_id().as_str() == page_id
+        && desk.get_dirty() == (kind != PromptKind::Reload)
+        && prompt_text_matches(kind, desk.get_prompt().as_str(),
+            desk.get_prompt_detail().as_str(), desk.get_confirm_label().as_str(), workspace_path.as_str())
+}
+
+
 struct Probe {
     root: PathBuf,
     stage: Stage,
@@ -249,6 +281,7 @@ impl Probe {
             }
             Stage::SavePrompt => {
                 if !desk.get_confirming() { return; }
+                if !current_prompt(ui, PromptKind::Save, &self.current_id, &self.root) { self.fail("editor_cancel"); return; }
                 self.go(Stage::Cancel);
                 action(ui, "confirm", "no");
             }
@@ -262,6 +295,7 @@ impl Probe {
             }
             Stage::SaveAgain => {
                 if !desk.get_confirming() { return; }
+                if !current_prompt(ui, PromptKind::Save, &self.current_id, &self.root) { self.fail("editor_cancel"); return; }
                 self.go(Stage::Saving);
                 action(ui, "confirm", "yes");
             }
@@ -277,11 +311,16 @@ impl Probe {
             Stage::TempEdit => {
                 if !ready || desk.get_editor_page_id().as_str() == self.old_id || !desk.get_dirty() { return; }
                 if !files_match(&self.root, true) { self.fail("editor_bytes"); return; }
+                if !target || desk.get_editor_page_id().is_empty()
+                    || !desk.get_editor_page_text().contains("暫改000")
+                { self.fail("editor_reload"); return; }
+                self.current_id = desk.get_editor_page_id().to_string();
                 self.go(Stage::DiscardPrompt);
                 action(ui, "discard", "");
             }
             Stage::DiscardPrompt => {
                 if !desk.get_confirming() { return; }
+                if !current_prompt(ui, PromptKind::Discard, &self.current_id, &self.root) { self.fail("editor_reload"); return; }
                 self.go(Stage::Discarded);
                 action(ui, "confirm", "yes");
             }
@@ -290,11 +329,15 @@ impl Probe {
                 if desk.get_document().as_str() != document(true) || !files_match(&self.root, true) {
                     self.fail("editor_reload"); return;
                 }
+                if !target || desk.get_editor_page_id().is_empty() || !backup_matches(&self.root)
+                { self.fail("editor_reload"); return; }
+                self.current_id = desk.get_editor_page_id().to_string();
                 self.go(Stage::ReloadPrompt);
                 action(ui, "reload-file", "");
             }
             Stage::ReloadPrompt => {
                 if !desk.get_confirming() { return; }
+                if !current_prompt(ui, PromptKind::Reload, &self.current_id, &self.root) { self.fail("editor_reload"); return; }
                 self.go(Stage::Reloaded);
                 action(ui, "confirm", "yes");
             }

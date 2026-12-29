@@ -1988,11 +1988,11 @@ export component VideoLearning inherits Rectangle {
                         }
                         if root.review-kind != "recovery" : VideoCopy { text: root.review-detail; wrap: char-wrap; }
                         if root.review-kind == "clear_cache" : VideoCopy {
-                            text: Desk.tx("Only temporary memory data is cleared. No disk space is freed; the original stays.",
-                                "Only temporary memory data is cleared. No disk space is freed; the original stays.",
-                                "只清除記憶體暫存，不會釋放磁碟空間或刪除原片。",
-                                "只清除記憶體暫存，不會釋放磁碟空間或刪除原片。",
-                                "只清除内存临时数据，不会释放磁盘空间或删除原片。");
+                            text: Desk.tx("Saved results for this video remain. If you are viewing it, authorize the screen area again before analyzing.",
+                                "Saved results for this video remain. If you are viewing it, authorise the screen area again before analysing.",
+                                "此影片已儲存的成果會保留。若正檢視此影片，再次分析前須重新授權畫面範圍。",
+                                "此影片已儲存的成果會保留。若正檢視此影片，再次分析前須重新授權畫面範圍。",
+                                "此视频已保存的成果会保留。若正在查看此视频，再次分析前须重新授权画面范围。");
                             wrap: word-wrap;
                         }
                         if root.review-kind == "recovery" && root.recovery-current && !root.review-invalid : VideoCopy {
@@ -2087,3 +2087,4 @@ export component VideoLearning inherits Rectangle {
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_RecheckSurfaceAH
 // OpenAI-Codex_StorageSurfaceAI
+// OpenAI-Codex_CacheCopyAO

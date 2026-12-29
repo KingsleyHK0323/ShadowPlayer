@@ -9,6 +9,7 @@ operations and cannot remove files or establish that a receipt is authentic.
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import ntpath
 from pathlib import PurePosixPath, PureWindowsPath
 import re
 
@@ -79,6 +80,24 @@ class Approval:
     confirmed: bool
 
 
+# OpenAI-Codex_VideoPathsAO: Match ntpath's Windows component rules on older Python.
+def _windows_reserved_fallback(part: str) -> bool:
+    if part.endswith((" ", ".")) or any(ord(c) < 32 or c in '<>:"/\\|?*' for c in part):
+        return True
+    stem = part.partition(".")[0].rstrip(" ").upper()
+    return (stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+            or len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3] in "123456789¹²³")
+
+
+def windows_component_valid(part: str) -> bool:
+    """Validate one Windows name independent of the host operating system."""
+    if (type(part) is not str or not part or part in (".", "..") or part.endswith((" ", "."))
+            or "/" in part or "\\" in part or ":" in part):
+        return False
+    isreserved = getattr(ntpath, "isreserved", None)
+    return not (isreserved(part) if callable(isreserved) else _windows_reserved_fallback(part))
+
+
 def _path_key(file: FileEvidence) -> str:
     if not isinstance(file.path, str) or not file.path or "\0" in file.path:
         raise ValueError("invalid_path")
@@ -87,8 +106,7 @@ def _path_key(file: FileEvidence) -> str:
         if not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive):
             raise ValueError("invalid_path")
         parts = file.path.replace("\\", "/").split("/")
-        if any(":" in part or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
-               for part in path.parts[1:]):
+        if any(not windows_component_valid(part) for part in path.parts[1:]):
             raise ValueError("invalid_path")
         key = str(path).casefold()
     elif file.platform == "posix":

@@ -2,6 +2,10 @@
 
 ## Unreleased — Compact Files, input sources and video corrections
 
+- Require confirmation before clearing the selected clip's session cache. Revoke its current preview when applicable and preserve original videos, saved results and exports. Clearing the cache does not free disk space.
+- Show the selected text file location in Save, Discard draft and Reload file confirmations when known.
+- Align video path validation in batch import and storage review on Windows and Linux. Correct Rust optional preview typing and confirmation-flow checks. These changes remain unpublished and await acceptance. <!-- OpenAI-Codex_docs_app_an -->
+
 - Explain the initial center crop and the three-frame requirement for local texture displacement. Tracking may stop on insufficient evidence or a discontinuity. The estimate does not identify a subject or input and is excluded from export and automatic learning.
 - Clarify annotation links to Game data and independent import into an empty database for the same game. Interleaved review order is preserved for an empty destination; merging nonempty databases may reorder reviews or reject conflicts. Import restores no original video or permissions. <!-- OpenAI-Codex_docs_app_an -->
 

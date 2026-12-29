@@ -804,6 +804,28 @@ class NativeVideo:
                 and info["bytes"] > 0 and type(info.get("shared_references")) is int
                 and info["shared_references"] == 1)
 
+    def _clear_clip_cache(self, game, clip, state):
+        # OpenAI-Codex_CacheServiceAO: Receipts are session-only, never stored evidence.
+        self._local_features = {key: receipt for key, receipt in self._local_features.items()
+                                if key[:2] != (game, clip["id"])}
+        current = self._current(state)
+        if (current is not None and self._game_id == game
+                and (current["id"], current["path"], current["sha256"])
+                == (clip["id"], clip["path"], clip["sha256"])):
+            # Revoke the live area and its preview/recheck/selection together.
+            self._revoke()
+            self._position = 0.0
+        else:
+            # Never revoke another clip's live grant or discard its draft.
+            area = self._area_key(game, clip)
+            if (area is not None and self._recheck and self._recheck["game"] == game
+                    and self._recheck["area"] == _digest(area)):
+                self._recheck = None
+            selection = self._evidence_selection
+            if selection and (selection["game"], selection["clip"]) == (game, clip["id"]):
+                self._clear_observation()
+
+
     def _storage_action(self, action, value, payload, repository, game, state, revision):
         _need(not payload and not self._uses, "changed")
         index = self._selected["storage"]
@@ -841,6 +863,13 @@ class NativeVideo:
                 return {}
             _need(reply["status"] == "ok" and pending["stage"] == (
                 2 if pending["kind"] == "delete_source" else 1), "changed")
+            if pending["kind"] == "clear_cache":
+                _need(set(reply) == {"status", "stage", "token", "info", "error"}
+                      and reply["stage"] == reply["token"] == reply["error"] == "", "changed")
+                info = reply.get("info")
+                _need(type(info) is dict and info.get("operation") == "clear_cache"
+                      and info.get("persistent_cache") is False, "changed")
+                self._clear_clip_cache(game, clip, state)
             self._status = "saved"
             return {}
         mapping = {"review-delete": ("review-delete", "delete_source"),
@@ -1537,7 +1566,7 @@ class NativeVideo:
                 extra["status"] = _MESSAGES["reference_checked"][_LANG.index(language)]
             elif action in ("review-delete", "review-unlink", "review-clear-cache", "review-recovery") or (
                     self._storage_pending and action in ("confirm-review", "cancel-review")):
-                if self._uses or self._job is not None:
+                if self._uses or self._job is not None or self._size_job is not None:
                     self._status = "busy"  # Keep the decoder lease and accept its completion acknowledgement.
                 else:
                     extra.update(self._storage_action(action, value, payload, repository, game, state, revision))

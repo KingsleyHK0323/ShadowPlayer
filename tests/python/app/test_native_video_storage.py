@@ -1627,5 +1627,162 @@ class ReferenceInventoryTests(unittest.TestCase):
             pass
         self.assertEqual(original.read_bytes(), copy.read_bytes())
 
+
+# OpenAI-Codex_CacheServiceAO: Exercise the real confirmation boundary with synthetic files.
+class SessionCacheTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        from shadowplayer_worker.app.native_video import NativeVideo, _empty
+        from shadowplayer_worker.workspace.game_bindings import Binding, BindingLibrary, Control, GameBindings, Stroke
+        from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve(strict=True)
+        self.repo = StudioRepository(self.root, registered_roots=(self.root,))
+        self.game = self.repo.create_game("Synthetic cache")
+        manual, catalogue = GameKnowledge(self.game), GameKnowledge(self.game)
+        self.link = {"binding_id": "3" * 32, "object_id": "4" * 32, "card_id": "5" * 32}
+        manual.create_record(self.link["object_id"], {"name": "Object"}, confirmed=True)
+        catalogue.create_record(self.link["card_id"], {"name": "Card"}, confirmed=True)
+        bindings, profile = GameBindings(self.game).create_profile("Main")
+        binding = Binding(self.link["binding_id"], "Move", (Stroke((Control("keyboard", "A"),), 100),))
+        bindings = bindings.edit_profile(profile, bindings=(binding,))
+        knowledge = {"schema": "shadowplayer-knowledge-domain/1", "game_id": self.game,
+                     "manual": manual.to_dict(), "catalogue": catalogue.to_dict(),
+                     "bindings": json.loads(BindingLibrary((bindings,)).to_json()),
+                     "steps": [{"number": 1, "action": "save", "section": 0,
+                                "subject": self.link["object_id"]}]}
+        self.repo.write(self.game, "knowledge", 0, knowledge, "Synthetic")
+        self.paths, self.clips, rows = [], [], []
+        for i in range(2):
+            path = self.root / ("clip" + str(i) + ".mp4")
+            data = b"\x00\x00\x00\x18ftypisom" + bytes((i,))
+            path.write_bytes(data)
+            clip = uuid4().hex
+            self.paths.append(path)
+            self.clips.append(clip)
+            rows.append({"id": clip, "sha256": sha256(data).hexdigest(), "path": str(path),
+                         "start": 0, "end": 1000, "masks": [], "area": None})
+        state = _empty()
+        state["clips"] = rows
+        self.repo.write(self.game, "video", 0, state, "Synthetic")
+        self.now = 10.0
+        self.storage = api.NativeVideoStorage(clock=lambda: self.now, use_leases=VideoUseLeases())
+        self.addCleanup(self.storage.close)
+        self.video = NativeVideo(clock=lambda: self.now, storage=self.storage)
+        self.addCleanup(self.video.close)
+        self.call("refresh")
+        for row in rows:
+            reply = self.storage.bind_source(self.repo, self.game, row["id"], row["path"], row["sha256"])
+            self.assertEqual(reply["status"], "ok")
+        self.area = {"region_left": "0", "region_top": "0", "region_right": "100", "region_bottom": "100"}
+        self.prepare(1)
+        self.prepare(0)
+        saved = self.call("save-annotation", edits={"annotation_time": "100",
+                          "annotation_value": json.dumps(self.link)})
+        self.assertEqual(saved["status_code"], "saved")
+        view = self.analyze()
+        self.assertTrue(view["observations"])
+        selected = self.call("select-observation", "0", payload={"proposal_id": view["observations"][0]["title"]})
+        self.assertIsNotNone(selected["selected_evidence"])
+        self.call("seek", "0.5")
+        self.draft = self.root / "draft.txt"
+        self.draft.write_text("Uncommitted user draft", encoding="utf-8")
+
+    def call(self, action, value="", edits=None, payload=None):
+        return self.video.handle("workspace_video", {"action": action, "value": value, "edits": edits or {},
+                                 "language": "en-US", "game_id": self.game, "payload": payload or {}},
+                                 repository=self.repo)
+
+    def prepare(self, index):
+        self.call("select-clip", str(index))
+        first = self.call("review-area", edits=self.area)
+        self.assertIn("confirmation", first)
+        self.call("review-area", edits=self.area, payload={"confirm": first["confirmation"]["token"]})
+        return self.analyze()
+
+    def analyze(self):
+        job = self.call("analyze", edits=self.area)["job"]
+        frames = [{"at_ms": t, "luma": [30] * 64, "change_milli": 10, "dx": None, "dy": None}
+                  for t in (100, 700)]
+        return self.call("ingest", payload={**job, "complete": True, "processed_frames": 2, "frames": frames})
+
+    def challenge(self, index):
+        self.call("select-storage", str(index))
+        view = self.call("review-clear-cache", str(index))
+        self.assertIn("confirmation", view)
+        return view["confirmation"]["token"]
+
+    def snapshot(self):
+        return (self.repo.read(self.game, "video"), self.repo.read(self.game, "knowledge"),
+                tuple(path.read_bytes() for path in self.paths), self.draft.read_bytes())
+
+    def test_clear_only_target_and_revoke_current_without_persistent_changes(self):
+        before = self.snapshot()
+        permit, proof, selection, position = (self.video._permit, self.video._recheck,
+                                             self.video._evidence_selection, self.video._position)
+        receipts = dict(self.video._local_features)
+        self.assertTrue(any(key[:2] == (self.game, self.clips[1]) for key in receipts))
+        self.assertTrue(any(key[:2] == (self.game, self.clips[0]) for key in receipts))
+        self.assertIsNotNone(permit)
+        self.assertIsNotNone(proof)
+        self.assertIsNotNone(selection)
+        token = self.challenge(1)
+        self.assertEqual(self.call("confirm-review", token)["status_code"], "saved")
+        self.assertEqual(self.video._local_features, {k: v for k, v in receipts.items()
+                                                     if k[:2] != (self.game, self.clips[1])})
+        self.assertEqual((self.video._permit, self.video._recheck, self.video._evidence_selection,
+                          self.video._position), (permit, proof, selection, position))
+        token = self.challenge(0)
+        self.assertEqual(self.call("confirm-review", token)["status_code"], "saved")
+        self.assertFalse(self.video._local_features)
+        self.assertIsNone(self.video._permit)
+        self.assertIsNone(self.video._recheck)
+        self.assertIsNone(self.video._evidence_selection)
+        self.assertEqual(self.video._position, 0.0)
+        self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
+        self.assertNotIn("job", self.call("analyze", edits=self.area))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cancel_expiry_and_bad_storage_reply_do_not_clear(self):
+        before, receipts, permit = self.snapshot(), dict(self.video._local_features), self.video._permit
+        token = self.challenge(0)
+        self.call("cancel-review", token)
+        self.assertEqual(self.video._local_features, receipts)
+        self.assertEqual(self.video._permit, permit)
+        token = self.challenge(0)
+        self.now += 121
+        self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
+        self.assertEqual(self.video._local_features, receipts)
+        self.assertEqual(self.video._permit, permit)
+        token = self.challenge(0)
+        handle = self.storage.handle
+
+        def malformed(action, **kwargs):
+            reply = handle(action, **kwargs)
+            if action == "confirm-review" and reply.get("status") == "ok":
+                return {**reply, "info": {"operation": "clear_cache", "persistent_cache": 0}}
+            return reply
+
+        with patch.object(self.storage, "handle", side_effect=malformed):
+            self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
+        self.assertEqual(self.video._local_features, receipts)
+        self.assertEqual(self.video._permit, permit)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_busy_and_changed_selection_do_not_clear(self):
+        before, receipts = self.snapshot(), dict(self.video._local_features)
+        token = self.challenge(0)
+        self.call("select-storage", "1")
+        self.assertNotEqual(self.call("confirm-review", token)["status_code"], "saved")
+        job = self.call("analyze", edits=self.area)["job"]
+        self.assertEqual(self.call("review-clear-cache", "1")["status_code"], "busy")
+        self.call("cancel-job")
+        self.assertTrue(self.call("cancel-job", job["job_id"])["released"])
+        self.assertEqual(self.video._local_features, receipts)
+        self.assertEqual(self.snapshot(), before)
+
 if __name__ == "__main__":
     unittest.main()

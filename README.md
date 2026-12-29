@@ -375,7 +375,11 @@ Within one game, different physical originals can be read concurrently. Changes 
 
 In the JSON/JSONL editor, **Draft edits** shows up to the 12 most recent changes in the current draft session. Entries show byte ranges and inserted or removed byte counts. The ledger retains no original text or paths and is not saved as workspace history. Save or discard the draft separately.
 
+In **Files**, the Save, Discard draft and Reload file confirmations identify the workspace and filename when the target is known. Check both before confirming. <!-- OpenAI-Codex_docs_app_an -->
+
 Local motion-block cues are bounded estimates from successive masked frames. A cue can be absent when texture, timing, visibility or matching is insufficient. A moving block does not establish a semantic object, a character identity or an actual input. Review suggestions explicitly.
+
+In **Video learning**, clearing the selected video's current memory cache requires explicit confirmation. Saved results, exports and the original video remain. This does not free disk space. If you are viewing the video, authorize its screen area again before analyzing it. <!-- OpenAI-Codex_docs_app_an -->
 
 In **Video learning**, place the texture you want to observe at the center of the selected crop on the first frame. A local displacement estimate requires at least three consecutive valid frames. Insufficient confidence, invalid tracking or a discontinuity stops the trace without reconnecting it. The estimate does not identify the subject or establish which key was pressed. It is not exported and does not trigger learning automatically.
 

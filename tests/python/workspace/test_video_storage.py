@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 import unittest
+import warnings
 
 from shadowplayer_worker.workspace.video_storage import (
     Approval, FileEvidence, ResultReceipt, VideoReference, confirmations_valid,
@@ -111,6 +112,34 @@ class VideoStorageTests(unittest.TestCase):
             space_usage((VideoReference("a", source), VideoReference("a", source)))
         with self.assertRaisesRegex(ValueError, "unknown_reference"):
             plan_removal((), "a", "delete_source")
+
+    # OpenAI-Codex_VideoPathsAO
+    def test_windows_components_without_deprecation(self):
+        from shadowplayer_worker.workspace import video_storage as storage
+        from unittest.mock import patch
+
+        good = ("Videos", "clip.mp4", "COM10.txt", "ordinary.name")
+        bad = ("CON", "con.mp4", "NUL.txt", "COM1.mp4", "LPT².txt", "CONIN$",
+               "CONOUT$.txt", "aux .mp4", "tail.", "tail ", "bad:stream",
+               "bad|name", "bad?name", "bad\x01name", ".", "..")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            for fallback in (False, True):
+                native = getattr(storage.ntpath, "isreserved", None)
+                if not fallback and native is None:
+                    continue
+                with patch.object(storage.ntpath, "isreserved", None if fallback else native, create=True):
+                    for name in good:
+                        with self.subTest(name=name, fallback=fallback):
+                            self.assertTrue(storage.windows_component_valid(name))
+                    for name in bad:
+                        with self.subTest(name=name, fallback=fallback):
+                            self.assertFalse(storage.windows_component_valid(name))
+            source = file(r"C:\Videos\Nested\clip.mp4", platform="windows")
+            self.assertEqual(space_usage((VideoReference("a", source),)).unique_sources, 1)
+            for name in bad:
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    space_usage((VideoReference("a", replace(source, path="C:\\Videos\\" + name)),))
 
     def test_windows_paths_and_aliases(self):
         source = file(r"C:\Videos\clip.mp4", platform="windows")

@@ -10,6 +10,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import warnings
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
@@ -89,6 +90,21 @@ class NativeVideoBatchTests(unittest.TestCase):
             self.rejected({"clips": self.request()["clips"] * 9})
             self.rejected(dict(self.request(), extra=True))
             self.rejected(self.request(), use_leases=None)
+
+    # OpenAI-Codex_VideoPathsAO
+    def test_windows_components_are_host_independent(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            self.assertEqual(batch._windows_parts(r"C:\Videos\Nested\clip.mp4"),
+                             ["Videos", "Nested", "clip.mp4"])
+            for name in ("CON.mp4", "nul.txt", "COM1", "LPT³.mp4", "CONIN$",
+                         "bad:stream", "tail.", "tail ", "bad|name", "bad?name",
+                         "bad\x01name", ".", ".."):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    batch._windows_parts("C:\\Videos\\" + name)
+            for path in (r"\\server\share\clip.mp4", r"\\?\C:\clip.mp4", "C:clip.mp4"):
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    batch._windows_parts(path)
 
     def test_paths_and_digests_are_strict_before_open(self):
         bad = ("relative.mp4", "../escape.mp4", "file:///video.mp4", "//server/share/video.mp4",
