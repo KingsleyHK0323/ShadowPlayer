@@ -1933,6 +1933,14 @@ class NativeKnowledge:
             fields[key] = {"label": label, "type_label": type_key, "help": help_key,
                            "choices": choices, "selected": selected}
             keys.update(k for k in (label, type_key, help_key, *choices) if k)
+        # OpenAI-Codex_BindingCopyAS: Only the selected saved binding supplies captions.
+        selected_binding = None
+        if (self._section == 1 and self._view == "entries" and not self._uncertain
+                and snapshot["section"] == 1 and snapshot["view"] == 0
+                and self._selected and snapshot["selected_id"] == self._selected):
+            profile = next((p for p in _game_bindings(self._domain).profiles if p.id == self._profile), None)
+            if profile is not None:
+                selected_binding = next((b for b in profile.bindings if b.id == self._selected), None)
         rows = {}
         for row in snapshot["rows"]:
             detail_key, value = "", ""
@@ -1955,7 +1963,15 @@ class NativeKnowledge:
                     detail_key = "active-profile"
             elif self._section != 1 or self._view != "entries":
                 return None
-            rows[row["id"]] = {"origin": "manual", "detail_key": detail_key, "value": value}
+            projected = {"origin": "manual", "detail_key": detail_key, "value": value}
+            if selected_binding is not None and row["id"] == selected_binding.id:
+                current = _stroke_summary(selected_binding.strokes, self._language)
+                if (row["detail"] == row["combination"] == current
+                        and row["title"] == selected_binding.action and row["profile"] == profile.name):
+                    texts = [_stroke_summary(selected_binding.strokes, lang) for lang in LANGUAGES]
+                    if all(text and "\0" not in text and len(text.encode("utf-8")) <= 4096 for text in texts):
+                        projected["binding_texts"] = texts
+            rows[row["id"]] = projected
             keys.add("manual")
             if detail_key and detail_key != "record":
                 keys.add(detail_key)
@@ -2083,3 +2099,4 @@ class NativeKnowledge:
 # OpenAI-Codex_RestoreKnowledgeY
 # OpenAI-Codex_RequiredFieldAH
 # OpenAI-Codex_KnowledgeLocaleAI
+# OpenAI-Codex_BindingCopyAS

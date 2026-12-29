@@ -45,13 +45,19 @@ component VideoButton inherits FocusScope {
     in property <bool> primary: false;
     in property <bool> danger: false;
     callback invoke();
+    // OpenAI-Codex_AnnotationVisibleAS: Reveal only explicitly tracked focus targets.
+    in property <bool> reveal-on-focus: false;
+    callback reveal-request();
     property <string> down-key: "";
     min-height: max(44px, label-text.preferred-height + 16px);
     enabled: root.available;
     accessible-role: button;
     accessible-label: root.caption;
     accessible-description: root.section-description;
-    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed has-focus => {
+        if (!root.has-focus) { root.down-key = ""; }
+        else if (root.reveal-on-focus) { root.reveal-request(); }
+    }
     changed available => { if (!root.available) { root.down-key = ""; } }
     changed caption => { root.down-key = ""; }
     key-pressed(event) => {
@@ -888,11 +894,20 @@ export component VideoLearning inherits Rectangle {
                 invoke => { root.send("discard-draft", ""); }
             }
         }
-        if root.review-stage == 0 && root.draft-current && !root.can-discard-draft : ScrollView {
+        if root.review-stage == 0 && root.draft-current && !root.can-discard-draft : video-scroll := ScrollView {
+            content-height: max(self.height, video-content.height + 12px);
             vertical-stretch: 1;
-            VerticalLayout {
+            video-content := VerticalLayout {
                 width: root.width - 40px;
                 height: self.preferred-height;
+                // Reveal the focused action without moving focus or invoking it.
+                function reveal-annotation(y: length, h: length) {
+                    if (y + video-scroll.content-y < 4px) {
+                        video-scroll.content-y = max(min(0px, video-scroll.visible-height - video-scroll.content-height), min(0px, 4px - y));
+                    } else if (y + h + video-scroll.content-y > video-scroll.visible-height - 4px) {
+                        video-scroll.content-y = max(min(0px, video-scroll.visible-height - video-scroll.content-height), min(0px, video-scroll.visible-height - 4px - y - h));
+                    }
+                }
                 spacing: 10px;
                 VideoHeading { text: Desk.tx("Video learning", "Video learning", "影片學習", "影片學習", "视频学习"); }
                 VideoCopy { text: Desk.tx("View saved evidence or authorized clips. Review actions depend on available evidence.", "View saved evidence or authorised clips. Review actions depend on available evidence.", "可查看已儲存證據或已授權片段。審閱操作取決於可用證據。", "可檢視已儲存證據或已授權片段。檢視操作取決於可用證據。", "可查看已保存证据或已授权片段。审阅操作取决于可用证据。"); }
@@ -1201,7 +1216,7 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.send("analyze", ""); }
                     }
                 }
-                if root.section == 1 : VerticalLayout {
+                if root.section == 1 : review-section := VerticalLayout {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Review observations", "Review observations", "審閱觀察結果", "檢視觀察結果", "审阅观察结果"); }
                     VideoCopy {
@@ -1348,7 +1363,7 @@ export component VideoLearning inherits Rectangle {
                         wrap: word-wrap;
                     }
                     if ((root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && !root.evidence-submitted) ||
-                        (root.evidence-current && root.correction-open)) : VerticalLayout {
+                        (root.evidence-current && root.correction-open)) : annotation-editor := VerticalLayout {
                         spacing: 6px;
                         if root.correction-open : VideoHeading {
                             text: Desk.tx("Correct selected proposal", "Correct selected proposal", "改正所選建議", "改正所選建議", "更正所选建议");
@@ -1529,6 +1544,10 @@ export component VideoLearning inherits Rectangle {
                             request(name, value) => { root.send(name, value); }
                         }
                         if !root.correction-open : VideoButton {
+                            reveal-on-focus: true;
+                            reveal-request => {
+                                video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                            }
                             caption: Desk.tx("Add new annotation", "Add new annotation", "新增標註", "新增標註", "新增标注");
                             available: root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && root.verified &&
                                 root.can-edit && root.can-compose && !root.busy && !Desk.confirming && root.clip-index >= 0 && root.clip-index < root.clips.length && root.annotation-time != "";
@@ -1541,6 +1560,10 @@ export component VideoLearning inherits Rectangle {
                             }
                         }
                         if root.correction-open : VideoButton {
+                            reveal-on-focus: true;
+                            reveal-request => {
+                                video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                            }
                             caption: Desk.tx("Save correction", "Save correction", "儲存改正", "儲存改正", "保存更正");
                             primary: true;
                             available: root.evidence-current && root.can-correct && root.can-edit && root.can-compose && !root.evidence-submitted &&

@@ -271,6 +271,12 @@ export component GameKnowledge inherits Rectangle {
     property <int> display-language: (Desk.lang >= 0 && Desk.lang < 5) ? Desk.lang : 0;
     property <bool> locked: root.busy || root.reviewing;
     property <bool> can-navigate: !root.locked && !root.dirty;
+    // OpenAI-Codex_ConflictLocaleAS: Join displayed values without empty separators.
+    pure function join-summary(left: string, right: string) -> string {
+        if (left == "") { return right; }
+        if (right == "") { return left; }
+        return left + " · " + right;
+    }
     function navigate(name: string, value: string) {
         if (root.can-navigate) { root.request(name, value); }
     }
@@ -427,17 +433,28 @@ export component GameKnowledge inherits Rectangle {
                                 invoke => { root.navigate("select", row.id); }
                             }
                             if row.id == root.selected-id : BodyText {
-                                value: (root.game-id != "" && !root.reviewing && row.origin-texts.length == 5
-                                    ? row.origin-texts[root.display-language] : row.origin) + " · " +
-                                    (root.game-id != "" && !root.reviewing && row.detail-texts.length == 5
-                                    ? row.detail-texts[root.display-language] : row.detail);
+                                value: root.join-summary(
+                                    root.game-id != "" && !root.reviewing && row.origin-texts.length == 5
+                                        ? row.origin-texts[root.display-language] : row.origin,
+                                    root.game-id != "" && !root.reviewing && row.detail-texts.length == 5
+                                        ? row.detail-texts[root.display-language] : row.detail);
                             }
-                            if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
-                                value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
+                            // OpenAI-Codex_ConflictLocaleAS: Compare original values before suppressing a duplicate.
+                            if row.id == root.selected-id && root.section == 1 && root.view == 0
+                                && root.game-id != "" && !root.reviewing
+                                && (row.profile != "" || (row.combination != "" && row.combination != row.detail)
+                                    || row.duration != "" || row.device != "") : BodyText {
+                                value: root.join-summary(
+                                    root.join-summary(row.profile, row.combination != row.detail ? row.combination : ""),
+                                    root.join-summary(row.duration, row.device));
                             }
                             if row.id == root.selected-id && root.section == 1 && root.view == 0 && (row.conflict-id != "" || root.conflict-count > 0) : VerticalLayout {
                                 spacing: 4px;
-                                if row.conflict-text != "" : BodyText { value: row.conflict-text; warning: true; }
+                                // OpenAI-Codex_ConflictLocaleAS: The service flag denotes a fixed conflict message.
+                                if row.conflict-text != "" : BodyText {
+                                    value: Desk.tx("Conflicting binding", "Conflicting binding", "配置衝突", "配置衝突", "配置冲突");
+                                    warning: true;
+                                }
                                 if root.conflict-position >= 0 && root.conflict-position < root.conflict-count : VerticalLayout {
                                     spacing: 4px;
                                     BodyText {

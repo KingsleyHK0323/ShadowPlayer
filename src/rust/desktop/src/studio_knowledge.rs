@@ -13,6 +13,7 @@
 // OpenAI-Codex_DraftGuardAH
 //! OpenAI-Codex_CopyViewAK
 //! OpenAI-Codex_SuspendedLocaleAL
+//! OpenAI-Codex_BindingWireAS
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -79,6 +80,21 @@ struct DisplayRow {
     origin: String,
     detail_key: String,
     value: String,
+    // OpenAI-Codex_BindingWireAS: Missing is legacy; explicit null is invalid.
+    #[serde(default, deserialize_with = "binding_texts")]
+    binding_texts: Option<[String; 5]>,
+}
+
+fn binding_strings_valid(texts: &[String; 5]) -> bool {
+    texts.iter().all(|text| !text.is_empty() && text.len() <= 4096 && !text.contains('\0'))
+}
+
+fn binding_texts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[String; 5]>, D::Error> {
+    let texts = <[String; 5]>::deserialize(d)?;
+    if !binding_strings_valid(&texts) {
+        return Err(serde::de::Error::custom("invalid binding texts"));
+    }
+    Ok(Some(texts))
 }
 
 #[derive(Clone, Deserialize)]
@@ -587,6 +603,17 @@ fn choice_value(key: &str) -> &str {
     match key { "yes" => "true", "no" => "false", other => other }
 }
 
+// OpenAI-Codex_BindingWireAS: Accept only the selected stored binding's summary.
+fn binding_texts_for<'a>(s: &Snapshot, r: &Row, p: &'a DisplayRow) -> Option<&'a [String; 5]> {
+    let texts = p.binding_texts.as_ref()?;
+    (binding_scope(s) && !s.reviewing && !s.busy && !s.binding_profile_name.is_empty()
+        && game_id(&s.selected_id) && r.id == s.selected_id && r.profile == s.binding_profile_name
+        && p.origin == "manual" && p.detail_key.is_empty() && p.value.is_empty()
+        && !r.combination.is_empty() && r.detail == r.combination
+        && binding_strings_valid(texts) && texts.iter().any(|text| text == &r.combination))
+        .then_some(texts)
+}
+
 fn valid_display(s: &Snapshot) -> bool {
     let Some(d) = s.display.as_ref() else { return true };
     if s.reviewing || !game_id(&s.game_id) || d.fields.len() != s.fields.len()
@@ -594,6 +621,13 @@ fn valid_display(s: &Snapshot) -> bool {
             display_key(key) && texts.len() == 5
                 && texts.iter().all(|text| text.len() <= 512 && !text.contains('\0')))
     { return false; }
+    // Every optional projection must refer to exactly one visible row.
+    if !d.rows.iter().all(|(id, p)| {
+        if p.binding_texts.is_none() { return true; }
+        let mut matching = s.rows.iter().filter(|r| &r.id == id);
+        let Some(row) = matching.next() else { return false; };
+        matching.next().is_none() && binding_texts_for(s, row, p).is_some()
+    }) { return false; }
     let rows_ok = s.rows.iter().all(|r| d.rows.get(&r.id).is_some_and(|p| {
         let key_ok = match p.detail_key.as_str() {
             "record" => matches!(s.section, 0 | 2) && s.view == 0
@@ -961,7 +995,12 @@ fn display_row(r: &Row, s: &Snapshot) -> KnowledgeRow {
     let Some(d) = s.display.as_ref() else { return out };
     let Some(p) = d.rows.get(&r.id) else { return out };
     out.origin_texts = strings(&display_texts(d, &p.origin));
-    if p.detail_key == "record" {
+    if let Some(texts) = binding_texts_for(s, r, p) {
+        out.detail_texts = strings(texts);
+        // The selected row also renders combination separately. Avoid repeating
+        // the old-language summary there; the original wire row remains intact.
+        out.combination = "".into();
+    } else if p.detail_key == "record" {
         let mut details = Vec::new();
         for lang in 0..5 {
             let mut parts = Vec::new();
@@ -1573,6 +1612,93 @@ impl KnowledgeHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_texts_are_strictly_scoped_and_keep_wire_values() {
+        use slint::Model;
+        let mut s = binding_projection_fixture();
+        s.rows[0].profile = "Profile 是".into();
+        s.binding_profile_name = "Profile 是".into();
+        s.rows[0].title = "Keyboard 是".into();
+        s.rows[0].detail = "Keyboard A".into();
+        s.rows[0].combination = "Keyboard A".into();
+        s.display = Some(serde_json::from_value(json!({
+            "fields": {}, "rows": {}, "texts": {"manual":["Manual","Manual","手動","手動","手动"]}
+        })).unwrap());
+        let selected = s.selected_id.clone();
+        let other = s.rows[1].id.clone();
+        let legacy = json!({"origin":"manual", "detail_key":"", "value":""});
+        let texts = json!(["Keyboard A", "Keyboard A", "鍵盤 A", "鍵盤 A", "键盘 A"]);
+        let mut projected = legacy.clone();
+        projected["binding_texts"] = texts.clone();
+        {
+            let rows = &mut s.display.as_mut().unwrap().rows;
+            rows.insert(selected.clone(), serde_json::from_value(projected.clone()).unwrap());
+            rows.insert(other.clone(), serde_json::from_value(legacy.clone()).unwrap());
+        }
+        assert!(valid_display(&s));
+        let row = display_row(&s.rows[0], &s);
+        assert_eq!(row.title.as_str(), "Keyboard 是");
+        assert_eq!(row.profile.as_str(), "Profile 是");
+        for (i, expected) in ["Keyboard A", "Keyboard A", "鍵盤 A", "鍵盤 A", "键盘 A"].iter().enumerate() {
+            assert_eq!(row.detail_texts.row_data(i).unwrap().as_str(), *expected);
+        }
+        assert_eq!(s.rows[0].detail, "Keyboard A");
+        assert_eq!(s.rows[0].combination, "Keyboard A");
+        assert!(paused_rows(&s, 4)[0].detail_texts.row_data(4).unwrap().as_str() != "键盘 A");
+
+        let mut bad = s.clone();
+        bad.selected_id = other.clone();
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.rows[0].profile = "Other".into();
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.rows[0].detail = "Different".into();
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.section = 0;
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.view = 2;
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.reviewing = true;
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.binding_profile_name.clear();
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.display.as_mut().unwrap().rows.get_mut(&selected).unwrap().binding_texts =
+            Some(std::array::from_fn(|_| "Other".into()));
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        let rows = &mut bad.display.as_mut().unwrap().rows;
+        rows.get_mut(&other).unwrap().binding_texts = rows[&selected].binding_texts.clone();
+        assert!(!valid_display(&bad));
+        bad = s.clone();
+        bad.display.as_mut().unwrap().rows.get_mut(&selected).unwrap().binding_texts = None;
+        assert!(valid_display(&bad));
+        assert!(display_row(&bad.rows[0], &bad).detail_texts.row_count() == 0);
+    }
+
+    #[test]
+    fn binding_texts_reject_malformed_present_values() {
+        let legacy = json!({"origin":"manual", "detail_key":"", "value":""});
+        assert!(serde_json::from_value::<DisplayRow>(legacy.clone()).unwrap().binding_texts.is_none());
+        for value in [
+            json!(null), json!("text"), json!([]), json!(["a","b","c","d"]),
+            json!(["a","b","c","d",""]), json!(["a","b","c","d","x\0y"]),
+            json!(["a","b","c","d","界".repeat(1366)]), json!(["a","b","c","d",5]),
+        ] {
+            let mut wire = legacy.clone();
+            wire["binding_texts"] = value;
+            assert!(serde_json::from_value::<DisplayRow>(wire).is_err());
+        }
+        let mut wire = legacy;
+        wire["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<DisplayRow>(wire).is_err());
+    }
 
     #[test]
     fn empty_game_language_changes_keep_guidance_but_never_rearm_reviews() {

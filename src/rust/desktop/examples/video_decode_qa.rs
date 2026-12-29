@@ -332,6 +332,25 @@ fn check_crop(full: &[FeatureFrame], cropped: &[FeatureFrame]) -> QaResult<()> {
     Ok(())
 }
 
+/// Compare a completed clip against the same masked continuous sequence.
+// OpenAI-Codex_AviProofAS: Keep preview pixels local and require exact agreement.
+fn check_clip_reference(actual: &[FeatureFrame], reference: &[FeatureFrame], previews: bool) -> QaResult<()> {
+    if reference.is_empty() || actual.len() != reference.len() { return Err("clip"); }
+    for (frame, expected) in actual.iter().zip(reference) {
+        if frame.feature != expected.feature || frame.candidate_change != expected.candidate_change {
+            return Err("clip");
+        }
+        if previews {
+            let a = frame.preview.as_ref().ok_or("clip")?;
+            let b = expected.preview.as_ref().ok_or("clip")?;
+            if a.width != b.width || a.height != b.height || a.rgb != b.rgb { return Err("clip"); }
+        } else if frame.preview.is_some() {
+            return Err("clip");
+        }
+    }
+    Ok(())
+}
+
 fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<()> {
     let hash = fingerprint_source(file, TIMEOUT).map_err(|_| "fingerprint")?;
     check_probe(file, root, hashes, hash)?;
@@ -343,6 +362,17 @@ fn verify_case(file: &Path, root: &Path, hashes: Hashes, mov: bool) -> QaResult<
     let full = completed(run(root, hashes, full_request, false)?)?;
     check_crop(&full, &plain)?;
     check_masked(&plain, &masked)?;
+    // OpenAI-Codex_AviProofAS: The 2 fps fixture has frames at 0 and 500 ms.
+    // The right endpoint is exclusive, but the final frame must cover it.
+    let first = completed(run(root, hashes, request(file, hash, 0, 500, false, vec![MASK]), false)?)?;
+    check_clip_reference(&first, &masked[..1], false)?;
+    let both = completed(run(root, hashes, request(file, hash, 0, 501, false, vec![MASK]), false)?)?;
+    check_clip_reference(&both, &masked, false)?;
+    // Warm from the authorized origin; publish only the frame at 500 ms.
+    let boundary = VideoDecoder::start_preview(tools(root, hashes),
+        request(file, hash, 113, 501, true, vec![MASK]), 0).map_err(|_| "seek_start")?;
+    let boundary = completed(collect(boundary, false)?)?;
+    check_clip_reference(&boundary, &masked[1..], true)?;
     let clip = completed(run(root, hashes, request(file, hash, 500, 1000, false, vec![MASK]), false)?)?;
     // A non-frame-aligned end is valid when the last video frame covers it.
     let partial = completed(run(root, hashes, request(file, hash, 0, 750, false, vec![]), false)?)?;
@@ -595,6 +625,27 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod stage_tests {
     use super::*;
+
+    #[test]
+    fn clip_reference_rejects_mismatched_frames_and_previews() {
+        // OpenAI-Codex_AviProofAS: Exercise comparison guards with synthetic values.
+        let frame = |at_ms, preview| FeatureFrame {
+            feature: FrameFeature { at_ms, luma: [0; 64], change_milli: 0, dx: None, dy: None },
+            candidate_change: false, preview, region_cue: None, patches: Default::default(),
+            center_trace: None,
+        };
+        let image = || Some(video_features::MaskedPreview { width: 1, height: 1, rgb: vec![1, 2, 3] });
+        let reference = [frame(500, image())];
+        assert!(check_clip_reference(&[frame(500, image())], &reference, true).is_ok());
+        assert!(check_clip_reference(&[frame(500, None)], &reference, false).is_ok());
+        assert!(check_clip_reference(&[], &[], false).is_err());
+        assert!(check_clip_reference(&[], &reference, false).is_err());
+        assert!(check_clip_reference(&[frame(0, None)], &reference, false).is_err());
+        assert!(check_clip_reference(&[frame(500, None)], &reference, true).is_err());
+        assert!(check_clip_reference(&[frame(500, image())], &reference, false).is_err());
+        let wrong = Some(video_features::MaskedPreview { width: 1, height: 1, rgb: vec![3, 2, 1] });
+        assert!(check_clip_reference(&[frame(500, wrong)], &reference, true).is_err());
+    }
 
     #[test]
     fn completed_reports_only_fixed_decoder_stages() {

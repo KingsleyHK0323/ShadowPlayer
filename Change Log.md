@@ -2,12 +2,23 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Keep the complete About Slint widget at a readable width as the window grows, with the version and attribution labels retained. <!-- OpenAI-Codex_docs_as -->
+
+- Clarify half-open video endpoints and authorized preview warm-up. At 2 fps, [0, 500) ms publishes only 0 ms, while [0, 501) ms can also publish 500 ms. Do not trim the output a second time. <!-- OpenAI-Codex_docs_as -->
+
+- Retire reset consent after cancellation or inactivity. Require a new profile check, warning review and explicit confirmation before resetting.
+- Clarify that an unverified video removal or recovery requires manual inspection of the workspace and original, and any staging file if present. Do not retry or claim a staging file remains.
+- Update the local summary and conflict labels for the selected available key combination when the display language changes. Preserve entered values and require renewed review of an open confirmation. <!-- OpenAI-Codex_docs_as -->
+
 - Describe renewed window selection and permission after identity or geometry changes, including same-name windows. Clarify separate in-memory cache clearing and permanent original deletion with two confirmations, scrollable warnings and Cancel priority in short windows.
 - Explain the five-language first screen, separate remembered acceptance, and workspace path confirmation with SQLite identity rechecks. Describe source-origin timing and pre-setpts frame duration checks for interval-end coverage. Hosted and physical acceptance remain unverified. <!-- OpenAI-Codex_docs_app_ap -->
 
 - Allow one surrounding pair of double quotes on copied local absolute paths in native game-folder and learning ZIP fields. Review the unquoted target before confirmation; relative and remote paths remain unavailable.
 - Require renewed review of the cleanup warning after an upgrade language change. Reset needs separate confirmation and preserves workspaces and exports.
 - Extend pending checks for cancelled knowledge exports, one-use records and stale rejection, Linux extraction using directory descriptors, and the same isolated Windows refusal case before and after a 1.1.0 upgrade. General-account cleanup remains unverified. <!-- OpenAI-Codex_docs_app_ar -->
+
+- Consume the reviewed reset plan on every request, including cancellation or error. Review and confirm again before resetting. Standard-account requirements remain unchanged. Add Linux hosted regression coverage for replay of a consumed plan.
+- Bring focused annotation controls into view, fit Files controls in short windows and group Practice statistics with their values. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_docs_app_as -->
 
 ## Unreleased — Compact Files, input sources and video corrections
 

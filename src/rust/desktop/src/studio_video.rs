@@ -224,6 +224,35 @@ fn verified_export_unbound(v: &View, lang: i32, action: &str) -> bool {
         && StatusDisplay::from_view(v, lang, action).is_some_and(|d| d.key == "m_export_unbound")
 }
 
+// OpenAI-Codex_RecoveryViewAS: Only a current storage confirmation may retain the recovery notice.
+fn verified_storage_uncertain(p: &Pending, old: &View, fresh: &View, current: bool) -> bool {
+    let Some(st) = p.storage_review.as_ref() else { return false; };
+    let stage_ok = match st.kind.as_str() {
+        "review-delete" => st.stage == 2,
+        "review-unlink" | "review-clear-cache" | "review-recovery" => st.stage == 1,
+        _ => false,
+    };
+    current && p.action == "confirm-review" && p.write && !p.release && stage_ok
+        && p.confirmation.as_deref() == Some(st.kind.as_str()) && p.value == st.token
+        && view::hex(&st.token, 32) && old.status_code == view::StatusCode::Confirm
+        && VideoHost::storage_current(old, &p.context, st)
+        && fresh.status_code == view::StatusCode::SaveUncertain && fresh.manual_recovery_required
+        && usize::try_from(fresh.storage_index).ok() == Some(st.index)
+        && fresh.storage_items.get(st.index).is_some_and(|row|
+            row.title == st.clip && row.path == st.path && row.clip_sha256 == st.digest)
+        && !fresh.region_authorized && !fresh.can_edit && !fresh.can_analyze && !fresh.can_pause
+        && !fresh.can_resume && !fresh.can_cancel && !fresh.can_review && !fresh.can_configure
+        && !fresh.can_transfer && !fresh.can_relink && !fresh.can_unlink && !fresh.can_clear_cache
+        && !fresh.can_delete_original && fresh.selected_evidence.is_none() && fresh.moments.is_empty()
+        && fresh.extra.get("review_stage").and_then(Value::as_u64) == Some(0)
+        && ["review_kind", "review_token", "review_path", "review_detail"].iter()
+            .all(|key| fresh.extra.get(*key).and_then(Value::as_str) == Some(""))
+        && ["confirmation", "job", "job_control", "ingested", "storage_request", "preview_job",
+            "preview_at_ms", "size_job", "prediction", "can_recheck", "review_only", "verified_proposals"]
+            .iter().all(|key| !fresh.extra.contains_key(*key))
+        && StatusDisplay::from_view(fresh, p.lang, &p.action).is_some_and(|d| d.key == "m_save_uncertain")
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Context { root: String, index: i32, game: String }
 
@@ -3822,10 +3851,18 @@ impl VideoHost {
                         }
                     }
                 } else if v.as_ref().is_some_and(|v| v.status_code == view::StatusCode::SaveUncertain) {
+                    // OpenAI-Codex_RecoveryViewAS: Verify the notice before revoking the old view.
+                    let storage_notice = valid && !self.faulted && !self.revoke_needed
+                        && !invalid_review && !invalid_prediction && !availability_reply
+                        && p.edits == Edits::read(ui)
+                        && self.view.as_ref().zip(v.as_ref()).is_some_and(|(old, fresh)|
+                            verified_storage_uncertain(&p, old, fresh, true));
                     // An unexpected write reply is also unsafe to retry.
                     if p.write {
                         self.uncertain_write(ui, &p);
-                        if p.action != "export" && !v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) {
+                        if storage_notice {
+                            self.status_display = Some(StatusDisplay::local(ui, "m_save_uncertain"));
+                        } else if p.action != "export" && !v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) {
                             self.status_display = Some(StatusDisplay::local(ui, "local_write_unknown"));
                         }
                     } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
@@ -4343,6 +4380,100 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // OpenAI-Codex_RecoveryViewAS: Recovery may retain journal entries after revocation.
+    #[test]
+    fn recovery_uncertainty_does_not_authorize_another_operation() {
+        let token = "c".repeat(32);
+        let intent = "d".repeat(32);
+        let value = recovery_fixture();
+        let old = View::parse(value.clone()).unwrap();
+        let mut p = pending_review("confirm-review", true);
+        let st = VideoHost::storage_challenge(&old, &p.context, "review-recovery", &intent, None).unwrap();
+        p.confirmation = Some("review-recovery".into());
+        p.value = token;
+        p.storage_review = Some(st);
+        let mut reply = value;
+        reply.as_object_mut().unwrap().remove("confirmation");
+        reply["status_code"] = json!("save_uncertain");
+        reply["status"] = json!(video_word(0, "m_save_uncertain").unwrap());
+        reply["manual_recovery_required"] = json!(true);
+        reply["review_stage"] = json!(0);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            reply[key] = json!("");
+        }
+        for key in ["can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",
+            "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+            "can_clear_cache", "can_delete_original", "region_authorized"] {
+            reply[key] = json!(false);
+        }
+        let fresh = View::parse(reply.clone()).unwrap();
+        assert!(verified_storage_uncertain(&p, &old, &fresh, true));
+        assert!(fresh.recovery_choice().is_none());
+        for code in ["recovery_required", "committed_stage_retained"] {
+            reply["status_code"] = json!(code);
+            let other = View::parse(reply.clone()).unwrap();
+            assert!(!verified_storage_uncertain(&p, &old, &other, true));
+            assert!(StatusDisplay::from_view(&other, 0, "confirm-review").is_none());
+        }
+    }
+
+    // OpenAI-Codex_RecoveryViewAS: The warning survives revocation without restoring a ticket.
+    #[test]
+    fn storage_uncertainty_requires_current_bound_confirmation() {
+        let token = "c".repeat(32);
+        let mut p = pending_review("confirm-review", true);
+        p.confirmation = Some("review-delete".into());
+        p.value = token.clone();
+        p.storage_review = Some(StorageReview {
+            kind:"review-delete".into(), clip:"a".repeat(32), path:fixture_clip_path(),
+            digest:"e".repeat(64), index:0, stage:2, token:token.clone(),
+            recovery:None, area_revision:None,
+        });
+        let old = View::parse(storage_value(2, &token)).unwrap();
+        let mut reply = storage_value(2, &token);
+        reply.as_object_mut().unwrap().remove("confirmation");
+        reply["status_code"] = json!("save_uncertain");
+        reply["manual_recovery_required"] = json!(true);
+        reply["review_stage"] = json!(0);
+        for key in ["review_kind", "review_token", "review_path", "review_detail"] {
+            reply[key] = json!("");
+        }
+        for key in ["can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",
+            "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+            "can_clear_cache", "can_delete_original", "region_authorized"] {
+            reply[key] = json!(false);
+        }
+        for lang in 0..5 {
+            p.lang = lang;
+            reply["status"] = json!(video_word(lang, "m_save_uncertain").unwrap());
+            let fresh = View::parse(reply.clone()).unwrap();
+            assert!(verified_storage_uncertain(&p, &old, &fresh, true));
+            assert!(!verified_storage_uncertain(&p, &old, &fresh, false));
+            let display = StatusDisplay::from_view(&fresh, lang, &p.action).unwrap();
+            for next in 0..5 {
+                assert_eq!(display.render(next).as_deref(), video_word(next, "m_save_uncertain"));
+            }
+            assert!(!display.still_shown("changed"));
+        }
+        let fresh = View::parse(reply.clone()).unwrap();
+        p.value = "d".repeat(32);
+        assert!(!verified_storage_uncertain(&p, &old, &fresh, true));
+        p.value = token;
+        p.action = "export".into();
+        assert!(!verified_storage_uncertain(&p, &old, &fresh, true));
+        p.action = "confirm-review".into();
+        for (key, value) in [("can_edit", json!(true)), ("manual_recovery_required", json!(false)),
+            ("review_stage", json!(1)), ("status", json!("unverified")),
+            ("status_code", json!("recovery_required"))] {
+            let mut altered = reply.clone();
+            altered[key] = value;
+            assert!(!View::parse(altered).is_some_and(|v| verified_storage_uncertain(&p, &old, &v, true)));
+        }
+        let mut altered = reply;
+        altered["storage_items"][0]["clip_sha256"] = json!("f".repeat(64));
+        assert!(!View::parse(altered).is_some_and(|v| verified_storage_uncertain(&p, &old, &v, true)));
+    }
+
     #[test]
     fn recheck_uses_only_the_saved_numeric_batch_and_its_proposals() {
         let (mut p, old, mut saved, grant) = decoded_fixture();

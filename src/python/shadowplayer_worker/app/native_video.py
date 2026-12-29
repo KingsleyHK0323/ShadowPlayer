@@ -143,6 +143,14 @@ _MESSAGES["export_uncertain"] = (
     "無法核實匯出結果。再次嘗試前請先檢查目的檔案。",
     "无法核实导出结果。再次尝试前请先检查目标文件。",
 )
+# OpenAI-Codex_RecoveryNoticeAS: An ambiguous removal never establishes a retained stage.
+_MESSAGES["recovery_required"] = (
+    "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
+    "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
+    "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。",
+    "無法核實復原。請保留原始檔案、暫存檔案及工作區以供人工檢查。",
+    "无法核实恢复。请保留原文件、暂存文件和工作区以供人工检查。",
+)
 _MESSAGES["save_uncertain"] = (
     "The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.",
     "The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.",
@@ -612,6 +620,8 @@ class NativeVideo:
         self._storage = storage if storage is not None else NativeVideoStorage(use_leases=VideoUseLeases())
         self._inventory_context = None
         self._storage_pending = None
+        # A failed final handoff requires manual inspection before a new session.
+        self._storage_faults = []
         self._uses = {}
         # OpenAI-Codex_SizeServiceU: A size read uses the same joined preview lease.
         self._size_job = None
@@ -826,7 +836,22 @@ class NativeVideo:
                 self._clear_observation()
 
 
+    def _storage_fault_for(self, repository, game):
+        return next((code for owner, target, code in self._storage_faults
+                     if owner is repository and target == game), None)
+
+    def _storage_fault(self, repository, game, code):
+        # Do not retry or reuse any authority after an uncertain final operation.
+        if self._storage_fault_for(repository, game) is None:
+            self._storage_faults.append((repository, game, code))
+        self._revoke()
+        self._storage.revoke()
+        self._local_features.clear()
+        self._position = 0.0
+        self._status = self._storage_fault_for(repository, game)
+
     def _storage_action(self, action, value, payload, repository, game, state, revision):
+        _need(self._storage_fault_for(repository, game) is None, "changed")
         _need(not payload and not self._uses, "changed")
         index = self._selected["storage"]
         _need(0 <= index < len(state["clips"]), "changed")
@@ -851,24 +876,50 @@ class NativeVideo:
                     self._cancel_storage()
                     raise ValueError("changed")
             self._storage_pending = None
-            reply = self._storage.handle("confirm-review", repository=repository, game_id=game,
-                                         clip_id=clip["id"], token=pending["inner"])
-            if reply["status"] == "confirm":
-                _need(pending["kind"] == "delete_source" and pending["stage"] == 1, "changed")
-                _need(reply["token"] != pending["inner"], "changed")
+            try:
+                reply = self._storage.handle("confirm-review", repository=repository, game_id=game,
+                                             clip_id=clip["id"], token=pending["inner"])
+            except Exception:
+                if pending["stage"] == (2 if pending["kind"] == "delete_source" else 1):
+                    self._storage_fault(repository, game, "recovery_required" if pending["kind"] != "clear_cache"
+                                        else "save_uncertain")
+                    return {}
+                raise
+            if (type(reply) is dict and reply.get("status") == "confirm"
+                    and pending["kind"] == "delete_source" and pending["stage"] == 1):
+                _need(set(reply) == {"status", "stage", "token", "info", "error"}
+                      and reply["error"] == "" and type(reply["token"]) is str
+                      and reply["token"] != pending["inner"], "changed")
                 return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
                                 revision, pending["kind"], 2, pending["token"])}
-            if reply.get("error") == "recovery_uncertain":
-                self._status = "save_uncertain"
+            final = pending["stage"] == (2 if pending["kind"] == "delete_source" else 1)
+            exact = (type(reply) is dict and set(reply) == {"status", "stage", "token", "info", "error"}
+                     and reply["stage"] == reply["token"] == "")
+            error = reply["error"] if exact and reply["status"] == "error" and reply["info"] == {} else None
+            if error == "recovery_uncertain":
+                self._storage_fault(repository, game, "save_uncertain")
                 return {}
-            _need(reply["status"] == "ok" and pending["stage"] == (
-                2 if pending["kind"] == "delete_source" else 1), "changed")
+            expected = {
+                "delete_source": {"operation": "delete_source"},
+                "unlink_reference": {"operation": "unlink_reference", "persistent_cache": False},
+                "clear_cache": {"operation": "clear_cache", "persistent_cache": False},
+                "recovery": {"operation": "restore"},
+            }[pending["kind"]]
+            if not (final and exact and reply["status"] == "ok" and reply["error"] == ""
+                    and type(reply["info"]) is dict and set(reply["info"]) == set(expected)
+                    and all(type(reply["info"][k]) is type(v) and reply["info"][k] == v
+                            for k, v in expected.items())):
+                if final or error in ("committed_stage_retained", "removed_intent_pending",
+                                      "recovery_required", "intent_state_unknown",
+                                      "original_preserved_intent_pending"):
+                    # The storage error omits the durable state and stage identity.
+                    # Even committed_stage_retained can be raised for a finalized,
+                    # restored or aborted intent. It cannot prove a retained stage.
+                    self._storage_fault(repository, game, "recovery_required"
+                                        if pending["kind"] != "clear_cache" else "save_uncertain")
+                    return {}
+                raise ValueError("changed")
             if pending["kind"] == "clear_cache":
-                _need(set(reply) == {"status", "stage", "token", "info", "error"}
-                      and reply["stage"] == reply["token"] == reply["error"] == "", "changed")
-                info = reply.get("info")
-                _need(type(info) is dict and info.get("operation") == "clear_cache"
-                      and info.get("persistent_cache") is False, "changed")
                 self._clear_clip_cache(game, clip, state)
             self._status = "saved"
             return {}
@@ -965,6 +1016,19 @@ class NativeVideo:
                         review_detail=self._storage_detail(pending, language))
         view["stop_jobs"] = [{"job_id": key, "kind": use["kind"]} for key, use in self._uses.items()
                              if use["cancelled"]]
+        fault = self._storage_fault_for(repository, game)
+        if fault:
+            view["status_code"] = fault
+            view["status"] = _MESSAGES[fault][_LANG.index(language)]
+            view["manual_recovery_required"] = True
+            for key in ("can_edit", "can_analyze", "can_pause", "can_resume", "can_cancel",
+                        "can_review", "can_configure", "can_transfer", "can_relink", "can_unlink",
+                        "can_clear_cache", "can_delete_original", "region_authorized"):
+                view[key] = False
+            view.pop("can_recheck", None)
+            view["selected_evidence"] = None
+            view["moments"] = []
+            view["region_summary"] = ""
         return view
 
     def _revoke(self):
@@ -1537,6 +1601,9 @@ class NativeVideo:
             return proposal, feature, book, projection
 
         try:
+            # A new explicit session is required after an uncertain storage outcome.
+            _need(self._storage_fault_for(repository, game) is None or action in ("refresh", "leave"),
+                  "changed")
             if _invalid_sync(state):
                 # Malformed legacy anchors remain inspectable but cannot be used for work.
                 self._revoke()
@@ -1569,15 +1636,36 @@ class NativeVideo:
                 if self._uses or self._job is not None or self._size_job is not None:
                     self._status = "busy"  # Keep the decoder lease and accept its completion acknowledgement.
                 else:
+                    storage_pending = self._storage_pending
                     extra.update(self._storage_action(action, value, payload, repository, game, state, revision))
-                    if action == "confirm-review" and self._storage_pending is None:
-                        latest, committed = repository.read(game, "video")
-                        if latest != revision:
-                            self._revoke()
-                            revision = latest
-                            self._revision = latest
-                            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+                    if (action == "confirm-review" and storage_pending is not None
+                            and self._storage_pending is None):
+                        try:
+                            latest, committed = repository.read(game, "video")
+                            _number(latest)
+                            reread = _state(json.loads(_canonical(committed)) if committed is not None else _empty(),
+                                            read_legacy_sync=True)
+                            if self._status == "saved":
+                                expected = json.loads(_canonical(state))
+                                unlink = storage_pending["kind"] in ("delete_source", "unlink_reference")
+                                if unlink:
+                                    matches = [c for c in expected["clips"] if c["id"] == storage_pending["clip"]]
+                                    _need(len(matches) == 1, "changed")
+                                    matches[0]["path"], matches[0]["area"] = "", None
+                                _need(latest == revision + int(unlink)
+                                      and _canonical(reread) == _canonical(expected), "changed")
+                            if latest != revision:
+                                self._revoke()
+                                self._selected = {k: -1 for k in self._selected}
+                            revision, self._revision, state = latest, latest, reread
+                        except Exception:
+                            # A completed operation is never presented as saved without readback.
+                            code = self._storage_fault_for(repository, game) or (
+                                "save_uncertain" if storage_pending["kind"] == "clear_cache" else "recovery_required")
+                            self._storage_fault(repository, game, code)
                             self._selected = {k: -1 for k in self._selected}
+                            self._revision = None
+                            state = _empty()
             elif action == "cancel-job":
                 no_payload()
                 if self._job:
@@ -2195,7 +2283,8 @@ class NativeVideo:
             view["moments"] = []
             view["region_summary"] = ""
             # An outstanding decoder must still be joined before read-only status is emitted.
-            if (mapping_ok and view["sync_maps"] and view["verified"] is True
+            if (mapping_ok and self._storage_fault_for(repository, game) is None
+                    and view["sync_maps"] and view["verified"] is True
                     and not self._uses and not self._job and not self._size_job
                     and not self._pending and not self._storage_pending
                     and not self._permit and not self._evidence_selection):
@@ -2216,7 +2305,7 @@ class NativeVideo:
                     view["manual_recovery_required"] = reminder if type(reminder) is bool else True
                 except Exception:
                     view["manual_recovery_required"] = True
-            elif view["status_code"] not in ("invalid", "changed", "busy", "save_uncertain", "unbound"):
+            elif view["status_code"] not in ("invalid", "changed", "busy", "save_uncertain", "recovery_required", "unbound"):
                 view["status_code"] = "changed"
                 view["status"] = _MESSAGES["changed"][_LANG.index(language)]
         # OpenAI-Codex_RecheckStatusAP: The host accepts this capability only

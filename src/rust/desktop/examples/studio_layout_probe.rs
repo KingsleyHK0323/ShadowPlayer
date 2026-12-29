@@ -13,6 +13,7 @@
 //! OpenAI-Codex_StudioShortProofAM
 //! OpenAI-Codex_FocusReviewAP
 //! OpenAI-Codex_AnnotationProbeAQ
+//! OpenAI-Codex_AnnotationProofAS
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -317,6 +318,139 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'st
     }
     if count < 100 || colors.iter().filter(|&&c| c).count() < 4 { return Err("content-blank"); }
     Ok(hash)
+}
+
+// OpenAI-Codex_AnnotationProofAS: Verify the focused button's rendered outline and
+// interior ink. The subsequent action check establishes the target's identity.
+fn annotation_frame_visible(
+    bounds: (usize, usize, usize, usize),
+    scale: f32,
+    pixel: impl Fn(usize, usize) -> [u8; 4],
+) -> bool {
+    #[derive(Clone, Copy)]
+    struct Band { x0: usize, x1: usize, y0: usize, y1: usize }
+    fn white(p: [u8; 4]) -> bool {
+        p[3] >= 240 && p[0].abs_diff(0xee) <= 16
+            && p[1].abs_diff(0xf5) <= 16 && p[2].abs_diff(0xfa) <= 16
+    }
+    if !scale.is_finite() || scale <= 0.0 { return false; }
+    let (x0, y0, x1, y1) = bounds;
+    if x0 >= x1 || y0 >= y1 { return false; }
+    let px = |n: f32| (n * scale).ceil() as usize;
+    let min_width = px(100.0).max(1);
+    let mut bands: Vec<Band> = Vec::new();
+    for y in y0..y1 {
+        let mut x = x0;
+        while x < x1 {
+            if !white(pixel(x, y)) { x += 1; continue; }
+            let start = x;
+            while x < x1 && white(pixel(x, y)) { x += 1; }
+            if x - start < min_width { continue; }
+            // Merge the two rendered border rows, allowing rounded corners.
+            if let Some(band) = bands.iter_mut().rev().find(|b|
+                b.y1 == y && b.x0.abs_diff(start) <= px(3.0) && b.x1.abs_diff(x) <= px(3.0))
+            {
+                band.y1 = y + 1;
+            } else {
+                bands.push(Band { x0: start, x1: x, y0: y, y1: y + 1 });
+                if bands.len() > 64 { return false; }
+            }
+        }
+    }
+    let mut found = 0usize;
+    for top in &bands {
+        for bottom in &bands {
+            if bottom.y0 <= top.y1 || bottom.y0 - top.y0 < px(40.0)
+                || top.x0.abs_diff(bottom.x0) > px(3.0)
+                || top.x1.abs_diff(bottom.x1) > px(3.0)
+                || top.x0 <= x0 + px(2.0) || top.x1 + px(2.0) >= x1
+                || top.y0 <= y0 + px(2.0) || bottom.y1 + px(2.0) >= y1
+            { continue; }
+            let side_top = top.y1 + px(6.0);
+            let side_bottom = bottom.y0.saturating_sub(px(6.0));
+            if side_top >= side_bottom { continue; }
+            // The top and bottom strokes stop at the rounded corners. Find
+            // continuous vertical strokes near their respective endpoints.
+            let side = |lo: usize, hi: usize| -> Option<usize> {
+                (lo..hi).find(|&x| {
+                    let mut missing = 0usize;
+                    let mut gap = 0usize;
+                    for y in side_top..side_bottom {
+                        let near = x.saturating_sub(px(1.0)).max(x0)
+                            ..(x + px(1.0) + 1).min(x1);
+                        if near.into_iter().any(|xx| white(pixel(xx, y))) { gap = 0; }
+                        else {
+                            missing += 1;
+                            gap += 1;
+                            if gap > px(2.0) { return false; }
+                        }
+                    }
+                    missing <= (side_bottom - side_top) / 10
+                })
+            };
+            let left = side(top.x0.saturating_sub(px(9.0)).max(x0),
+                (top.x0 + px(3.0)).min(x1));
+            let right = side(top.x1.saturating_sub(px(3.0)).max(x0),
+                (top.x1 + px(9.0)).min(x1));
+            let (Some(left), Some(right)) = (left, right) else { continue };
+            let text_x0 = left + px(9.0);
+            let text_x1 = right.saturating_sub(px(9.0));
+            let text_y0 = top.y1 + px(6.0);
+            let text_y1 = bottom.y0.saturating_sub(px(6.0));
+            if text_x0 >= text_x1 || text_y0 >= text_y1 { continue; }
+            let mut count = 0usize;
+            let mut rows = 0usize;
+            let mut min_x = text_x1;
+            let mut max_x = text_x0;
+            for y in text_y0..text_y1 {
+                let mut row = false;
+                for x in text_x0..text_x1 {
+                    if white(pixel(x, y)) {
+                        count += 1;
+                        row = true;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+                rows += usize::from(row);
+            }
+            if count >= (12.0 * scale * scale).ceil() as usize
+                && rows >= px(6.0) && max_x.saturating_sub(min_x) >= px(15.0)
+            {
+                found += 1;
+                if found > 1 { return false; }
+            }
+        }
+    }
+    found == 1
+}
+
+fn annotation_target_visible(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<(), &'static str> {
+    let window = ui.window();
+    let scale = window.scale_factor();
+    if !scale.is_finite() || (scale - expected_scale).abs() > 0.02 { return Err("annotation-scale"); }
+    let size = window.size();
+    let (w, h) = case.size();
+    if (size.width as f32 / scale - w as f32).abs() > 32.0
+        || (size.height as f32 / scale - h as f32).abs() > 32.0 { return Err("annotation-size"); }
+    let image = window.take_snapshot().map_err(|_| "annotation-snapshot")?;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let pixels = image.as_slice();
+    if width.abs_diff(size.width as usize) > 2 || height.abs_diff(size.height as usize) > 2
+        || width.checked_mul(height) != Some(pixels.len()) { return Err("annotation-size"); }
+    // Match the existing Studio evidence crop: exclude shell navigation,
+    // header and footer, plus the content's horizontal padding.
+    let x0 = ((if case.wide { 196.0 } else { 0.0 }) * scale) as usize;
+    let y0 = ((if case.wide { 56.0 } else { 156.0 }) * scale) as usize;
+    let x1 = width.saturating_sub((20.0 * scale) as usize);
+    let y1 = height.saturating_sub((36.0 * scale) as usize);
+    if x0 >= x1 || y0 >= y1 { return Err("annotation-size"); }
+    if !annotation_frame_visible((x0, y0, x1, y1), scale, |x, y| {
+        let p = pixels[y * width + x];
+        [p.r, p.g, p.b, p.a]
+    }) { return Err("annotation-visible"); }
+    Ok(())
 }
 
 // Compare only the Studio content of this Slint window. No desktop capture is used.
@@ -1436,9 +1570,14 @@ fn main() {
                         || ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
                         Some("unexpected-key-action")
                     } else if n == 7 {
-                        key(&ui, "\n");
-                        s.phase = Phase::CheckAnnotation(case);
-                        None
+                        // Check the rendered target before sending the one existing Enter.
+                        if let Err(code) = annotation_target_visible(&ui, case, scale) {
+                            Some(code)
+                        } else {
+                            key(&ui, "\n");
+                            s.phase = Phase::CheckAnnotation(case);
+                            None
+                        }
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToSave(case, n + 1);
@@ -1573,5 +1712,37 @@ fn main() {
             println!(r#"{{"probe":"studio-layout","status":"failed","code":"incomplete"}}"#);
             std::process::exit(1);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod annotation_frame_tests {
+    use super::annotation_frame_visible;
+
+    #[test]
+    fn requires_one_complete_outline_and_interior_ink() {
+        // OpenAI-Codex_AnnotationProofAS: Synthetic pixels only, with no window.
+        let ink = [0xee, 0xf5, 0xfa, 255];
+        let dark = [12, 16, 20, 255];
+        let frame = |x: usize, y: usize, top: usize, bottom: usize, text: bool, left: bool| {
+            (40..240).contains(&x) && (top..bottom).contains(&y)
+                && (y < top + 2 || y >= bottom - 2 || (left && x < 42) || x >= 238
+                    || (text && (100..140).contains(&x) && x % 4 != 0
+                        && (top + 18..top + 26).contains(&y)))
+        };
+        let bounds = (0, 0, 300, 170);
+        assert!(annotation_frame_visible(bounds, 1.0, |x, y|
+            if frame(x, y, 30, 76, true, true) { ink } else { dark }));
+        assert!(!annotation_frame_visible(bounds, 1.0, |x, y|
+            if frame(x, y, 30, 76, true, false) { ink } else { dark }));
+        assert!(!annotation_frame_visible(bounds, 1.0, |x, y|
+            if frame(x, y, 30, 76, false, true) { ink } else { dark }));
+        assert!(!annotation_frame_visible((0, 50, 300, 170), 1.0, |x, y|
+            if frame(x, y, 30, 76, true, true) { ink } else { dark }));
+        assert!(!annotation_frame_visible(bounds, 1.0, |x, y|
+            if frame(x, y, 30, 76, true, true) || frame(x, y, 100, 146, true, true) {
+                ink
+            } else { dark }));
     }
 }

@@ -119,6 +119,8 @@ pub struct Profile {
     pending: Option<(u64, Pending)>,
     prompted: Option<(String, String, SharedString, SharedString)>,
     last: Option<Instant>,
+    // OpenAI-Codex_ResetUiAS: Only an explicit profile check can start this lifetime.
+    reset_checked_at: Option<Instant>,
     active: bool,
     notice_persisted: bool,
     profile_state: String,
@@ -495,6 +497,24 @@ fn download_result(value: &Value, offer: &Offer, linux: bool) -> DownloadResult 
     }
 }
 
+// OpenAI-Codex_ResetUiAS: A submitted reset is already in flight and must finish normally.
+fn reset_cancel_allowed(reset: bool, accepted: bool, pending: Option<Pending>) -> bool {
+    reset && !accepted && !matches!(pending, Some(Pending::Reset))
+}
+
+// OpenAI-Codex_ResetUiAS: Keep the existing idle boundary for every profile operation.
+fn profile_idle_expired(active: bool, busy: bool, elapsed: Option<Duration>) -> bool {
+    active && !busy && elapsed.is_some_and(|time| time >= IDLE)
+}
+
+// OpenAI-Codex_ResetUiAS: Check both clocks before any event refreshes the idle clock.
+fn reset_request_current(ready: bool, needs_check: bool, active: bool,
+                         checked_age: Option<Duration>, idle_age: Option<Duration>) -> bool {
+    ready && !needs_check && active
+        && checked_age.is_some_and(|age| age < IDLE)
+        && idle_age.is_some_and(|age| age < IDLE)
+}
+
 // Only an untouched, authorized automatic check or offer may cross into Settings.
 fn carry_auto(page: i32, pending: bool, offered: bool, permitted: bool, untouched: bool, fresh: bool) -> bool {
     page != 6 && (pending || offered) && permitted && untouched && fresh
@@ -523,7 +543,9 @@ impl Profile {
                 self.checking_fresh = true;
                 self.needs_check = true;
                 self.ready = false;
-                self.submit(Pending::Profile, "profile_check", json!({}));
+                if self.submit(Pending::Profile, "profile_check", json!({})) {
+                    self.reset_checked_at = self.last;
+                }
             }
             Err(()) => self.fail(),
         }
@@ -895,6 +917,12 @@ impl Profile {
             }
             return true;
         }
+        // OpenAI-Codex_ResetUiAS: A delayed UI tick must not renew an expired reset.
+        if op == "reset" && !reset_request_current(self.ready, self.needs_check, self.active,
+            self.reset_checked_at.map(|time| time.elapsed()), self.last.map(|time| time.elapsed())) {
+            self.cancel_reset(ui);
+            return true;
+        }
         if confirmed {
             if let Some(guard) = self.prompt_guard.take() {
                 if !self.recheck_current(&guard, ui) || self.stamp().as_ref() != Some(&guard.stamp) {
@@ -908,9 +936,13 @@ impl Profile {
         }
         self.last = Some(Instant::now());
         if !confirmed { self.prompted = None; }
+
         if op == "profile_check" {
             self.needs_check = true;
-            self.submit(Pending::Profile, "profile_check", json!({}));
+            self.reset_checked_at = None;
+            if self.submit(Pending::Profile, "profile_check", json!({})) {
+                self.reset_checked_at = self.last;
+            }
             return true;
         }
         if !self.active || self.needs_check || !self.ready {
@@ -1354,8 +1386,19 @@ impl Profile {
                 }
             }
         }
-        if self.active && !self.busy()
-            && self.last.map_or(false, |time| time.elapsed() >= IDLE) {
+        // OpenAI-Codex_ResetUiAS: Other events cannot extend the reset check's lifetime.
+        // A submitted reset remains owned by its pending operation.
+        if self.reset && !self.accepted && self.active && !self.busy()
+            && self.reset_checked_at.is_none_or(|time| time.elapsed() >= IDLE) {
+            self.cancel_reset(ui);
+            return;
+        }
+        if profile_idle_expired(self.active, self.busy(), self.last.map(|time| time.elapsed())) {
+            // OpenAI-Codex_ResetUiAS: A reset requires a visible explicit recheck after expiry.
+            if reset_cancel_allowed(self.reset, self.accepted, None) {
+                self.cancel_reset(ui);
+                return;
+            }
             let interrupted = self.prompted.is_some() || self.offer.is_some() || self.downloaded;
             self.clear_own_prompt(ui);
             self.retire_worker();
@@ -1394,6 +1437,10 @@ impl Profile {
             let _ = std::thread::Builder::new().name("shadowplayer-profile-close".into())
                 .spawn(move || worker.close());
         }
+        // OpenAI-Codex_ResetUiAS: No reset page may remain ready after its worker retires.
+        if self.reset && !self.accepted {
+            self.ready = false;
+        }
         self.pending = None;
         self.prompted = None;
         self.consent_language = None;
@@ -1407,6 +1454,7 @@ impl Profile {
         self.active = false;
         self.needs_check = true;
         self.last = None;
+        self.reset_checked_at = None;
         self.checking_fresh = false;
     }
 
@@ -1419,6 +1467,17 @@ impl Profile {
         self.notice_persisted = false;
         self.updates = false;
         self.remember = false;
+    }
+
+    /// Retire only an unsubmitted onboarding reset. Rechecking remains an explicit action.
+    pub fn cancel_reset(&mut self, ui: &DeskWindow) {
+        if !reset_cancel_allowed(self.reset, self.accepted, self.pending.map(|(_, kind)| kind))
+            || (!self.ready && !self.active && self.pending.is_none()) {
+            return;
+        }
+        self.invalidate(ui);
+        self.set_message(None);
+        self.publish(ui);
     }
 
     /// Called by the shell before changing pages, including rapid page round trips.
@@ -1726,6 +1785,53 @@ mod tests {
         changed = stamp();
         changed.state = "replaced".into();
         assert!(changed != stamp());
+    }
+
+    #[test]
+    fn reset_cancel_never_retires_a_submitted_write_or_other_profile() {
+        assert!(reset_cancel_allowed(true, false, None));
+        assert!(reset_cancel_allowed(true, false, Some(Pending::Profile)));
+        assert!(!reset_cancel_allowed(true, false, Some(Pending::Reset)));
+        assert!(!reset_cancel_allowed(false, false, None));
+        assert!(!reset_cancel_allowed(true, true, None));
+        for ready in [false, true] {
+            for needs_check in [false, true] {
+                for active in [false, true] {
+                    assert_eq!(reset_request_current(ready, needs_check, active,
+                        Some(Duration::ZERO), Some(Duration::ZERO)), ready && !needs_check && active);
+                }
+            }
+        }
+        assert!(profile_idle_expired(true, false, Some(IDLE)));
+        assert!(!profile_idle_expired(true, false, Some(IDLE.saturating_sub(Duration::from_millis(1)))));
+        assert!(!profile_idle_expired(true, true, Some(IDLE)));
+        assert!(!profile_idle_expired(false, false, Some(IDLE)));
+        assert!(!profile_idle_expired(true, false, None));
+        // The existing consent surface clears the checkbox when readiness is revoked.
+        let consent = include_str!("../ui/consent.slint");
+        assert!(consent.contains("if !Desk.profile-ready"));
+        assert!(consent.contains("Desk.action(\"profile_check\", \"\")"));
+        assert!(consent.contains("changed ready =>"));
+        assert!(consent.contains("root.reset-checked = false;"));
+        assert!(consent.contains("available: root.reset-checked && Desk.profile-ready && Desk.reset-required"));
+    }
+
+    #[test]
+    fn reset_expiry_precedes_idle_refresh_even_without_a_tick() {
+        let fresh = Some(IDLE.saturating_sub(Duration::from_millis(1)));
+        assert!(reset_request_current(true, false, true, fresh, fresh));
+        for expired in [None, Some(IDLE), Some(IDLE + Duration::from_secs(1))] {
+            assert!(!reset_request_current(true, false, true, expired, fresh));
+            assert!(!reset_request_current(true, false, true, fresh, expired));
+        }
+        // A later event may refresh last, but cannot renew the explicit check.
+        assert!(!reset_request_current(true, false, true, Some(IDLE), Some(Duration::ZERO)));
+        let source = include_str!("profile.rs");
+        let handler = source.split_once("fn handle_inner(").unwrap().1;
+        let guard = handler.find("if op == \"reset\" && !reset_request_current(").unwrap();
+        let cancel = handler[guard..].find("self.cancel_reset(ui);").unwrap() + guard;
+        let refresh = handler.find("self.last = Some(Instant::now());").unwrap();
+        assert!(guard < cancel && cancel < refresh);
     }
 
     #[test]

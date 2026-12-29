@@ -95,14 +95,19 @@ export component ConsentPage inherits Rectangle {
             if !Desk.profile-ready: VerticalLayout {
                 spacing: 10px;
                 SettingsHeading {
+                    // OpenAI-Codex_ResetUiAS: A retired reset requires an explicit new profile check.
                     text: Desk.busy
                         ? Desk.tx("Checking account profile", "Checking account profile", "正在檢查帳戶設定", "正在檢查帳戶設定", "正在检查账户设置")
-                        : Desk.tx("Account profile unavailable", "Account profile unavailable", "帳戶設定尚未就緒", "帳戶設定尚未就緒", "账户设置尚未就绪");
+                        : Desk.reset-required
+                            ? Desk.tx("Review reset again", "Review reset again", "重新檢視重設", "重新檢視重設", "重新审阅重置")
+                            : Desk.tx("Account profile unavailable", "Account profile unavailable", "帳戶設定尚未就緒", "帳戶設定尚未就緒", "账户设置尚未就绪");
                 }
                 SettingsText {
                     text: Desk.busy
                         ? Desk.tx("Checking this account's profile. Please wait.", "Checking this account's profile. Please wait.", "正在檢查此帳戶的設定，請稍候。", "正在檢查此帳戶的設定，請稍候。", "正在检查此账户的设置，请稍候。")
-                        : Desk.tx("The profile could not be verified. Check it again before continuing.", "The profile could not be verified. Check it again before continuing.", "無法核實帳戶設定。請重新檢查後再繼續。", "無法核實帳戶設定。請重新檢查後再繼續。", "无法核实账户设置。请重新检查后再继续。");
+                        : Desk.reset-required
+                            ? Desk.tx("Check the profile again before reviewing the reset.", "Check the profile again before reviewing the reset.", "請先重新檢查帳戶設定，再檢視重設。", "請先重新檢查帳戶設定，再檢視重設。", "请先重新检查账户设置，再审阅重置。")
+                            : Desk.tx("The profile could not be verified. Check it again before continuing.", "The profile could not be verified. Check it again before continuing.", "無法核實帳戶設定。請重新檢查後再繼續。", "無法核實帳戶設定。請重新檢查後再繼續。", "无法核实账户设置。请重新检查后再继续。");
                 }
                 if Desk.status != "": SettingsText { text: Desk.status; }
                 SettingsAction {

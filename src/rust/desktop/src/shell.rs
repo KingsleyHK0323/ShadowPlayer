@@ -121,6 +121,11 @@ fn workspace_write_wait(ui: &DeskWindow) {
         "工作区正在写入。请等待结果后再切页或关闭。");
 }
 
+// OpenAI-Codex_ResetUiAS: Only a reset prompt can retire the onboarding reset plan.
+fn reset_prompt(pending: Option<&(String, String)>) -> bool {
+    pending.is_some_and(|(op, value)| op == "reset" && value.is_empty())
+}
+
 fn confirmation_cancel_preempts(confirming: bool, op: &str, value: &str) -> bool {
     confirming && op == "confirm" && value == "no"
 }
@@ -666,6 +671,11 @@ impl Shell {
         if !self.smoke && matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
             self.workspace.cancel_transfer_prompt(ui);
         }
+        // OpenAI-Codex_ResetUiAS: Interrupting onboarding also retires its reset plan.
+        let desk = ui.global::<Desk>();
+        if !self.smoke && !desk.get_consented() && desk.get_reset_required() {
+            self.profile.cancel_reset(ui);
+        }
         self.pending = None;
         ui.global::<Desk>().set_confirming(false);
     }
@@ -779,6 +789,9 @@ impl Shell {
             }
             let accepted = confirmation_is_current(desk.get_confirming(), self.pending.is_some(), value);
             let pending = self.pending.take();
+            if !accepted && !self.smoke && reset_prompt(pending.as_ref()) {
+                self.profile.cancel_reset(ui);
+            }
             if !accepted && !self.smoke {
                 if let Some((op, path)) = pending.as_ref() {
                     if op == "load" { self.workspace.cancel_zip_prompt(path); }
@@ -1187,6 +1200,10 @@ impl Shell {
                 }
             }
             self.profile.tick(ui);
+            // OpenAI-Codex_ResetUiAS: An expired reset prompt cannot consume another answer.
+            if reset_prompt(self.pending.as_ref()) && !self.profile.ready {
+                self.pending = None;
+            }
             if self.neutral_wait.is_some() {
                 self.poll_neutral_wait(ui);
             } else {
@@ -1907,6 +1924,18 @@ mod tests {
             assert_eq!(exit_confirmation_needed(changes, false), workspace || visual);
             assert!(!exit_confirmation_needed(changes, true));
         }
+    }
+
+    #[test]
+    fn reset_prompt_is_distinct_from_other_confirmations() {
+        use super::reset_prompt;
+        let reset = ("reset".to_owned(), String::new());
+        let other = ("forget".to_owned(), String::new());
+        let malformed = ("reset".to_owned(), "unexpected".to_owned());
+        assert!(reset_prompt(Some(&reset)));
+        assert!(!reset_prompt(Some(&other)));
+        assert!(!reset_prompt(Some(&malformed)));
+        assert!(!reset_prompt(None));
     }
 
     #[test]

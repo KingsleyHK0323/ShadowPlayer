@@ -1,3 +1,4 @@
+// OpenAI-Codex_AboutBalanceAS
 import { AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 import { Desk } from "state.slint";
 import { HomePage, DeskButton } from "home.slint";
@@ -205,16 +206,16 @@ component AboutPage inherits Rectangle {
                 color: #a8bbc5;
                 wrap: word-wrap;
             }
+            // OpenAI-Codex_AboutBalanceAS: Keep the complete standard widget at a readable width.
             Rectangle {
-                // Match the standard widget palette in both system color schemes.
                 background: Palette.background;
-                min-height: about_layout.min-height;
-                preferred-height: about_layout.preferred-height;
+                width: min(288px, max(1px, about_scroll.width - 40px));
+                height: about_layout.preferred-height;
+                horizontal-stretch: 0;
                 vertical-stretch: 0;
                 about_layout := VerticalLayout {
                     width: parent.width;
-                    height: parent.height;
-                    padding: 8px;
+                    height: self.preferred-height;
                     AboutSlint { }
                 }
             }

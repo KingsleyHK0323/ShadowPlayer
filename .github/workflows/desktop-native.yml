@@ -292,6 +292,25 @@ jobs:
           # OpenAI-Codex_GitHubREPOManager01
           & cargo build --release --locked --offline --example studio_layout_probe
           if ($LASTEXITCODE -ne 0) { throw 'Studio layout probe build failed.' }
+          # OpenAI-Codex_AnnotationGateAS: run the example's exact synthetic annotation test.
+          $annotation = @(& cargo test --release --locked --offline --example studio_layout_probe annotation_frame_tests::requires_one_complete_outline_and_interior_ink -- --exact 2>&1 | ForEach-Object { $_.ToString() })
+          $annotationExit = $LASTEXITCODE
+          $annotation | ForEach-Object { Write-Host $_ }
+          if ($annotationExit -ne 0) { throw 'Studio annotation test failed.' }
+          $annotationRuns = @($annotation | Where-Object { $_ -cmatch '^running 1 test$' })
+          $annotationNames = @($annotation | Where-Object { $_ -cmatch '^test annotation_frame_tests::requires_one_complete_outline_and_interior_ink \.\.\. ok$' })
+          $annotationResults = @($annotation | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' })
+          if ($annotationRuns.Count -ne 1 -or $annotationNames.Count -ne 1 -or $annotationResults.Count -ne 1) { throw 'Exactly one Studio annotation test must pass.' }
+          # OpenAI-Codex_AnnotationGateAS: run both synthetic video example tests.
+          $videoStages = @(& cargo test --release --locked --offline --example video_decode_qa stage_tests:: 2>&1 | ForEach-Object { $_.ToString() })
+          $videoStagesExit = $LASTEXITCODE
+          $videoStages | ForEach-Object { Write-Host $_ }
+          if ($videoStagesExit -ne 0) { throw 'Video example stage tests failed.' }
+          $videoRuns = @($videoStages | Where-Object { $_ -cmatch '^running 2 tests$' })
+          $clipTest = @($videoStages | Where-Object { $_ -cmatch '^test stage_tests::clip_reference_rejects_mismatched_frames_and_previews \.\.\. ok$' })
+          $completedTest = @($videoStages | Where-Object { $_ -cmatch '^test stage_tests::completed_reports_only_fixed_decoder_stages \.\.\. ok$' })
+          $videoResults = @($videoStages | Where-Object { $_ -cmatch '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in .+$' })
+          if ($videoRuns.Count -ne 1 -or $clipTest.Count -ne 1 -or $completedTest.Count -ne 1 -or $videoResults.Count -ne 1) { throw 'Exactly two specified video stage tests must pass.' }
       - name: Check and smoke-test on Linux
         if: ${{ runner.os == 'Linux' }}
         shell: bash

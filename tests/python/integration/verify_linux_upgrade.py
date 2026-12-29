@@ -197,6 +197,9 @@ class ProfileFixture:
             guard.require(first["reset"] and not first["accepted"] and not first["updates"]
                           and not first["remember"] and first["lang"] == 0, "reset_notice")
             guard.require(probe.request("profile_reset", {"confirmed": False}) is None, "reset_cancel")
+            # OpenAI-Codex_ResetReplayAS: Cancellation must revoke this session's plan.
+            self.reject_unplanned_reset(probe)
+            self.unchanged()
             probe.stop()
         self.unchanged()
         # A new engine must still require the notice after cancellation and exit.
@@ -446,3 +449,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_UpgradeLinuxAQ
 # OpenAI-Codex_UpgradeTarAR
+# OpenAI-Codex_ResetReplayAS

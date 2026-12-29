@@ -186,14 +186,27 @@ class FakeStorage:
 
     @contextmanager
     def relink_guard(self, repository, game, clip, path, sha256):
+        from shadowplayer_worker.workspace.video_storage_io import StorageError
+
         self.tickets.clear()
         key = (game, clip)
         if key in self.leases:
-            raise ValueError("source_in_use")
-        self.bound.pop(key, None)
+            raise StorageError("source_in_use")
+        old = self.bound.pop(key, None)
         self.attested = [row for row in self.attested if row[:2] != key]
         self.results.discard(game)
+        revision, state = repository.read(game, "video")
+        row = next((c for c in (state or {}).get("clips", []) if c["id"] == clip), None)
+        if (row is None or type(path) is not str or sha256 != row["sha256"]
+                or old is not None and old != (row["path"], row["sha256"])):
+            raise StorageError("registry_changed")
+        expected = dict(row, path=path, area=None)
         yield
+        updated_revision, updated = repository.read(game, "video")
+        matches = [c for c in (updated or {}).get("clips", []) if c["id"] == clip]
+        if updated_revision not in (revision, revision + 1) or matches != [expected]:
+            raise StorageError("registry_changed")
+        # A failed write or recheck never publishes the replacement binding.
         self.bound[key] = (path, sha256)
 
     @contextmanager
@@ -222,17 +235,17 @@ class FakeStorage:
 
     def bind_source(self, repository, game, clip, path, sha256):
         self.bound[game, clip] = (path, sha256)
-        return {"status": "ok"}
+        return self.reply("ok", info={"bytes": 42})
 
     def attest_review(self, repository, game, clip, proposal, sequence):
         if (game, clip) not in self.bound:
-            return {"status": "error"}
+            return self.reply("error", error="source_not_bound")
         self.attested.append((game, clip, proposal, sequence))
-        return {"status": "ok"}
+        return self.reply("ok")
 
     def bind_result(self, repository, game, path):
         self.results.add(game)
-        return {"status": "ok"}
+        return self.reply("ok", info={"bound": sum(g == game for g, _ in self.bound)})
 
     @contextmanager
     def use(self, repository, game, clip):
@@ -257,14 +270,25 @@ class FakeStorage:
             raise StorageError("source_not_bound")
         yield
 
+    # OpenAI-Codex_RecoveryNoticeAS: Match the public storage reply shape.
+    @staticmethod
+    def reply(status, *, stage="", token="", info=None, error=""):
+        return {"status": status, "stage": stage, "token": token, "info": info or {}, "error": error}
+
     def handle(self, action, *, repository, game_id, clip_id, token=""):
         key = (game_id, clip_id)
+        _, state = repository.read(game_id, "video")
+        clip = next((c for c in (state or {}).get("clips", []) if c["id"] == clip_id), None)
+        if clip is None:
+            return self.reply("error", error="unknown_reference")
         bound = self.bound.get(key)
         if action == "info":
-            info = {"path": bound[0] if bound else "",
-                    "bytes": 42 if bound else None, "shared_references": None if self.unknown else
-                    (self.references if bound else None), "bound": bound is not None,
-                    "result_ready": game_id in self.results, "recoveries": list(self.recoveries),
+            if token:
+                return self.reply("error", error="invalid_token")
+            info = {"path": clip["path"], "bytes": 42 if bound else None,
+                    "shared_references": None if self.unknown else (self.references if bound else None),
+                    "bound": bound is not None, "result_ready": game_id in self.results,
+                    "persistent_cache": False, "recoveries": list(self.recoveries),
                     "manual_recovery_required": self.manual, "reference_pending": -1 if self.unknown else 0,
                     "reference_suggestion": ""}
             if self.inventory_mode:
@@ -280,36 +304,55 @@ class FakeStorage:
                         if domain == "video" and doc for c in doc["clips"])
                 if missing:
                     info["shared_references"] = None
-            return {"status": "ok", "info": info}
-        if action == "cancel-review":
-            self.tickets.pop(token, None)
-            return {"status": "cancelled"}
-        if action == "confirm-review":
-            item = self.tickets.pop(token, None)
+            return self.reply("ok", info=info)
+        if action in ("cancel-review", "confirm-review"):
+            item = self.tickets.get(token)
             if item is None or item[0] != key:
-                return {"status": "error"}
+                return self.reply("error", error="invalid_token")
+            self.tickets.pop(token)
+            if action == "cancel-review":
+                return self.reply("cancelled")
             _, operation, stage, info = item
             if operation == "review-delete" and stage == 1:
                 return self.challenge(key, operation, 2, info)
             if operation == "review-recovery":
                 if self.recovery_uncertain:
-                    return {"status": "error", "error": "recovery_uncertain"}
+                    return self.reply("error", error="recovery_uncertain")
                 if not self.recoveries or self.recoveries[0]["state"] != info["intent_state"]:
-                    return {"status": "error"}
+                    return self.reply("error", error="registry_changed")
                 self.recoveries = []
+            if operation in ("review-delete", "review-unlink"):
+                revision, current = repository.read(game_id, "video")
+                row = next(c for c in current["clips"] if c["id"] == clip_id)
+                row["path"], row["area"] = "", None
+                repository.write(game_id, "video", revision, current, "Video storage reference")
+                self.bound.pop(key, None)
+                self.results.discard(game_id)
+                self.tickets.clear()
             self.completed.append(operation)
-            return {"status": "ok"}
-        if action not in ("review-delete", "review-unlink", "review-cache", "review-recovery"):
-            return {"status": "error"}
-        if action == "review-delete" and (not bound or game_id not in self.results or key in self.leases):
-            return {"status": "error"}
-        info = {"path": bound[0] if bound else "", "bytes": 42 if bound else None,
-                "references": 1 if bound else None}
+            result = {"review-delete": {"operation": "delete_source"},
+                      "review-unlink": {"operation": "unlink_reference", "persistent_cache": False},
+                      "review-cache": {"operation": "clear_cache", "persistent_cache": False},
+                      "review-recovery": {"operation": "restore"}}[operation]
+            return self.reply("ok", info=result)
         if action == "review-recovery":
             if not bound or self.manual or len(self.recoveries) != 1 or self.recoveries[0]["id"] != token:
-                return {"status": "error"}
-            info.update(intent_id=token, intent_state=self.recoveries[0]["state"],
-                        staging_path=bound[0].rsplit("/", 1)[0] + "/.shadowplayer-stage-" + token)
+                return self.reply("error", error="untrusted_journal")
+            info = {"path": clip["path"], "intent_id": token, "intent_state": self.recoveries[0]["state"],
+                    "staging_path": bound[0].rsplit("/", 1)[0] + "/.shadowplayer-stage-" + token}
+        else:
+            if token:
+                return self.reply("error", error="invalid_token")
+            if action == "review-delete":
+                if not bound:
+                    return self.reply("error", error="source_not_bound")
+                if game_id not in self.results or key in self.leases:
+                    return self.reply("error", error="independent_result_unverified")
+                info = {"path": bound[0], "bytes": 42, "references": self.references}
+            elif action in ("review-unlink", "review-cache"):
+                info = {"path": clip["path"] if action == "review-unlink" else "", "persistent_cache": False}
+            else:
+                return self.reply("error", error="invalid_action")
         return self.challenge(key, action, 1, info)
 
     def challenge(self, key, operation, stage, info):
@@ -318,8 +361,7 @@ class FakeStorage:
         self.tickets[token] = (key, operation, stage, info)
         step = ("review" if stage == 1 else "delete_source") if operation == "review-delete" else (
             "restore" if operation == "review-recovery" else "confirm")
-        return {"status": "confirm", "token": token, "stage": step, "info": info}
-
+        return self.reply("confirm", stage=step, token=token, info=info)
 
 class NativeVideoTests(unittest.TestCase):
     def setUp(self):
@@ -909,6 +951,203 @@ class NativeVideoTests(unittest.TestCase):
         result = self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
         self.assertTrue(result["can_recheck"])
         return job
+
+    # OpenAI-Codex_RecoveryNoticeAS: Keep the double's wire envelopes exact.
+    def test_storage_double_reply_envelopes(self):
+        self.authorize()
+        _, state = self.repo.read(GAME, "video")
+        clip = state["clips"][0]
+        self.storage.results.add(GAME)
+        before = self.repo.read(GAME, "video")
+
+        def storage(action, token=""):
+            return self.storage.handle(action, repository=self.repo, game_id=GAME,
+                                       clip_id=clip["id"], token=token)
+
+        fields = {"status", "stage", "token", "info", "error"}
+        info = storage("info")
+        self.assertEqual(set(info), fields)
+        self.assertEqual((info["status"], info["stage"], info["token"], info["error"]), ("ok", "", "", ""))
+        self.assertIs(info["info"]["persistent_cache"], False)
+        first = storage("review-delete")
+        self.assertEqual(set(first), fields)
+        self.assertEqual((first["status"], first["stage"], first["error"]), ("confirm", "review", ""))
+        self.assertEqual(first["info"], {"path": clip["path"], "bytes": 42, "references": 1})
+        second = storage("confirm-review", first["token"])
+        self.assertEqual(set(second), fields)
+        self.assertEqual((second["status"], second["stage"], second["error"]), ("confirm", "delete_source", ""))
+        self.assertNotEqual(second["token"], first["token"])
+        self.assertEqual(second["info"], first["info"])
+        self.assertEqual(storage("cancel-review", second["token"]), self.storage.reply("cancelled"))
+        self.assertEqual(storage("confirm-review", second["token"]),
+                         self.storage.reply("error", error="invalid_token"))
+        for action, path in (("review-unlink", clip["path"]), ("review-cache", "")):
+            challenge = storage(action)
+            self.assertEqual(set(challenge), fields)
+            self.assertEqual((challenge["status"], challenge["stage"], challenge["error"]), ("confirm", "confirm", ""))
+            self.assertEqual(challenge["info"], {"path": path, "persistent_cache": False})
+            self.assertEqual(storage("cancel-review", challenge["token"]), self.storage.reply("cancelled"))
+        intent = "6" * 32
+        self.storage.recoveries = [{"id": intent, "state": "staged"}]
+        challenge = storage("review-recovery", intent)
+        self.assertEqual(set(challenge), fields)
+        self.assertEqual((challenge["status"], challenge["stage"], challenge["error"]), ("confirm", "restore", ""))
+        self.assertEqual(set(challenge["info"]), {"path", "staging_path", "intent_id", "intent_state"})
+        self.assertEqual(storage("cancel-review", challenge["token"]), self.storage.reply("cancelled"))
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.storage.completed, [])
+
+    def test_failed_relink_never_publishes_replacement_binding(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        with patch.object(self.repo, "write", side_effect=OSError("synthetic")) as write:
+            view = self.call("relink", payload={"path": "/private/replacement.mp4", "clip_sha256": SHA})
+            self.assertEqual(view["status_code"], "save_uncertain")
+            self.call("refresh")
+            write.assert_called_once()
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertFalse(self.storage.bound)
+        self.assertFalse(view["region_authorized"])
+
+    # OpenAI-Codex_RecoveryNoticeAS: Exercise the public two-stage boundary.
+    def _uncertain_delete(self, error):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.storage.results.add(GAME)
+        before = self.repo.read(GAME, "video")
+        writes = self.repo.writes
+        first = self.call("review-delete", "0")["confirmation"]["token"]
+        second = self.call("confirm-review", first)["confirmation"]["token"]
+        original = self.storage.handle
+        attempted = []
+
+        def fail(action, **kwargs):
+            if action == "confirm-review":
+                attempted.append(kwargs["token"])
+                self.storage.tickets.pop(kwargs["token"], None)
+                return self.storage.reply("error", error=error)
+            return original(action, **kwargs)
+
+        with patch.object(self.storage, "handle", side_effect=fail):
+            view = self.call("confirm-review", second)
+            self.assertEqual(view["status_code"], "recovery_required")
+            self.assertTrue(view["manual_recovery_required"])
+            self.assertFalse(view["region_authorized"])
+            self.assertFalse(view["can_delete_original"])
+            self.assertFalse(view["can_unlink"])
+            self.assertFalse(view["can_clear_cache"])
+            self.assertFalse(view["can_analyze"])
+            self.assertEqual(view["review_token"], "")
+            self.assertNotIn("confirmation", view)
+            self.assertNotIn("/private/", view["status"])
+            self.assertIsNone(self.video._permit)
+            self.assertFalse(self.video._local_features)
+            self.assertFalse(self.storage.bound)
+            self.call("confirm-review", second)
+            self.assertNotIn("confirmation", self.call("review-delete", "0"))
+            self.assertEqual(self.call("refresh")["status_code"], "recovery_required")
+        self.assertEqual(len(attempted), 1)
+        self.assertEqual(self.storage.completed, [])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_retained_code_without_durable_evidence_requires_inspection(self):
+        self._uncertain_delete("committed_stage_retained")
+
+    def test_removed_with_pending_intent_never_claims_retained_or_saved(self):
+        self._uncertain_delete("removed_intent_pending")
+
+    def test_unknown_final_error_never_reuses_consent(self):
+        self._uncertain_delete("verification_failed")
+        phrases = ("manual inspection", "manual inspection", "人工檢查", "人工檢查", "人工检查")
+        for language, phrase in zip(native_video._LANG, phrases, strict=True):
+            with self.subTest(language=language):
+                view = self.call("refresh", language=language)
+                self.assertEqual(view["status_code"], "recovery_required")
+                self.assertIn(phrase, view["status"])
+                self.assertNotIn("/private/", view["status"])
+                self.assertFalse(view["region_authorized"])
+                self.assertFalse(view["can_delete_original"])
+
+    def test_cache_reply_requires_boolean_and_does_not_retry(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        token = self.call("review-clear-cache", "0")["confirmation"]["token"]
+        before = self.repo.read(GAME, "video")
+        original = self.storage.handle
+
+        def malformed(action, **kwargs):
+            result = original(action, **kwargs)
+            if action == "confirm-review" and result.get("status") == "ok":
+                result["info"]["persistent_cache"] = 0
+            return result
+
+        with patch.object(self.storage, "handle", side_effect=malformed):
+            view = self.call("confirm-review", token)
+        self.assertEqual(view["status_code"], "save_uncertain")
+        self.assertFalse(view["region_authorized"])
+        self.assertNotIn("confirmation", self.call("confirm-review", token))
+        self.assertEqual(self.storage.completed, ["review-cache"])
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+
+    def test_storage_success_requires_exact_readback(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.storage.results.add(GAME)
+        first = self.call("review-delete", "0")["confirmation"]["token"]
+        second = self.call("confirm-review", first)["confirmation"]["token"]
+        original_handle, original_read = self.storage.handle, self.repo.read
+        completed = []
+
+        def handle(action, **kwargs):
+            result = original_handle(action, **kwargs)
+            if action == "confirm-review" and result.get("status") == "ok":
+                completed.append(True)
+            return result
+
+        def read(game, domain):
+            if completed and domain == "video":
+                raise OSError("synthetic")
+            return original_read(game, domain)
+
+        with patch.object(self.storage, "handle", side_effect=handle), patch.object(self.repo, "read", side_effect=read):
+            view = self.call("confirm-review", second)
+        self.assertEqual(view["status_code"], "recovery_required")
+        self.assertFalse(view["can_delete_original"])
+        self.assertIsNone(self.video._permit)
+        self.assertEqual(self.storage.completed, ["review-delete"])
+        self.assertEqual(original_read(GAME, "video")[1]["clips"][0]["path"], "")
+        self.assertNotIn("confirmation", self.call("confirm-review", second))
+
+    def test_delete_success_and_cancel_preserve_exact_storage_boundary(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        self.storage.results.add(GAME)
+        before = self.repo.read(GAME, "video")
+        first = self.call("review-delete", "0")["confirmation"]["token"]
+        self.call("cancel-review", first)
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertNotIn("confirmation", self.call("confirm-review", first))
+        first = self.call("review-delete", "0")["confirmation"]["token"]
+        second = self.call("confirm-review", first)["confirmation"]["token"]
+        self.call("cancel-review", second)
+        self.assertEqual(self.repo.read(GAME, "video"), before)
+        self.assertNotIn("confirmation", self.call("confirm-review", second))
+        first = self.call("review-delete", "0")["confirmation"]["token"]
+        second = self.call("confirm-review", first)["confirmation"]["token"]
+        view = self.call("confirm-review", second)
+        self.assertEqual(view["status_code"], "saved")
+        revision, state = self.repo.read(GAME, "video")
+        expected = copy.deepcopy(before[1])
+        expected["clips"][0]["path"], expected["clips"][0]["area"] = "", None
+        self.assertEqual((revision, state), (before[0] + 1, expected))
+        self.assertFalse(view["region_authorized"])
+        self.assertEqual(self.storage.completed, ["review-delete"])
+        self.call("confirm-review", second)
+        self.assertEqual(self.storage.completed, ["review-delete"])
 
     def test_recheck_is_explicit_read_only_and_uses_a_new_job(self):
         original = self.prepare_recheck()

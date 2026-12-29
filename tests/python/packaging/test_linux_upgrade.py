@@ -351,6 +351,43 @@ class ProfileProbeContractTests(unittest.TestCase):
                 fixture.reject_unplanned_reset(child)
         child.request.assert_called_once_with("profile_reset", {"confirmed": True})
 
+    # OpenAI-Codex_ResetReplayAS: A faulty cancellation retaining the plan must be detected.
+    def test_cancelled_plan_cannot_be_replayed_in_the_same_engine(self):
+        fixture = object.__new__(probe.ProfileFixture)
+        fixture.root = object()
+        fixture.unchanged = Mock()
+        pending = False
+        notice = {"reset": True, "accepted": False, "updates": False, "lang": 0,
+                  "remember": False, "stamp": "a" * 64}
+
+        def faulty_engine(op, params):
+            nonlocal pending
+            if op == "profile_check":
+                pending = True
+                return notice
+            if op == "profile_reset" and params["confirmed"] is True and pending:
+                pending = False
+                return dict(notice, reset=False)
+            # Simulate the defect: a cancelled plan remains usable.
+            return None
+
+        with patch.object(probe, "ProfileProbe") as factory, \
+                patch.object(probe, "fixture_snapshot", return_value={"canary": b"unchanged"}):
+            child = factory.return_value.__enter__.return_value
+            child.request.side_effect = faulty_engine
+            with self.assertRaisesRegex(ValueError, "^unplanned_reset$"):
+                fixture.exercise(object(), {}, 0)
+        factory.assert_called_once()
+        self.assertEqual([call.args for call in child.request.call_args_list], [
+            ("profile_reset", {"confirmed": True}),
+            ("profile_check", {}),
+            ("profile_reset", {"confirmed": False}),
+            ("profile_reset", {"confirmed": True}),
+        ])
+        child.stop.assert_not_called()
+
+
+
     def test_view_rejects_boolean_numbers_and_unexpected_fields(self):
         view = {"reset": True, "accepted": False, "updates": False, "lang": 0,
                 "remember": False, "stamp": "a" * 64}
@@ -471,3 +508,4 @@ if __name__ == "__main__":
 
 # OpenAI-Codex_UpgradeLinuxAQ
 # OpenAI-Codex_UpgradeTarAR
+# OpenAI-Codex_ResetReplayAS

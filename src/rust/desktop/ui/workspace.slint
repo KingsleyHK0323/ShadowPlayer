@@ -335,8 +335,9 @@ export component WorkspacePage inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: parent.height;
-        padding: 8px;
-        spacing: 6px;
+        // OpenAI-Codex_WorkspaceFitAS: Keep Files controls inside short viewports.
+        padding: root.section == 0 && root.height < 480px ? 4px : 8px;
+        spacing: root.section == 0 && root.height < 480px ? 3px : 6px;
         if Desk.confirming : Rectangle {
             background: #302519;
             border-color: #ffce8d;
@@ -383,7 +384,7 @@ export component WorkspacePage inherits Rectangle {
             workspace-content := VerticalLayout {
                 width: max(0px, workspace-scroll.width - 8px);
                 height: self.preferred-height;
-                spacing: root.height < 480px ? 8px : 12px;
+                spacing: root.height < 480px ? (root.section == 0 ? 4px : 8px) : 12px;
                 if root.section == 0 && Desk.root-index >= 0 && !root.database && Desk.files.length > 0 : Text {
                     text: Desk.tx("For Database, open a .sqlite3 file in Files or select New SQLite database.", "For Database, open a .sqlite3 file in Files or select New SQLite database.", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "使用“数据库”前，请在“文件”中打开 .sqlite3 文件，或选择“新增 SQLite 数据库”。");
                     color: #a8bbc5;
@@ -600,7 +601,9 @@ export component WorkspacePage inherits Rectangle {
                     }
                 }
                 if root.section == 0 : VerticalLayout {
-                    spacing: 8px;
+                    // OpenAI-Codex_WorkspaceFitAS: Reserve space below the ZIP row.
+                    spacing: root.height < 480px ? 3px : 8px;
+                    padding-bottom: root.height < 480px ? 8px : 0px;
                     Text {
                         text: Desk.tx("ZIP packages", "ZIP packages", "ZIP 資料包", "ZIP 資料包", "ZIP 数据包");
                         color: #eef5fa;
@@ -609,6 +612,8 @@ export component WorkspacePage inherits Rectangle {
                     }
                     HorizontalLayout {
                         spacing: 8px;
+                        min-height: max(44px, max(load_zip_button.min-height, export_zip_button.min-height));
+                        vertical-stretch: 0;
                         load_zip_button := WorkButton {
                             label: Desk.tx("Load ZIP", "Load ZIP", "載入 ZIP", "載入 ZIP", "载入 ZIP");
                             selected: root.zip-mode == 1;

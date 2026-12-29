@@ -87,11 +87,35 @@ class NativeProfileTests(unittest.TestCase):
                 self.profile.handle("profile_reset", {"confirmed": False})
             self.assertEqual(error.exception.code, "confirmation_required")
             complete.assert_not_called()
+            # OpenAI-Codex_ResetOnceAS: Cancellation invalidates the original plan.
+            with self.assertRaises(native.ProfileError) as error:
+                self.profile.handle("profile_reset", {"confirmed": True})
+            self.assertEqual(error.exception.code, "no_pending_reset")
+            complete.assert_not_called()
+            replacement = plan(items=("notice",), completed=False)
+            self.state = (replacement, {}, None)
+            self.assertTrue(self.profile.handle("profile_check", {})["reset"])
             self.state = (plan(), {}, None)
             self.assertFalse(self.profile.handle("profile_reset", {"confirmed": True})["reset"])
-            complete.assert_called_once_with(pending, confirmed=True)
-            with self.assertRaises(native.ProfileError):
+            complete.assert_called_once_with(replacement, confirmed=True)
+            with self.assertRaises(native.ProfileError) as error:
                 self.profile.handle("profile_reset", {"confirmed": True})
+            self.assertEqual(error.exception.code, "no_pending_reset")
+            complete.assert_called_once()
+
+    # OpenAI-Codex_ResetOnceAS: Malformed reset requests also consume the plan.
+    def test_invalid_reset_consumes_pending_plan(self):
+        self.state = (plan(items=("preferences",), completed=False), {}, None)
+        for params in ({}, {"confirmed": 1}, {"confirmed": True, "extra": True}):
+            with self.subTest(params=params), mock.patch.object(reset, "complete_upgrade_reset") as complete:
+                self.assertTrue(self.profile.handle("profile_check", {})["reset"])
+                with self.assertRaises(native.ProfileError) as error:
+                    self.profile.handle("profile_reset", params)
+                self.assertEqual(error.exception.code, "invalid_params")
+                with self.assertRaises(native.ProfileError) as error:
+                    self.profile.handle("profile_reset", {"confirmed": True})
+                self.assertEqual(error.exception.code, "no_pending_reset")
+                complete.assert_not_called()
 
     def test_legacy_state_blocks_accept_and_all_writes(self):
         self.state = (plan(items=("preferences",), completed=False), {}, None)
@@ -450,6 +474,30 @@ class ProfileTransactionTests(unittest.TestCase):
 
     def saved(self):
         return json.loads((self.directory / "app-preferences.json").read_text(encoding="utf-8"))
+    def test_cancelled_reset_requires_fresh_review_and_preserves_unrelated_file(self):
+        # OpenAI-Codex_ResetOnceAS: Only the synthetic legacy notice may be reset.
+        with reset._Store(self.directory, create=True) as store:
+            store.create_file("notice-acceptance.json", b'{"version":"2026-12-13-r1"}')
+        unrelated = self.directory / "unrelated.txt"
+        unrelated.write_bytes(b"synthetic unrelated fixture")
+        notice = self.directory / "notice-acceptance.json"
+        before = notice.read_bytes()
+        self.assertTrue(self.first.handle("profile_check", {})["reset"])
+        with self.assertRaises(native.ProfileError) as error:
+            self.first.handle("profile_reset", {"confirmed": False})
+        self.assertEqual(error.exception.code, "confirmation_required")
+        with self.assertRaises(native.ProfileError) as error:
+            self.first.handle("profile_reset", {"confirmed": True})
+        self.assertEqual(error.exception.code, "no_pending_reset")
+        self.assertEqual(notice.read_bytes(), before)
+        self.assertEqual(unrelated.read_bytes(), b"synthetic unrelated fixture")
+        self.assertTrue(self.first.handle("profile_check", {})["reset"])
+        self.assertFalse(self.first.handle("profile_reset", {"confirmed": True})["reset"])
+        self.assertFalse(notice.exists())
+        self.assertEqual(unrelated.read_bytes(), b"synthetic unrelated fixture")
+        with self.assertRaises(native.ProfileError) as error:
+            self.first.handle("profile_reset", {"confirmed": True})
+        self.assertEqual(error.exception.code, "no_pending_reset")
 
     def test_language_only_requires_existing_current_preference_consent(self):
         self.first.handle("profile_preferences", {"remember": True, "lang": 0})

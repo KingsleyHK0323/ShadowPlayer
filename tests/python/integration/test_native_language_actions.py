@@ -223,5 +223,45 @@ class NativeLanguageActionsTests(unittest.TestCase):
         self.assertRegex(hit, r"\benabled\s*:\s*root\.available\s*;")
         self.assertRegex(hit, r"\broot\.checked\s*=\s*!\s*root\.checked\s*;")
 
+    def test_binding_conflict_notice_follows_display_language(self):
+        # OpenAI-Codex_ConflictLocaleAS: Translate only the fixed service notice.
+        knowledge = read_ui("game_knowledge.slint")
+        notice = one_block(
+            knowledge, r'\bif\s+row\.conflict-text\s*!=\s*""\s*:\s*BodyText\s*\{'
+        )
+        self.assertIn(
+            'value: Desk.tx("Conflicting binding", "Conflicting binding", "配置衝突", "配置衝突", "配置冲突");',
+            notice,
+        )
+        self.assertRegex(notice, r"\bwarning\s*:\s*true\s*;")
+        self.assertNotRegex(knowledge, r"\b(?:value|caption|text)\s*:[^;]*\brow\.conflict-text\b")
+        self.assertIn('caption: row.title + " · " + row.id;', knowledge)
+        self.assertIn('root.binding-conflicts[root.conflict-position].title', knowledge)
+        self.assertIn('root.binding-conflicts[root.conflict-position].id', knowledge)
+        self.assertIn('root.navigate("locate", root.binding-conflicts[root.conflict-position].id)', knowledge)
+        state = read_ui("state.slint")
+        translate = one_block(state, r"\bfunction\s+tx\s*\([^)]*\)\s*->\s*string\s*\{")
+        for index, name in enumerate(("gb", "hk", "tw", "cn"), start=1):
+            self.assertRegex(translate, rf"\bif\s*\(\s*lang\s*==\s*{index}\s*\)\s*\{{\s*return\s+{name}\s*;")
+        self.assertRegex(translate, r"\breturn\s+us\s*;")
+
+
+
+    def test_selected_binding_summary_preserves_values_without_duplicates(self):
+        # OpenAI-Codex_ConflictLocaleAS: Inspect presentation wiring without changing data.
+        knowledge = read_ui("game_knowledge.slint")
+        join = one_block(knowledge, r"\bfunction\s+join-summary\s*\([^)]*\)\s*->\s*string\s*\{")
+        self.assertRegex(join, r'if\s*\(left\s*==\s*""\)\s*\{\s*return\s+right\s*;')
+        self.assertRegex(join, r'if\s*\(right\s*==\s*""\)\s*\{\s*return\s+left\s*;')
+        self.assertIn('return left + " · " + right;', join)
+        self.assertIn("row.detail-texts[root.display-language]", knowledge)
+        self.assertIn(": row.detail", knowledge)
+        self.assertIn("root.join-summary(row.profile, row.combination != row.detail ? row.combination : \"\")", knowledge)
+        self.assertIn("root.join-summary(row.duration, row.device)", knowledge)
+        self.assertRegex(knowledge, r'root\.game-id\s*!=\s*""\s*&&\s*!root\.reviewing\s*&&\s*\(row\.profile')
+        self.assertNotIn('row.profile + " · " + row.combination', knowledge)
+
+
+
 if __name__ == "__main__":
     unittest.main()

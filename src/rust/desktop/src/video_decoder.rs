@@ -1696,6 +1696,16 @@ fn video_command(program: &Path, root: &Path, file: &File, format: &str, stream:
     Ok(command)
 }
 
+// OpenAI-Codex_AviClockAS: The absolute source-clock trim owns the output boundary.
+// A second relative -t can round to zero/one ticks on coarse clocks and drop
+// an authorized frame. Keep the frame cap and the worker deadline instead.
+fn decode_output_options(command: &mut Command, filter: &str, limit: u64) -> VideoResult<()> {
+    let cap = limit.checked_add(1).ok_or("decode_limit")?.to_string();
+    command.args(["-vf", filter, "-fps_mode", "passthrough", "-threads", "1",
+        "-frames:v", &cap, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+    Ok(())
+}
+
 // Measure the first decoded presentation timestamp without retaining source pixels.
 // The sole output pixel is overwritten before it crosses the process boundary.
 fn video_origin(program: &Path, root: &Path, file: &File, format: &str, stream: u32,
@@ -1770,9 +1780,7 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
     let mut command = video_command(&ffmpeg, &tools.install_root, &file, format, stream)?;
     let r = request.rect;
     let filter = time_filter(decode_start_ms, request.end_ms, r, timebase, origin)?;
-    let end = format!("{}.{:03}", request.end_ms / 1000, request.end_ms % 1000);
-    command.args(["-vf", &filter, "-fps_mode", "passthrough", "-threads", "1", "-t", &end,
-        "-frames:v", &(limit + 1).to_string(), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+    decode_output_options(&mut command, &filter, limit)?;
     let (mut process, mut output, stderr) = Process::spawn(command, Arc::clone(&control))?;
     let stderr = stderr.ok_or("process_start")?;
     let (stamp_send, stamp_receive) = mpsc::channel();
@@ -1821,7 +1829,7 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
         }
         process.finish(&control)?;
         if !emitted { return Err("empty_clip"); }
-        // EOF or -t may end before the requested video boundary. Only the
+        // EOF may precede the requested video boundary. Only the
         // last frame actually read can prove coverage of the half-open end.
         if !stamp_covers_end(last_stamp.ok_or("timestamp")?, request.end_ms)? {
             return Err("timestamp");
@@ -1831,6 +1839,12 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
     // Kill/reap before joining the log reader on every error path.
     drop(process);
     let log_result = logger.join().unwrap_or(Err("worker_failed"));
+    // A logged frame without a matching output frame cannot establish coverage.
+    // Preserve cancellation and resource errors on interrupted paths.
+    if result.is_ok() || result == Err("empty_clip") {
+        log_result?;
+        if stamp_receive.try_recv().is_ok() { return Err("timestamp"); }
+    }
     result?;
     log_result?;
     // Recheck the same open handle and its name before any result is final.
@@ -2289,6 +2303,29 @@ mod tests {
     }
 
     #[test]
+    fn coarse_clock_uses_only_the_absolute_trim_boundary() {
+        let rect = Rect { x: 0, y: 0, w: 8, h: 8 };
+        for (start, end, first, last) in [(113, 587, 1, 2), (0, 501, 0, 2), (0, 500, 0, 1)] {
+            let filter = time_filter(start, end, rect, (1, 2), 120).unwrap();
+            assert!(filter.starts_with(&format!("trim=start_pts={}:end_pts={},", 120 + first, 120 + last)));
+            let mut command = Command::new("unused");
+            decode_output_options(&mut command, &filter, 6).unwrap();
+            let args = command.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(args, ["-vf", filter.as_str(), "-fps_mode", "passthrough", "-threads", "1",
+                "-frames:v", "7", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+            assert!(!args.contains(&"-t"));
+        }
+        assert_eq!(time_filter(113, 390, rect, (1, 2), 120), Err("empty_clip"));
+        let first = Stamp { index: 0, pts: 0, duration: 1, numerator: 1, denominator: 2 };
+        assert_eq!(stamp_covers_end(first, 500), Ok(true));
+        assert_eq!(stamp_covers_end(first, 501), Ok(false));
+        let second = Stamp { pts: 1, ..first };
+        assert_eq!(stamp_covers_end(second, 587), Ok(true));
+        assert_eq!(stamp_covers_end(second, 1001), Ok(false));
+        assert_eq!(decode_output_options(&mut Command::new("unused"), "", u64::MAX), Err("decode_limit"));
+    }
+
+    #[test]
     fn trim_ticks_respect_half_open_video_time() {
         assert_eq!(trim_ticks(0, 1000, (1, 2)), Ok((0, 2)));
         assert_eq!(trim_ticks(113, 587, (1, 2)), Ok((1, 2)));
@@ -2399,3 +2436,4 @@ mod tests {
         assert!(!local_absolute(Path::new("/clips/*.mp4")));
     }
 }
+// OpenAI-Codex_AviClockAS

@@ -1919,6 +1919,76 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(self.repo.writes, writes)
         self.assertEqual(self.repo.values[game], (alternate_revision, alternate))
 
+    def test_selected_binding_copy_is_localized_without_changing_user_data(self):
+        # OpenAI-Codex_BindingCopyAS: The saved controls, not user captions, supply all languages.
+        self.create_game("Private game")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        controls = [{"source": "keyboard", "code": "A", "slot": None},
+                    {"source": "mouse", "code": "left", "slot": None},
+                    {"source": "controller", "code": "a", "slot": 15}]
+        raw = json.dumps([{"duration_ms": 10, "controls": controls}] * 9)
+        name = "Keyboard Mouse Controller 原名"
+        self.call("new")
+        self.confirm(self.call("save", edits={"binding-action": name, "strokes": raw}))
+        self.call("new")
+        other = json.dumps([{"duration_ms": 20, "controls": [
+            {"source": "keyboard", "code": "B", "slot": None}]}])
+        rows = self.confirm(self.call("save", edits={"binding-action": "Other", "strokes": other}))["rows"]
+        selected_id = next(row["id"] for row in rows if row["title"] == name)
+        snapshot = self.call("select", selected_id)
+        reads, writes = list(self.repo.reads), list(self.repo.writes)
+        display = self.service._display_schema(snapshot)
+        selected = next(row for row in snapshot["rows"] if row["id"] == selected_id)
+        texts = display["rows"][selected_id]["binding_texts"]
+        self.assertEqual(len(texts), 5)
+        self.assertEqual(selected["detail"], selected["combination"])
+        self.assertEqual(selected["detail"], texts[LANGUAGES.index(self.language)])
+        self.assertEqual(selected["title"], name)
+        self.assertTrue(all("binding_texts" not in row for key, row in display["rows"].items()
+                            if key != selected_id))
+        self.assertEqual((display["rows"][selected_id]["detail_key"],
+                          display["rows"][selected_id]["value"]), ("", ""))
+        for language, text in zip(LANGUAGES, texts):
+            self.assertEqual(text, knowledge._stroke_summary(knowledge._strokes(raw), language))
+            self.assertIn(knowledge._t(language, "key-source"), text)
+            self.assertIn(knowledge._t(language, "mouse-source"), text)
+            self.assertIn(knowledge._t(language, "controller-source") + "[16]", text)
+            self.assertIn(knowledge._t(language, "more-strokes") + ": 1", text)
+            self.assertNotIn(name, text)
+            self.assertTrue(text and "\0" not in text and len(text.encode("utf-8")) <= 4096)
+        self.assertEqual((self.repo.reads, self.repo.writes), (reads, writes))
+
+        # Refreshing in each language preserves the same saved row and portable strokes.
+        for language in LANGUAGES:
+            self.language = language
+            current = self.call("refresh")
+            projection = self.service._display_schema(current)
+            row = next(row for row in current["rows"] if row["id"] == selected_id)
+            self.assertEqual(row["title"], name)
+            self.assertEqual(row["detail"], texts[LANGUAGES.index(language)])
+            self.assertEqual(row["combination"], row["detail"])
+            self.assertEqual(projection["rows"][selected_id]["binding_texts"], texts)
+        self.assertEqual(self.repo.writes, writes)
+
+        stale = copy.deepcopy(current)
+        next(row for row in stale["rows"] if row["id"] == selected_id)["detail"] = "unverified"
+        self.assertNotIn("binding_texts", self.service._display_schema(stale)["rows"][selected_id])
+        self.service._uncertain = True
+        try:
+            self.assertNotIn("binding_texts", self.service._display_schema(current)["rows"][selected_id])
+        finally:
+            self.service._uncertain = False
+        self.call("edit", edits={"binding-action": "Unsaved name"})
+        review = self.call("save")
+        self.assertTrue(review["reviewing"])
+        self.assertIsNone(self.service._display_schema(review))
+        cancelled = self.call("cancel-review")
+        self.assertEqual(next(row["title"] for row in cancelled["rows"] if row["id"] == selected_id), name)
+        self.assertEqual(self.repo.writes, writes)
+
+
+
     def test_controller_binding_list_shows_one_based_slot(self):
         self.create_game("Game")
         self.call("section", "1")
@@ -1938,3 +2008,4 @@ if __name__ == "__main__":
 # OpenAI-Codex_RestoreKnowledgeY
 # OpenAI-Codex_GamePublishAE
 # OpenAI-Codex_RequiredFieldAH
+# OpenAI-Codex_BindingCopyAS

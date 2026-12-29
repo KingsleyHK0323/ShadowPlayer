@@ -1,3 +1,4 @@
+// OpenAI-Codex_RoundStatsAS
 // OpenAI-Codex_PenGuideX
 // OpenAI-Codex_BindingUI
 // OpenAI-Codex_Design02
@@ -246,6 +247,43 @@ struct BindingDraft {
     reverse: bool,
     zero-max: bool,
     present: bool,
+}
+// OpenAI-Codex_RoundStatsAS: Keep each statistic and its value together.
+component RoundStatLabel inherits Text {
+    color: #eef5fa;
+    font-size: 15px;
+    wrap: word-wrap;
+}
+component RoundStatistics inherits Rectangle {
+    property <bool> stacked: root.width < sample-label.preferred-width
+        + hit-label.preferred-width + round-label.preferred-width + 16px;
+    preferred-height: root.stacked
+        ? sample-label.preferred-height + hit-label.preferred-height + round-label.preferred-height + 4px
+        : max(sample-label.preferred-height, max(hit-label.preferred-height, round-label.preferred-height));
+    min-height: self.preferred-height;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    sample-label := RoundStatLabel {
+        x: 0px;
+        y: 0px;
+        width: min(root.width, self.preferred-width);
+        height: self.preferred-height;
+        text: Desk.tx("Samples: \{Desk.samples}", "Samples: \{Desk.samples}", "樣本：\{Desk.samples}", "樣本：\{Desk.samples}", "样本：\{Desk.samples}");
+    }
+    hit-label := RoundStatLabel {
+        x: root.stacked ? 0px : sample-label.width + 8px;
+        y: root.stacked ? sample-label.height + 2px : 0px;
+        width: min(root.width, self.preferred-width);
+        height: self.preferred-height;
+        text: Desk.tx("Hits: \{Desk.hits}", "Hits: \{Desk.hits}", "命中：\{Desk.hits}", "命中：\{Desk.hits}", "命中：\{Desk.hits}");
+    }
+    round-label := RoundStatLabel {
+        x: root.stacked ? 0px : sample-label.width + hit-label.width + 16px;
+        y: root.stacked ? sample-label.height + hit-label.height + 4px : 0px;
+        width: min(root.width, self.preferred-width);
+        height: self.preferred-height;
+        text: Desk.tx("Rounds: \{Desk.rounds}", "Rounds: \{Desk.rounds}", "回合：\{Desk.rounds}", "回合：\{Desk.rounds}", "回合：\{Desk.rounds}");
+    }
 }
 export component PracticePage inherits Rectangle {
     background: #0c1014;
@@ -1416,12 +1454,7 @@ export component PracticePage inherits Rectangle {
                         invoke => { root.release-input(); Desk.action("page", "2"); }
                     }
                 }
-                Text {
-                    text: Desk.tx("Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "Samples: \{Desk.samples}  ·  Hits: \{Desk.hits}  ·  Rounds: \{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "樣本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}", "样本：\{Desk.samples}  ·  命中：\{Desk.hits}  ·  回合：\{Desk.rounds}");
-                    color: #eef5fa;
-                    font-size: 15px;
-                    wrap: word-wrap;
-                }
+                RoundStatistics {}
                 Text {
                     text: Desk.status;
                     color: #a8bbc5;

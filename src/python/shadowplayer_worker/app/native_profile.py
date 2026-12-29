@@ -283,11 +283,12 @@ class NativeProfile:
                 self._language = None
             return self._publish_view(plan, preferences, decision)
         if op == "profile_reset":
+            # OpenAI-Codex_ResetOnceAS: Every attempt consumes the reviewed plan.
+            plan, self._plan = self._plan, None
             _params(params, ("confirmed",))
             _confirmed(params["confirmed"])
-            if self._plan is None or not self._plan.items:
+            if plan is None or not plan.items:
                 raise ProfileError("no_pending_reset")
-            plan, self._plan = self._plan, None
             if reset.complete_upgrade_reset(plan, confirmed=True) is not True:
                 raise ProfileError("storage_unavailable")
             self._accepted = False
