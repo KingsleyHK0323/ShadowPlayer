@@ -3,6 +3,7 @@
 # Modified by: OpenAI-Codex_FfmpegBuildQ
 # Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
 # Modified by: OpenAI-Codex_FfmpegRepair
+# Modified by: OpenAI-Codex_FfmpegTiming
 """Build pinned FFmpeg command-line tools on GitHub-hosted x64 runners."""
 
 from __future__ import annotations
@@ -473,10 +474,12 @@ def synthetic_ivf(work: Path) -> Path:
     return ivf
 
 
-def probe_schema(report: str, codec: str) -> bool:
-    """Accept only the bounded ffprobe schema for the fixed synthetic fixtures."""
-    if codec not in ("mpeg4", "ffv1", "vp8") or not isinstance(report, str) or len(report) > 16384:
-        return False
+def probe_issue(report: str, codec: str) -> str | None:
+    """Return a fixed reason for an invalid decoded-stream report."""
+    if codec not in ("mpeg4", "ffv1", "vp8"):
+        return "codec"
+    if not isinstance(report, str) or len(report) > 16384:
+        return "fields"
 
     def unique(pairs):
         obj = dict(pairs)
@@ -489,19 +492,35 @@ def probe_schema(report: str, codec: str) -> bool:
 
     try:
         doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
-        if type(doc) is not dict or not {"streams"} <= doc.keys() <= {"streams", "programs", "stream_groups"}:
-            return False
+        if type(doc) is not dict or not {"streams", "frames"} <= doc.keys() <= {
+                "streams", "frames", "programs", "stream_groups"}:
+            return "fields"
         if any(type(doc[key]) is not list or doc[key] for key in ("programs", "stream_groups") if key in doc):
-            return False
-        streams = doc["streams"]
+            return "fields"
+        streams, frames = doc["streams"], doc["frames"]
         if type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict:
-            return False
+            return "fields"
         stream = streams[0]
-        return (type(stream.get("width")) is int and type(stream.get("height")) is int and
-                stream == {"codec_name": codec, "width": 64, "height": 48,
-                           "nb_read_frames": "2", "r_frame_rate": "2/1"})
+        if set(stream) != {"codec_name", "width", "height", "nb_read_frames"}:
+            return "fields"
+        if stream["codec_name"] != codec:
+            return "codec"
+        if (type(stream["width"]) is not int or type(stream["height"]) is not int
+                or stream["width"] != 64 or stream["height"] != 48 or stream["nb_read_frames"] != "2"):
+            return "fields"
+        if (type(frames) is not list or len(frames) != 2
+                or any(type(frame) is not dict or set(frame) != {"pts_time"} for frame in frames)):
+            return "fields"
+        # OpenAI-Codex_FfmpegTiming: Check decoded timestamps, not container rate hints.
+        if [frame["pts_time"] for frame in frames] != ["0.000000", "0.500000"]:
+            return "timing"
+        return None
     except (ValueError, TypeError):
-        return False
+        return "fields"
+
+
+def probe_schema(report: str, codec: str) -> bool:
+    return probe_issue(report, codec) is None
 
 
 def encode_fixture(ffmpeg: Path, fixture: Path, ivf: Path, extension: str, muxer: str, codec: str) -> None:
@@ -518,12 +537,33 @@ def encode_fixture(ffmpeg: Path, fixture: Path, ivf: Path, extension: str, muxer
 
 
 def probe_fixture(ffprobe: Path, fixture: Path, demuxer: str, codec: str) -> None:
-    with fixture.open("rb") as incoming:
-        report = run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
-                      "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
-                      "stream=codec_name,width,height,nb_read_frames,r_frame_rate",
-                      "-of", "json", "-i", "fd:"], stdin=incoming, timeout=60)
-    require(probe_schema(report, codec), "Synthetic seekable probe mismatch")
+    # OpenAI-Codex_FfmpegTiming: Keep command, input and process failures distinct.
+    try:
+        command_info = ffprobe.lstat()
+        if (not stat.S_ISREG(command_info.st_mode) or ffprobe.is_symlink()
+                or getattr(command_info, "st_file_attributes", 0) & 0x400):
+            raise StageFailure("synthetic-probe-command")
+    except OSError:
+        raise StageFailure("synthetic-probe-command") from None
+    try:
+        info = fixture.lstat()
+        if (not stat.S_ISREG(info.st_mode) or fixture.is_symlink() or not 0 < info.st_size <= 1048576
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise StageFailure("synthetic-probe-path")
+        incoming = fixture.open("rb")
+    except OSError:
+        raise StageFailure("synthetic-probe-path") from None
+    with incoming:
+        try:
+            report = run([str(ffprobe), "-v", "error", "-protocol_whitelist", "fd",
+                          "-f", demuxer, "-select_streams", "v:0", "-count_frames", "-show_entries",
+                          "stream=codec_name,width,height,nb_read_frames:frame=pts_time",
+                          "-of", "json", "-i", "fd:"], stdin=incoming, timeout=60)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise StageFailure("synthetic-probe-process") from None
+    reason = probe_issue(report, codec)
+    if reason is not None:
+        raise StageFailure("synthetic-probe-" + reason)
 
 
 def decode_fixture(ffmpeg: Path, fixture: Path, rgb: Path, demuxer: str) -> None:
@@ -560,7 +600,8 @@ FAILURE_CODES = frozenset({
     "gpg-discovery", "signature-verify", "signature-primary-invalid", "signature-status-revoked",
     "signature-status-expired", "signature-status-bad-signature", "signature-status-invalid",
     "toolchain", "source-extract", "compile", "binary-name", "binary-verify", "binary-digest",
-    "synthetic-smoke", "windows-toolchain-path", "windows-gcc-target", "linux-gcc-target",
+    "synthetic-smoke", "synthetic-probe-command", "synthetic-probe-path", "synthetic-probe-process",
+    "synthetic-probe-codec", "synthetic-probe-timing", "synthetic-probe-fields", "windows-toolchain-path", "windows-gcc-target", "linux-gcc-target",
     "windows-configure", "windows-make", "linux-configure", "linux-make", "linux-readelf",
     "windows-objdump", "windows-pkgconf", "windows-compiler-version", "linux-compiler-version",
     "compiler-identity", "fixture-pillow-import", "fixture-pillow-location", "fixture-pillow-version",

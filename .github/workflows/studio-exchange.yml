@@ -130,6 +130,9 @@ jobs:
               "tests.python.workspace.test_game_knowledge",
               "tests.python.learning.test_video_learning",
           ]
+          # OpenAI-Codex_StudioExchangeOnce: Require exactly seven distinct modules.
+          if len(modules) != 7 or len(set(modules)) != 7:
+              raise SystemExit("Unexpected studio test module list")
           unittest.main(module=None, argv=["unittest", "-v", *modules])
           '@
           & python -B -c $code
@@ -271,13 +274,10 @@ jobs:
               "tests.python.workspace.test_video_evidence",
               "tests.python.workspace.test_game_knowledge",
               "tests.python.learning.test_video_learning",
-              "tests.python.workspace.test_game_bindings",
-              "tests.python.workspace.test_learning_store_v2",
-              "tests.python.workspace.test_studio_repository",
-              "tests.python.workspace.test_video_evidence",
-              "tests.python.workspace.test_game_knowledge",
-              "tests.python.learning.test_video_learning",
           ]
+          # OpenAI-Codex_StudioExchangeOnce: Require exactly seven distinct modules.
+          if len(modules) != 7 or len(set(modules)) != 7:
+              raise SystemExit("Unexpected studio test module list")
           unittest.main(module=None, argv=["unittest", "-v", *modules])
           '@
           & python -B -c $code
@@ -438,6 +438,9 @@ jobs:
           modules = [
               "tests.python.integration.test_verify_studio_exchange",
           ]
+          # OpenAI-Codex_StudioExchangeOnce: Verify only the return contract.
+          if modules != ["tests.python.integration.test_verify_studio_exchange"]:
+              raise SystemExit("Unexpected studio return test module list")
           unittest.main(module=None, argv=["unittest", "-v", *modules])
           '@
           & python -B -c $code

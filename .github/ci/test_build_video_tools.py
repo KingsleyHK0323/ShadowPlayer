@@ -3,6 +3,7 @@
 # Modified by: OpenAI-Codex_FfmpegBuildQ
 # Modified by: OpenAI-Codex_FfmpegBuildQ (fixed hosted diagnostics)
 # Modified by: OpenAI-Codex_FfmpegRepair
+# Modified by: OpenAI-Codex_FfmpegTiming
 """Offline contracts for the hosted FFmpeg builder. No network or compilation."""
 
 import hashlib
@@ -49,20 +50,63 @@ class VideoContractTests(unittest.TestCase):
                 self.assertFalse(video.protocol_schema(bad))
 
     def test_probe_schema_rejects_unexpected_or_ambiguous_fields(self):
-        stream = {"codec_name": "mpeg4", "width": 64, "height": 48,
-                  "nb_read_frames": "2", "r_frame_rate": "2/1"}
-        report = json.dumps({"streams": [stream], "programs": [], "stream_groups": []})
+        stream = {"codec_name": "mpeg4", "width": 64, "height": 48, "nb_read_frames": "2"}
+        frames = [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]
+        doc = {"streams": [stream], "frames": frames, "programs": [], "stream_groups": []}
+        report = json.dumps(doc)
         self.assertTrue(video.probe_schema(report, "mpeg4"))
-        for bad in (json.dumps({"streams": [stream, stream]}),
-                    json.dumps({"streams": [{**stream, "width": 64.0}]}),
-                    json.dumps({"streams": [{**stream, "extra": 1}]}),
-                    json.dumps({"streams": [stream], "programs": [1]}),
-                    json.dumps({"streams": [stream], "unexpected": []}),
-                    report.replace('"width": 64', '"width": 64, "width": 64'),
+        for codec in ("mpeg4", "ffv1", "vp8"):
+            self.assertIsNone(video.probe_issue(json.dumps({
+                **doc, "streams": [{**stream, "codec_name": codec}]}), codec))
+        for bad in (
+                {**doc, "streams": [stream, stream]},
+                {**doc, "streams": [{**stream, "width": 64.0}]},
+                {**doc, "streams": [{**stream, "extra": 1}]},
+                {**doc, "programs": [1]}, {**doc, "unexpected": []},
+                {**doc, "frames": frames[:1]},
+                {**doc, "frames": [{"pts_time": "0.000000", "extra": 1}, frames[1]]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(video.probe_issue(json.dumps(bad), "mpeg4"), "fields")
+        for times in (("0.500000", "0.000000"), ("0.000000", "0.000000"),
+                      ("0.000000", "0.500001"), ("0", "0.5"), ("NaN", "0.500000"),
+                      (0, 0.5), ("0.000000", None)):
+            with self.subTest(times=times):
+                changed = {**doc, "frames": [{"pts_time": value} for value in times]}
+                self.assertEqual(video.probe_issue(json.dumps(changed), "mpeg4"), "timing")
+        for bad in (report.replace('"width": 64', '"width": 64, "width": 64'),
+                    report.replace('"pts_time": "0.500000"', '"pts_time": "0.500000", "pts_time": "0.500000"'),
                     report.replace('"width": 64', '"width": NaN'), "x" * 16385):
-            with self.subTest(bad=bad[:80]):
-                self.assertFalse(video.probe_schema(bad, "mpeg4"))
-        self.assertFalse(video.probe_schema(report, "unknown"))
+            self.assertEqual(video.probe_issue(bad, "mpeg4"), "fields")
+        self.assertEqual(video.probe_issue(report, "unknown"), "codec")
+        self.assertEqual(video.probe_issue(report, "ffv1"), "codec")
+
+    def test_probe_command_path_and_process_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            command, fixture = root / "ffprobe", root / "fixture.mkv"
+            with self.assertRaises(video.StageFailure) as failure:
+                video.probe_fixture(command, fixture, "matroska", "ffv1")
+            self.assertEqual(str(failure.exception), "synthetic-probe-command")
+            command.write_bytes(b"synthetic command")
+            with self.assertRaises(video.StageFailure) as failure:
+                video.probe_fixture(command, fixture, "matroska", "ffv1")
+            self.assertEqual(str(failure.exception), "synthetic-probe-path")
+            fixture.write_bytes(b"synthetic fixture")
+            for error in (OSError("private path"), video.subprocess.CalledProcessError(1, "private"),
+                          video.subprocess.TimeoutExpired("private", 60)):
+                with self.subTest(error=type(error).__name__), patch.object(video, "run", side_effect=error):
+                    with self.assertRaises(video.StageFailure) as failure:
+                        video.probe_fixture(command, fixture, "matroska", "ffv1")
+                    self.assertEqual(str(failure.exception), "synthetic-probe-process")
+            report = json.dumps({"streams": [{"codec_name": "ffv1", "width": 64, "height": 48,
+                                               "nb_read_frames": "2"}],
+                                 "frames": [{"pts_time": "0.000000"}, {"pts_time": "0.500000"}]})
+            with patch.object(video, "run", return_value=report) as run:
+                video.probe_fixture(command, fixture, "matroska", "ffv1")
+                arguments = run.call_args.args[0]
+                self.assertIn("stream=codec_name,width,height,nb_read_frames:frame=pts_time", arguments)
+                self.assertNotIn("r_frame_rate", " ".join(arguments))
+                self.assertEqual(arguments[-2:], ["-i", "fd:"])
 
     def test_smoke_reports_each_fixed_phase(self):
         with patch.object(video, "synthetic_ivf", return_value=Path("unused")), \

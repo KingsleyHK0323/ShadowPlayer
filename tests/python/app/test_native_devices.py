@@ -4,6 +4,7 @@ OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_direction_matrix_qa
 """
 
 from dataclasses import replace
@@ -51,17 +52,36 @@ class NativeDevicesTests(unittest.TestCase):
         devices.close()
         self.assertEqual(backend.closes, 1)
 
-    def test_only_selected_bound_slots_are_read(self):
-        backend = FakeBackend({2: reading(), 5: reading()}, {2: "connected", 5: "connected"})
+    def _assert_selected_bound_slots(self, first_raw, second_raw, expected, status):
+        sample = replace(reading(), axes=(first_raw, 32767, second_raw, 32767, 32767, 32767))
+        backend = FakeBackend({2: sample, 5: sample}, {2: "connected", 5: "connected"})
         devices = NativeDevices(backend=backend)
         result = devices.handle("devices_poll", poll_params(
             (1 << 4) | (1 << 5) | 3, [[5, 5, 2], [4, 2, 0]],
         ))
         self.assertEqual(backend.calls, [((2, 5), True, True)])
-        self.assertEqual(result, {"value": 0.0, "states": [[4, "connected"], [5, "connected"]]})
-        self.assertIs(type(result["value"]), float)
+        self.assertEqual(result, {"value": expected, "states": [[4, status], [5, status]]})
+        if expected is None:
+            self.assertIsNone(result["value"])
+            self.assertEqual(backend.closes, 1)
+        else:
+            self.assertIs(type(result["value"]), float)
+            self.assertEqual(backend.closes, 0)
         devices.close()
         self.assertEqual(backend.closes, 1)
+
+    def test_only_selected_bound_slots_are_read(self):
+        for first_raw, second_raw in ((0, 65535), (65535, 0)):
+            with self.subTest(first_raw=first_raw, second_raw=second_raw):
+                self._assert_selected_bound_slots(first_raw, second_raw, None, "direction_conflict")
+
+    def test_selected_bound_slots_both_neutral(self):
+        self._assert_selected_bound_slots(32767, 32767, 0.0, "connected")
+
+    def test_selected_bound_slots_same_direction(self):
+        for raw, expected in ((0, -1.0), (65535, 1.0)):
+            with self.subTest(raw=raw):
+                self._assert_selected_bound_slots(raw, raw, expected, "connected")
 
     def test_missing_binding_and_unavailable_axis_do_not_supply_partial_values(self):
         backend = FakeBackend({2: reading((False, True, True, True, True, True))}, {2: "connected"})
