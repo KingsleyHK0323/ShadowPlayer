@@ -1,3 +1,4 @@
+//! OpenAI-Codex_BindingsHostAD
 //! OpenAI-Codex_KnowledgeLanguageAC
 //! Local game knowledge presentation and request coordination.
 //! OpenAI-Codex_StudioRust56
@@ -12,7 +13,7 @@ use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, Kno
 use serde::Deserialize;
 use serde_json::{json, Value};
 use slint::ComponentHandle;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 #[derive(Clone, Deserialize)]
@@ -93,6 +94,163 @@ fn game_id(s: &str) -> bool {
 fn item_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+// Binding controls are portable labels. No device is opened by this module.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BindingControl {
+    source: String,
+    code: String,
+    slot: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BindingStroke {
+    duration_ms: u32,
+    controls: Vec<BindingControl>,
+}
+
+fn decimal(s: &str, max: u32) -> Option<u32> {
+    let n = s.parse::<u32>().ok()?;
+    (n <= max && n.to_string() == s).then_some(n)
+}
+
+fn binding_control_valid(c: &BindingControl) -> bool {
+    let code = c.code.as_str();
+    match c.source.as_str() {
+        "keyboard" => c.slot.is_null() && (
+            (code.len() == 1 && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+            || code.strip_prefix('F').and_then(|n| decimal(n, 24)).is_some_and(|n| n >= 1)
+            || matches!(code, "Shift" | "Control" | "Alt" | "Meta" | "Space" | "Enter" |
+                "Escape" | "Tab" | "Backspace" | "Delete" | "Insert" | "Home" | "End" |
+                "PageUp" | "PageDown" | "Left" | "Right" | "Up" | "Down")),
+        "mouse" => c.slot.is_null() && matches!(code, "left" | "right" | "middle" |
+            "x1" | "x2" | "wheel_up" | "wheel_down"),
+        "controller" => c.slot.as_u64().is_some_and(|n| n <= 15) && (
+            matches!(code, "a" | "b" | "x" | "y" | "left_bumper" | "right_bumper" |
+                "left_trigger" | "right_trigger" | "start" | "back" | "left_stick" |
+                "right_stick" | "dpad_up" | "dpad_down" | "dpad_left" | "dpad_right")
+            || ["left_x", "left_y", "right_x", "right_y"].iter().any(|axis|
+                code == format!("{axis}_negative") || code == format!("{axis}_positive"))),
+        _ => false,
+    }
+}
+
+fn binding_control(source: &str, code: &str, slot: &str) -> Option<BindingControl> {
+    let slot = if source == "controller" { json!(decimal(slot, 15)?) }
+        else if slot == "-" { Value::Null } else { return None };
+    let control = BindingControl { source: source.into(), code: code.into(), slot };
+    binding_control_valid(&control).then_some(control)
+}
+
+fn binding_strokes(text: &str) -> Option<Vec<BindingStroke>> {
+    if text.is_empty() { return Some(Vec::new()); }
+    if text.len() > 65536 { return None; }
+    let strokes: Vec<BindingStroke> = serde_json::from_str(text).ok()?;
+    if strokes.is_empty() || strokes.len() > 32 { return None; }
+    for stroke in &strokes {
+        if !(1..=60000).contains(&stroke.duration_ms) || !(1..=8).contains(&stroke.controls.len()) {
+            return None;
+        }
+        for (i, control) in stroke.controls.iter().enumerate() {
+            if !binding_control_valid(control) || stroke.controls[..i].contains(control) { return None; }
+        }
+    }
+    Some(strokes)
+}
+
+fn binding_help(lang: i32, text: &str, fallback: &str) -> String {
+    let Some(strokes) = binding_strokes(text) else { return fallback.into() };
+    if strokes.is_empty() { return fallback.into(); }
+    let keyboard = super::tr(lang, "Keyboard", "Keyboard", "鍵盤", "鍵盤", "键盘");
+    let mouse = super::tr(lang, "Mouse", "Mouse", "滑鼠", "滑鼠", "鼠标");
+    let controller = super::tr(lang, "Controller", "Controller", "控制器", "控制器", "控制器");
+    let mut lines = vec![super::tr(lang, "Ordered steps (milliseconds)", "Ordered steps (milliseconds)",
+        "依序步驟（毫秒）", "依序步驟（毫秒）", "顺序步骤（毫秒）").to_string()];
+    for (index, stroke) in strokes.iter().enumerate() {
+        let controls = stroke.controls.iter().map(|control| {
+            let source = match control.source.as_str() {
+                "keyboard" => &keyboard, "mouse" => &mouse, _ => &controller,
+            };
+            let slot = control.slot.as_u64().map_or_else(String::new, |n| format!(" [{}]", n + 1));
+            format!("{source} {}{slot}", control.code)
+        }).collect::<Vec<_>>().join(" + ");
+        lines.push(format!("{}. {} ms · {controls}", index + 1, stroke.duration_ms));
+    }
+    lines.join("\n")
+}
+
+fn binding_index(text: &str, len: usize) -> Option<usize> {
+    let n = decimal(text, 32)? as usize;
+    if n == 0 { len.checked_sub(1) } else if n <= len { Some(n - 1) } else { None }
+}
+
+// Mirror the bounded draft operation so replies cannot replace unrelated strokes.
+fn binding_step(text: &str, command: &str) -> Option<Vec<BindingStroke>> {
+    if !command.is_ascii() || command.len() > 256 { return None; }
+    let mut strokes = binding_strokes(text)?;
+    let parts: Vec<_> = command.split('|').collect();
+    match parts.as_slice() {
+        ["append", source, code, slot, ms] if strokes.len() < 32 => {
+            let duration_ms = decimal(ms, 60000)?;
+            if duration_ms == 0 { return None; }
+            strokes.push(BindingStroke { duration_ms, controls: vec![binding_control(source, code, slot)?] });
+        }
+        ["join", n, source, code, slot] => {
+            let index = binding_index(n, strokes.len())?;
+            let control = binding_control(source, code, slot)?;
+            let controls = &mut strokes[index].controls;
+            if controls.len() >= 8 || controls.contains(&control) { return None; }
+            controls.push(control);
+        }
+        ["duration", n, ms] => {
+            let index = binding_index(n, strokes.len())?;
+            let duration = decimal(ms, 60000)?;
+            if duration == 0 { return None; }
+            strokes[index].duration_ms = duration;
+        }
+        ["drop-key", n] => {
+            let index = binding_index(n, strokes.len())?;
+            strokes[index].controls.pop()?;
+            if strokes[index].controls.is_empty() { strokes.remove(index); }
+        }
+        ["drop-step", n] => {
+            let index = binding_index(n, strokes.len())?;
+            strokes.remove(index);
+        }
+        _ => return None,
+    }
+    Some(strokes)
+}
+
+fn filter_view(s: &Snapshot) -> bool {
+    s.view == 0 && matches!(s.section, 0 | 1 | 2)
+}
+
+fn binding_context(s: &Snapshot) -> Option<(&Field, &Field)> {
+    if !game_id(&s.game_id) || s.games.iter().filter(|g| g.id == s.game_id).count() != 1
+        || s.section != 1 || s.view != 0 || !s.editing || s.busy || s.reviewing || s.can_confirm
+        || !s.review_id.is_empty() || s.fields.len() != 2
+    { return None; }
+    let action = s.fields.iter().find(|f| f.id == "binding-action" && f.kind == "text" && !f.readonly)?;
+    let strokes = s.fields.iter().find(|f| f.id == "strokes" && f.kind == "multiline" && !f.readonly)?;
+    Some((action, strokes))
+}
+
+fn binding_reply_allowed(old: &Snapshot, next: &Snapshot, edits: &BTreeMap<String, String>, command: &str) -> bool {
+    let (Some((action, strokes)), Some((next_action, next_strokes))) =
+        (binding_context(old), binding_context(next)) else { return false; };
+    if old.game_id != next.game_id || old.selected_id != next.selected_id || !same_games(old, next)
+        || next_action.value != *edits.get("binding-action").unwrap_or(&action.value)
+        || edits.keys().any(|key| key != "binding-action" && key != "strokes")
+    { return false; }
+    let original = edits.get("strokes").unwrap_or(&strokes.value);
+    let Some(expected) = binding_step(original, command) else { return false; };
+    let Some(actual) = binding_strokes(&next_strokes.value) else { return false; };
+    // A rejected operation retains the original draft and reports its notice.
+    actual == expected || binding_strokes(original).is_some_and(|before| before == actual)
 }
 
 fn valid_edit(id: &str, value: &str) -> bool {
@@ -215,7 +373,7 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
 fn valid(s: &Snapshot) -> bool {
     (s.game_id.is_empty() || game_id(&s.game_id))
         && (0..=5).contains(&s.section) && (0..=2).contains(&s.view)
-        && (0..=1).contains(&s.filter) && s.page >= 0 && !s.busy
+        && (0..=1).contains(&s.filter) && (s.filter == 0 || filter_view(s)) && s.page >= 0 && !s.busy
         && s.games.len() <= 256 && s.games.iter().all(|g| game_id(&g.id))
         && s.rows.len() <= 100 && s.steps.len() <= 100 && s.fields.len() <= 100
         && s.rows.iter().all(|r| item_id(&r.id))
@@ -419,6 +577,7 @@ pub(super) struct KnowledgeHost {
     language_pending: bool,
     rendered_language: Option<&'static str>,
     review_rearm: bool,
+    edited_after_binding: BTreeSet<String>,
     failure: Option<bool>,
     retire_requested: bool,
 }
@@ -552,7 +711,10 @@ impl KnowledgeHost {
             id: f.id.as_str().into(), label: f.label.as_str().into(), kind: f.kind.as_str().into(),
             value: self.edits.get(&f.id).unwrap_or(&f.value).as_str().into(),
             mandatory: f.mandatory, readonly: f.readonly, type_label: f.type_label.as_str().into(),
-            help: f.help.as_str().into(), error: f.error.as_str().into(), choices: strings(&f.choices),
+            help: if s.section == 1 && s.view == 0 && f.id == "strokes" {
+                binding_help(ui.global::<Desk>().get_lang(), self.edits.get(&f.id).unwrap_or(&f.value), &f.help).into()
+            } else { f.help.as_str().into() },
+            error: f.error.as_str().into(), choices: strings(&f.choices),
         }).collect()));
         st.set_k_query(s.query.as_str().into());
         st.set_k_filter(s.filter);
@@ -585,6 +747,7 @@ impl KnowledgeHost {
         });
         match worker.submit("workspace_knowledge", params) {
             Ok(id) => {
+                if action == "binding-step" { self.edited_after_binding.clear(); }
                 self.pending = Some(Request {
                     id, language: language(ui), action: action.into(), value: value.into(), edits: self.edits.clone(),
                 });
@@ -615,10 +778,15 @@ impl KnowledgeHost {
     pub(super) fn handle(&mut self, ui: &DeskWindow, worker: &mut Worker, op: &str, value: &str) -> bool {
         if let Some(id) = op.strip_prefix("field-") {
             let valid_field = self.snapshot.as_ref().is_some_and(|s| s.editing
+                && (!(s.section == 1 && matches!(id, "binding-action" | "strokes"))
+                    || (!s.reviewing && self.pending.as_ref().is_none_or(|p| matches!(p.action.as_str(), "edit" | "binding-step"))))
                 && (restore_fields(s).is_none() || (!s.reviewing
                     && self.pending.as_ref().is_none_or(|p| p.action == "edit")))
                 && s.fields.iter().any(|f| f.id == id && !f.readonly));
             if !self.suspended && valid_field && valid_edit(id, value) {
+                if self.pending.as_ref().is_some_and(|p| p.action == "binding-step") {
+                    self.edited_after_binding.insert(id.into());
+                }
                 self.edits.insert(id.into(), value.into());
                 if self.pending.is_none() && !worker.busy() {
                     let _ = self.submit(ui, worker, "edit", "");
@@ -632,7 +800,7 @@ impl KnowledgeHost {
         if !matches!(action, "refresh" | "game" | "new-game" | "restore-game" | "section" | "search" | "filter"
             | "page" | "select" | "new" | "save" | "discard" | "review-delete" | "locate"
             | "preview-import" | "review-export" | "select-step" | "review-restore" | "confirm"
-            | "cancel-review" | "fields" | "new-field" | "review-delete-field" | "profiles"
+            | "cancel-review" | "fields" | "new-field" | "review-delete-field" | "profiles" | "binding-step"
             | "new-profile" | "copy-profile" | "edit-profile" | "use-profile" | "preview-restore-file") {
             super::notice(ui, "failed");
             return true;
@@ -666,7 +834,23 @@ impl KnowledgeHost {
             super::notice(ui, if self.suspended { "draft" } else { "busy" });
             return true;
         }
-        if (action == "filter" && !matches!(value, "0" | "1"))
+        if action == "binding-step" {
+            let allowed = self.snapshot.as_ref().is_some_and(|s| {
+                let st = ui.global::<Studio>();
+                let Some((_, strokes)) = binding_context(s) else { return false };
+                self.rendered_language == Some(language(ui)) && !self.language_pending && !self.review_rearm
+                    && st.get_k_game_id().as_str() == s.game_id
+                    && self.edits.keys().all(|k| k == "binding-action" || k == "strokes")
+                    && binding_step(self.edits.get("strokes").unwrap_or(&strokes.value), value).is_some()
+            });
+            if !allowed {
+                self.publish(ui);
+                super::notice(ui, "failed");
+                return true;
+            }
+        }
+        if (action == "filter" && (!matches!(value, "0" | "1")
+            || !self.snapshot.as_ref().is_some_and(filter_view)))
             || (matches!(action, "new-game" | "restore-game") && self.snapshot.is_none())
             || self.snapshot.as_ref().is_some_and(|s| !restore_request(s, action, value, !self.edits.is_empty()))
         {
@@ -697,6 +881,13 @@ impl KnowledgeHost {
                 reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok()).filter(valid)
             } else { None };
             let decoded = decoded.filter(|next| {
+                if request.action == "filter" && !self.snapshot.as_ref().is_some_and(|old|
+                    filter_view(old) && next.section == old.section && next.view == old.view
+                        && next.game_id == old.game_id && next.filter.to_string() == request.value && next.page == 0)
+                { return false; }
+                if request.action == "binding-step" && !self.snapshot.as_ref()
+                    .is_some_and(|old| binding_reply_allowed(old, next, &request.edits, &request.value))
+                { return false; }
                 if !change_reply_allowed(self.snapshot.as_ref(), &request.action, &request.value, next)
                     || !restore_reply_allowed(self.snapshot.as_ref(), &request.action, next) { return false; }
                 if matches!(request.action.as_str(), "new-game" | "restore-game") {
@@ -722,7 +913,7 @@ impl KnowledgeHost {
             // An edit arriving during a submitted confirmation cannot be attached
             // to the newly selected editor. Keep it for explicit review.
             let changed_after = self.edits.iter().any(|(k, v)| request.edits.get(k) != Some(v));
-            if changed_after && request.action != "edit" {
+            if changed_after && !matches!(request.action.as_str(), "edit" | "binding-step") {
                 self.suspended = true;
                 self.language_pending = false;
                 super::notice(ui, "draft");
@@ -730,9 +921,11 @@ impl KnowledgeHost {
                 return;
             }
             for (key, value) in request.edits {
-                if self.edits.get(&key) == Some(&value) { self.edits.remove(&key); }
+                if !(request.action == "binding-step" && self.edited_after_binding.contains(&key))
+                    && self.edits.get(&key) == Some(&value) { self.edits.remove(&key); }
             }
             // A reply may have been produced before the most recent language change.
+            if request.action == "binding-step" { self.edited_after_binding.clear(); }
             self.rendered_language = Some(request.language);
             self.language_pending = !self.suspended && !draining && request.language != language(ui);
             self.snapshot = Some(next);
@@ -755,6 +948,7 @@ impl KnowledgeHost {
     pub(super) fn discard_local(&mut self, ui: &DeskWindow) {
         self.snapshot = None;
         self.rendered_language = None;
+        self.edited_after_binding.clear();
         self.review_rearm = false;
         self.pending = None;
         self.edits.clear();
@@ -766,6 +960,7 @@ impl KnowledgeHost {
     // A revoked session cannot safely submit its old draft. Keep the local
     // text available for copying until the user explicitly discards it.
     pub(super) fn suspend(&mut self, ui: &DeskWindow) {
+        self.edited_after_binding.clear();
         self.review_rearm = false;
         self.language_pending = false;
         self.pending = None;
@@ -801,6 +996,91 @@ mod tests {
             "selected_step": "", "reviewing": false, "review_id": "", "review_title": "",
             "review_lines": [], "can_confirm": false, "notice": ""
         })).unwrap()
+    }
+
+    #[test]
+    fn filters_are_limited_to_entry_views() {
+        let mut snapshot = audit_snapshot(0, &[], false);
+        snapshot.filter = 1;
+        assert!(!filter_view(&snapshot) && !valid(&snapshot));
+        for section in [0, 1, 2] {
+            snapshot.section = section;
+            snapshot.view = 0;
+            assert!(filter_view(&snapshot) && valid(&snapshot));
+            snapshot.view = 1;
+            assert!(!filter_view(&snapshot) && !valid(&snapshot));
+        }
+        snapshot.section = 3;
+        snapshot.view = 0;
+        assert!(!filter_view(&snapshot) && !valid(&snapshot));
+    }
+
+    #[test]
+    fn controller_help_uses_one_based_slots_without_changing_the_protocol() {
+        for (slot, label) in [(0_u64, "[1]"), (15_u64, "[16]")] {
+            let text = format!(r#"[{{"duration_ms":120,"controls":[{{"source":"controller","code":"a","slot":{slot}}}]}}]"#);
+            for lang in 0..5 {
+                let help = binding_help(lang, &text, "fallback");
+                assert!(help.contains(label));
+                assert!(!help.contains("[0]") && !help.contains("[15]"));
+            }
+            assert_eq!(binding_strokes(&text).unwrap()[0].controls[0].slot.as_u64(), Some(slot));
+        }
+    }
+
+    #[test]
+    fn binding_steps_are_bounded_and_preserve_chord_duration() {
+        let first = binding_step("", "append|keyboard|A|-|120").unwrap();
+        assert_eq!(first[0].duration_ms, 120);
+        let text = r#"[{"duration_ms":120,"controls":[{"source":"keyboard","code":"A","slot":null}]}]"#;
+        let joined = binding_step(text, "join|0|controller|a|15").unwrap();
+        assert_eq!(joined[0].duration_ms, 120);
+        assert_eq!(joined[0].controls.len(), 2);
+        assert_eq!(binding_step(text, "duration|1|60000").unwrap()[0].duration_ms, 60000);
+        assert!(binding_step(text, "drop-key|0").unwrap().is_empty());
+        assert!(binding_step(text, "drop-step|1").unwrap().is_empty());
+        for lang in 0..5 {
+            let help = binding_help(lang, text, "fallback");
+            assert!(help.contains("1. 120 ms") && help.contains('A'));
+        }
+        assert_eq!(binding_help(0, "invalid", "fallback"), "fallback");
+        for command in ["append|keyboard|a|-|1", "append|keyboard|A|0|1",
+            "append|controller|a|16|1", "append|controller|a|01|1",
+            "append|mouse|left|-|0", "duration|01|2", "duration|1|60001",
+            "join|0|keyboard|A|-", "drop-step|2", "drop-key|0|extra", "append|keyboard|A|-|1\n"] {
+            assert!(binding_step(text, command).is_none(), "{command}");
+        }
+        assert!(binding_step(r#"[{"duration_ms":true,"controls":[]}]"#, "drop-step|1").is_none());
+        assert!(binding_step(r#"[{"duration_ms":1,"controls":[{"source":"keyboard","code":"A"}]}]"#, "drop-step|1").is_none());
+    }
+
+    #[test]
+    fn binding_reply_requires_the_same_editor_and_exact_draft_change() {
+        let mut old = audit_snapshot(0, &[], false);
+        old.section = 1;
+        old.editing = true;
+        old.selected_id = "binding".into();
+        let field = |id: &str, kind: &str, value: &str| Field {
+            id: id.into(), kind: kind.into(), value: value.into(), label: String::new(),
+            mandatory: false, readonly: false, type_label: String::new(), help: String::new(),
+            error: String::new(), choices: Vec::new(),
+        };
+        old.fields = vec![field("binding-action", "text", "Jump"), field("strokes", "multiline", "")];
+        let mut next = old.clone();
+        next.fields[1].value = r#"[{"duration_ms":120,"controls":[{"source":"keyboard","code":"A","slot":null}]}]"#.into();
+        let edits = BTreeMap::from([("binding-action".into(), "Jump".into())]);
+        assert!(binding_reply_allowed(&old, &next, &edits, "append|keyboard|A|-|120"));
+        next.fields[1].value = next.fields[1].value.replace("120", "121");
+        assert!(!binding_reply_allowed(&old, &next, &edits, "append|keyboard|A|-|120"));
+        next = old.clone();
+        next.selected_id = "other".into();
+        assert!(!binding_reply_allowed(&old, &next, &edits, "append|keyboard|A|-|120"));
+        next = old.clone();
+        next.game_id = "b".repeat(32);
+        assert!(!binding_reply_allowed(&old, &next, &edits, "append|keyboard|A|-|120"));
+        next = old.clone();
+        next.reviewing = true;
+        assert!(!binding_reply_allowed(&old, &next, &edits, "append|keyboard|A|-|120"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ unrelated action or page/root/session change and supply a fresh opaque context
 object for each authorization. No registry or training state is changed.
 
 OpenAI-Codex_LegacyRecords56
+OpenAI-Codex_AssessmentServiceAD
 """
 
 from __future__ import annotations
@@ -113,6 +114,59 @@ def _summary(label, kind):
     return "".join(char if char.isprintable() else " " for char in text)[:_PREVIEW_CHARS].strip()
 
 
+def _assessment_id(value):
+    _require(type(value) is int and 0 < value <= (1 << 63) - 1)
+    return value
+
+
+def _display_version(value):
+    if type(value) is str and re.fullmatch(r"[vV]?[0-9]{1,8}(?:\.[0-9]{1,8}){0,3}", value, re.ASCII):
+        return value
+    return None
+
+
+def _display_score(value):
+    if type(value) in (int, float) and -1e12 <= value <= 1e12:
+        return value
+    return None
+
+
+def _assessments(db):
+    # The caller has already validated this same in-memory LearningStore.
+    totals = {}
+    for kind in ("model_version", "evaluation"):
+        count = db.execute("SELECT count(*) FROM items WHERE kind=?", (kind,)).fetchone()[0]
+        _require(type(count) is int and 0 <= count <= 50000)
+        totals[kind] = count
+    _require(not totals["evaluation"] or totals["model_version"] > 0)
+    models, evaluations, seen = [], [], set()
+    for kind, result in (("model_version", models), ("evaluation", evaluations)):
+        rows = db.execute(
+            "SELECT id, revision, parent_id, payload FROM items WHERE kind=? ORDER BY id DESC LIMIT 8",
+            (kind,)).fetchall()
+        _require(len(rows) == min(totals[kind], 8))
+        previous = None
+        for ident, revision, parent, encoded in rows:
+            ident, revision = _assessment_id(ident), _assessment_id(revision)
+            _require(ident not in seen and (previous is None or ident < previous))
+            seen.add(ident)
+            previous = ident
+            payload = store._decode(encoded)
+            if type(payload) is not dict:
+                payload = {}
+            if kind == "model_version":
+                result.append({"id": ident, "revision": revision,
+                               "version": _display_version(payload.get("version"))})
+            else:
+                parent = _assessment_id(parent)
+                _require(db.execute("SELECT kind FROM items WHERE id=?", (parent,)).fetchone()
+                         == ("model_version",))
+                result.append({"id": ident, "revision": revision, "model_id": parent,
+                               "score": _display_score(payload.get("score"))})
+    return {"models_total": totals["model_version"], "evaluations_total": totals["evaluation"],
+            "recent_models": models, "recent_evaluations": evaluations}
+
+
 def _inspect(root, source, destination, check_root):
     location = _location(root, source, destination, check_root)
     raw = store._file_bytes(source)
@@ -125,6 +179,7 @@ def _inspect(root, source, destination, check_root):
         _require(type(count) is int and 0 <= count <= store.MAX_RECORDS)
         first = opened._db.execute("SELECT label,kind FROM records ORDER BY id LIMIT 1").fetchone()
         preview = _summary(*first) if first else ""
+        assessments = _assessments(opened._db)
         output = opened.export_records(format="jsonl")
     finally:
         opened.close()
@@ -132,7 +187,7 @@ def _inspect(root, source, destination, check_root):
     _require(_location(root, source, destination, check_root) == location)
     evidence = (location, hashlib.sha256(raw).digest(), hashlib.sha256(output).hexdigest(),
                 game_id, version, count, len(output))
-    return evidence, preview, output
+    return evidence, preview, output, assessments
 
 
 def _editable(output, count):
@@ -166,7 +221,7 @@ class NativeLegacyRecords:
         try:
             _require(confirmed is False and context is not None and check_root() == root)
             source, destination = _request(root, value)
-            evidence, summary, output = _inspect(root, source, destination, check_root)
+            evidence, summary, output, assessments = _inspect(root, source, destination, check_root)
             _, _, digest, game_id, version, count, size = evidence
             ticket = ""
             if destination is not None and _editable(output, count):
@@ -174,6 +229,7 @@ class NativeLegacyRecords:
                 self._plan = _Plan(ticket, context, root, source, destination, evidence)
             return {"source": str(source), "destination": str(destination) if destination else "",
                     "source_version": version, "game_id": game_id, "records": count,
+                    "assessments": assessments,
                     "bytes": size, "sha256": digest, "preview": summary, "ticket": ticket}
         except Exception:
             self.revoke()
@@ -193,7 +249,7 @@ class NativeLegacyRecords:
             _require(confirmed is True and plan is not None and context is plan.context
                      and root == plan.root and type(ticket) is str
                      and _TICKET.fullmatch(ticket) and ticket == plan.ticket)
-            evidence, _, output = _inspect(root, plan.source, plan.destination, check_root)
+            evidence, _, output, _ = _inspect(root, plan.source, plan.destination, check_root)
             _require(evidence == plan.evidence and _editable(output, evidence[5]))
             _require(_location(root, plan.source, plan.destination, check_root) == evidence[0])
         except Exception:

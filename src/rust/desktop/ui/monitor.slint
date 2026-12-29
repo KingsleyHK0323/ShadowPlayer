@@ -1,3 +1,4 @@
+// OpenAI-Codex_MonitorSpaceAD
 // OpenAI-Codex_DirectionUI
 // OpenAI-Codex_MonitorGuidance
 // OpenAI-Codex_VisualRegion
@@ -235,23 +236,29 @@ export component MonitorPage inherits Rectangle {
                 font-weight: 600;
             }
         }
-        Text {
+        if Desk.status != "" : Text {
             text: Desk.status;
             color: #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
         }
-        ScrollView {
+        body-scroll := ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
             VerticalLayout {
-                width: root.width - 32px;
+                width: max(1px, body-scroll.width - 14px);
                 spacing: 12px;
                 Rectangle {
-                    width: root.width - 32px;
-                    height: root.width < 900px ? preview-box.height + 12px + controls.height : max(preview-box.height, controls.height);
+                    width: max(1px, body-scroll.width - 14px);
+                    height: root.width < 900px
+                        ? (Desk.authorized ? preview-box.height + 12px : 0px) + controls.height
+                        : body-scroll.height;
                     preview-box := Rectangle {
                         x: 0px; y: 0px;
                         width: root.width < 900px ? parent.width : max(1px, parent.width - 298px);
-                        height: root.width < 900px ? max(160px, min(root.height * 0.38, 300px)) : max(300px, root.height - 140px);
+                        visible: Desk.authorized;
+                        height: !Desk.authorized ? 0px : root.width < 900px
+                            ? max(100px, min(body-scroll.height * 0.65, 240px)) : max(1px, body-scroll.height);
                         background: #101a21;
                         border-color: #26323b;
                         border-width: 1px;
@@ -350,10 +357,11 @@ export component MonitorPage inherits Rectangle {
                         }
                     }
                     controls := Rectangle {
-                        x: root.width < 900px ? 0px : preview-box.width + 12px;
-                        y: root.width < 900px ? preview-box.height + 12px : 0px;
-                        width: root.width < 900px ? parent.width : 286px;
-                        height: root.width < 900px ? 420px : max(300px, root.height - 140px);
+                        x: root.width < 900px || !Desk.authorized ? 0px : preview-box.width + 12px;
+                        y: root.width < 900px && Desk.authorized ? preview-box.height + 12px : 0px;
+                        width: root.width < 900px ? parent.width : !Desk.authorized ? min(480px, parent.width) : 286px;
+                        // Narrow layouts scroll once; desktop controls scroll in place.
+                        height: root.width < 900px ? controls-content.preferred-height + 12px : body-scroll.height;
                         background: #111a20;
                         border-color: #26323b;
                         border-width: 1px;
@@ -361,8 +369,9 @@ export component MonitorPage inherits Rectangle {
                         ScrollView {
                             width: parent.width;
                             height: parent.height;
-                            VerticalLayout {
+                            controls-content := VerticalLayout {
                                 width: controls.width - 12px;
+                                height: self.preferred-height;
                             padding: 12px;
                             spacing: 8px;
                             Text {
@@ -932,6 +941,8 @@ export component MonitorPage inherits Rectangle {
             }
         }
         DeskButton {
+            vertical-stretch: 0;
+            max-height: 44px;
             caption: Desk.tx("Stop", "Stop", "停止", "停止", "停止");
             activated => { Desk.action("stop", ""); }
         }

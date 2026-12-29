@@ -1,6 +1,7 @@
 """Synthetic coverage for explicit legacy-record exports.
 
 OpenAI-Codex_LegacyRecords56
+OpenAI-Codex_AssessmentServiceAD
 """
 
 import hashlib
@@ -16,7 +17,9 @@ _SOURCE = str(Path(__file__).resolve().parents[3] / "src" / "python")
 if not sys.path or sys.path[0] != _SOURCE:
     sys.path.insert(0, _SOURCE)
 
-from shadowplayer_worker.app.native_legacy_records import NativeLegacyRecords, _summary
+from shadowplayer_worker.app.native_legacy_records import (
+    NativeLegacyRecords, _assessment_id, _display_score, _display_version, _summary,
+)
 from shadowplayer_worker.workspace import learning_store_v2 as store
 from shadowplayer_worker.workspace import learning_workspace as workspace
 
@@ -58,6 +61,96 @@ class LegacyRecordsTests(unittest.TestCase):
         options = dict(confirmed=True, check_root=lambda: self.root, context=self.context)
         options.update(overrides)
         return self.helper.save(self.root, ticket, **options)
+
+    def test_assessments_are_bounded_read_only_and_do_not_change_jsonl(self):
+        versions = ["v1.2", "V12345678.1.2.3", "1.2.3.4.5", "v1.0\n",
+                    0, None, True, "v0", "2.3", "123456789"]
+        display_versions = ["v1.2", "V12345678.1.2.3", None, None, None, None,
+                            None, "v0", "2.3", None]
+        scores = [1e12, None, True, 1.25, -1e12, 1e12 + 1, "0", False, 0, -0.5]
+        display_scores = [1e12, None, None, 1.25, -1e12, None, None, None, 0, -0.5]
+        game_id = "0123456789abcdef0123456789abcdef"
+        for version in (2, 3):
+            with self.subTest(version=version):
+                baseline = self.make_source(version)
+                opened = store.LearningStore.from_bytes(baseline, game_id)
+                try:
+                    expected_jsonl = opened.export_records(format="jsonl")
+                    models = [opened.add("model_version", {"version": v, "private": "hidden"})
+                              for v in versions]
+                    evaluations = [opened.add("evaluation", {"score": score, "notes": "hidden"},
+                                              parent_id=models[0]) for score in scores]
+                    self.assertTrue(opened.update(models[-1], {"version": "changed-invalid"},
+                                                  expected_revision=1))
+                    self.assertTrue(opened.update(evaluations[-1], {"score": -0.5, "reviewed": True},
+                                                  expected_revision=1))
+                    original = opened.to_bytes()
+                finally:
+                    opened.close()
+                self.source.write_bytes(original)
+                destination = self.root / f"assessments-{version}.jsonl"
+                plan = self.preview(destination)
+                expected = {
+                    "models_total": 10,
+                    "evaluations_total": 10,
+                    "recent_models": [
+                        {"id": models[i], "revision": 2 if i == 9 else 1,
+                         "version": display_versions[i]} for i in range(9, 1, -1)],
+                    "recent_evaluations": [
+                        {"id": evaluations[i], "revision": 2 if i == 9 else 1,
+                         "model_id": models[0], "score": display_scores[i]}
+                        for i in range(9, 1, -1)],
+                }
+                self.assertEqual(plan["assessments"], expected)
+                self.assertNotIn("hidden", json.dumps(plan["assessments"]))
+                self.assertFalse(destination.exists())
+                self.assertEqual(self.source.read_bytes(), original)
+                saved = self.save(plan["ticket"])
+                self.assertEqual(destination.read_bytes(), expected_jsonl)
+                self.assertEqual(saved["sha256"], hashlib.sha256(expected_jsonl).hexdigest())
+                self.assertNotIn("assessments", json.loads(expected_jsonl))
+                self.assertEqual(self.source.read_bytes(), original)
+
+    def test_assessment_value_limits_and_empty_history(self):
+        self.source.write_bytes(self.make_source(3))
+        self.assertEqual(self.preview()["assessments"], {
+            "models_total": 0, "evaluations_total": 0,
+            "recent_models": [], "recent_evaluations": [],
+        })
+        for value in (True, False, "v1.0\n", "１２", "1.2.3.4.5", "123456789", None):
+            with self.subTest(version=value):
+                self.assertIsNone(_display_version(value))
+        for value in (True, False, float("nan"), float("inf"), -float("inf"),
+                      10 ** 1000, -1e12 - 1, "0", None):
+            with self.subTest(score=value):
+                self.assertIsNone(_display_score(value))
+        self.assertEqual(_display_score(0), 0)
+        self.assertEqual(_display_score(-1e12), -1e12)
+        self.assertEqual(_display_score(1e12), 1e12)
+        self.assertEqual(_display_version("V12345678.1.2.3"), "V12345678.1.2.3")
+        self.assertEqual(_assessment_id((1 << 63) - 1), (1 << 63) - 1)
+        for value in (True, 0, -1, 1 << 63, "1"):
+            with self.subTest(identifier=value), self.assertRaises(ValueError):
+                _assessment_id(value)
+
+    def test_assessment_change_invalidates_preview_even_when_jsonl_is_unchanged(self):
+        game_id = "0123456789abcdef0123456789abcdef"
+        opened = store.LearningStore.from_bytes(self.make_source(3), game_id)
+        try:
+            model = opened.add("model_version", {"version": "1.0"})
+            self.source.write_bytes(opened.to_bytes())
+            ticket = self.preview(self.destination)["ticket"]
+            self.assertTrue(opened.update(model, {"version": "1.1"}, expected_revision=1))
+            changed = opened.to_bytes()
+            self.source.write_bytes(changed)
+        finally:
+            opened.close()
+        with self.assertRaisesRegex(ValueError, "legacy_records_stale"):
+            self.save(ticket)
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.source.read_bytes(), changed)
+        with self.assertRaisesRegex(ValueError, "legacy_records_stale"):
+            self.save(ticket)
 
     def test_v2_v3_read_preview_and_explicit_new_copy(self):
         for version in (2, 3):

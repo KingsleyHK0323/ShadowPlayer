@@ -1,5 +1,8 @@
 """Controller for the manual game knowledge workspace. Storage is supplied by the host.
 
+OpenAI-Codex_BindingsServiceAD
+OpenAI-Codex_CatalogueImportAD
+
 OpenAI-Codex_ChangeLanguageAC
 
 OpenAI-Codex_KnowledgeService53
@@ -38,7 +41,7 @@ _REQUESTS = frozenset(("refresh", "edit", "field-edited", "game", "new-game", "s
                        "preview-import", "review-export", "select-step", "review-restore",
                        "confirm", "cancel-review", "fields", "new-field", "review-delete-field",
                        "profiles", "new-profile", "copy-profile", "edit-profile", "use-profile",
-                       "preview-restore-file", "restore-game"))
+                       "preview-restore-file", "restore-game", "binding-step"))
 
 
 class KnowledgeServiceError(ValueError):
@@ -140,6 +143,13 @@ def _words(en, hk, tw, cn, gb=None):
 
 _TEXT = {
     "ready": _words("Ready", "準備就緒", "已就緒", "已就绪"),
+    "filter-invalid": _words("Enter a valid field=value filter.", "請輸入有效的欄位=值篩選。", "請輸入有效的欄位=值篩選。", "请输入有效的字段=值筛选。"),
+    "key-source": _words("Keyboard", "鍵盤", "鍵盤", "键盘"),
+    "mouse-source": _words("Mouse", "滑鼠", "滑鼠", "鼠标"),
+    "controller-source": _words("Controller", "控制器", "控制器", "控制器"),
+    "no-strokes": _words("No steps", "沒有步驟", "沒有步驟", "没有步骤"),
+    "invalid-strokes": _words("Check the stroke JSON.", "請核對按鍵序列 JSON。", "請核對按鍵序列 JSON。", "请核对按键序列 JSON。"),
+    "more-strokes": _words("More steps", "其餘步驟", "其餘步驟", "其余步骤"),
     "choose": _words("Choose a game first.", "請先選擇遊戲。", "請先選擇遊戲。", "请先选择游戏。"),
     "invalid": _words("Check the entered values.", "請核對輸入值。", "請核對輸入值。", "请核对输入值。"),
     "unknown": _words("Unknown item", "未知項目", "未知項目", "未知项"),
@@ -167,6 +177,7 @@ _TEXT = {
     "value": _words("Value", "數值", "數值", "数值"),
     "effect": _words("Effect", "效果", "效果", "效果"),
     "trigger": _words("Trigger condition", "觸發條件", "觸發條件", "触发条件"),
+    "game-id": _words("Game ID", "遊戲識別碼", "遊戲識別碼", "游戏标识"),
     "game-name": _words("Game name", "遊戲名稱", "遊戲名稱", "游戏名称"),
     "field-key": _words("Field key", "欄位識別碼", "欄位識別碼", "字段标识"),
     "field-label": _words("Field label", "欄位名稱", "欄位名稱", "字段名称"),
@@ -404,6 +415,100 @@ def _stroke_text(strokes):
     return _json([{"duration_ms": stroke.duration_ms,
                    "controls": [{"source": c.source, "code": c.code, "slot": c.slot}
                                 for c in stroke.controls]} for stroke in strokes])
+
+
+def _binding_number(text, low, high):
+    _require(type(text) is str and re.fullmatch(r"0|[1-9][0-9]{0,4}", text, re.ASCII))
+    value = int(text)
+    _require(low <= value <= high)
+    return value
+
+
+def _binding_draft(raw, command):
+    # Commands only edit portable draft data; they never dispatch input.
+    _require(type(command) is str and command.isascii() and len(command) <= 4096)
+    parts = command.split("|")
+    strokes = list(_strokes(raw)) if raw else []
+
+    def index(text):
+        number = _binding_number(text, 0, 32)
+        _require(strokes and (number == 0 or number <= len(strokes)))
+        return len(strokes) - 1 if number == 0 else number - 1
+
+    def control(source, code, slot):
+        slot = None if slot == "-" else _binding_number(slot, 0, 15)
+        return Control(source, code, slot)
+
+    op = parts[0]
+    if op == "append" and len(parts) == 5:
+        _require(len(strokes) < 32)
+        strokes.append(Stroke((control(*parts[1:4]),), _binding_number(parts[4], 1, 60000)))
+    elif op == "join" and len(parts) == 5:
+        i = index(parts[1])
+        old = strokes[i]
+        strokes[i] = Stroke(old.controls + (control(*parts[2:5]),), old.duration_ms)
+    elif op == "duration" and len(parts) == 3:
+        i = index(parts[1])
+        strokes[i] = Stroke(strokes[i].controls, _binding_number(parts[2], 1, 60000))
+    elif op in ("drop-key", "drop-step") and len(parts) == 2:
+        i = index(parts[1])
+        old = strokes[i]
+        if op == "drop-step" or len(old.controls) == 1:
+            strokes.pop(i)
+        else:
+            strokes[i] = Stroke(old.controls[:-1], old.duration_ms)
+    else:
+        raise KnowledgeServiceError("invalid")
+    return _stroke_text(strokes) if strokes else ""
+
+
+def _stroke_help(raw, language):
+    t = lambda key: _t(language, key)
+    if not raw:
+        return t("no-strokes")
+    try:
+        strokes = _strokes(raw)
+    except (ValueError, TypeError):
+        return t("invalid-strokes")
+    return _stroke_summary(strokes, language)
+
+
+def _stroke_summary(strokes, language):
+    t = lambda key: _t(language, key)
+    labels = {"keyboard": "key-source", "mouse": "mouse-source", "controller": "controller-source"}
+    lines = []
+    for index, stroke in enumerate(strokes[:8], 1):
+        controls = " + ".join(
+            f"{t(labels[c.source])}{'[' + str(c.slot + 1) + ']' if c.slot is not None else ''}:{c.code}"
+            for c in stroke.controls)
+        lines.append(f"{index}. {controls} · {stroke.duration_ms} ms")
+    if len(strokes) > 8:
+        lines.append(f"{t('more-strokes')}: {len(strokes) - 8}")
+    return "\n".join(lines)
+
+
+def _field_filter(game, query, language):
+    # Resolve exactly one current field and parse using its declared type.
+    label, sep, raw = query.partition("=")
+    _require(sep and label.strip() and raw.strip(), "filter-invalid")
+    label = label.strip().casefold()
+    matches = [f for f in game.all_fields
+               if label in (f.key.casefold(),
+                            (_t(language, f.key) if f.key in ("name", "cost", "value", "effect", "trigger")
+                             else f.label or f.key).casefold())]
+    _require(len(matches) == 1, "filter-invalid")
+    field = matches[0]
+    if field.kind == "boolean":
+        raw = {"true": "true", "false": "false", _t(language, "yes"): "true",
+               _t(language, "no"): "false"}.get(raw.strip(), "")
+        _require(raw, "filter-invalid")
+    try:
+        value = _value(field, raw)
+    except (ValueError, TypeError, OverflowError):
+        raise KnowledgeServiceError("filter-invalid") from None
+    _require(value is not None, "filter-invalid")
+    return field.key, value
+
 
 
 @dataclass(frozen=True)
@@ -1013,7 +1118,31 @@ class NativeKnowledge:
             source_path = _path(value)
             raw = _transfer_bytes(repository, source_path)
             source_hash = _hash(raw)
-            incoming = _domain(self._game, _parse(raw))
+            parsed = _parse(raw)
+            if (action == "preview-import" and type(parsed) is dict
+                    and parsed.get("format") == "shadowplayer-catalogue/1"):
+                # Only this explicit import route accepts a catalogue batch.
+                # The existing source hash and revision are rechecked on confirm.
+                _backup_path(source_path)
+                _keys(parsed, ("format", "game_id", "rows"))
+                _require(_game_id(parsed["game_id"]) == self._game, "stale")
+                rows = parsed["rows"]
+                _require(type(rows) is list and 1 <= len(rows) <= MAX_BATCH)
+                plan = candidate.catalogue.preview_import(rows)
+                lines = [("game-id", self._game)]
+                for item in plan.items:
+                    detail = f"#{item.index + 1}" + (f" · {item.id}" if item.id else "")
+                    lines.append((item.status, detail))
+                changed = any(item.status in ("new", "update") for item in plan.items)
+                if not plan.valid or not changed:
+                    self._queue("import", source_path=source_path, source_hash=source_hash,
+                                lines=lines, valid=False)
+                    return
+                _require(candidate.catalogue.apply_import(plan, confirmed=True))
+                self._queue_domain("import", candidate, lines=lines,
+                                   source_path=source_path, source_hash=source_hash)
+                return
+            incoming = _domain(self._game, parsed)
             subject = ""
         if action == "preview-import":
             lines, valid = _merge_import(candidate, incoming)
@@ -1143,6 +1272,23 @@ class NativeKnowledge:
             self._reset_view()
         self._uncertain = False
 
+    def _binding_step(self, value, repository, games):
+        # A draft belongs to the currently verified game and cannot change in review.
+        self._binding_step_gate(games)
+        revision, domain = _read_domain(repository, self._game)
+        _require(revision == self._revision and _hash(_json(domain.data())) == self._base_hash(), "stale")
+        updated = _binding_draft(self._editor["values"]["strokes"], value)
+        self._editor["values"]["strokes"] = updated
+
+    def _binding_step_gate(self, games):
+        editor = self._editor
+        _require(self._game in games and self._domain is not None and not self._uncertain
+                 and self._section == 1 and self._view == "entries"
+                 and self._review is None and editor is not None
+                 and editor["mode"] in ("new-binding", "binding")
+                 and set(editor["values"]) == {"binding-action", "strokes"})
+
+
     def _dispatch(self, action, value, repository, games):
         if self._section == 5:
             # Audit identifiers are never restoration targets or editable selections.
@@ -1166,6 +1312,9 @@ class NativeKnowledge:
             self._confirm(repository, games, value)
             return
         _require(self._review is None, "dirty")
+        if action == "binding-step":
+            self._binding_step(value, repository, games)
+            return
         if action in ("edit", "field-edited"):
             _require(value == "" if action == "edit" else self._editor is not None
                      and value in self._editor["values"])
@@ -1201,6 +1350,7 @@ class NativeKnowledge:
                 self._query = _string(value, 200)
                 self._page = 0
             elif action == "filter":
+                _require(self._view == "entries" and self._section in (0, 1, 2))
                 _require(value in ("0", "1"))
                 self._filter, self._page = int(value), 0
             else:
@@ -1349,7 +1499,7 @@ class NativeKnowledge:
                 kind = "multiline"
             result.append(_field_row(key, t(labels[key]), kind, shown, key != "required",
                                      readonly=mode == "field" and key == "field-key",
-                                     help_text=t("strokes-help") if key == "strokes" else "",
+                                     help_text=_stroke_help(raw, self._language) if key == "strokes" else "",
                                      choices=choices))
         return result
 
@@ -1369,11 +1519,30 @@ class NativeKnowledge:
                     for p in game.profiles]
         elif self._section in (0, 2):
             game = self._domain.manual if self._section == 0 else self._domain.catalogue
+            wanted = None
+            if self._filter == 1:
+                try:
+                    wanted = _field_filter(game, self._query, self._language)
+                except KnowledgeServiceError:
+                    if self._notice == "ready":
+                        self._notice = "filter-invalid"
+                    return []
             for record in game.search():
                 values = record.values
                 query = self._query.casefold()
-                if query and query not in record.id.casefold() and not any(
-                    query in value.casefold() for value in values.values() if type(value) is str):
+                if wanted is not None:
+                    key, value = wanted
+                    actual = values.get(key)
+                    if type(value) is str and type(actual) is str:
+                        matches = actual.casefold() == value.casefold()
+                    else:
+                        matches = type(actual) is type(value) and actual == value
+                        if type(value) is float and type(actual) is int:
+                            matches = actual == value
+                    if not matches:
+                        continue
+                elif query and query not in record.id.casefold() and not any(
+                        query in _format(value).casefold() for value in values.values()):
                     continue
                 rows.append(_row(id=record.id, title=values["name"], origin=t("manual"),
                                  version=str(record.version), cost=_format(values.get("cost")),
@@ -1390,16 +1559,18 @@ class NativeKnowledge:
                     conflicts.setdefault(conflict.second_id, conflict.first_id)
                 for binding in profile.bindings:
                     other = conflicts.get(binding.id, "")
+                    summary = _stroke_summary(binding.strokes, self._language)
                     rows.append(_row(id=binding.id, title=binding.action, origin=t("manual"),
-                                     detail=_stroke_text(binding.strokes), profile=profile.name,
-                                     combination=_stroke_text(binding.strokes),
+                                     detail=summary, profile=profile.name,
+                                     combination=summary,
                                      conflict_id=other, conflict_text=t("conflict") if other else ""))
         elif self._section == 4:
             return []
+        if self._view == "entries" and self._section == 1 and self._filter == 1:
+            rows = [row for row in rows if row["conflict_id"]]
         if self._query and not (self._view == "entries" and self._section in (0, 2)):
             query = self._query.casefold()
-            rows = [row for row in rows if any(query in row[k].casefold()
-                    for k in ("id", "title", "detail", "profile"))]
+            rows = [row for row in rows if any(query in text.casefold() for text in row.values())]
         return rows
 
     def _snapshot(self, games, *, hide=False):
@@ -1502,15 +1673,18 @@ class NativeKnowledge:
             return self._snapshot(games, hide=True)
         self._notice = "ready"
         try:
+            if action == "binding-step":
+                self._binding_step_gate(games)
             prior = self._draft_hash()
             self._sync_edits(edits)
             if self._review is not None and prior != self._draft_hash():
                 self._review = None
                 raise KnowledgeServiceError("stale")
             if self._review is None and self._section != 5:
-                if query != self._query or filter_index != self._filter:
+                effective_filter = filter_index if self._view == "entries" and self._section in (0, 1, 2) else 0
+                if query != self._query or effective_filter != self._filter:
                     self._page = 0
-                self._query, self._filter = query, filter_index
+                self._query, self._filter = query, effective_filter
             if action in ("preview-import", "review-export", "preview-restore-file"):
                 _path(value)
             self._dispatch(action, value, repository, games)

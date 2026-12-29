@@ -8,6 +8,8 @@ import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -579,6 +581,7 @@ class VideoContractTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build.video_inputs(root, temp, "win32")
 
+    # OpenAI-Codex_VideoGateAD: keep mocked success markers out of hosted logs.
     def test_video_qa_checks_exit_and_fixed_final_line(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -586,20 +589,52 @@ class VideoContractTests(unittest.TestCase):
             binary.write_bytes(b"synthetic executable")
             cases = (
                 (0, "progress\n" + build.VIDEO_QA_OK + "\n", "", None),
-                (0, build.VIDEO_QA_OK + "\nextra\n", "", "terminal"),
-                (1, "", "VIDEO_DECODE_QA_FAILED stage=mask\n", "mask"),
-                (1, "", "untrusted diagnostic\n", "terminal"),
+                (0, build.VIDEO_QA_OK + "\nextra\n", "", "stage=terminal, case=unknown"),
+                (1, "", "VIDEO_DECODE_QA_FAILED stage=mask\n", "stage=mask, case=unknown"),
+                (1, "VIDEO_DECODE_QA_CASE_BEGIN case=1\nVIDEO_DECODE_QA_CASE_BEGIN case=2\n",
+                 "VIDEO_DECODE_QA_FAILED stage=seek_feature\n", "stage=seek_feature, case=2"),
+                (1, "VIDEO_DECODE_QA_CASE_BEGIN case=1\n",
+                 "VIDEO_DECODE_QA_FAILED stage=probe_dimensions\n", "stage=probe_dimensions, case=1"),
+                (1, "VIDEO_DECODE_QA_CASE_BEGIN case=6\n",
+                 "VIDEO_DECODE_QA_FAILED stage=seek_scope\n", "stage=seek_scope, case=unknown"),
+                (1, "VIDEO_DECODE_QA_CASE_BEGIN case=2\n",
+                 "VIDEO_DECODE_QA_FAILED stage=probe_lifetime\n", "stage=probe_lifetime, case=unknown"),
+                (1, "VIDEO_DECODE_QA_CASE_BEGIN case=1 private\n",
+                 "VIDEO_DECODE_QA_FAILED stage=private_secret\n", "stage=terminal, case=unknown"),
+                (1, build.VIDEO_QA_OK + "\n", "untrusted diagnostic\n", "stage=terminal, case=unknown"),
+                (1, "", "VIDEO_DECODE_QA_FAILED stage=mask private\n", "stage=terminal, case=unknown"),
             )
             for code, stdout, stderr, failure in cases:
                 result = SimpleNamespace(returncode=code, stdout=stdout, stderr=stderr)
-                with self.subTest(code=code, failure=failure), \
+                captured = StringIO()
+                with self.subTest(code=code, failure=failure), redirect_stdout(captured), \
                         patch.object(build.subprocess, "run", return_value=result) as run:
                     if failure:
-                        with self.assertRaisesRegex(ValueError, "stage=" + failure):
+                        with self.assertRaises(ValueError) as error:
                             build.run_video_qa(binary, root, {})
+                        self.assertEqual(str(error.exception), f"Video decode QA failed ({failure})")
+                        self.assertEqual(captured.getvalue(), "")
                     else:
                         build.run_video_qa(binary, root, {})
+                        self.assertEqual(captured.getvalue(), build.VIDEO_QA_OK + "\n")
                     self.assertEqual(run.call_args.kwargs["timeout"], 480)
+
+    def test_video_qa_start_and_timeout_do_not_disclose_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binary = root / "example"
+            binary.write_bytes(b"synthetic executable")
+            for error, stage in ((OSError("private"), "start"),
+                                 (build.subprocess.TimeoutExpired("private", 480), "lifetime")):
+                captured = StringIO()
+                with self.subTest(stage=stage), redirect_stdout(captured), \
+                        patch.object(build.subprocess, "run", side_effect=error):
+                    with self.assertRaises(ValueError) as failure:
+                        build.run_video_qa(binary, root, {})
+                    self.assertEqual(str(failure.exception),
+                                     f"Video decode QA failed (stage={stage}, case=unknown)")
+                    self.assertEqual(captured.getvalue(), "")
+
 
 
 # OpenAI-Codex_BuildStageW: keep subprocess diagnostics bounded and path-free.

@@ -62,7 +62,7 @@ component HoldPointer inherits FocusScope {
     callback key-stop(string);
     callback abandon();
     min-height: 48px;
-    min-width: 90px;
+    min-width: 104px;
     accessible-role: button;
     accessible-label: root.label;
     property <bool> touch-held: false;
@@ -108,12 +108,16 @@ component HoldPointer inherits FocusScope {
         border-radius: 5px;
     }
     Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
         text: root.label;
         color: root.available ? #eef5fa : #81949e;
         font-size: 16px;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
+        wrap: word-wrap;
     }
     touch := TouchArea {
         enabled: root.available && root.pointer-available;
@@ -690,7 +694,9 @@ export component PracticePage inherits Rectangle {
                         ? Desk.tx("Samples \{Desk.samples} · Ready to train", "Samples \{Desk.samples} · Ready to train", "樣本 \{Desk.samples} · 可訓練", "樣本 \{Desk.samples} · 可訓練", "样本 \{Desk.samples} · 可训练")
                         : Desk.samples-need-variety && !Desk.running && !Desk.paused
                             ? Desk.tx("Samples \{Desk.samples} · More variety needed", "Samples \{Desk.samples} · More variety needed", "樣本 \{Desk.samples} · 需要更多變化", "樣本 \{Desk.samples} · 需要更多變化", "样本 \{Desk.samples} · 需要更多变化")
-                            : Desk.tx("Samples \{Desk.samples} / 12 minimum", "Samples \{Desk.samples} / 12 minimum", "樣本 \{Desk.samples} / 至少 12 筆", "樣本 \{Desk.samples} / 至少 12 筆", "样本 \{Desk.samples} / 至少 12 个"))
+                            : (Desk.samples >= 12
+                                ? ((Desk.running || Desk.paused) ? Desk.tx("Samples \{Desk.samples} · Check readiness after Stop", "Samples \{Desk.samples} · Check readiness after Stop", "樣本 \{Desk.samples} · 停止後查看訓練條件", "樣本 \{Desk.samples} · 停止後查看訓練條件", "样本 \{Desk.samples} · 停止后查看训练条件") : Desk.tx("Samples \{Desk.samples} · Check readiness", "Samples \{Desk.samples} · Check readiness", "樣本 \{Desk.samples} · 請查看訓練條件", "樣本 \{Desk.samples} · 請查看訓練條件", "样本 \{Desk.samples} · 请查看训练条件"))
+                                : Desk.tx("Samples \{Desk.samples} / 12 minimum", "Samples \{Desk.samples} / 12 minimum", "樣本 \{Desk.samples} / 至少 12 筆", "樣本 \{Desk.samples} / 至少 12 筆", "样本 \{Desk.samples} / 至少 12 个")))
                     : Desk.tx("Hits \{Desk.hits} · Rounds \{Desk.rounds}", "Hits \{Desk.hits} · Rounds \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}", "命中 \{Desk.hits} · 回合 \{Desk.rounds}");
                 color: #a8bbc5;
                 font-size: 15px;
@@ -900,12 +906,6 @@ export component PracticePage inherits Rectangle {
                 if root.teaching && Desk.samples > 0 && !Desk.running && !Desk.paused : Text {
                     text: Desk.tx("New teaching replaces current samples only after the first valid input.", "New teaching replaces current samples only after the first valid input.", "新示範會在首次有效輸入後才取代目前樣本。", "新示範會在首次有效輸入後才取代目前樣本。", "新示范会在首次有效输入后才替换当前样本。");
                     color: #ffce8d;
-                    font-size: 14px;
-                    wrap: word-wrap;
-                }
-                if root.keyboard-enabled : Text {
-                    text: Desk.tx("Hold Left or Right in the play area.", "Hold Left or Right in the play area.", "在遊戲區按住左右方向鍵。", "在遊戲區按住左右方向鍵。", "在游戏区按住左右方向键。");
-                    color: #a8bbc5;
                     font-size: 14px;
                     wrap: word-wrap;
                 }
@@ -1295,3 +1295,4 @@ export component PracticePage inherits Rectangle {
 // OpenAI-Codex_PracticeAlignment
 // OpenAI-Codex_JourneyFocus
 // OpenAI-Codex_RateUXW
+// OpenAI-Codex_HomeTeachAD

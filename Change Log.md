@@ -1,5 +1,12 @@
 # Change Log
 
+## Unreleased — Structured bindings, assessment summaries and Studio guidance
+
+- Describe the candidate's sequential and simultaneous binding steps, duration controls, controller slot numbering and conflict review. Add typed field-filter examples and a short catalogue batch JSON example.
+- Explain the read-only model and evaluation summaries in legacy record inspection. Scores have no specified unit and missing values are not zero.
+- Clarify validated video read-position progress and the limits of portable results after original removal and a fresh session. Improve Monitor status and target-rate guidance.
+- These changes remain unpublished candidates. Hosted acceptance, human usability and real-device behavior remain unverified. <!-- OpenAI-Codex_studio_docs_ad -->
+
 ## Unreleased — Manual input conflicts and saved video evidence
 
 - Pause Teach and clear held input when manual directions conflict or nonzero manual and controller inputs overlap. Require release and fresh input to resume. Multiple selected devices can still be demonstrated separately.

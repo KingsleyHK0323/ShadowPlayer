@@ -91,7 +91,7 @@ component HomeStep inherits Rectangle {
     in property <string> secondary-destination;
     in property <bool> available: true;
     in property <bool> primary: false;
-    property <bool> stacked: self.width < 560px;
+    property <bool> stacked: self.width < 430px;
     background: #141c22;
     border-width: 1px;
     border-color: #26323b;
@@ -163,11 +163,50 @@ export component HomePage inherits Rectangle {
         }
         HomeStep {
             heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
-            description: Desk.tx("Open Input devices in Teach. Select Keyboard, start teaching, hold Left and Right in turn, then stop.", "Open Input devices in Teach. Select Keyboard, start teaching, hold Left and Right in turn, then stop.", "在示範教學開啟「輸入裝置」。選取鍵盤後開始示範，輪流按住左右方向鍵，再停止。", "在示範頁開啟「輸入裝置」。選取鍵盤後開始示範，輪流按住左右方向鍵，再停止。", "在示范教学打开“输入设备”。选中键盘后开始示范，轮流按住左右方向键，再停止。");
+            description: Desk.tx("In Teach, choose Keyboard in Input devices. Start, alternate Left and Right, then Stop.", "In Teach, choose Keyboard in Input devices. Start, alternate Left and Right, then Stop.", "在示範教學的「輸入裝置」選鍵盤。開始後輪流按左右鍵，再停止。", "在示範頁的「輸入裝置」選鍵盤。開始後輪流按左右鍵，再停止。", "在示范教学的“输入设备”选键盘。开始后轮流按左右键，再停止。");
             button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
             destination: "2";
             available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
             primary: !Desk.trained && !Desk.training-ready;
+        }
+        HomeStep {
+            heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
+            description: Desk.paused
+                ? Desk.tx("Paused · Resume or stop on the active page.", "Paused · Resume or stop on the active page.", "已暫停 · 請在目前頁面繼續或停止。", "已暫停 · 請在目前頁面繼續或停止。", "已暂停 · 请在当前页面继续或停止。")
+                : Desk.running
+                    ? Desk.tx("Running · Stop on the active page when ready.", "Running · Stop on the active page when ready.", "進行中 · 準備好後在目前頁面停止。", "進行中 · 準備好後在目前頁面停止。", "进行中 · 准备好后在当前页面停止。")
+                    : Desk.busy
+                        ? Desk.tx("Working · Please wait.", "Working · Please wait.", "處理中 · 請稍候。", "處理中 · 請稍候。", "处理中 · 请稍候。")
+                        : Desk.trained && Desk.training-ready
+                            ? Desk.tx("Open Imitate for the model, or review samples in Teach before training again.", "Open Imitate for the model, or review samples in Teach before training again.", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "打开模仿使用模型，或到示范页查看样本后再训练。")
+                            : Desk.trained && Desk.samples == 0
+                                ? Desk.tx("Model ready · Open Imitate, then select Start imitation.", "Model ready · Open Imitate, then select Start imitation.", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就绪 · 打开模仿后按开始模仿。")
+                                : Desk.training-ready
+                                    ? Desk.tx("Samples ready · Select Train in Teach, then open Imitate.", "Samples ready · Select Train in Teach, then open Imitate.", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "样本已就绪 · 在示范页按训练，再打开模仿。")
+                                    : Desk.samples-need-variety
+                                        ? Desk.tx("Samples: \{Desk.samples} · Try two inputs or values in a new round.", "Samples: \{Desk.samples} · Try two inputs or values in a new round.", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "样本：\{Desk.samples} · 请再示范两种不同输入或数值。")
+                                        : Desk.samples >= 12
+                                            ? Desk.tx("Samples: \{Desk.samples} · Check readiness in Teach before training.", "Samples: \{Desk.samples} · Check readiness in Teach before training.", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "样本：\{Desk.samples} · 请到示范页查看训练条件。")
+                                            : Desk.tx("Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "样本：\{Desk.samples} · 至少收集 12 个，再停止并训练。");
+            button-caption: Desk.trained && (Desk.training-ready || Desk.samples == 0)
+                ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
+                : Desk.training-ready
+                    ? Desk.tx("Open Teach to train", "Open Teach to train", "開啟示範以訓練", "開啟示範以訓練", "打开示范以训练")
+                    : Desk.samples > 0
+                        ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本")
+                        : Desk.tx("Prepare training", "Prepare training", "準備訓練", "準備訓練", "准备训练");
+            destination: Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2";
+            secondary-caption: Desk.trained && Desk.training-ready
+                ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本") : "";
+            secondary-destination: "2";
+            available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
+            primary: Desk.training-ready || Desk.trained;
+        }
+        HomeStep {
+            heading: Desk.tx("3 · Export ZIP", "3 · Export ZIP", "3 · 匯出 ZIP", "3 · 匯出 ZIP", "3 · 导出 ZIP");
+            description: Desk.tx("After training, use Learning data → Files → Export ZIP. Choose a new path and confirm.", "After training, use Learning data → Files → Export ZIP. Choose a new path and confirm.", "訓練後，到「學習資料 → 檔案 → 匯出 ZIP」。選擇新路徑並確認。", "訓練後，到「學習資料 → 檔案 → 匯出 ZIP」。選擇新路徑並確認。", "训练后，打开“学习数据 → 文件 → 导出 ZIP”。选择新路径并确认。");
+            button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
+            destination: "5";
         }
         if Desk.samples > 0 : Text {
             text: Desk.tx("Current samples stay until the first valid input of a new teaching session replaces them.", "Current samples stay until the first valid input of a new teaching session replaces them.", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "目前樣本會保留至新一輪示範的首次有效輸入，屆時才會取代。", "当前样本会保留至新一轮示范的首次有效输入，届时才会替换。");
@@ -175,48 +214,17 @@ export component HomePage inherits Rectangle {
             font-size: 14px;
             wrap: word-wrap;
         }
-        HomeStep {
-            heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
-            description: Desk.paused
-                ? Desk.tx("Session paused. Resume or stop on the active page.", "Session paused. Resume or stop on the active page.", "本輪已暫停。請在目前頁面繼續或停止。", "本輪已暫停。請在目前頁面繼續或停止。", "本轮已暂停。请在当前页面继续或停止。")
-                : Desk.running
-                    ? Desk.tx("Session running. Stop on the active page when ready.", "Session running. Stop on the active page when ready.", "本輪進行中。準備好後在目前頁面停止。", "本輪進行中。準備好後在目前頁面停止。", "本轮进行中。准备好后在当前页面停止。")
-                    : Desk.busy
-                        ? Desk.tx("Working. Wait for this action to finish.", "Working. Wait for this action to finish.", "處理中，請等待這項操作完成。", "處理中，請等待這項操作完成。", "处理中，请等待这项操作完成。")
-                        : Desk.trained && Desk.training-ready
-                            ? Desk.tx("Use the trained model in Imitate, or open Teach to review the current samples and choose whether to train. Opening a page does not train.", "Use the trained model in Imitate, or open Teach to review the current samples and choose whether to train. Opening a page does not train.", "可在模仿頁使用已訓練模型，或開啟示範教學檢視目前樣本並自行決定是否訓練。開啟頁面不會訓練。", "可在模仿頁使用已訓練模型，或開啟示範教學檢視目前樣本並自行決定是否訓練。開啟頁面不會訓練。", "可在模仿页使用已训练模型，或打开示范教学查看当前样本并自行决定是否训练。打开页面不会训练。")
-                        : Desk.trained && Desk.samples == 0
-                            ? Desk.tx("A model is ready. Open Imitate and select Start imitation.", "A model is ready. Open Imitate and select Start imitation.", "模型已就緒。開啟模仿後，按開始模仿。", "模型已就緒。開啟模仿後，按開始模仿。", "模型已就绪。打开模仿后，按开始模仿。")
-                            : Desk.training-ready
-                                ? Desk.trained
-                                    ? Desk.tx("Open Imitate to use the existing model. To use these samples, select Train in Teach.", "Open Imitate to use the existing model. To use these samples, select Train in Teach.", "可開啟模仿使用現有模型。若要使用目前樣本，請到示範頁按訓練。", "可開啟模仿使用現有模型。若要使用目前樣本，請到示範頁按訓練。", "可打开模仿使用现有模型。若要使用当前样本，请到示范页按训练。")
-                                    : Desk.tx("Samples are ready. Open Teach and select Train.", "Samples are ready. Open Teach and select Train.", "樣本已就緒。開啟示範頁並按訓練。", "樣本已就緒。開啟示範頁並按訓練。", "样本已就绪。打开示范页并按训练。")
-                                : Desk.samples-need-variety
-                                    ? Desk.tx("Try two different inputs or values in a new round. Its first valid input replaces the samples.", "Try two different inputs or values in a new round. Its first valid input replaces the samples.", "請再示範一輪，試用兩種不同輸入或數值。首次有效輸入會取代目前樣本。", "請再示範一輪，試用兩種不同輸入或數值。首次有效輸入會取代目前樣本。", "请再示范一轮，试用两种不同输入或数值。首次有效输入会替换当前样本。")
-                                    : Desk.tx("Collect at least 12 samples in Teach, then Stop and Train. Samples: \{Desk.samples} / 12.", "Collect at least 12 samples in Teach, then Stop and Train. Samples: \{Desk.samples} / 12.", "在示範頁收集至少 12 筆樣本，再停止並訓練。樣本：\{Desk.samples} / 12。", "在示範頁收集至少 12 筆樣本，再停止並訓練。樣本：\{Desk.samples} / 12。", "在示范页收集至少 12 个样本，再停止并训练。样本：\{Desk.samples} / 12。");
-            button-caption: Desk.trained && (Desk.training-ready || Desk.samples == 0)
-                ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
-                : Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
-            destination: Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2";
-            secondary-caption: Desk.trained && Desk.training-ready
-                ? Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学") : "";
-            secondary-destination: "2";
-            available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
-            primary: Desk.training-ready || Desk.trained;
-        }
         if Desk.trained && Desk.samples > 0 && !Desk.training-ready : Text {
             text: Desk.tx("Imitate can still use the existing model. New samples update it only after Train.", "Imitate can still use the existing model. New samples update it only after Train.", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用現有模型。新樣本須經訓練才會更新模型。", "模仿仍可使用现有模型。新样本须经训练才会更新模型。");
             color: #ffce8d;
             font-size: 14px;
             wrap: word-wrap;
         }
-        HomeStep {
-            heading: Desk.tx("3 · Learning data", "3 · Learning data", "3 · 學習資料", "3 · 學習資料", "3 · 学习数据");
-            description: Desk.trained
-                ? Desk.tx("In Learning data → Files, select Export ZIP. Enter a new ZIP path, select Export, then review and confirm.", "In Learning data → Files, select Export ZIP. Enter a new ZIP path, select Export, then review and confirm.", "在「學習資料 → 檔案」選擇「匯出 ZIP」。輸入新 ZIP 的完整路徑，按「匯出」後檢視並確認。", "在「學習資料 → 檔案」選擇「匯出 ZIP」。輸入新 ZIP 的完整路徑，按「匯出」後檢視並確認。", "在“学习数据 → 文件”中选择“导出 ZIP”。输入新 ZIP 的完整路径，按“导出”后查看并确认。")
-                : Desk.tx("In Learning data → Files, select Load ZIP. Enter the full path to an existing ZIP, select Load, then review and confirm.", "In Learning data → Files, select Load ZIP. Enter the full path to an existing ZIP, select Load, then review and confirm.", "在「學習資料 → 檔案」選擇「載入 ZIP」。輸入現有 ZIP 的完整路徑，按「載入」後檢視並確認。", "在「學習資料 → 檔案」選擇「載入 ZIP」。輸入現有 ZIP 的完整路徑，按「載入」後檢視並確認。", "在“学习数据 → 文件”中选择“载入 ZIP”。输入现有 ZIP 的完整路径，按“载入”后查看并确认。");
-            button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
-            destination: "5";
+        if !Desk.trained : Text {
+            text: Desk.tx("To load an existing ZIP, open Learning data → Files → Load ZIP. Review and confirm the full path.", "To load an existing ZIP, open Learning data → Files → Load ZIP. Review and confirm the full path.", "如要載入現有 ZIP，請到「學習資料 → 檔案 → 載入 ZIP」，檢視完整路徑後確認。", "如要載入現有 ZIP，請到「學習資料 → 檔案 → 載入 ZIP」，檢視完整路徑後確認。", "如要加载现有 ZIP，请到“学习数据 → 文件 → 加载 ZIP”，查看完整路径后确认。");
+            color: #a8bbc5;
+            font-size: 14px;
+            wrap: word-wrap;
         }
         if Desk.has-update : HomeStep {
             heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
@@ -250,3 +258,4 @@ export component HomePage inherits Rectangle {
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_Focus49P
 // OpenAI-Codex_FirstLanguageAC
+// OpenAI-Codex_HomeTeachAD

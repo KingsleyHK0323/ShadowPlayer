@@ -1,0 +1,95 @@
+// The composer sends draft-only requests. The host validates and returns the step summary.
+// OpenAI-Codex_BindingsViewAD
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+import { ComboBox, SpinBox } from "std-widgets.slint";
+
+export component BindingComposer inherits VerticalLayout {
+    in property <bool> available: false;
+    in property <bool> has-steps: false;
+    callback step(string);
+    property <int> source-index: 0;
+    property <int> code-index: 0;
+    property <int> slot: 1;
+    property <int> duration: 100;
+    property <int> step-number: 0;
+    changed source-index => { root.code-index = 0; }
+    property <[string]> codes: root.source-index == 0 ? ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", "Shift", "Control", "Alt", "Meta", "Space", "Enter", "Escape", "Tab", "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown", "Left", "Right", "Up", "Down"] : root.source-index == 1 ? ["left", "right", "middle", "x1", "x2", "wheel_up", "wheel_down"] : ["a", "b", "x", "y", "left_bumper", "right_bumper", "left_trigger", "right_trigger", "start", "back", "left_stick", "right_stick", "dpad_up", "dpad_down", "dpad_left", "dpad_right", "left_x_negative", "left_x_positive", "left_y_negative", "left_y_positive", "right_x_negative", "right_x_positive", "right_y_negative", "right_y_positive"];
+    property <[string]> code-labels: root.source-index == 0 ? ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", Desk.tx("Shift", "Shift", "Shift", "Shift", "Shift"), Desk.tx("Control", "Control", "Control", "Control", "Control"), Desk.tx("Alt", "Alt", "Alt", "Alt", "Alt"), Desk.tx("Meta", "Meta", "Meta", "Meta", "Meta"), Desk.tx("Space", "Space", "空格", "空白鍵", "空格"), Desk.tx("Enter", "Enter", "輸入鍵", "Enter 鍵", "回车"), Desk.tx("Escape", "Escape", "離開鍵", "Esc 鍵", "退出键"), Desk.tx("Tab", "Tab", "定位鍵", "Tab 鍵", "制表键"), "Backspace", "Delete", "Insert", "Home", "End", "PageUp", "PageDown", Desk.tx("Left", "Left", "向左", "向左", "向左"), Desk.tx("Right", "Right", "向右", "向右", "向右"), Desk.tx("Up", "Up", "向上", "向上", "向上"), Desk.tx("Down", "Down", "向下", "向下", "向下")] : root.source-index == 1 ? [Desk.tx("Left button", "Left button", "左鍵", "左鍵", "左键"), Desk.tx("Right button", "Right button", "右鍵", "右鍵", "右键"), Desk.tx("Middle button", "Middle button", "中鍵", "中鍵", "中键"), Desk.tx("Button X1", "Button X1", "X1 鍵", "X1 鍵", "X1 键"), Desk.tx("Button X2", "Button X2", "X2 鍵", "X2 鍵", "X2 键"), Desk.tx("Wheel up", "Wheel up", "滾輪向上", "滾輪向上", "滚轮向上"), Desk.tx("Wheel down", "Wheel down", "滾輪向下", "滾輪向下", "滚轮向下")] : ["a", "b", "x", "y", Desk.tx("Left bumper", "Left bumper", "左肩鍵", "左肩鍵", "左肩键"), Desk.tx("Right bumper", "Right bumper", "右肩鍵", "右肩鍵", "右肩键"), Desk.tx("Left trigger", "Left trigger", "左扳機", "左扳機", "左扳机"), Desk.tx("Right trigger", "Right trigger", "右扳機", "右扳機", "右扳机"), Desk.tx("Start", "Start", "開始鍵", "開始鍵", "开始键"), Desk.tx("Back", "Back", "返回鍵", "返回鍵", "返回键"), Desk.tx("Left stick press", "Left stick press", "左搖桿按下", "左搖桿按下", "左摇杆按下"), Desk.tx("Right stick press", "Right stick press", "右搖桿按下", "右搖桿按下", "右摇杆按下"), Desk.tx("D-pad up", "D-pad up", "方向鍵上", "方向鍵上", "方向键上"), Desk.tx("D-pad down", "D-pad down", "方向鍵下", "方向鍵下", "方向键下"), Desk.tx("D-pad left", "D-pad left", "方向鍵左", "方向鍵左", "方向键左"), Desk.tx("D-pad right", "D-pad right", "方向鍵右", "方向鍵右", "方向键右"), Desk.tx("Left stick X negative", "Left stick X negative", "左搖桿 X 負向", "左搖桿 X 負向", "左摇杆 X 负向"), Desk.tx("Left stick X positive", "Left stick X positive", "左搖桿 X 正向", "左搖桿 X 正向", "左摇杆 X 正向"), Desk.tx("Left stick Y negative", "Left stick Y negative", "左搖桿 Y 負向", "左搖桿 Y 負向", "左摇杆 Y 负向"), Desk.tx("Left stick Y positive", "Left stick Y positive", "左搖桿 Y 正向", "左搖桿 Y 正向", "左摇杆 Y 正向"), Desk.tx("Right stick X negative", "Right stick X negative", "右搖桿 X 負向", "右搖桿 X 負向", "右摇杆 X 负向"), Desk.tx("Right stick X positive", "Right stick X positive", "右搖桿 X 正向", "右搖桿 X 正向", "右摇杆 X 正向"), Desk.tx("Right stick Y negative", "Right stick Y negative", "右搖桿 Y 負向", "右搖桿 Y 負向", "右摇杆 Y 负向"), Desk.tx("Right stick Y positive", "Right stick Y positive", "右搖桿 Y 正向", "右搖桿 Y 正向", "右摇杆 Y 正向")];
+    property <string> code: (root.code-index >= 0 && root.code-index < root.codes.length) ? root.codes[root.code-index] : "";
+    property <string> source: root.source-index == 0 ? "keyboard" : root.source-index == 1 ? "mouse" : "controller";
+    property <string> slot-value: root.source-index == 2 ? "\{root.slot - 1}" : "-";
+    spacing: 8px;
+    Text { text: Desk.tx("Edit steps", "Edit steps", "編輯步驟", "編輯步驟", "编辑步骤"); color: #eef5fa; font-weight: 700; wrap: word-wrap; }
+    Text { text: Desk.tx("This edits the draft only. Save and confirm separately.", "This edits the draft only. Save and confirm separately.", "此處只編輯草稿，請另行儲存及確認。", "此處只編輯草稿，請另行儲存及確認。", "此处只编辑草稿，请另行保存和确认。"); color: #a8bbc5; wrap: word-wrap; }
+    Text { text: Desk.tx("Input source", "Input source", "輸入來源", "輸入來源", "输入来源"); color: #eef5fa; }
+    ComboBox {
+        min-height: 44px;
+        model: [Desk.tx("Keyboard", "Keyboard", "鍵盤", "鍵盤", "键盘"), Desk.tx("Mouse", "Mouse", "滑鼠", "滑鼠", "鼠标"), Desk.tx("Controller", "Controller", "控制器", "控制器", "控制器")];
+        current-index <=> root.source-index;
+        enabled: root.available;
+        accessible-label: Desk.tx("Input source", "Input source", "輸入來源", "輸入來源", "输入来源");
+    }
+    Text { text: Desk.tx("Key or control", "Key or control", "按鍵或控制項", "按鍵或控制項", "按键或控制项"); color: #eef5fa; }
+    ComboBox {
+        min-height: 44px;
+        model: root.code-labels;
+        current-index <=> root.code-index;
+        enabled: root.available;
+        accessible-label: Desk.tx("Key or control", "Key or control", "按鍵或控制項", "按鍵或控制項", "按键或控制项");
+    }
+    if root.source-index == 2 : Text { text: Desk.tx("Controller slot (1–16)", "Controller slot (1–16)", "控制器槽位（1–16）", "控制器槽位（1–16）", "控制器槽位（1–16）"); color: #eef5fa; }
+    if root.source-index == 2 : SpinBox {
+        min-height: 44px;
+        minimum: 1;
+        maximum: 16;
+        value <=> root.slot;
+        enabled: root.available;
+        accessible-label: Desk.tx("Controller slot", "Controller slot", "控制器槽位", "控制器槽位", "控制器槽位");
+    }
+    Text { text: Desk.tx("Hold duration (ms)", "Hold duration (ms)", "按住時間（毫秒）", "按住時間（毫秒）", "按住时间（毫秒）"); color: #eef5fa; }
+    SpinBox {
+        min-height: 44px;
+        minimum: 1;
+        maximum: 60000;
+        value <=> root.duration;
+        enabled: root.available;
+        accessible-label: Desk.tx("Hold duration (ms)", "Hold duration (ms)", "按住時間（毫秒）", "按住時間（毫秒）", "按住时间（毫秒）");
+    }
+    DeskButton {
+        caption: Desk.tx("Add next step", "Add next step", "加入下一步", "加入下一步", "添加下一步");
+        enabled: root.available && root.code != "";
+        activated => {
+            root.step("append|\{root.source}|\{root.code}|\{root.slot-value}|\{root.duration}");
+        }
+    }
+    Text { text: Desk.tx("Step number (0 = last)", "Step number (0 = last)", "步驟號（0 為最後一步）", "步驟編號（0 為最後一步）", "步骤编号（0 为最后一步）"); color: #eef5fa; wrap: word-wrap; }
+    SpinBox {
+        min-height: 44px;
+        minimum: 0;
+        maximum: 32;
+        value <=> root.step-number;
+        enabled: root.available && root.has-steps;
+        accessible-label: Desk.tx("Step number, 0 for last", "Step number, 0 for last", "步驟號，0 為最後一步", "步驟編號，0 為最後一步", "步骤编号，0 为最后一步");
+    }
+    DeskButton {
+        caption: Desk.tx("Join step (press together)", "Join step (press together)", "加入同一步同按", "加入同一步同按", "加入同一步同时按下");
+        enabled: root.available && root.has-steps && root.code != "";
+        activated => { root.step("join|\{root.step-number}|\{root.source}|\{root.code}|\{root.slot-value}"); }
+    }
+    DeskButton {
+        caption: Desk.tx("Set step duration", "Set step duration", "調整步驟時間", "調整步驟時間", "调整步骤时间");
+        enabled: root.available && root.has-steps;
+        activated => { root.step("duration|\{root.step-number}|\{root.duration}"); }
+    }
+    DeskButton {
+        caption: Desk.tx("Remove last key in step", "Remove last key in step", "移除步驟最後一鍵", "移除步驟最後一鍵", "移除步骤最后一键");
+        enabled: root.available && root.has-steps;
+        activated => { root.step("drop-key|\{root.step-number}"); }
+    }
+    DeskButton {
+        caption: Desk.tx("Remove entire step", "Remove entire step", "移除整個步驟", "移除整個步驟", "移除整个步骤");
+        enabled: root.available && root.has-steps;
+        activated => { root.step("drop-step|\{root.step-number}"); }
+    }
+}

@@ -1,5 +1,8 @@
 """Synthetic repository tests for the manual knowledge controller.
 
+OpenAI-Codex_BindingsServiceAD
+OpenAI-Codex_CatalogueImportAD
+
 OpenAI-Codex_ChangeLanguageAC
 
 OpenAI-Codex_KnowledgeService53
@@ -1016,6 +1019,262 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertEqual(current["notice"], knowledge._t(self.language, "stale"))
         self.assertEqual(len(current["steps"]), 20)
         self.assertEqual(self.repo.writes, writes)
+
+
+
+    def test_binding_steps_edit_only_the_current_draft(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        self.call("new")
+        writes = list(self.repo.writes)
+        first = self.call("binding-step", "append|keyboard|A|-|100",
+                          edits={"binding-action": "Jump", "strokes": ""})
+        self.assertTrue(first["dirty"])
+        self.call("binding-step", "join|0|keyboard|Shift|-")
+        self.call("binding-step", "duration|1|250")
+        self.call("binding-step", "append|controller|a|0|1")
+        self.call("binding-step", "drop-key|1")
+        current = self.call("edit")
+        raw = next(f["value"] for f in current["fields"] if f["id"] == "strokes")
+        self.assertEqual(knowledge._strokes(raw)[0].duration_ms, 250)
+        self.assertEqual(knowledge._strokes(raw)[1].controls[0].slot, 0)
+        for command in ("join|01|keyboard|A|-", "append|mouse|left|0|1",
+                        "duration|0|0", "append|controller|a|16|1",
+                        "drop-key|33", "append|keyboard|Ａ|-|1"):
+            rejected = self.call("binding-step", command)
+            self.assertEqual(next(f["value"] for f in rejected["fields"] if f["id"] == "strokes"), raw)
+            self.assertEqual(self.repo.writes, writes)
+        self.call("binding-step", "drop-step|0")
+        empty = self.call("binding-step", "drop-key|0")
+        self.assertEqual(next(f["value"] for f in empty["fields"] if f["id"] == "strokes"), "")
+        self.assertFalse(empty["can_save"])
+        self.call("binding-step", "append|mouse|left|-|15")
+        review = self.call("save")
+        self.assertTrue(review["reviewing"])
+        blocked = self.call("binding-step", "drop-step|0", edits={"strokes": ""})
+        self.assertTrue(blocked["reviewing"])
+        self.assertEqual(self.repo.writes, writes)
+        self.call("cancel-review")
+        self.confirm(self.call("save"))
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+
+    def _create_binding_profile_review(self):
+        self.call("new-profile")
+        return self.call("save", edits={"profile-name": "Default"})
+
+    def test_binding_step_rejects_other_sections_and_stale_game(self):
+        game = self.create_game("Game")
+        self.call("new")
+        old = self.call("edit", edits={"name": "Draft"})
+        rejected = self.call("binding-step", "append|keyboard|A|-|1")
+        self.assertEqual(rejected["fields"], old["fields"])
+        self.call("discard")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        self.call("new")
+        self.call("binding-step", "append|keyboard|A|-|1", edits={"binding-action": "Jump"})
+        writes = list(self.repo.writes)
+        revision, data = self.repo.values[game]
+        self.repo.values[game] = (revision + 1, data)
+        rejected = self.call("binding-step", "drop-step|0")
+        self.assertEqual(rejected["notice"], knowledge._t(self.language, "stale"))
+        raw = next(f["value"] for f in rejected["fields"] if f["id"] == "strokes")
+        self.assertEqual(knowledge._strokes(raw)[0].controls[0].code, "A")
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_typed_field_and_conflict_filters_are_read_only(self):
+        self.create_game("Game")
+        self.create_record("Alpha", cost="2")
+        self.create_record("Beta", cost="3")
+        writes = list(self.repo.writes)
+        all_rows = self.call("search", "2", query="2")
+        self.assertEqual([r["title"] for r in all_rows["rows"]], ["Alpha"])
+        filtered = self.call("search", "cost=3", query="cost=3", filter_index=1)
+        self.assertEqual([r["title"] for r in filtered["rows"]], ["Beta"])
+        for query in ("", "cost=", "unknown=3", "cost=true"):
+            result = self.call("search", query, query=query, filter_index=1)
+            self.assertEqual(result["rows"], [])
+            self.assertEqual(result["notice"], knowledge._t(self.language, "filter-invalid"))
+        for language in LANGUAGES:
+            self.language = language
+            label = knowledge._t(language, "cost")
+            result = self.call("search", label + "=2", query=label + "=2", filter_index=1)
+            self.assertEqual([r["title"] for r in result["rows"]], ["Alpha"])
+        self.assertEqual(self.repo.writes, writes)
+
+
+
+    def test_binding_conflict_filter_and_hidden_view_filter(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        same = '[{"duration_ms":100,"controls":[{"source":"keyboard","code":"A","slot":null}]}]'
+        different = '[{"duration_ms":100,"controls":[{"source":"keyboard","code":"B","slot":null}]}]'
+        for name, strokes in (("First", same), ("Second", same), ("Third", different)):
+            self.call("new")
+            self.confirm(self.call("save", edits={"binding-action": name, "strokes": strokes}))
+        writes = list(self.repo.writes)
+        filtered = self.call("filter", "1", filter_index=1)
+        self.assertEqual({r["title"] for r in filtered["rows"]}, {"First", "Second"})
+        self.assertTrue(all(r["conflict_id"] for r in filtered["rows"]))
+        self.call("profiles")
+        rejected = self.call("filter", "1", filter_index=1)
+        self.assertEqual(rejected["filter"], 0)
+        self.assertEqual(rejected["notice"], knowledge._t(self.language, "invalid"))
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_binding_draft_limits_and_invalid_json(self):
+        raw = ""
+        for _ in range(32):
+            raw = knowledge._binding_draft(raw, "append|keyboard|A|-|60000")
+        with self.assertRaises(ValueError):
+            knowledge._binding_draft(raw, "append|keyboard|B|-|1")
+        chord = ""
+        for code in "ABCDEFGH":
+            chord = knowledge._binding_draft(chord, "append|keyboard|A|-|1" if not chord
+                                              else f"join|0|keyboard|{code}|-")
+        with self.assertRaises(ValueError):
+            knowledge._binding_draft(chord, "join|0|keyboard|I|-")
+        for bad in ('[]', '{"duration_ms":1}', '[{"duration_ms":true,"controls":[]}]'):
+            with self.subTest(raw=bad), self.assertRaises(ValueError):
+                knowledge._binding_draft(bad, "append|keyboard|A|-|1")
+
+
+
+    def test_catalogue_batch_preview_confirm_cancel_and_duplicate(self):
+        game = self.create_game("Game")
+        self.call("section", "3")
+        path = "/synthetic/catalogue.json"
+        batch = {"format": "shadowplayer-catalogue/1", "game_id": game,
+                 "rows": [{"id": "card-1", "values": {"name": "Same"}},
+                          {"id": "card-2", "values": {"name": "Same"}}]}
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        before = copy.deepcopy(self.repo.values[game])
+        writes = list(self.repo.writes)
+        preview = self.call("preview-import", path)
+        self.assertTrue(preview["can_confirm"])
+        self.assertIn(game, preview["review_lines"][0])
+        self.assertIn("#1 · card-1", preview["review_lines"][1])
+        self.assertIn("#2 · card-2", preview["review_lines"][2])
+        self.assertEqual(self.repo.values[game], before)
+        self.call("cancel-review")
+        self.assertEqual(self.repo.writes, writes)
+        result = self.confirm(self.call("preview-import", path))
+        self.assertFalse(result["reviewing"])
+        revision, after = self.repo.values[game]
+        self.assertEqual(revision, before[0] + 1)
+        self.assertEqual(len(after["steps"]), len(before[1]["steps"]) + 1)
+        self.assertEqual(after["manual"], before[1]["manual"])
+        self.assertEqual(after["bindings"], before[1]["bindings"])
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+        duplicate = self.call("preview-import", path)
+        self.assertFalse(duplicate["can_confirm"])
+        self.assertIn(knowledge._t(self.language, "duplicate"), duplicate["review_lines"][1])
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+
+    def test_catalogue_batch_rejects_mixed_errors_and_changed_sources(self):
+        game = self.create_game("Game")
+        self.call("section", "3")
+        path = "/synthetic/catalogue.json"
+        batch = {"format": "shadowplayer-catalogue/1", "game_id": game,
+                 "rows": [{"id": "card-1", "values": {"name": "Card"}}]}
+        writes = list(self.repo.writes)
+        bad = copy.deepcopy(batch)
+        bad["rows"].append({"id": "private invalid id", "values": {"name": "private value"}})
+        self.repo.files[path] = json.dumps(bad).encode("utf-8")
+        preview = self.call("preview-import", path)
+        self.assertFalse(preview["can_confirm"])
+        self.assertIn(knowledge._t(self.language, "error"), preview["review_lines"][2])
+        self.assertNotIn("private", "\n".join(preview["review_lines"]))
+        self.call("cancel-review")
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        preview = self.call("preview-import", path)
+        self.repo.files[path] += b" "
+        rejected = self.call("confirm", preview["review_id"])
+        self.assertFalse(rejected["can_confirm"])
+        self.assertEqual(rejected["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(self.repo.writes, writes)
+        self.assertFalse(self.call("preview-restore-file", path)["can_confirm"])
+        other = copy.deepcopy(batch)
+        other["game_id"] = "f" * 32
+        self.repo.files[path] = json.dumps(other).encode("utf-8")
+        self.assertFalse(self.call("preview-import", path)["can_confirm"])
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_catalogue_batch_rechecks_database_and_closed_shape(self):
+        game = self.create_game("Game")
+        self.call("section", "3")
+        path = "/synthetic/catalogue.json"
+        batch = {"format": "shadowplayer-catalogue/1", "game_id": game,
+                 "rows": [{"id": "card-1", "values": {"name": "Card"}}]}
+        for invalid in (dict(batch, extra=True), dict(batch, rows=[]),
+                        dict(batch, rows=[batch["rows"][0]] * 501),
+                        dict(batch, format="other")):
+            self.repo.files[path] = json.dumps(invalid).encode("utf-8")
+            self.assertFalse(self.call("preview-import", path)["can_confirm"])
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        preview = self.call("preview-import", path)
+        revision, value = self.repo.values[game]
+        domain = knowledge._domain(game, value)
+        domain.add_step("import", 3, "")
+        self.repo.write(game, "knowledge", revision, domain.data(), "knowledge:import")
+        writes = list(self.repo.writes)
+        rejected = self.call("confirm", preview["review_id"])
+        self.assertEqual(rejected["notice"], knowledge._t(self.language, "stale"))
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_controller_help_uses_one_based_slots_without_changing_data(self):
+        raw = knowledge._binding_draft("", "append|controller|a|15|100")
+        self.assertEqual(knowledge._strokes(raw)[0].controls[0].slot, 15)
+        for language in LANGUAGES:
+            help_text = knowledge._stroke_help(raw, language)
+            self.assertIn("[16]", help_text)
+            self.assertNotIn("[15]", help_text)
+        self.assertEqual(knowledge._strokes(raw)[0].controls[0].slot, 15)
+
+
+
+    def test_catalogue_batch_updates_only_selected_id(self):
+        game = self.create_game("Game")
+        self.call("section", "3")
+        path = "/synthetic/catalogue.json"
+        batch = {"format": "shadowplayer-catalogue/1", "game_id": game,
+                 "rows": [{"id": "card-1", "values": {"name": "Old"}},
+                          {"id": "card-2", "values": {"name": "Old"}}]}
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        self.confirm(self.call("preview-import", path))
+        before = copy.deepcopy(self.repo.values[game])
+        writes = list(self.repo.writes)
+        batch["rows"][0]["values"]["name"] = "New"
+        self.repo.files[path] = json.dumps(batch).encode("utf-8")
+        preview = self.call("preview-import", path)
+        self.assertIn(knowledge._t(self.language, "update"), preview["review_lines"][1])
+        self.assertIn(knowledge._t(self.language, "duplicate"), preview["review_lines"][2])
+        self.assertTrue(preview["can_confirm"])
+        self.confirm(preview)
+        revision, after = self.repo.values[game]
+        self.assertEqual(revision, before[0] + 1)
+        self.assertEqual(len(after["steps"]), len(before[1]["steps"]) + 1)
+        self.assertEqual(after["manual"], before[1]["manual"])
+        self.assertEqual(after["bindings"], before[1]["bindings"])
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+        catalogue = knowledge._domain(game, after).catalogue
+        self.assertEqual(catalogue.get("card-1").values["name"], "New")
+        self.assertEqual(catalogue.get("card-2").values["name"], "Old")
+
+
+
+    def test_controller_binding_list_shows_one_based_slot(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.confirm(self._create_binding_profile_review())
+        self.call("new")
+        raw = knowledge._binding_draft("", "append|controller|a|0|100")
+        result = self.confirm(self.call("save", edits={"binding-action": "Jump", "strokes": raw}))
+        self.assertIn("[1]", result["rows"][0]["combination"])
+        self.assertNotIn("[0]", result["rows"][0]["detail"])
+        self.assertEqual(knowledge._strokes(raw)[0].controls[0].slot, 0)
 
 
 

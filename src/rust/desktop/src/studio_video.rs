@@ -687,10 +687,39 @@ struct Review {
     token: String, kind: String, edits: Edits, context: Context, epoch: u64,
     trusted_sha: Option<String>, storage: Option<StorageReview>,
 }
+// OpenAI-Codex_ProgressHostAD: Position is derived only from accepted sampler frames.
+struct AnalysisProgress {
+    start: u64,
+    end: u64,
+    last: Option<u64>,
+}
+
+impl AnalysisProgress {
+    fn new(start: u64, end: u64) -> Option<Self> {
+        (start < end).then_some(Self { start, end, last: None })
+    }
+
+    fn observe(&mut self, at: u64, paused: bool) {
+        if !paused && at >= self.start && at < self.end
+            && self.last.map_or(true, |last| at > last) {
+            self.last = Some(at);
+        }
+    }
+
+    fn percent(&self) -> Option<u32> {
+        let at = self.last?;
+        let elapsed = at.checked_sub(self.start)?;
+        let duration = self.end.checked_sub(self.start)?;
+        if duration == 0 || at >= self.end { return None; }
+        Some(((u128::from(elapsed) * 100) / u128::from(duration)) as u32)
+    }
+}
+
 struct Decode {
     decoder: VideoDecoder, context: Context, epoch: u64, edits: Edits,
     job: Option<Job>, sampler: Option<reduce::ReviewSampler>, preview: Option<MaskedPreview>,
     feature: Option<FrameFeature>, cue_scope: Option<RegionScope>, first_frame_ms: Option<u64>,
+    progress: Option<AnalysisProgress>,
 }
 struct Seek { position: f64, playback: bool }
 
@@ -739,6 +768,7 @@ pub(super) struct VideoHost {
     seek: Option<Seek>, paused: bool,
     last_frame: Option<(Job, FrameFeature, Edits)>, links: [Option<(String, String, usize)>; 3],
     needs_enter: bool, last_lang: Option<i32>, trust_path: Option<String>,
+    progress_presented: bool,
     batch: Option<BatchWork>, completed_batch: Option<(Context, String)>,
     probe: Option<SizeRun>, retiring_probes: Vec<VideoProbe>, size_display: Option<SizeDisplay>,
     size_state: i32, size_cancelled: bool,
@@ -1194,6 +1224,7 @@ impl VideoHost {
         self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.preview_result = None; self.seek = None; self.needs_enter = false;
         self.faulted = true; self.revoke_needed = true; self.refresh_after_release = None;
+        self.clear_analysis_progress(ui);
         View::clear_recovery(ui); View::clear_reference(ui);
         if let Some(base) = &self.baseline { self.dirty = !same_draft(base, &Edits::read(ui)); }
         self.clear_review(ui); Self::clear_preview(ui);
@@ -1542,7 +1573,47 @@ impl VideoHost {
     }
 
     /// Drop only review authority. Submitted writes and active decoding continue.
+    fn clear_analysis_progress(&mut self, ui: &DeskWindow) {
+        if !self.progress_presented { return; }
+        let s = ui.global::<Studio>();
+        s.set_v_progress(0.0);
+        let label = if self.context == Context::read(ui) {
+            self.view.as_ref().map_or("", |v| v.progress_label.as_str())
+        } else { "" };
+        s.set_v_progress_label(label.into());
+        self.progress_presented = false;
+    }
+
+    fn render_analysis_progress(&mut self, ui: &DeskWindow) {
+        // The session check binds the decode to the current grant, scope and revision.
+        let progress = self.decode.as_ref().and_then(|d| {
+            let session = self.cue_session.as_ref()?;
+            let job = d.job.as_ref()?;
+            (d.epoch == self.epoch && d.context == session.context
+                && d.edits == Edits::read(ui) && d.cue_scope == Some(session.scope)
+                && job.job_id == session.job.job_id && self.cue_session_current(ui))
+                .then_some(d.progress.as_ref()?)
+        });
+        let Some(progress) = progress else { self.clear_analysis_progress(ui); return; };
+        let lang = ui.global::<Desk>().get_lang();
+        let (fraction, label) = match progress.percent() {
+            Some(percent) => {
+                let caption = crate::messages::tr(lang, "Read position", "Read position",
+                    "已讀取位置", "已讀取位置", "已读取位置");
+                (percent as f32 / 100.0, format!("{caption} {percent}%"))
+            }
+            None => (0.0, crate::messages::tr(lang, "Waiting for validated frames",
+                "Waiting for validated frames", "等待已驗證影格", "等待已驗證影格", "等待已验证帧").to_string()),
+        };
+        let s = ui.global::<Studio>();
+        if s.get_v_progress() != fraction { s.set_v_progress(fraction); }
+        if s.get_v_progress_label().to_string() != label { s.set_v_progress_label(label.into()); }
+        self.progress_presented = true;
+    }
+
     pub(super) fn focus_lost(&mut self, ui: &DeskWindow) {
+        if let Some(d) = self.decode.as_mut() { d.progress = None; }
+        self.clear_analysis_progress(ui);
         self.clear_cues(ui);
         self.clear_moment(ui);
         self.invalidate_observation(ui);
@@ -1610,6 +1681,7 @@ impl VideoHost {
         s.set_v_observations(slint::ModelRc::default()); s.set_v_configurations(slint::ModelRc::default());
         s.set_v_catalog(slint::ModelRc::default()); s.set_v_sync_maps(slint::ModelRc::default());
         s.set_v_storage_items(slint::ModelRc::default());
+        self.clear_analysis_progress(ui);
         Edits::clear(ui);
         self.render_media(ui);
         // An already submitted write remains pending until its reply is drained.
@@ -1788,7 +1860,8 @@ impl VideoHost {
                 grant, job:job.clone(), revision });
         }
         self.decode = Some(Decode { decoder, context, epoch:self.epoch, edits, job:Some(job),
-            sampler, preview:None, feature:None, cue_scope, first_frame_ms:None });
+            sampler, preview:None, feature:None, cue_scope, first_frame_ms:None,
+            progress: if preview.is_none() { AnalysisProgress::new(start, end) } else { None } });
         Self::clear_preview(ui);
         true
     }
@@ -2760,9 +2833,11 @@ impl VideoHost {
                                 if frame.region_cue.is_some() { self.retire(); Self::error(ui); break; }
                                 d.first_frame_ms = Some(frame.feature.at_ms);
                             }
+                            let at = frame.feature.at_ms;
                             if !sampler.push_with_cue(frame.feature, frame.region_cue) {
                                 self.retire(); Self::error(ui); break;
                             }
+                            if let Some(progress) = d.progress.as_mut() { progress.observe(at, self.paused); }
                         } else if d.preview.is_none() && frame.preview.is_some() {
                             d.feature = Some(frame.feature); d.preview = frame.preview;
                         }
@@ -2849,6 +2924,7 @@ impl VideoHost {
             self.needs_enter = false; self.last_lang = Some(ui.global::<Desk>().get_lang());
             let _ = self.submit(ui, worker, "leave", "", json!({}), false, None, None);
         }
+        self.render_analysis_progress(ui);
         if self.context.is_some() && self.context == active {
             let s = ui.global::<Studio>();
             if let Some((ctx, draft)) = self.completed_batch.as_ref() {
@@ -2916,6 +2992,32 @@ impl VideoHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn analysis_progress_uses_only_accepted_half_open_positions() {
+        assert!(AnalysisProgress::new(20, 20).is_none());
+        assert!(AnalysisProgress::new(21, 20).is_none());
+        let mut p = AnalysisProgress::new(100, 1100).unwrap();
+        assert_eq!(p.percent(), None);
+        p.observe(99, false);
+        p.observe(1100, false);
+        assert_eq!(p.percent(), None);
+        p.observe(100, false);
+        assert_eq!(p.percent(), Some(0));
+        p.observe(450, false);
+        assert_eq!(p.percent(), Some(35));
+        p.observe(300, false);
+        p.observe(900, true);
+        assert_eq!(p.percent(), Some(35));
+        p.observe(1099, false);
+        assert_eq!(p.percent(), Some(99));
+        p.observe(1100, false);
+        assert_eq!(p.percent(), Some(99));
+        let mut wide = AnalysisProgress::new(0, u64::MAX).unwrap();
+        wide.observe(u64::MAX - 1, false);
+        assert_eq!(wide.percent(), Some(99));
+        assert_eq!(AnalysisProgress::new(100, 1100).unwrap().percent(), None);
+    }
+
 
     #[test]
     fn local_cues_require_same_scope_geometry_and_time() {

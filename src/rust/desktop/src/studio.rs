@@ -6,6 +6,7 @@
 //! OpenAI-Codex_TimingWireX
 //! OpenAI-Codex_DraftLanguageZ
 //! OpenAI-Codex_KnowledgeLanguageAA
+//! OpenAI-Codex_AssessmentViewAD
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -235,11 +236,126 @@ impl RecordsPaths {
 struct Records {
     source: String, destination: String, source_version: u8, game_id: String,
     records: u64, bytes: u64, sha256: String, preview: String, ticket: String,
+    #[serde(default, deserialize_with = "present_assessments")]
+    assessments: Option<Assessments>,
+}
+
+
+// OpenAI-Codex_AssessmentViewAD: Missing legacy summaries are distinct from explicit null.
+fn present_assessments<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Assessments>, D::Error> {
+    Assessments::deserialize(d).map(Some)
+}
+
+fn required_nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    Option::<T>::deserialize(d)
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assessments {
+    models_total: u64,
+    evaluations_total: u64,
+    recent_models: Vec<AssessmentModel>,
+    recent_evaluations: Vec<AssessmentEvaluation>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentModel {
+    id: u64,
+    revision: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    version: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssessmentEvaluation {
+    id: u64,
+    revision: u64,
+    model_id: u64,
+    #[serde(deserialize_with = "required_nullable")]
+    score: Option<f64>,
+}
+
+fn positive_sql_id(n: u64) -> bool { n > 0 && n <= i64::MAX as u64 }
+
+fn assessment_version(s: &str) -> bool {
+    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    if s.len() > 35 { return false; }
+    let parts: Vec<_> = s.split('.').collect();
+    (1..=4).contains(&parts.len()) && parts.iter().all(|p|
+        (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl Assessments {
+    fn valid(&self) -> bool {
+        if self.models_total > 50_000 || self.evaluations_total > 50_000
+            || (self.evaluations_total > 0 && self.models_total == 0)
+            || self.recent_models.len() as u64 != self.models_total.min(8)
+            || self.recent_evaluations.len() as u64 != self.evaluations_total.min(8)
+            || !self.recent_models.windows(2).all(|w| w[0].id > w[1].id)
+            || !self.recent_evaluations.windows(2).all(|w| w[0].id > w[1].id) {
+            return false;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut models = std::collections::HashSet::new();
+        for m in &self.recent_models {
+            if !positive_sql_id(m.id) || !positive_sql_id(m.revision) || !ids.insert(m.id)
+                || !m.version.as_deref().is_none_or(assessment_version) { return false; }
+            models.insert(m.id);
+        }
+        for e in &self.recent_evaluations {
+            if !positive_sql_id(e.id) || !positive_sql_id(e.revision) || !positive_sql_id(e.model_id)
+                || !ids.insert(e.id) || !e.score.is_none_or(|v| v.is_finite() && v.abs() <= 1e12) {
+                return false;
+            }
+        }
+        for e in &self.recent_evaluations {
+            // An omitted parent must fall below the smallest of the eight displayed model IDs.
+            if !models.contains(&e.model_id) && (self.models_total <= 8
+                || self.recent_models.last().is_none_or(|m| e.model_id >= m.id)
+                || ids.contains(&e.model_id)) { return false; }
+        }
+        true
+    }
+}
+
+fn assessment_detail(lang: i32, game: &str, a: &Assessments) -> String {
+    let label = |us, gb, hk, tw, cn| tr(lang, us, gb, hk, tw, cn);
+    let missing = label("Not recorded", "Not recorded", "未記載", "未記載", "未记录").to_string();
+    let mut lines = vec![format!("{}: {}", label("Source database game ID", "Source database game ID",
+        "來源資料庫遊戲 ID", "來源資料庫遊戲 ID", "来源数据库游戏 ID"), game),
+        label("Selected file records only. No evaluation was run. Scores have no specified unit and are not accuracy percentages. Missing scores are not zero.",
+            "Selected file records only. No evaluation was run. Scores have no specified unit and are not accuracy percentages. Missing scores are not zero.",
+            "僅顯示所選檔案的記錄，未執行評估。分數未指定單位，並非準確率百分比；未記載不等於零。",
+            "僅顯示所選檔案的記錄，未執行評估。分數未指定單位，並非準確率百分比；未記載不等於零。",
+            "仅显示所选文件的记录，未执行评估。分数未指定单位，并非准确率百分比；未记录不等于零。").to_string(),
+        format!("{}: {}", label("Models (largest 8 IDs)", "Models (largest 8 IDs)", "模型（最大 8 個 ID）",
+            "模型（最大 8 個 ID）", "模型（最大 8 个 ID）"), a.models_total)];
+    let revision = label("Revision", "Revision", "修訂", "修訂", "修订");
+    let version = label("Version", "Version", "版本", "版本", "版本");
+    for m in &a.recent_models {
+        lines.push(format!("ID {} · {revision} {} · {version} {}", m.id, m.revision,
+            m.version.as_deref().unwrap_or(&missing)));
+    }
+    lines.push(format!("{}: {}", label("Evaluations (largest 8 IDs)", "Evaluations (largest 8 IDs)",
+        "評估（最大 8 個 ID）", "評估（最大 8 個 ID）", "评估（最大 8 个 ID）"), a.evaluations_total));
+    let model = label("Model ID", "Model ID", "模型 ID", "模型 ID", "模型 ID");
+    let score = label("Score", "Score", "分數", "分數", "分数");
+    for e in &a.recent_evaluations {
+        let value = e.score.and_then(serde_json::Number::from_f64).map(|n| n.to_string())
+            .unwrap_or_else(|| missing.clone());
+        lines.push(format!("ID {} · {revision} {} · {model} {} · {score} {value}", e.id, e.revision, e.model_id));
+    }
+    lines.join("\n")
 }
 
 impl Records {
     fn valid_for(&self, paths: &RecordsPaths) -> bool {
-        paths.valid() && self.source == paths.source && self.destination == paths.destination
+        self.assessments.as_ref().is_none_or(Assessments::valid)
+            && paths.valid() && self.source == paths.source && self.destination == paths.destination
             && matches!(self.source_version, 2 | 3) && valid_game(&self.game_id)
             && self.records <= 50_000 && self.bytes <= 32 * 1024 * 1024
             && (self.records == 0 || self.bytes > 0) && digest(&self.sha256)
@@ -320,11 +436,14 @@ fn records_detail(lang: i32, r: &Records) -> slint::SharedString {
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
         &format!("{mode} · v{version} · {count} 条记录 · {bytes} 字节\n目标：{target}\n{preview}\n仅复制记录，不含完整历史或训练授权。"));
+    let detail = if let Some(a) = &r.assessments {
+        format!("{detail}\n{}", assessment_detail(lang, &r.game_id, a))
+    } else { detail.to_string() };
     if r.ticket.is_empty() {
         let no_write = tr(lang, "This preview writes no files.", "This preview writes no files.",
             "此預覽不會寫入任何檔案。", "此預覽不會寫入任何檔案。", "此预览不会写入任何文件。");
         format!("{detail}\n{}\n{no_write}", records_readonly_reason(lang, r)).into()
-    } else { detail }
+    } else { detail.into() }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1398,6 +1517,68 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn assessments_validate_exact_wire_and_legacy_absence() {
+        let source = if cfg!(windows) { r"C:\game\old.sqlite3" } else { "/game/old.sqlite3" };
+        let destination = if cfg!(windows) { r"C:\game\copy.jsonl" } else { "/game/copy.jsonl" };
+        let game = "a".repeat(32);
+        let record = json!({"source":source,"destination":destination,"source_version":3,
+            "game_id":game,"records":2,"bytes":12,"sha256":"b".repeat(64),
+            "preview":"自訂 label","ticket":""});
+        let paths = RecordsPaths { source: source.into(), destination: destination.into(),
+            scope: ("root".into(), "token".into()), selected_game: String::new() };
+        let legacy: Records = serde_json::from_value(record.clone()).unwrap();
+        assert!(legacy.assessments.is_none() && legacy.valid_for(&paths));
+        let a = json!({"models_total":1,"evaluations_total":2,
+            "recent_models":[{"id":1,"revision":1,"version":"v1.2.3"}],
+            "recent_evaluations":[{"id":4,"revision":2,"model_id":1,"score":0},
+                                  {"id":3,"revision":1,"model_id":1,"score":null}]});
+        let mut full = record.clone(); full["assessments"] = a.clone();
+        let parsed: Records = serde_json::from_value(full.clone()).unwrap();
+        assert!(parsed.valid_for(&paths));
+        for lang in 0..5 {
+            let detail = records_detail(lang, &parsed).to_string();
+            assert!(detail.contains(&game) && detail.contains("自訂 label") && detail.contains("v1.2.3"));
+            assert!(detail.contains("ID 4") && detail.contains("ID 3") && detail.contains("ID 1"));
+            let missing = ["Not recorded", "Not recorded", "未記載", "未記載", "未记录"][lang as usize];
+            assert!(detail.contains(missing));
+            assert!(!detail.contains("0%"));
+        }
+        assert!(assessment_detail(0, &game, parsed.assessments.as_ref().unwrap()).contains("Score 0.0"));
+        for (pointer, value) in [
+            ("/models_total", json!(50001)), ("/evaluations_total", json!(0)),
+            ("/recent_models/0/id", json!(0)), ("/recent_models/0/revision", json!(9223372036854775808u64)),
+            ("/recent_models/0/version", json!("v1.2-beta")),
+            ("/recent_evaluations/0/id", json!(1)), ("/recent_evaluations/0/model_id", json!(9)),
+            ("/recent_evaluations/0/score", json!(true)),
+            ("/recent_evaluations/0/score", json!(1000000000001u64)),
+            ("/recent_evaluations/1/id", json!(4)),
+        ] {
+            let mut bad = a.clone(); *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(serde_json::from_value::<Assessments>(bad).ok().is_none_or(|v| !v.valid()), "{pointer}");
+        }
+        for (array, field) in [("recent_models", "version"), ("recent_evaluations", "score")] {
+            let mut bad = a.clone();
+            bad[array][0].as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Assessments>(bad).is_err());
+        }
+        full["assessments"] = Value::Null;
+        assert!(serde_json::from_value::<Records>(full).is_err());
+        let mut extra = a.clone(); extra["payload"] = json!("private");
+        assert!(serde_json::from_value::<Assessments>(extra).is_err());
+        let mut older = a;
+        older["models_total"] = json!(9);
+        older["recent_models"] = json!((10..18).rev().map(|id|
+            json!({"id":id,"revision":1,"version":null})).collect::<Vec<_>>());
+        assert!(serde_json::from_value::<Assessments>(older.clone()).unwrap().valid());
+        older["recent_evaluations"][0]["model_id"] = json!(18);
+        assert!(!serde_json::from_value::<Assessments>(older).unwrap().valid());
+        for s in ["1", "V12345678.1.2.3", "v0.0"] { assert!(assessment_version(s)); }
+        for s in ["", "v", "1.", "1.2.3.4.5", "123456789", " 1", "１"] { assert!(!assessment_version(s)); }
+    }
+
+
     #[test]
     fn records_preview_and_save_require_exact_bound_metadata() {
         let source = if cfg!(windows) { r"C:\game\old.sqlite3" } else { "/game/old.sqlite3" };
@@ -1448,6 +1629,7 @@ mod tests {
             source: "source.sqlite3".into(), destination: "new.jsonl".into(),
             source_version: 3, game_id: "a".repeat(32), records: 2, bytes: 12,
             sha256: "b".repeat(64), preview: "自訂 label · kind".into(), ticket: String::new(),
+            assessments: None,
         };
         let empty = Records { records: 0, bytes: 0, ..record.clone() };
         let large = Records { bytes: 4 * 1024 * 1024 + 1, ..record.clone() };

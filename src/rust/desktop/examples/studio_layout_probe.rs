@@ -5,6 +5,7 @@
 //! OpenAI-Codex_StudioScreensAA
 //! OpenAI-Codex_StudioScreensAA_Timing
 //! OpenAI-Codex_StudioScreensAA_PreAction
+//! OpenAI-Codex_ReviewVisibilityAD
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
@@ -261,9 +262,110 @@ fn inspect(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<u64, &'st
     Ok(hash)
 }
 
+// Compare only the Studio content of this Slint window. No desktop capture is used.
+const REVIEW_ORIGINAL: &str = "C:/合成/片段.mp4";
+const REVIEW_NARROW: &str = "C:/IIII/IIII.mp4";
+const REVIEW_WIDE: &str = "C:/WWWW/WWWW.mp4";
+
+struct PathPixels {
+    width: usize,
+    height: usize,
+    scale: f32,
+    pixels: Vec<[u8; 4]>,
+}
+
+struct PathProbe {
+    original: PathPixels,
+    first: Option<PathPixels>,
+    focus: (bool, bool, bool, bool),
+}
+
+fn path_focus(ui: &DeskWindow) -> (bool, bool, bool, bool) {
+    (ui.get_shell_focus_ready(), ui.get_language_trigger_focused(),
+     ui.get_language_panel_open(), ui.get_status_panel_open())
+}
+
+fn path_context(ui: &DeskWindow, case: Case, path: &str) -> bool {
+    let studio = ui.global::<Studio>();
+    matches!(case.view, 3 | 4) && studio.get_v_review_stage() == (case.view - 2) as i32
+        && studio.get_v_review_kind().as_str() == "delete_source"
+        && studio.get_v_review_token().as_str() == TOKEN
+        && studio.get_v_review_path().as_str() == path
+        && !ui.global::<Desk>().get_confirming()
+}
+
+fn path_pixels(ui: &DeskWindow, case: Case, expected_scale: f32) -> Result<PathPixels, &'static str> {
+    let window = ui.window();
+    let scale = window.scale_factor();
+    if !scale.is_finite() || (scale - expected_scale).abs() > 0.02 { return Err("path-scale"); }
+    let size = window.size();
+    let (w, h) = case.size();
+    if (size.width as f32 / scale - w as f32).abs() > 32.0
+        || (size.height as f32 / scale - h as f32).abs() > 32.0 { return Err("path-size"); }
+    let image = window.take_snapshot().map_err(|_| "path-snapshot")?;
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let pixels = image.as_slice();
+    if width.checked_mul(height) != Some(pixels.len()) { return Err("path-size"); }
+    let x0 = (if case.wide { 196.0 * scale } else { 0.0 }) as usize;
+    let y0 = (if case.wide { 56.0 * scale } else { 156.0 * scale }) as usize;
+    let y1 = height.saturating_sub((36.0 * scale) as usize);
+    if x0 >= width || y0 >= y1 { return Err("path-area"); }
+    let mut content = Vec::with_capacity((width - x0) * (y1 - y0));
+    for y in y0..y1 {
+        for p in &pixels[y * width + x0..(y + 1) * width] {
+            content.push([p.r, p.g, p.b, p.a]);
+        }
+    }
+    Ok(PathPixels { width: width - x0, height: y1 - y0, scale, pixels: content })
+}
+
+fn pixel_delta(a: [u8; 4], b: [u8; 4]) -> u8 {
+    (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+}
+
+// The review path uses a warm foreground. Count changed ink, not background or
+// border movement. Require both glyph height and horizontal spread at this scale.
+fn path_ink(p: [u8; 4]) -> bool {
+    p[3] > 0 && p[0] >= 160 && p[1] >= 100
+        && u16::from(p[0]) >= u16::from(p[1]) + 12
+        && u16::from(p[1]) >= u16::from(p[2]) + 18
+}
+
+fn path_difference(a: &PathPixels, b: &PathPixels) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false;
+    }
+    let (mut count, mut xmin, mut xmax, mut ymin, mut ymax) =
+        (0usize, a.width, 0usize, a.height, 0usize);
+    let mut rows = vec![false; a.height];
+    let mut columns = vec![false; a.width];
+    for (i, (&left, &right)) in a.pixels.iter().zip(&b.pixels).enumerate() {
+        if pixel_delta(left, right) < 28 || !(path_ink(left) || path_ink(right)) { continue; }
+        let (x, y) = (i % a.width, i / a.width);
+        count += 1;
+        xmin = xmin.min(x); xmax = xmax.max(x);
+        ymin = ymin.min(y); ymax = ymax.max(y);
+        rows[y] = true; columns[x] = true;
+    }
+    let scale = a.scale;
+    count >= (18.0 * scale * scale).ceil() as usize
+        && xmax.saturating_sub(xmin) >= (30.0 * scale).ceil() as usize
+        && ymax.saturating_sub(ymin) >= (7.0 * scale).ceil() as usize
+        && rows.iter().filter(|&&v| v).count() >= (6.0 * scale).ceil() as usize
+        && columns.iter().filter(|&&v| v).count() >= (16.0 * scale).ceil() as usize
+}
+
+fn path_restored(a: &PathPixels, b: &PathPixels) -> bool {
+    a.width == b.width && a.height == b.height && a.pixels.len() == b.pixels.len()
+        && a.pixels.iter().zip(&b.pixels).filter(|(x, y)| pixel_delta(**x, **y) >= 28).count()
+            <= (a.width * a.height / 1000).max(12)
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     Configure, Prepare(Case), PrimeArea(Case), WaitArea(Case), Inspect(Case), CheckCancel(Case), CheckConfirm(Case),
+    PathFirst(Case), PathSecond(Case), PathRestored(Case), ReviewInspect(Case),
     CheckConfirmed(Case), FormInspect(Case),
     TabToEntry(Case, u8), CheckMigrationOpen(Case, u64),
     TabToMigrationPreview(Case, u8), CheckEntryTarget(Case), CheckRestoreFocus(Case), CheckRestoreTarget(Case),
@@ -288,6 +390,7 @@ struct Probe {
     previous: HashMap<(bool, usize), u64>,
     count: usize,
     evidence_count: usize,
+    path_probe: Option<PathProbe>,
     settle_until: Option<Instant>,
     result: Option<Result<usize, (&'static str, Case)>>,
     started: Instant,
@@ -338,7 +441,7 @@ fn main() {
     }
     let state = Rc::new(RefCell::new(Probe {
         cases: cases(), phase: Phase::Configure, english: HashMap::new(),
-        previous: HashMap::new(), count: 0, evidence_count: 0, settle_until: None,
+        previous: HashMap::new(), count: 0, evidence_count: 0, path_probe: None, settle_until: None,
         result: None, started: Instant::now(),
     }));
     // Recreate only views with private expansion state, so each case starts closed.
@@ -379,6 +482,7 @@ fn main() {
                 return;
             }
             Phase::Prepare(c) | Phase::PrimeArea(c) | Phase::WaitArea(c) | Phase::Inspect(c)
+            | Phase::PathFirst(c) | Phase::PathSecond(c) | Phase::PathRestored(c) | Phase::ReviewInspect(c)
             | Phase::CheckCancel(c) | Phase::CheckConfirm(c)
             | Phase::CheckConfirmed(c) | Phase::FormInspect(c)
             | Phase::TabToEntry(c, _) | Phase::CheckMigrationOpen(c, _)
@@ -465,7 +569,67 @@ fn main() {
                         }
                     }
                 }
-                Phase::Inspect(_) => if !actions.borrow().is_empty() { Some("unexpected-config-action") }
+                Phase::Inspect(_) if matches!(case.view, 3 | 4) => {
+                    let result = (|| -> Result<(), &'static str> {
+                        if !actions.borrow().is_empty() || !path_context(&ui, case, REVIEW_ORIGINAL) {
+                            return Err("path-context");
+                        }
+                        let original = path_pixels(&ui, case, scale)?;
+                        s.path_probe = Some(PathProbe { original, first: None, focus: path_focus(&ui) });
+                        ui.global::<Studio>().set_v_review_path(REVIEW_NARROW.into());
+                        s.phase = Phase::PathFirst(case);
+                        Ok(())
+                    })();
+                    result.err()
+                }
+                Phase::PathFirst(_) => {
+                    let result = (|| -> Result<(), &'static str> {
+                        if !actions.borrow().is_empty() || !path_context(&ui, case, REVIEW_NARROW) {
+                            return Err("path-context");
+                        }
+                        let probe = s.path_probe.as_mut().ok_or("path-state")?;
+                        if path_focus(&ui) != probe.focus { return Err("path-focus"); }
+                        probe.first = Some(path_pixels(&ui, case, scale)?);
+                        ui.global::<Studio>().set_v_review_path(REVIEW_WIDE.into());
+                        s.phase = Phase::PathSecond(case);
+                        Ok(())
+                    })();
+                    result.err()
+                }
+                Phase::PathSecond(_) => {
+                    let result = (|| -> Result<(), &'static str> {
+                        if !actions.borrow().is_empty() || !path_context(&ui, case, REVIEW_WIDE) {
+                            return Err("path-context");
+                        }
+                        let probe = s.path_probe.as_ref().ok_or("path-state")?;
+                        if path_focus(&ui) != probe.focus { return Err("path-focus"); }
+                        let second = path_pixels(&ui, case, scale)?;
+                        if !path_difference(probe.first.as_ref().ok_or("path-state")?, &second) {
+                            return Err("review-path-not-visible");
+                        }
+                        ui.global::<Studio>().set_v_review_path(REVIEW_ORIGINAL.into());
+                        s.phase = Phase::PathRestored(case);
+                        Ok(())
+                    })();
+                    result.err()
+                }
+                Phase::PathRestored(_) => {
+                    let result = (|| -> Result<(), &'static str> {
+                        if !actions.borrow().is_empty() || !path_context(&ui, case, REVIEW_ORIGINAL) {
+                            return Err("path-context");
+                        }
+                        let probe = s.path_probe.as_ref().ok_or("path-state")?;
+                        if path_focus(&ui) != probe.focus { return Err("path-focus"); }
+                        if !path_restored(&probe.original, &path_pixels(&ui, case, scale)?) {
+                            return Err("path-restore");
+                        }
+                        s.path_probe = None;
+                        s.phase = Phase::ReviewInspect(case);
+                        Ok(())
+                    })();
+                    result.err()
+                }
+                Phase::Inspect(_) | Phase::ReviewInspect(_) => if !actions.borrow().is_empty() { Some("unexpected-config-action") }
                 else { match inspect(&ui, case, scale) {
                     Err(code) => Some(code),
                     Ok(hash) => {
@@ -747,7 +911,9 @@ fn main() {
             || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
             || matches!(s.phase, Phase::TabToAnnotation(c, 7) if c.view == 11);
         if failure.is_none() && (focus_settling || matches!((phase, s.phase),
-            (Phase::Prepare(_), Phase::Inspect(_) | Phase::PrimeArea(_))
+            (Phase::Inspect(_), Phase::PathFirst(_)) | (Phase::PathFirst(_), Phase::PathSecond(_))
+            | (Phase::PathSecond(_), Phase::PathRestored(_)) | (Phase::PathRestored(_), Phase::ReviewInspect(_))
+            | (Phase::Prepare(_), Phase::Inspect(_) | Phase::PrimeArea(_))
             | (Phase::PrimeArea(_), Phase::WaitArea(_))
             | (Phase::TabToEntry(_, _), Phase::CheckMigrationOpen(_, _) | Phase::CheckEntryTarget(_))
             | (Phase::TabToMigrationPreview(_, _), Phase::CheckEntryTarget(_))
@@ -764,6 +930,7 @@ fn main() {
             s.settle_until = Some(Instant::now() + Duration::from_millis(150));
         }
         if let Some(code) = failure {
+            if s.path_probe.take().is_some() { ui.global::<Studio>().set_v_review_path(REVIEW_ORIGINAL.into()); }
             s.result = Some(Err((code, case)));
             let _ = slint::quit_event_loop();
         }

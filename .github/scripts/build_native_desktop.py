@@ -537,11 +537,20 @@ CHILD_ENV_KEYS = frozenset({
     "SHADOWPLAYER_VIDEO_TOOLS", "SHADOWPLAYER_VIDEO_SOURCE_SHA256",
     "SHADOWPLAYER_FFMPEG_SHA256", "SHADOWPLAYER_FFPROBE_SHA256",
 })
+# OpenAI-Codex_VideoGateAD: allow only fixed codes emitted by the Rust QA and decoder.
 VIDEO_QA_STAGES = frozenset({
-    "clip", "container", "crop", "decode", "environment", "failure_boundary", "feature",
-    "fingerprint", "fixture", "frame_limit", "frames", "lifetime", "mask", "preview",
-    "serialization", "start", "terminal",
+    "cancelled", "clip", "container", "container_limit", "crop", "decode",
+    "decode_failed", "decode_limit", "empty_clip", "environment", "external_reference", "failure_boundary",
+    "feature", "fingerprint", "fixture", "frame_limit", "frames", "hash_limit",
+    "hash_read", "hash_unavailable", "image_limit", "input_limit", "input_read", "invalid_region",
+    "invalid_request", "lifetime", "mask", "nonlocal_path", "path_unavailable", "preview",
+    "probe_cancel", "probe_dimensions", "probe_failed", "probe_lifetime", "probe_limit", "probe_memory_limit",
+    "probe_source", "probe_timeout", "probe_tool", "probe_tools", "process_start", "process_wait",
+    "seek_feature", "seek_scope", "seek_start", "serialization", "source_changed", "start",
+    "terminal", "timeout", "timestamp", "tool_hash", "unsafe_path", "unsafe_tool",
+    "unsupported_media", "unsupported_platform", "windows_rust_version", "worker_failed", "worker_start",
 })
+
 VIDEO_QA_OK = "VIDEO_DECODE_QA_OK cases=5 frames=10 clip_frames=5"
 
 
@@ -574,6 +583,18 @@ def video_inputs(root: Path, temp: Path, platform: str) -> dict[str, str]:
     return expected
 
 
+def _video_qa_case(lines: list[str]) -> str:
+    """Read only the ordered, fixed case markers emitted by the Rust example."""
+    # OpenAI-Codex_VideoGateAD: never expose arbitrary subprocess output.
+    markers = [line for line in lines if line.startswith("VIDEO_DECODE_QA_CASE_BEGIN")]
+    if not 1 <= len(markers) <= 5:
+        return "unknown"
+    for number, marker in enumerate(markers, 1):
+        if marker != f"VIDEO_DECODE_QA_CASE_BEGIN case={number}":
+            return "unknown"
+    return str(len(markers))
+
+
 def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
     """Run the hosted-only example and expose only fixed diagnostic stage codes."""
     probe_stat(binary)
@@ -582,17 +603,20 @@ def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
                                 text=True, encoding="utf-8", errors="replace",
                                 timeout=480, check=False, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        raise ContractError("Video decode QA failed (stage=lifetime)") from None
+        raise ContractError("Video decode QA failed (stage=lifetime, case=unknown)") from None
     except OSError:
-        raise ContractError("Video decode QA failed (stage=start)") from None
+        raise ContractError("Video decode QA failed (stage=start, case=unknown)") from None
     lines = result.stdout.splitlines()
     if result.returncode != 0:
+        stderr = result.stderr.splitlines()
         match = re.fullmatch(r"VIDEO_DECODE_QA_FAILED stage=([a-z_]+)",
-                             result.stderr.splitlines()[-1] if result.stderr.splitlines() else "")
+                             stderr[-1] if stderr else "")
         stage = match.group(1) if match and match.group(1) in VIDEO_QA_STAGES else "terminal"
-        raise ContractError(f"Video decode QA failed (stage={stage})")
-    require(bool(lines) and lines[-1] == VIDEO_QA_OK, "Video decode QA failed (stage=terminal)")
+        raise ContractError(f"Video decode QA failed (stage={stage}, case={_video_qa_case(lines)})")
+    require(bool(lines) and lines[-1] == VIDEO_QA_OK,
+            "Video decode QA failed (stage=terminal, case=unknown)")
     print(VIDEO_QA_OK)
+
 
 
 def main() -> None:

@@ -331,6 +331,78 @@ class StudioStorageWireTests(unittest.TestCase):
             finally:
                 workspace.close()
 
+            # OpenAI-Codex_ColdStorageAD: Start a new session after closing the original.
+            def open_game(session):
+                session.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                selected = session.handle("workspace_studio", {
+                    "action": "select", "value": game, "confirmed": False})
+                self.assertEqual((selected["status"], selected["game_id"]), ("ready", game))
+
+            def cold_video(session, action, value="", edits=None, payload=None):
+                return session.handle("workspace_video", {
+                    "action": action, "value": value, "edits": edits or {},
+                    "payload": payload or {}, "language": "en-US", "game_id": game})
+
+            def reload_export(session, path, expected_bytes):
+                review = cold_video(session, "reload", edits={"transfer_path": str(path)})["confirmation"]
+                self.assertEqual(review["trusted_sha256"], sha256(expected_bytes).hexdigest())
+                loaded = cold_video(session, "confirm-review", review["token"],
+                                    edits={"transfer_path": str(path)},
+                                    payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertEqual(loaded["status_code"], "saved", loaded)
+                self.assertFalse(loaded["region_authorized"])
+                self.assertFalse(loaded["can_delete_original"])
+                cold_video(session, "select-clip", "0")
+                self.assertEqual(cold_video(session, "predict", payload={"evidence_id": evidence})["prediction"],
+                                 prediction)
+
+            # Check the portable model on its own, since reload can merge with workspace data.
+            def check_portable_model(data):
+                body = json.loads(data)["body"]
+                self.assertEqual(body["game_id"], game)
+                self.assertTrue(all(not c["path"] and c["area"] is None for c in body["state"]["clips"]))
+                state = native_video._state(body["state"])
+                book, features, model = native_video._model(state)
+                self.assertEqual(sha256(model.to_bytes()).hexdigest(), body["model_sha256"])
+                item = next(f for f in features if f.evidence_id == evidence)
+                result = model.predict(item.frame, book.get_scope(item.scope_id), item.masks)
+                self.assertEqual({"status": result.status, "label": list(result.label) if result.label else None,
+                                  "support": result.support}, prediction)
+
+            check_portable_model(original_export)
+            cold_export = root / "cold-export.spvideo"
+            self.assertFalse(cold_export.exists())
+            cold = NativeWorkspace()
+            try:
+                open_game(cold)
+                selected = cold_video(cold, "select-clip", "0")
+                self.assertFalse(selected["region_authorized"])
+                self.assertFalse(selected["can_delete_original"])
+                denied = cold_video(cold, "review-area", edits=_AREA)
+                self.assertNotIn("confirmation", denied)
+                self.assertFalse(denied["region_authorized"])
+                self.assertFalse(denied["can_delete_original"])
+                reload_export(cold, archive, original_export)
+                exported = cold_video(cold, "export", edits={"transfer_path": str(cold_export)})
+                self.assertEqual(exported["status_code"], "saved", exported)
+                self.assertFalse(exported["region_authorized"])
+                self.assertFalse(exported["can_delete_original"])
+                cold_bytes = cold_export.read_bytes()
+                self.assertTrue(cold_bytes)
+                check_portable_model(cold_bytes)
+            finally:
+                cold.close()
+
+            reopened = NativeWorkspace()
+            try:
+                open_game(reopened)
+                reload_export(reopened, cold_export, cold_bytes)
+            finally:
+                reopened.close()
+            self.assertEqual(cold_export.read_bytes(), cold_bytes)
+            self.assertEqual(archive.read_bytes(), original_export)
+            self.assertFalse(source.exists())
+
 
 # OpenAI-Codex_InventoryJourneyY
 @unittest.skipUnless(_HOSTED, "requires GitHub-hosted Windows or Linux")

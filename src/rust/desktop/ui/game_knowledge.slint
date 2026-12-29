@@ -6,6 +6,7 @@
 import { Desk } from "state.slint";
 import { DeskButton } from "home.slint";
 import { ScrollView } from "std-widgets.slint";
+import { BindingComposer } from "binding_composer.slint";
 
 export struct KnowledgeGame {
     id: string,
@@ -253,6 +254,9 @@ export component GameKnowledge inherits Rectangle {
     callback request(string, string);
     callback field-edited(string, string);
     property <bool> locked: root.busy || root.reviewing;
+    property <bool> raw-strokes-open: false;
+    property <bool> binding-steps: root.section == 1 && root.view == 0 && root.game-id != "" && root.editing;
+    changed editing => { if (!root.editing) { root.raw-strokes-open = false; } }
     // New and restored games have no selected game or list to search.
     property <bool> game-form: root.editing && root.game-id == "" && root.section == 0 && root.view == 0;
     property <bool> games-open: false;
@@ -354,18 +358,21 @@ export component GameKnowledge inherits Rectangle {
                     }
                     if !root.game-form : VerticalLayout {
                         spacing: 8px;
-                        BodyText { value: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏"); }
+                        BodyText { value: (root.view == 0 && root.filter == 1 && root.section != 1) ? Desk.tx("Field filter", "Field filter", "欄位篩選", "欄位篩選", "字段筛选") : Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏"); }
                         FieldInput {
-                            label: Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏");
+                            label: (root.view == 0 && root.filter == 1 && root.section != 1) ? Desk.tx("Field filter", "Field filter", "欄位篩選", "欄位篩選", "字段筛选") : Desk.tx("Search this game", "Search this game", "搜尋此遊戲", "搜尋此遊戲", "搜索此游戏");
                             value: root.query;
                             enabled: !root.locked;
                             edited(value) => { root.query = value; root.request("search", value); }
                         }
-                        HorizontalLayout {
+                        if root.view == 0 : HorizontalLayout {
                             spacing: 4px;
-                            DeskButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
-                            DeskButton { caption: Desk.tx("Manual", "Manual", "手動", "手動", "手动"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
-
+                            DeskButton { caption: Desk.tx("All fields", "All fields", "全部欄位", "全部欄位", "全部字段"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
+                            DeskButton { caption: root.section == 1 ? Desk.tx("Conflicts only", "Conflicts only", "僅衝突", "僅衝突", "仅冲突") : Desk.tx("By field", "By field", "依欄位", "依欄位", "按字段"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
+                        }
+                        if (root.view == 0 && root.filter == 1 && root.section != 1) : BodyText {
+                            value: Desk.tx("Enter field=value, such as name=Example. Empty or invalid filters show no results.", "Enter field=value, such as name=Example. Empty or invalid filters show no results.", "輸入 欄位=值，例如 name=Example。空白或無效條件不會列出結果。", "輸入 欄位=值，例如 name=Example。空白或無效條件不會列出結果。", "输入 字段=值，例如 name=Example。空白或无效条件不显示结果。");
+                            warning: root.query == "";
                         }
                         if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
                         if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
@@ -429,7 +436,7 @@ export component GameKnowledge inherits Rectangle {
                         spacing: 8px;
                         for field in root.fields : VerticalLayout {
                             spacing: 3px;
-                            BodyText { value: field.label + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
+                            BodyText { value: (field.id == "strokes" && root.binding-steps ? Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤") : field.label) + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
                             if field.type-label != "" : BodyText { value: field.type-label; }
                             if field.help != "" : BodyText { value: field.help; }
                              if field.id == "restore-path" : BodyText {
@@ -444,12 +451,25 @@ export component GameKnowledge inherits Rectangle {
                                     activated => { root.field-edited(field.id, choice); }
                                 }
                             }
-                            if field.kind != "choice" : FieldInput {
+                            if field.id == "strokes" && root.binding-steps : VerticalLayout {
+                                spacing: 6px;
+                                BindingComposer {
+                                    available: !root.locked && !field.readonly;
+                                    has-steps: field.value != "";
+                                    step(value) => { root.request("binding-step", value); }
+                                }
+                                DeskButton {
+                                    caption: root.raw-strokes-open ? Desk.tx("Hide advanced JSON", "Hide advanced JSON", "收合進階 JSON", "收合進階 JSON", "收起高级 JSON") : Desk.tx("Edit raw JSON (advanced)", "Edit raw JSON (advanced)", "編輯原始 JSON（進階）", "編輯原始 JSON（進階）", "编辑原始 JSON（高级）");
+                                    enabled: !root.locked;
+                                    activated => { root.raw-strokes-open = !root.raw-strokes-open; }
+                                }
+                            }
+                            if field.kind != "choice" && (!(field.id == "strokes" && root.binding-steps) || root.raw-strokes-open) : FieldInput {
                                 label: field.label;
                                 value: field.value;
                                 multiline: field.kind == "multiline";
                                 enabled: !root.locked && !field.readonly;
-                                 initial-focus: field.id == "game-name";
+                                initial-focus: field.id == "game-name";
                                 edited(value) => { root.field-edited(field.id, value); }
                             }
                             if field.error != "" : BodyText { value: field.error; warning: true; }
@@ -469,6 +489,22 @@ export component GameKnowledge inherits Rectangle {
                 }
                 if root.section == 3 : VerticalLayout {
                     spacing: 8px;
+                    if root.game-id != "" : BodyText {
+                        value: Desk.tx("Current game ID", "Current game ID", "目前遊戲識別碼", "目前遊戲識別碼", "当前游戏标识") + " · " + root.game-id;
+                    }
+                    if root.game-id == "" : BodyText {
+                        value: Desk.tx("Choose a game before previewing an import.", "Choose a game before previewing an import.", "請先選擇遊戲，再預覽匯入。", "請先選擇遊戲，再預覽匯入。", "请先选择游戏，再预览导入。");
+                    }
+                    // The host supplies validated, localized review lines and confirmation eligibility.
+                    BodyText {
+                        value: Desk.tx("Catalogue batch JSON · format: shadowplayer-catalogue/1", "Catalogue batch JSON · format: shadowplayer-catalogue/1", "圖鑑批次 JSON · format：shadowplayer-catalogue/1", "圖鑑批次 JSON · format：shadowplayer-catalogue/1", "图鉴批量 JSON · format：shadowplayer-catalogue/1");
+                    }
+                    BodyText {
+                        value: Desk.tx("Set game_id to the current ID. Use 1–500 rows with unique id and values.", "Set game_id to the current ID. Use 1–500 rows with unique id and values.", "將 game_id 設為目前識別碼。rows 含 1–500 列，每列含 id（不可重複）和 values。", "將 game_id 設為目前識別碼。rows 含 1–500 列，每列含 id（不可重複）和 values。", "将 game_id 设为当前标识。rows 含 1–500 行，每行须有不重复的 id 和 values。");
+                    }
+                    BodyText {
+                        value: Desk.tx("Preview each row number, valid ID and status: new, update, duplicate or error. Errors or all duplicates prevent confirmation.", "Preview each row number, valid ID and status: new, update, duplicate or error. Errors or all duplicates prevent confirmation.", "預覽列號、有效識別碼及狀態（新增、更新、重複、錯誤）。有錯誤或全部重複時無法確認。", "預覽列號、有效識別碼及狀態（新增、更新、重複、錯誤）。有錯誤或全部重複時無法確認。", "预览行号、有效标识及状态（新增、更新、重复、错误）。有错误或全部重复时无法确认。");
+                    }
                     BodyText { value: Desk.tx("Absolute file path", "Absolute file path", "完整檔案路徑", "完整檔案路徑", "完整文件路径"); }
                     FieldInput {
                         label: Desk.tx("Absolute file path", "Absolute file path", "完整檔案路徑", "完整檔案路徑", "完整文件路径");
@@ -476,7 +512,7 @@ export component GameKnowledge inherits Rectangle {
                         enabled: !root.locked;
                         edited(value) => { root.transfer-path = value; }
                     }
-                    DeskButton { caption: Desk.tx("Preview import", "Preview import", "預覽匯入", "預覽匯入", "预览导入"); enabled: !root.locked && root.transfer-path != "";  activated => { root.request("preview-import", root.transfer-path); } }
+                    DeskButton { caption: Desk.tx("Preview import", "Preview import", "預覽匯入", "預覽匯入", "预览导入"); enabled: !root.locked && root.game-id != "" && root.transfer-path != "";  activated => { root.request("preview-import", root.transfer-path); } }
                     DeskButton { caption: Desk.tx("Review export", "Review export", "預覽匯出", "預覽匯出", "预览导出"); enabled: !root.locked && root.transfer-path != "";  activated => { root.request("review-export", root.transfer-path); } }
                     DeskButton {
                         caption: Desk.tx("Review restore file", "Review restore file", "預覽從檔案還原", "預覽從檔案還原", "预览从文件恢复");
@@ -581,6 +617,9 @@ export component GameKnowledge inherits Rectangle {
                 invoke => { root.request("cancel-review", ""); }
                 dismiss => { root.request("cancel-review", ""); }
             }
+            if root.section == 3 && root.game-id != "" : BodyText {
+                value: Desk.tx("Current game ID", "Current game ID", "目前遊戲識別碼", "目前遊戲識別碼", "当前游戏标识") + " · " + root.game-id;
+            }
             BodyText { value: root.review-title; }
             for line in root.review-lines : BodyText { value: line; }
             KnowledgeAction {
@@ -601,3 +640,5 @@ export component GameKnowledge inherits Rectangle {
 // OpenAI-Codex_KnowledgeOrderR
 // OpenAI-Codex_StepsPanelV
 // OpenAI-Codex_StepsBraceW
+// OpenAI-Codex_BindingsViewAD
+// OpenAI-Codex_BindingsViewAD
