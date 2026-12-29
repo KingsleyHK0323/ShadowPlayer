@@ -9,6 +9,7 @@
 //! OpenAI-Codex_FrameAnalysis
 //! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_RateTruthW
+//! OpenAI-Codex_MonitorScopeAP
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -134,6 +135,7 @@ struct Analysis {
 enum MonitorText {
     AccessEnded,
     ScopeChanged,
+    SourceChanged,
     RevokedList,
     Revoked,
     SingleExpired,
@@ -158,6 +160,7 @@ impl MonitorText {
     fn words(self) -> [&'static str; 5] {
         match self {
             Self::AccessEnded => ["Monitor access ended. List sources and review permission again.", "Monitor access ended. List sources and review permission again.", "監控存取已停止。請重新列出來源並檢閱授權。", "監控存取已停止。請重新列出來源並檢閱授權。", "监控访问已停止。请重新列出来源并查看授权。"],
+            Self::SourceChanged => ["The window source changed. Select it again and review the region, masks and permission.", "The window source changed. Select it again and review the region, masks and permission.", "視窗來源已變更。請重新選取並檢查範圍、遮罩及授權。", "視窗來源已變更。請重新選取並檢查範圍、遮罩及授權。", "窗口来源已更改。请重新选择并检查范围、遮罩及授权。"],
             Self::ScopeChanged => ["Scope changed. List sources, select the window and review permission again.", "Scope changed. List sources, select the window and review permission again.", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "范围已更改。请重新列出来源、选择窗口并查看授权。"],
             Self::RevokedList => ["Access revoked. List sources to choose another window.", "Access revoked. List sources to choose another window.", "已撤銷存取。請重新列出來源以選取其他視窗。", "已撤銷存取。請重新列出來源以選取其他視窗。", "已撤销访问。请重新列出来源以选择其他窗口。"],
             Self::Revoked => ["Access revoked.", "Access revoked.", "已撤銷存取。", "已撤銷存取。", "已撤销访问。"],
@@ -529,9 +532,43 @@ impl AuthorizationGeneration {
     }
 }
 
+// Scope IDs stay in memory and never enter the displayed source model.
+fn source_list(value: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let object = value.as_object()?;
+    if object.len() != 2 { return None; }
+    let names = object.get("sources")?.as_array()?;
+    let ids = object.get("scope_ids")?.as_array()?;
+    if names.len() != ids.len() || names.len() > 128 { return None; }
+    let mut out_names = Vec::with_capacity(names.len());
+    let mut out_ids = Vec::with_capacity(ids.len());
+    for (name, id) in names.iter().zip(ids) {
+        let name = name.as_str()?;
+        let id = id.as_str()?;
+        if name.is_empty() || name.len() > 2048 || id.len() != 64
+            || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || out_names.iter().any(|n| n == name) || out_ids.iter().any(|i| i == id)
+        { return None; }
+        out_names.push(name.to_owned());
+        out_ids.push(id.to_owned());
+    }
+    Some((out_names, out_ids))
+}
+
+fn matching_source(names: &[String], ids: &[String], name: &str, id: &str) -> Option<usize> {
+    if name.is_empty() || id.is_empty() || names.len() != ids.len() { return None; }
+    names.iter().zip(ids).position(|(n, i)| n == name && i == id)
+}
+
+fn authorization_identity(value: &Value, name: &str, id: &str) -> bool {
+    !name.is_empty() && !id.is_empty() && value.as_object().is_some_and(|o| o.len() == 4)
+        && value.get("name").and_then(Value::as_str) == Some(name)
+        && value.get("scope_id").and_then(Value::as_str) == Some(id)
+}
+
 #[derive(Default)]
 struct Scope {
     name: String,
+    scope_id: String,
     region: Option<Rect>,
     masks: Vec<Rect>,
     size: Option<(u32, u32)>,
@@ -645,6 +682,8 @@ pub struct Monitor {
     authorization: AuthorizationGeneration,
     request: Option<(u64, Request)>,
     sources: Vec<String>,
+    source_ids: Vec<String>,
+    authorization_prompt: Option<(u64, String, String)>,
     index: Option<usize>,
     scope: Scope,
     authorized: bool,
@@ -682,7 +721,8 @@ impl Default for Monitor {
             worker: Worker::default(), analyzer: Analyzer::default(), rates,
             cadence: Cadence::new(rates), rate_truth: RateTruth::default(), origin: Instant::now(), generation: 0,
             authorization: AuthorizationGeneration::default(),
-            request: None, sources: Vec::new(), index: None, scope: Scope::default(),
+            request: None, sources: Vec::new(), source_ids: Vec::new(), authorization_prompt: None,
+            index: None, scope: Scope::default(),
             authorized: false, live: false, once: false, details: false,
             image_size: None, previous: None, previous_started_ns: None, displayed_started_ns: None,
             displayed_stamp: None,
@@ -734,6 +774,7 @@ impl Monitor {
 
     // A submitted direction owns its worker until the bounded receipt is drained.
     fn invalidate_capture(&mut self, ui: &DeskWindow, clear_sources: bool) {
+        self.authorization_prompt = None;
         self.clear_rate(ui);
         self.visual.invalidate(ui);
         self.pending_visual = None;
@@ -772,6 +813,7 @@ impl Monitor {
         desk.set_info("".into());
         if clear_sources {
             self.sources.clear();
+            self.source_ids.clear();
             self.index = None;
             desk.set_sources(slint::ModelRc::new(slint::VecModel::from(Vec::<slint::SharedString>::new())));
             desk.set_source_index(-1);
@@ -1181,7 +1223,7 @@ impl Monitor {
                 self.reading_action(ui, op, value, confirmed),
             "sources" if value.is_empty() => {
                 self.invalidate(ui, true);
-                if !self.submit("monitor_sources", json!({}), Request::Sources(self.generation)) {
+                if !self.submit("monitor_sources", json!({"scope_ids": true}), Request::Sources(self.generation)) {
                     self.failed(ui);
                 } else { Self::message(ui, MonitorText::Listing); }
             }
@@ -1195,9 +1237,11 @@ impl Monitor {
                         Self::message(ui, MonitorText::RevokedList);
                         return true;
                     }
+                    self.authorization_prompt = None;
                     let name = self.sources[index].clone();
-                    if self.scope.name != name {
-                        self.scope = Scope { name: name.clone(), ..Scope::default() };
+                    let Some(id) = self.source_ids.get(index) else { self.failed(ui); return true };
+                    if self.scope.name != name || self.scope.scope_id != *id {
+                        self.scope = Scope { name: name.clone(), scope_id: id.clone(), ..Scope::default() };
                     }
                     self.index = Some(index);
                     desk.set_source_index(index as i32);
@@ -1207,10 +1251,16 @@ impl Monitor {
             }
             "authorize" if value.is_empty() && !self.authorized && !self.busy() => {
                 if let Some(index) = self.index.filter(|i| *i < self.sources.len()) {
-                    if self.scope.name != self.sources[index] { return true; }
-                    if !confirmed { self.prompt(ui); }
-                    else {
-                        let params = json!({"index": index, "region": self.scope.region.map(Rect::value),
+                    if self.scope.name != self.sources[index]
+                        || self.source_ids.get(index) != Some(&self.scope.scope_id) { return true; }
+                    let identity = (self.generation, self.scope.name.clone(), self.scope.scope_id.clone());
+                    if !confirmed {
+                        self.authorization_prompt = Some(identity);
+                        self.prompt(ui);
+                    } else {
+                        if self.authorization_prompt.take().as_ref() != Some(&identity) { return true; }
+                        let params = json!({"index": index, "scope_id": self.scope.scope_id,
+                            "region": self.scope.region.map(Rect::value),
                             "masks": self.scope.masks.iter().copied().map(Rect::value).collect::<Vec<_>>(),
                             "confirmed": true});
                         if !self.submit("monitor_authorize", params, Request::Authorize(self.generation)) {
@@ -1366,22 +1416,28 @@ impl Monitor {
                     let Ok(mut value) = reply.result else { self.failed(ui); return };
                     match kind {
                         Request::Sources(_) => {
-                            let Some(names) = value.get("sources").and_then(Value::as_array) else { self.failed(ui); return };
-                            if names.len() > 128 || names.iter().any(|v| v.as_str().is_none_or(|s| s.is_empty() || s.len() > 2048)) {
-                                self.failed(ui); return;
-                            }
-                            self.sources = names.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect();
+                            let Some((names, ids)) = source_list(&value) else { self.failed(ui); return };
+                            let had_scope = !self.scope.name.is_empty();
+                            let selected = matching_source(&names, &ids, &self.scope.name, &self.scope.scope_id);
+                            if had_scope && selected.is_none() { self.scope = Scope::default(); }
+                            self.sources = names;
+                            self.source_ids = ids;
+                            self.index = selected;
                             let model = self.sources.iter().map(|s| slint::SharedString::from(s.as_str())).collect::<Vec<_>>();
                             desk.set_sources(slint::ModelRc::new(slint::VecModel::from(model)));
+                            desk.set_source_index(selected.map_or(-1, |i| i as i32));
+                            desk.set_target_name(if selected.is_some() { self.scope.name.as_str().into() } else { "".into() });
                             desk.set_error(false);
-                            Self::message(ui, if self.sources.is_empty() { MonitorText::NoSources } else { MonitorText::SourcesListed });
+                            Self::message(ui, if had_scope && selected.is_none() { MonitorText::SourceChanged }
+                                else if self.sources.is_empty() { MonitorText::NoSources } else { MonitorText::SourcesListed });
                         }
                         Request::Authorize(_) => {
                             let name = value.get("name").and_then(Value::as_str);
                             let w = value.get("width").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
                             let h = value.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
                             let (Some(w), Some(h)) = (w, h) else { self.failed(ui); return };
-                            if name != Some(self.scope.name.as_str()) || w == 0 || h == 0
+                            if !authorization_identity(&value, &self.scope.name, &self.scope.scope_id)
+                                || name != Some(self.scope.name.as_str()) || w == 0 || h == 0
                                 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 16_000_000
                                 || self.scope.region.is_some_and(|r| (r.w, r.h) != (w, h))
                                 || self.scope.masks.iter().any(|r| !r.valid(w, h))
@@ -1540,6 +1596,41 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_identity_requires_aligned_unique_lowercase_ids() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let good = json!({"sources": ["Window A", "Window B"], "scope_ids": [a, b]});
+        let (names, ids) = source_list(&good).unwrap();
+        assert_eq!(matching_source(&names, &ids, "Window A", &a), Some(0));
+        assert_eq!(matching_source(&names, &ids, "Window A", &b), None);
+        assert_eq!(matching_source(&names, &ids, "Window B", &a), None);
+        assert_eq!(matching_source(&names, &ids, "", ""), None);
+        for bad in [
+            json!({"sources": ["A"]}),
+            json!({"sources": ["A"], "scope_ids": []}),
+            json!({"sources": ["A"], "scope_ids": ["A".repeat(64)]}),
+            json!({"sources": ["A"], "scope_ids": ["a".repeat(63)]}),
+            json!({"sources": ["A", "A"], "scope_ids": [a, b]}),
+            json!({"sources": ["A", "B"], "scope_ids": [a, a]}),
+            json!({"sources": [""], "scope_ids": [a]}),
+            json!({"sources": ["A"], "scope_ids": [a], "extra": null}),
+        ] { assert!(source_list(&bad).is_none()); }
+        assert!(source_list(&json!({"sources": [], "scope_ids": []})).is_some());
+    }
+
+    #[test]
+    fn authorization_reply_binds_both_name_and_source_identity() {
+        let id = "a".repeat(64);
+        let other = "b".repeat(64);
+        let reply = json!({"name": "Window", "width": 640, "height": 480, "scope_id": id});
+        assert!(authorization_identity(&reply, "Window", &id));
+        assert!(!authorization_identity(&reply, "Window", &other));
+        assert!(!authorization_identity(&reply, "Other", &id));
+        assert!(!authorization_identity(&json!({"name": "Window", "width": 640, "height": 480}), "Window", &id));
+        assert!(!authorization_identity(&json!({"name": "Window", "width": 640, "height": 480, "scope_id": null}), "Window", &id));
+    }
     #[test]
     fn authorization_detail_explains_full_window_before_local_crop_and_masks() {
         let terms = [

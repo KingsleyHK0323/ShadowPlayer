@@ -6,6 +6,7 @@
 //! OpenAI-Codex_CenterDecodeAN
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
+//! OpenAI-Codex_TimingProbeAP
 //!
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
@@ -525,6 +526,40 @@ fn verify_center(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
     Ok(())
 }
 
+// OpenAI-Codex_TimingProbeAP: Verify actual presentation times in the hosted
+// variable-timing fixture. Completion must prove the final frame's coverage.
+fn verify_timing(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
+    let file = fixtures.join("synthetic-timing.mkv");
+    let hash = fingerprint_source(&file, TIMEOUT)?;
+    if run_probe(&file, root, hashes, hash, false)? != (VideoDimensions { width: 160, height: 160 }) {
+        return Err("timing");
+    }
+    let full = completed(run(root, hashes, request(&file, hash, 0, 401, false, vec![]), false)?)?;
+    if full.len() != 4 || !full.iter().zip([0, 100, 300, 400]).all(|(frame, at)| {
+        frame.feature.valid() && frame.feature.at_ms == at && frame.preview.is_none()
+    }) {
+        return Err("timing");
+    }
+
+    // The half-open interval excludes the frames at 0 and 100 ms.
+    let clip = completed(run(root, hashes, request(&file, hash, 101, 401, false, vec![]), false)?)?;
+    if clip.len() != 2 || clip[0].feature.at_ms != 300 || clip[1].feature.at_ms != 400
+        || clip.iter().any(|frame| !frame.feature.valid() || frame.preview.is_some())
+        || !no_motion_history(&clip[0])
+        || clip[0].feature.luma != full[2].feature.luma
+        || clip[1].feature.luma != full[3].feature.luma
+    {
+        return Err("timing");
+    }
+
+    // The same four provisional frames cannot establish coverage at 900 ms.
+    if !matches!(run(root, hashes, request(&file, hash, 0, 900, false, vec![]), false)?,
+        Outcome::Failed("timestamp", 4))
+    {
+        return Err("timing");
+    }
+    Ok(())
+}
 fn acceptance() -> QaResult<()> {
     let (fixtures, root, hashes) = hosted_inputs()?;
     println!("VIDEO_DECODE_QA_ENV_OK");
@@ -536,6 +571,8 @@ fn acceptance() -> QaResult<()> {
     }
     verify_motion(&fixtures, &root, hashes).map_err(|_| "motion")?;
     verify_center(&fixtures, &root, hashes).map_err(|_| "motion")?;
+    verify_timing(&fixtures, &root, hashes).map_err(|_| "timing")?;
+    println!("VIDEO_TIMING_QA_OK frames=4 clip_frames=2");
     println!("VIDEO_CENTER_QA_OK frames=4 dx_px=20 dy_px=0 masked=0 clip_frames=2");
     println!("VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2");
     Ok(())

@@ -10,6 +10,8 @@
 //! OpenAI-Codex_EditorWire36
 //! OpenAI-Codex_ZipGateAI
 //! OpenAI-Codex_DraftLedgerAK
+//! OpenAI-Codex_WorkspaceNamesAP
+//! OpenAI-Codex_RecordConfirmAP
 //! OpenAI-Codex_EditorConfirmAO
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
@@ -92,6 +94,56 @@ struct OrganizationProof {
     document: String,
 }
 
+// OpenAI-Codex_RecordConfirmAP: Bind a record prompt to the selected database and draft.
+#[derive(Clone, PartialEq, Eq)]
+struct RecordPromptProof {
+    root: String,
+    token: String,
+    file: String,
+    file_index: i32,
+    record_index: i32,
+    record_id: Option<u64>,
+    revision: u64,
+    document: String,
+    draft: String,
+    draft_active: bool,
+    ui_dirty: bool,
+}
+
+fn selected_record_id(s: &Snapshot) -> Option<u64> {
+    let index = usize::try_from(s.record_index).ok()?;
+    let (id, _) = s.records.get(index)?.split_once(": ")?;
+    if id.is_empty() || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse::<u64>().ok().filter(|id| *id <= i64::MAX as u64)
+}
+
+// OpenAI-Codex_RecordConfirmAP: Send only the verified relative database and record identity.
+fn checked_record_params(s: &Snapshot, op: &str, value: &str) -> Option<Value> {
+    if !matches!(op, "record-create" | "record-save" | "record-delete")
+        || !valid_snapshot(s) || !database_file(s) || s.root_index < 0
+        || !organization_path(&s.file_name, false, false)
+        || (op == "record-delete" && !value.is_empty())
+    {
+        return None;
+    }
+    let id = selected_record_id(s);
+    if (s.record_index >= 0 && id.is_none()) || (op != "record-create" && id.is_none()) {
+        return None;
+    }
+    Some(json!({"value": value, "confirmed": true, "root_token": s.root_token.as_str(),
+        "database": s.file_name.as_str(), "record_id": id}))
+}
+fn record_prompt_location(lang: i32, s: &Snapshot, id: Option<u64>, new: bool) -> Option<String> {
+    if new {
+        return Some(format!("{}\n{}\n{}", s.workspace_path, s.file_name, tr(lang,
+            "New record", "New record", "新增記錄", "新增記錄", "新增记录")));
+    }
+    let id = id?;
+    Some(format!("{}\n{}\n{} {id}", s.workspace_path, s.file_name, tr(lang,
+        "Record ID", "Record ID", "記錄 ID", "記錄 ID", "记录 ID")))
+}
 // This proof stays in memory and never enters a UI model or an IPC request.
 #[derive(Clone, PartialEq, Eq)]
 struct ReviewProof {
@@ -127,6 +179,7 @@ pub struct Workspace {
     recovery_active: bool,
     review_proof: Option<ReviewProof>,
     organization_proof: Option<OrganizationProof>,
+    record_prompt_proof: Option<RecordPromptProof>,
     trained: Option<Value>,
     trained_sources: Option<Value>,
     // OpenAI-Codex_ZipGateAI: A review is valid only for this exact local request.
@@ -579,13 +632,17 @@ fn organization_path(value: &str, single: bool, root_allowed: bool) -> bool {
     })
 }
 
+// OpenAI-Codex_WorkspaceNamesAP: Match the backend's platform name comparison.
+fn workspace_name_eq(left: &str, right: &str) -> bool {
+    if cfg!(windows) { left.to_lowercase() == right.to_lowercase() } else { left == right }
+}
 fn organization_target(s: &Snapshot, op: &str, value: &str) -> Option<String> {
     if s.root_index < 0 { return None; }
     if op == "new-folder" {
         if !organization_path(value, false, false) { return None; }
         let parent = value.rsplit_once('/').map_or(".", |(p, _)| p);
         return ((parent == "." || s.folders.iter().any(|f| f == parent))
-            && !s.folders.iter().chain(s.files.iter()).any(|f| f.eq_ignore_ascii_case(value)))
+            && !s.folders.iter().chain(s.files.iter()).any(|f| workspace_name_eq(f, value)))
             .then(|| value.to_owned());
     }
     if document_kind(s) != 1 || !organization_path(&s.file_name, false, false) { return None; }
@@ -593,11 +650,11 @@ fn organization_target(s: &Snapshot, op: &str, value: &str) -> Option<String> {
     match op {
         "rename-file" if organization_path(value, true, false)
             && Path::new(value).extension() == Path::new(name).extension()
-            && !value.eq_ignore_ascii_case(name) =>
+            && !workspace_name_eq(value, name) =>
         {
             Some(if parent == "." { value.to_owned() } else { format!("{parent}/{value}") })
         }
-        "move-file" if organization_path(value, false, true) && value != parent
+        "move-file" if organization_path(value, false, true) && !workspace_name_eq(value, parent)
             && (value == "." || s.folders.iter().any(|f| f == value)) =>
         {
             Some(if value == "." { name.to_owned() } else { format!("{value}/{name}") })
@@ -1026,6 +1083,31 @@ impl Workspace {
         })
     }
 
+    fn record_prompt_proof(&self, op: &str, value: &str, ui_dirty: bool) -> Option<RecordPromptProof> {
+        if !matches!(op, "record-create" | "record-save" | "record-delete") || !self.session_valid {
+            return None;
+        }
+        let s = self.snapshot.as_ref()?;
+        if !valid_snapshot(s) || !database_file(s) || s.root_index < 0 || s.file_index < 0
+            || !absolute_path(&s.workspace_path, false) || s.workspace_path.chars().any(char::is_control)
+            || !organization_path(&s.file_name, false, false)
+        {
+            return None;
+        }
+        let id = selected_record_id(s);
+        if (s.record_index >= 0 && id.is_none()) || (op != "record-create" && id.is_none())
+            || (op == "record-delete" && (!value.is_empty() || self.record_draft_active || ui_dirty || self.dirty()))
+            || (op != "record-delete" && (!self.record_draft_active || value != self.current_draft()))
+        {
+            return None;
+        }
+        Some(RecordPromptProof {
+            root: s.workspace_path.clone(), token: s.root_token.clone(), file: s.file_name.clone(),
+            file_index: s.file_index, record_index: s.record_index, record_id: id,
+            revision: self.draft_revision, document: s.document.clone(), draft: self.current_draft().to_owned(),
+            draft_active: self.record_draft_active, ui_dirty,
+        })
+    }
     fn text_editable(&self) -> bool {
         self.snapshot.as_ref().is_some_and(|s| document_kind(s) == 1)
     }
@@ -1153,7 +1235,17 @@ impl Workspace {
         }
     }
 
+    // OpenAI-Codex_WorkspaceNamesAP: A submitted save may have written before its reply failed.
+    fn save_outcome_unverified(ui: &DeskWindow) {
+        set_status(ui, true, |lang| tr(lang,
+            "The save outcome could not be verified. Your draft is retained. Check the file before reopening the workspace.",
+            "The save outcome could not be verified. Your draft is retained. Check the file before reopening the workspace.",
+            "無法核實儲存結果。草稿已保留，重新開啟工作區前請先核對檔案。",
+            "無法核實儲存結果。草稿已保留，重新開啟工作區前請先核對檔案。",
+            "无法核实保存结果。草稿已保留，重新打开工作区前请先核对文件。"));
+    }
     fn invalidate(&mut self, ui: &DeskWindow) {
+        self.record_prompt_proof = None;
         self.session_valid = false;
         self.draft_ledger.clear();
         self.publish_draft_steps(ui);
@@ -1233,6 +1325,10 @@ impl Workspace {
     /// Shell calls this before leaving a page. An already submitted copy still
     /// belongs to the worker and must be polled through its final reply.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        if self.record_prompt_proof.take().is_some() {
+            self.prompt = None;
+            ui.global::<Desk>().set_confirming(false);
+        }
         self.clear_zip_review(ui);
         self.studio.stop(ui, &mut self.worker);
         self.sync_studio_state(ui);
@@ -1247,6 +1343,10 @@ impl Workspace {
     /// OpenAI-Codex_SourceCode03
     /// Invalidate Studio reviews without stopping other workspace activity.
     pub fn focus_lost(&mut self, ui: &DeskWindow) {
+        if self.record_prompt_proof.take().is_some() {
+            self.prompt = None;
+            ui.global::<Desk>().set_confirming(false);
+        }
         self.clear_zip_review(ui);
         self.studio.focus_lost(ui, &mut self.worker);
         self.sync_studio_state(ui);
@@ -1395,6 +1495,14 @@ impl Workspace {
 
     /// Handle a workspace action. The caller repeats the exact action after confirmation.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        // A different action cannot reuse a record confirmation.
+        if self.record_prompt_proof.is_some()
+            && !(confirmed && prompt_matches(self.prompt.as_ref(), op, value))
+        {
+            self.record_prompt_proof = None;
+            self.prompt = None;
+            ui.global::<Desk>().set_confirming(false);
+        }
         if op != "load" && self.zip_path.is_some() { self.clear_zip_review(ui); }
         if op == "load" && !confirmed && self.zip_path.is_some() {
             refused(ui);
@@ -1636,6 +1744,16 @@ impl Workspace {
                     return true;
                 }
             }
+            if matches!(op, "record-create" | "record-save" | "record-delete") {
+                let proof = self.record_prompt_proof.take();
+                let current = self.record_prompt_proof(op, value, ui.global::<Desk>().get_record_dirty());
+                if proof.is_none() || proof != current {
+                    self.prompt = None;
+                    ui.global::<Desk>().set_confirming(false);
+                    refused(ui);
+                    return true;
+                }
+            }
             if !prompt_matches(self.prompt.as_ref(), op, value) {
                 refused(ui);
                 return true;
@@ -1643,9 +1761,25 @@ impl Workspace {
             self.prompt = None;
             ui.global::<Desk>().set_confirming(false);
         } else if must_confirm {
+            if matches!(op, "record-create" | "record-save" | "record-delete") {
+                self.record_prompt_proof = self.record_prompt_proof(op, value, ui.global::<Desk>().get_record_dirty());
+                if self.record_prompt_proof.is_none() {
+                    self.prompt = None;
+                    refused(ui);
+                    return true;
+                }
+            }
             self.prompt = Some((op.to_owned(), value.to_owned()));
             prompt_for(ui, op, value, self.dirty());
             append_text_prompt_location(ui, op, self.snapshot.as_ref().filter(|_| self.session_valid));
+            if matches!(op, "record-create" | "record-save" | "record-delete") {
+                if let (Some(s), Some(proof)) = (self.snapshot.as_ref(), self.record_prompt_proof.as_ref()) {
+                    let desk = ui.global::<Desk>();
+                    if let Some(location) = record_prompt_location(desk.get_lang(), s, proof.record_id, op == "record-create") {
+                        desk.set_prompt_detail(format!("{}\n{location}", desk.get_prompt_detail()).into());
+                    }
+                }
+            }
             if organization_op(op) {
                 self.organization_proof = self.organization_proof(op, value);
                 let desk = ui.global::<Desk>();
@@ -1722,6 +1856,15 @@ impl Workspace {
                 json!({ "path": value, "expected_sha256": sha })
             } else { json!({ "path": value, "preview": true }) }),
             "export" => ("export_zip".to_owned(), self.export_params(value)),
+            "record-create" | "record-save" | "record-delete" => {
+                let Some(params) = self.snapshot.as_ref()
+                    .and_then(|s| checked_record_params(s, op, value)).filter(|_| confirmed)
+                else {
+                    refused(ui);
+                    return true;
+                };
+                (format!("workspace_checked_{}", op.replace('-', "_")), params)
+            }
             _ => (format!("workspace_{}", op.replace('-', "_")),
                 json!({ "value": value, "confirmed": confirmed })),
         };
@@ -1859,7 +2002,7 @@ impl Workspace {
                     // A missing reply cannot prove whether a write completed.
                     self.worker.cancel();
                     self.invalidate(ui);
-                    self.failed(ui);
+                    if pending.op == "save" { Self::save_outcome_unverified(ui); } else { self.failed(ui); }
                 }
                 return;
             }
@@ -1883,7 +2026,7 @@ impl Workspace {
             if transfer_result.is_some() { self.transfer_failed(ui, pending.op == "transfer-apply"); return; }
             self.worker.cancel();
             self.invalidate(ui);
-            self.failed(ui);
+            if pending.op == "save" { Self::save_outcome_unverified(ui); } else { self.failed(ui); }
             return;
         };
         if let Some((_, kind)) = transfer_result.as_ref() {
@@ -1924,14 +2067,14 @@ impl Workspace {
             if transfer_result.is_some() { self.transfer_failed(ui, pending.op == "transfer-apply"); return; }
             self.worker.cancel();
             self.invalidate(ui);
-            self.failed(ui);
+            if pending.op == "save" { Self::save_outcome_unverified(ui); } else { self.failed(ui); }
             return;
         }
         // A late editor change must survive a successful remote operation.
         if !self.pending_draft_matches(&pending, ui.global::<Desk>().get_record_dirty()) {
             self.worker.cancel();
             self.invalidate(ui);
-            self.failed(ui);
+            if pending.op == "save" { Self::save_outcome_unverified(ui); } else { self.failed(ui); }
             return;
         }
         if pending.op == "save" && matches!(snapshot.warning.as_deref(),
@@ -2088,12 +2231,7 @@ impl Workspace {
         {
             self.worker.cancel();
             self.invalidate(ui);
-            set_status(ui, true, |lang| tr(lang,
-                "The save response could not be verified. Your draft is retained. Check the file before reopening.",
-                "The save response could not be verified. Your draft is retained. Check the file before reopening.",
-                "無法核實儲存回覆。草稿已保留，重新開啟前請先核對檔案。",
-                "無法核實儲存回覆。草稿已保留，重新開啟前請先核對檔案。",
-                "无法核实保存回执。草稿已保留，重新打开前请先核对文件。"));
+            Self::save_outcome_unverified(ui);
             return;
         }
         let record_change = if matches!(pending.op.as_str(), "record-create" | "record-save" | "record-delete") {
@@ -2140,6 +2278,7 @@ impl Workspace {
 
     /// Cancel only in-flight work. An interrupted workspace cannot reuse its old indices.
     pub fn stop(&mut self, ui: &DeskWindow) {
+        self.record_prompt_proof = None;
         self.studio.stop(ui, &mut self.worker);
         self.sync_studio_state(ui);
         self.clear_transfer(ui);
@@ -3130,6 +3269,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn record_prompt_binds_database_id_selection_and_draft() {
+        let mut workspace = paged_workspace("data.sqlite3", "original");
+        let snapshot = workspace.snapshot.as_mut().unwrap();
+        let root = if cfg!(windows) { "C:/game" } else { "/game" };
+        snapshot.roots[0] = root.into();
+        snapshot.workspace_path = root.into();
+        snapshot.records = vec!["7: private label (kind)".into(), "9: other (kind)".into()];
+        snapshot.record_index = 0;
+        workspace.draft = "edited".into();
+        workspace.record_draft_active = true;
+        let proof = workspace.record_prompt_proof("record-save", "edited", true).unwrap();
+        assert_eq!(proof.record_id, Some(7));
+        assert!(workspace.record_prompt_proof("record-delete", "", true).is_none());
+        assert!(workspace.record_prompt_proof("record-save", "other", true).is_none());
+        workspace.snapshot.as_mut().unwrap().record_index = 1;
+        assert!(Some(proof.clone()) != workspace.record_prompt_proof("record-save", "edited", true));
+        workspace.snapshot.as_mut().unwrap().record_index = 0;
+        workspace.draft_revision += 1;
+        assert!(Some(proof) != workspace.record_prompt_proof("record-save", "edited", true));
+        workspace.record_draft_active = false;
+        workspace.draft = "original".into();
+        let delete = workspace.record_prompt_proof("record-delete", "", false).unwrap();
+        assert_eq!(delete.record_id, Some(7));
+        let s = workspace.snapshot.as_ref().unwrap();
+        let wire = checked_record_params(s, "record-delete", "").unwrap();
+        assert_eq!(wire["record_id"], 7);
+        assert_eq!(wire["database"], "data.sqlite3");
+        assert_eq!(wire["root_token"], s.root_token);
+        assert!(wire.get("workspace_path").is_none());
+        assert!(checked_record_params(s, "record-delete", "other").is_none());
+        assert!(record_prompt_location(0, s, delete.record_id, false).unwrap().ends_with("Record ID 7"));
+        assert!(record_prompt_location(0, s, None, false).is_none());
+        assert!(record_prompt_location(0, s, None, true).unwrap().ends_with("New record"));
+        workspace.snapshot.as_mut().unwrap().record_index = -1;
+        let s = workspace.snapshot.as_ref().unwrap();
+        assert!(checked_record_params(s, "record-create", "{}").unwrap()["record_id"].is_null());
+        assert!(checked_record_params(s, "record-save", "{}").is_none());
+        assert!(checked_record_params(s, "record-delete", "").is_none());
+        workspace.snapshot.as_mut().unwrap().record_index = 0;
+        for bad in ["0: x", "07: x", "+7: x", "7", "9223372036854775808: x"] {
+            workspace.snapshot.as_mut().unwrap().records[0] = bad.into();
+            assert!(workspace.record_prompt_proof("record-delete", "", false).is_none());
+        }
+    }
+    #[test]
+    fn organization_name_comparison_matches_the_platform() {
+        let mut workspace = paged_workspace("case.json", "{}");
+        let snapshot = workspace.snapshot.as_mut().unwrap();
+        snapshot.folders.push("group".into());
+        assert!(organization_target(snapshot, "rename-file", "case.json").is_none());
+        assert_eq!(organization_target(snapshot, "rename-file", "CASE.json").is_some(), !cfg!(windows));
+        assert_eq!(organization_target(snapshot, "new-folder", "GROUP").is_some(), !cfg!(windows));
+        assert!(organization_target(snapshot, "new-folder", "group").is_none());
+        assert!(organization_target(snapshot, "rename-file", "../case.json").is_none());
+    }
     #[test]
     fn action_contract_and_confirmation_are_explicit() {
         assert!(operation("root-open"));

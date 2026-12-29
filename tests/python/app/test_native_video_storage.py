@@ -1784,5 +1784,58 @@ class SessionCacheTests(unittest.TestCase):
         self.assertEqual(self.video._local_features, receipts)
         self.assertEqual(self.snapshot(), before)
 
+
+    def test_recheck_projection_follows_final_storage_status(self):
+        # OpenAI-Codex_RecheckStatusAP: Saved responses omit the capability
+        # while retaining the proof for an explicit subsequent refresh.
+        proof = self.video._recheck
+        self.assertIsNotNone(proof)
+        selected = self.video._evidence_selection
+        self.assertIsNotNone(selected)
+        self.assertNotIn("can_recheck", self.call("refresh"))
+        token = self.challenge(1)
+        confirmed = self.call("confirm-review", token)
+        self.assertEqual(confirmed["status_code"], "saved")
+        self.assertNotIn("can_recheck", confirmed)
+        self.assertIs(self.video._recheck, proof)
+        self.assertIs(self.video._evidence_selection, selected)
+        self.assertNotIn("can_recheck", self.call("refresh"))
+        ready = self.call("clear-observation")
+        self.assertEqual(ready["status_code"], "ready")
+        self.assertIs(ready.get("can_recheck"), True)
+
+        self.call("select-storage", "1")
+        challenge = self.call("review-clear-cache", "1")
+        self.assertIn("confirmation", challenge)
+        self.assertNotIn("can_recheck", challenge)
+        cancelled = self.call("cancel-review", challenge["confirmation"]["token"])
+        self.assertEqual(cancelled["status_code"], "ready")
+        self.assertIs(cancelled.get("can_recheck"), True)
+        token = self.challenge(1)
+        confirmed = self.call("confirm-review", token)
+        self.assertEqual(confirmed["status_code"], "saved")
+        self.assertNotIn("can_recheck", confirmed)
+        self.assertIs(self.call("refresh").get("can_recheck"), True)
+        token = self.challenge(0)
+        cleared = self.call("confirm-review", token)
+        self.assertNotIn("can_recheck", cleared)
+        self.assertNotIn("can_recheck", self.call("refresh"))
+        self.assertIsNone(self.video._recheck)
+
+    def test_portable_export_saved_omits_recheck_without_losing_proof(self):
+        proof = self.video._recheck
+        self.assertIsNotNone(proof)
+        self.call("clear-observation")
+        self.assertIs(self.call("refresh").get("can_recheck"), True)
+        target = self.root / "portable.spvideo"
+        with patch.object(self.storage, "bind_result",
+                          return_value={"status": "error", "error": "source_not_bound"}):
+            exported = self.call("export", edits={"transfer_path": str(target)})
+        self.assertTrue(target.is_file())
+        self.assertEqual(exported["status_code"], "saved")
+        self.assertNotIn("can_recheck", exported)
+        self.assertIs(self.video._recheck, proof)
+        self.assertIs(self.call("refresh").get("can_recheck"), True)
+
 if __name__ == "__main__":
     unittest.main()

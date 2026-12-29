@@ -148,7 +148,8 @@ export component ConsentPage inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     vertical-stretch: 0;
-                    SettingsAction {
+                    // OpenAI-Codex_OnboardingAP: Restore language focus after choosing.
+                    language-trigger := SettingsAction {
                         caption: root.language-open ? Desk.tx("Close language choices", "Close language choices", "關閉語言選項", "關閉語言選項", "关闭语言选项") : Desk.tx("Choose a language", "Choose a language", "選擇語言", "選擇語言", "选择语言");
                         activated => { root.language-open = !root.language-open; }
                     }
@@ -159,7 +160,7 @@ export component ConsentPage inherits Rectangle {
                     }
                 }
                 if root.language-open: LanguageChoices {
-                    chosen => { root.language-open = false; }
+                    chosen => { root.language-open = false; language-trigger.focus(); }
                 }
                 if root.notice-open: VerticalLayout {
                     spacing: 8px;

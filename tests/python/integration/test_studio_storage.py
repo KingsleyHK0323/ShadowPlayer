@@ -1166,5 +1166,203 @@ class SharedReferenceJourneyTests(unittest.TestCase):
                 workspace.close()
 
 
+# OpenAI-Codex_EvidenceTripletAP: Exercise explicit input times through the public video service.
+@unittest.skipUnless(_HOSTED, "Video evidence integration requires a GitHub-hosted runner")
+class EvidenceTripletJourneyTests(unittest.TestCase):
+    def test_reviewed_triplets_survive_independent_portable_reload(self):
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-triplet-",
+                                         dir=os.environ["RUNNER_TEMP"]) as temporary:
+            root = Path(temporary).resolve(strict=True)
+            cold_root = root / "independent"
+            cold_root.mkdir()
+            source = root / "synthetic.mp4"
+            with source.open("xb") as stream:
+                stream.write(_SYNTHETIC)
+            archive = root / "triplet.spvideo"
+            workspace = NativeWorkspace()
+            cold = NativeWorkspace()
+            game = None
+            try:
+                def knowledge(action, value="", edits=None):
+                    return workspace.handle("workspace_knowledge", {
+                        "action": action, "value": value, "edits": edits or {},
+                        "query": "", "filter": 0, "language": "en-US"})
+
+                def confirm_knowledge(view):
+                    self.assertTrue(view["reviewing"] and view["can_confirm"], view)
+                    result = knowledge("confirm", view["review_id"])
+                    self.assertFalse(result["reviewing"], result)
+                    return result
+
+                def record(name):
+                    knowledge("new")
+                    result = confirm_knowledge(knowledge("save", edits={"name": name}))
+                    return next(row["id"] for row in result["rows"] if row["title"] == name)
+
+                def video(session, action, value="", edits=None, payload=None):
+                    return session.handle("workspace_video", {
+                        "action": action, "value": value, "edits": edits or {},
+                        "payload": payload or {}, "language": "en-US", "game_id": game})
+
+                def ingest(times):
+                    job = video(workspace, "analyze", edits=_AREA)["job"]
+                    frames = [{"at_ms": at, "luma": [30] * 64, "change_milli": 10,
+                               "dx": None, "dy": None} for at in times]
+                    result = video(workspace, "ingest", payload={
+                        **job, "complete": True, "processed_frames": len(frames), "frames": frames})
+                    self.assertEqual(result["ingested"], len(times), result)
+
+                workspace.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                knowledge("new-game")
+                game = confirm_knowledge(knowledge("save", edits={"game-name": "Triplet fixture"}))["game_id"]
+                object_id = record("Triplet object")
+                knowledge("section", "2")
+                card_id = record("Triplet card")
+                knowledge("section", "1")
+                knowledge("new-profile")
+                confirm_knowledge(knowledge("save", edits={"profile-name": "Triplet profile"}))
+                knowledge("new")
+                strokes = [{"duration_ms": 100, "controls": [
+                    {"source": "keyboard", "code": "A", "slot": None}]}]
+                bindings = confirm_knowledge(knowledge("save", edits={
+                    "binding-action": "Move", "strokes": json.dumps(strokes)}))
+                binding_id = next(row["id"] for row in bindings["rows"] if row["title"] == "Move")
+                link = {"binding_id": binding_id, "object_id": object_id, "card_id": card_id}
+                added = video(workspace, "add-clip", edits={
+                    "video_path": str(source), "clip_start": "0", "clip_end": "1000"},
+                    payload={"clip_sha256": sha256(_SYNTHETIC).hexdigest()})
+                self.assertFalse(added["region_authorized"])
+                review = video(workspace, "review-area", edits=_AREA)["confirmation"]
+                authorized = video(workspace, "confirm-review", review["token"], edits=_AREA)
+                self.assertTrue(authorized["region_authorized"], authorized)
+                ingest((100, 200))
+                for frame, input_time in ((100, 112), (200, 216)):
+                    saved = video(workspace, "save-annotation", edits={
+                        "annotation_time": str(frame), "annotation_input_time": str(input_time),
+                        "annotation_value": json.dumps(link)})
+                    self.assertEqual(saved["status_code"], "saved", saved)
+
+                # These predictions are proposals. They are not reviewed training truth.
+                ingest((500, 600, 700))
+                repository = workspace._studio._repository
+                _, original_state = repository.read(game, "video")
+                book, features, _ = native_video._model(original_state)
+                by_time = {f.frame.at_ms: f.evidence_id for f in features}
+                self.assertEqual(set(by_time), {100, 200, 500, 600, 700})
+                proposals = {p["evidence_id"]: p["id"] for p in original_state["book"]["proposals"]}
+                self.assertEqual(set(proposals), set(by_time.values()))
+                self.assertEqual({t.evidence_id for t in book.confirmed_truths()},
+                                 {by_time[100], by_time[200]})
+                self.assertEqual(book.review_status(proposals[by_time[700]]), "pending")
+
+                def select(frame):
+                    rows = video(workspace, "refresh")["observations"]
+                    pid = proposals[by_time[frame]]
+                    index = next(i for i, row in enumerate(rows) if row["title"] == pid)
+                    view = video(workspace, "select-observation", str(index), payload={"proposal_id": pid})
+                    selected = view["selected_evidence"]
+                    self.assertEqual(selected["proposal_id"], pid)
+                    return str(index), {"proposal_id": pid, "receipt": selected["receipt"]}, selected
+
+                index, receipt, selected = select(500)
+                self.assertTrue(selected["can_correct"])
+                corrected = video(workspace, "correct-observation", index, edits={
+                    "annotation_time": "500", "annotation_input_time": "512",
+                    "annotation_value": json.dumps(link)}, payload=receipt)
+                self.assertEqual(corrected["status_code"], "saved", corrected)
+                index, receipt, _ = select(600)
+                rejected = video(workspace, "reject-observation", index, payload=receipt)
+                self.assertEqual(rejected["status_code"], "saved", rejected)
+
+                _, state = repository.read(game, "video")
+                book, features, _ = native_video._model(state)
+                expected = {by_time[100]: 112, by_time[200]: 216, by_time[500]: 512}
+
+                def check_truth(candidate):
+                    truths = candidate.confirmed_truths()
+                    actual = {t.evidence_id: (t.link.binding_id, t.link.object_id,
+                                              t.link.card_id, t.link.input_ms) for t in truths}
+                    self.assertEqual(actual, {eid: (binding_id, object_id, card_id, at)
+                                              for eid, at in expected.items()})
+                    self.assertEqual([t.review_sequence for t in truths], [1, 2, 3])
+                    self.assertEqual(candidate.review_status(proposals[by_time[600]]), "reject")
+                    self.assertEqual(candidate.review_status(proposals[by_time[700]]), "pending")
+                    for frame in (100, 200, 500, 600, 700):
+                        proposal = candidate.get_proposal(proposals[by_time[frame]])
+                        self.assertEqual(proposal.evidence_id, by_time[frame])
+                        self.assertEqual(proposal.model_id, "manual" if frame < 500 else "local_model")
+                        self.assertEqual((proposal.link.binding_id, proposal.link.object_id,
+                                          proposal.link.card_id, proposal.link.input_ms),
+                                         (binding_id, object_id, card_id, {100: 112, 200: 216}.get(frame, frame)))
+                        history = candidate.review_history(proposals[by_time[frame]])
+                        if history:
+                            self.assertEqual(history[0].reviewer_id, "local_user")
+                            self.assertEqual(history[0].reviewed_at_ms,
+                                             {100: 112, 200: 216}.get(frame, frame))
+                        self.assertEqual([r.decision for r in history],
+                                         {100: ["confirm"], 200: ["confirm"], 500: ["correct"],
+                                          600: ["reject"], 700: []}[frame])
+                        if frame == 500:
+                            self.assertEqual(history[0].replacement.input_ms, 512)
+                            self.assertEqual(history[0].replacement.binding_id, binding_id)
+                            self.assertEqual(history[0].replacement.object_id, object_id)
+                            self.assertEqual(history[0].replacement.card_id, card_id)
+
+                check_truth(book)
+                predictions = {}
+                for frame, eid in by_time.items():
+                    predictions[frame] = video(workspace, "predict", payload={"evidence_id": eid})["prediction"]
+                    self.assertEqual(predictions[frame]["label"], [binding_id, object_id, card_id])
+                exported = video(workspace, "export", edits={"transfer_path": str(archive)})
+                self.assertEqual(exported["status_code"], "saved", exported)
+                portable = archive.read_bytes()
+                envelope = json.loads(portable)
+                body = envelope["body"]
+                canonical = json.dumps(body, ensure_ascii=True, allow_nan=False,
+                                       separators=(",", ":"), sort_keys=True).encode("ascii")
+                self.assertEqual(envelope["sha256"], sha256(canonical).hexdigest())
+                self.assertEqual(body["game_id"], game)
+                self.assertTrue(all(c["path"] == "" and c["area"] is None for c in body["state"]["clips"]))
+                portable_book, _, portable_model = native_video._model(body["state"])
+                check_truth(portable_book)
+                self.assertEqual(body["model_sha256"], sha256(portable_model.to_bytes()).hexdigest())
+
+                # Seed only manual knowledge in a separate root. Import must supply all video evidence.
+                _, knowledge_state = repository.read(game, "knowledge")
+                seed = json.loads(json.dumps(knowledge_state))
+                seed["steps"] = [{"number": 1, "action": "restore", "section": 0, "subject": ""}]
+                cold_repository = StudioRepository(cold_root, registered_roots=(cold_root,))
+                self.assertEqual(cold_repository.create_game_from_knowledge("Triplet fixture", game, seed), game)
+                self.assertEqual(cold_repository.read(game, "video"), (0, None))
+                cold_archive = cold_root / "portable.spvideo"
+                with cold_archive.open("xb") as stream:
+                    stream.write(portable)
+                cold.handle("workspace_root_open", {"value": str(cold_root), "confirmed": False})
+                cold.handle("workspace_studio", {"action": "select", "value": game, "confirmed": False})
+                review = video(cold, "reload", edits={"transfer_path": str(cold_archive)})["confirmation"]
+                self.assertEqual(review["trusted_sha256"], sha256(portable).hexdigest())
+                loaded = video(cold, "confirm-review", review["token"], edits={"transfer_path": str(cold_archive)},
+                               payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertEqual(loaded["status_code"], "saved", loaded)
+                self.assertFalse(loaded["region_authorized"])
+                self.assertFalse(loaded["can_delete_original"])
+                _, loaded_state = cold._studio._repository.read(game, "video")
+                loaded_book, loaded_features, _ = native_video._model(loaded_state)
+                check_truth(loaded_book)
+                self.assertEqual({f.frame.at_ms: f.evidence_id for f in loaded_features}, by_time)
+                self.assertEqual(loaded_state["book"], body["state"]["book"])
+                video(cold, "select-clip", "0")
+                for frame, eid in by_time.items():
+                    self.assertEqual(video(cold, "predict", payload={"evidence_id": eid})["prediction"],
+                                     predictions[frame])
+                self.assertEqual(source.read_bytes(), _SYNTHETIC)
+                self.assertEqual(archive.read_bytes(), portable)
+                self.assertEqual(cold_archive.read_bytes(), portable)
+            finally:
+                cold.close()
+                workspace.close()
+
 if __name__ == "__main__":
     unittest.main()

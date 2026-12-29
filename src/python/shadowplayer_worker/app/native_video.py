@@ -2219,6 +2219,11 @@ class NativeVideo:
             elif view["status_code"] not in ("invalid", "changed", "busy", "save_uncertain", "unbound"):
                 view["status_code"] = "changed"
                 view["status"] = _MESSAGES["changed"][_LANG.index(language)]
+        # OpenAI-Codex_RecheckStatusAP: The host accepts this capability only
+        # on an idle ready/analyzed view. Keep the proof for a later refresh.
+        if (view["status_code"] not in ("ready", "analyzed") or view["busy"] or view["paused"]
+                or view["stop_jobs"] or "confirmation" in view):
+            view.pop("can_recheck", None)
         return view
 
 # OpenAI-Codex_SizeServiceU

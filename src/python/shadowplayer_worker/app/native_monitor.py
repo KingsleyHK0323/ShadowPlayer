@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
+import json
 import sys
 from threading import RLock, Timer
 from time import monotonic
@@ -67,6 +69,48 @@ def _capture_masked(backend, target, rect, masks):
 
     return capture_masked_monitor_snapshot(backend, target, rect, masks)
 
+
+# OpenAI-Codex_MonitorIdentityAP: Bind a list entry to the complete validated
+# window snapshot without exposing native identifiers in the wire response.
+def _scope_id(target) -> str:
+    from shadowplayer_worker.app.scope_preview import Target
+    from shadowplayer_worker.devices.window_geometry import (
+        MonitorGeometry, WindowGeometry, same_window_geometry,
+    )
+
+    try:
+        if type(target) is not Target:
+            raise ValueError
+        if any(type(v) is not int or not 0 < v <= (1 << 64) - 1
+               for v in (target.handle, target.pid, target.thread)):
+            raise ValueError
+        if any(type(v) is not str or not 0 < len(v) <= 512 or not v.isprintable()
+               for v in (target.title, target.kind)):
+            raise ValueError
+        size = _size(target)
+        g = target.geometry
+        if (type(g) is not WindowGeometry or type(g.topology) is not tuple
+                or not 1 <= len(g.topology) <= 64
+                or any(type(m) is not MonitorGeometry for m in g.topology)
+                or same_window_geometry(g, g) is not True or g.client_size != size):
+            raise ValueError
+        # Only fixed numeric fields of the validated geometry are encoded.
+        if (type(g.dpi) is not int or not 0 < g.dpi <= (1 << 32) - 1
+                or type(g.monitor_handle) is not int or not 0 < g.monitor_handle <= (1 << 64) - 1
+                or any(type(m.handle) is not int or not 0 < m.handle <= (1 << 64) - 1
+                       for m in g.topology)):
+            raise ValueError
+        snapshot = ["shadowplayer-monitor-scope/1", target.handle, target.pid, target.thread,
+                    target.title, target.kind, size, g.client_size, g.client_origin,
+                    g.client_end, g.dpi, g.monitor_handle, g.monitor_bounds,
+                    [(m.handle, m.bounds, m.primary) for m in g.topology]]
+        data = json.dumps(snapshot, ensure_ascii=True, separators=(",", ":"),
+                          allow_nan=False).encode("ascii")
+        if len(data) > 16384:
+            raise ValueError
+        return hashlib.sha256(data).hexdigest()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        raise MonitorError("source_changed") from None
 
 @dataclass(frozen=True)
 class _Authorization:
@@ -172,6 +216,7 @@ class NativeMonitor:
         self._lock = RLock()
         self._backend = None
         self._targets = ()
+        self._scope_ids = None
         self._authorization = None
         self._frame = 0
         self._clock = monotonic if clock is None else clock
@@ -225,6 +270,7 @@ class NativeMonitor:
         finally:
             self._authorization = None
             self._targets = ()
+            self._scope_ids = None
             # Frame IDs remain monotonic across authorizations in this engine.
             backend, self._backend = self._backend, None
             _close_backend(backend)
@@ -235,7 +281,7 @@ class NativeMonitor:
             self._closed = True
             self._drop()
 
-    def _sources(self) -> dict:
+    def _sources(self, *, scoped=False) -> dict:
         self._drop()
         self._backend = self._factory()
         targets = self._backend.targets()
@@ -259,6 +305,20 @@ class NativeMonitor:
         counts = Counter(name.casefold() for name, _ in candidates)
         candidates = [(name, target) for name, target in candidates if counts[name.casefold()] == 1]
         candidates.sort(key=lambda item: (item[0].casefold(), item[0]))
+        if scoped:
+            entries = []
+            for name, target in candidates:
+                try:
+                    scope_id = _scope_id(target)
+                except MonitorError:
+                    continue
+                entries.append((name, target, scope_id))
+                if len(entries) == _MAX_SOURCES:
+                    break
+            self._targets = tuple((name, target) for name, target, _ in entries)
+            self._scope_ids = tuple(scope_id for _, _, scope_id in entries)
+            return {"sources": [name for name, _ in self._targets],
+                    "scope_ids": list(self._scope_ids)}
         self._targets = tuple(candidates[:_MAX_SOURCES])
         return {"sources": [name for name, _ in self._targets]}
 
@@ -277,13 +337,23 @@ class NativeMonitor:
     def _authorize(self, params: dict) -> dict:
         self._clear_still()
         self._authorization = None
-        if (set(params) != {"index", "region", "masks", "confirmed"}
+        required = {"index", "region", "masks", "confirmed"}
+        if self._scope_ids is not None:
+            required.add("scope_id")
+        if (set(params) != required
                 or params["confirmed"] is not True
                 or type(params["index"]) is not int
                 or not 0 <= params["index"] < len(self._targets)
                 or type(params["masks"]) is not list or len(params["masks"]) > _MAX_MASKS):
             raise MonitorError("invalid_request")
         name, target = self._targets[params["index"]]
+        if self._scope_ids is not None:
+            scope_id = params["scope_id"]
+            if (type(scope_id) is not str or len(scope_id) != 64
+                    or any(c not in "0123456789abcdef" for c in scope_id)):
+                raise MonitorError("invalid_request")
+            if scope_id != self._scope_ids[params["index"]] or _scope_id(target) != scope_id:
+                raise MonitorError("source_changed")
         width, height = _size(target)
         region = params["region"]
         rect = None if region is None else _rectangle(region, width, height)
@@ -294,7 +364,10 @@ class NativeMonitor:
         self._check(target, foreground)
         self._check_uncovered(target, rect, masks)
         self._authorization = _Authorization(target, foreground, rect, masks, width, height, name)
-        return {"name": name, "width": width, "height": height}
+        result = {"name": name, "width": width, "height": height}
+        if self._scope_ids is not None:
+            result["scope_id"] = scope_id
+        return result
 
     def _check_uncovered(self, target, rect, masks) -> None:
         # X11's window drawable fallback requires a verified uncovered scope.
@@ -449,8 +522,11 @@ class NativeMonitor:
             try:
                 if type(op) is not str or type(params) is not dict:
                     raise MonitorError("invalid_request")
-                if op == "monitor_sources" and not params:
-                    return self._sources()
+                if op == "monitor_sources":
+                    if not params:
+                        return self._sources()
+                    if set(params) == {"scope_ids"} and params["scope_ids"] is True:
+                        return self._sources(scoped=True)
                 if op == "monitor_authorize":
                     return self._authorize(params)
                 if op == "monitor_frame" and not params:

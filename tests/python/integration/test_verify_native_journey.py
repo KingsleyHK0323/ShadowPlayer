@@ -891,6 +891,23 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             journey.run_phase(None, "video", {}, "linux", time.monotonic() - 1,
                               lambda *_: self.fail("expired video must not start"))
 
+    # OpenAI-Codex_CacheWireAP: Cache failures must remain exact, isolated lines.
+    def test_video_cache_failure_codes_are_exact(self):
+        codes = ("video_cache_preview", "video_cache_select", "video_cache_review",
+                 "video_cache_cancel", "video_cache_reopen", "video_cache_confirmed")
+        for code in codes:
+            self.assertIn(code, journey.JOURNEY_FAILURES)
+            for ending in (b"\n", b"\r\n"):
+                line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending
+                with self.subTest(code=code, ending=ending):
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line)), (code, True, False))
+                    for invalid in (line + line, line + b"private\n",
+                                    line.rstrip(b"\r\n") + b" private\n",
+                                    b"prefix " + line, line.rstrip(b"\r\n")):
+                        self.assertEqual(journey.read_journey_stderr(io.BytesIO(invalid)), (None, True, False))
+        for invalid in (b"SHADOWPLAYER_JOURNEY_FAILED video_cache_unknown\n",
+                        b"SHADOWPLAYER_JOURNEY_FAILED video_cache_preview_1\n"):
+            self.assertEqual(journey.read_journey_stderr(io.BytesIO(invalid)), (None, True, False))
     # OpenAI-Codex_VideoJourneyAK: Keep each navigation failure distinct and exact.
     def test_video_reload_diagnostics_are_exact_and_bounded(self):
         codes = (

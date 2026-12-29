@@ -1,5 +1,10 @@
 # Change Log
 
+## Snapshot 1.1.1 — Unpublished candidate guidance
+
+- Describe renewed window selection and permission after identity or geometry changes, including same-name windows. Clarify separate in-memory cache clearing and permanent original deletion with two confirmations, scrollable warnings and Cancel priority in short windows.
+- Explain the five-language first screen, separate remembered acceptance, and workspace path confirmation with SQLite identity rechecks. Describe source-origin timing and pre-setpts frame duration checks for interval-end coverage. Hosted and physical acceptance remain unverified. <!-- OpenAI-Codex_docs_app_ap -->
+
 ## Unreleased — Compact Files, input sources and video corrections
 
 - Require confirmation before clearing the selected clip's session cache. Revoke its current preview when applicable and preserve original videos, saved results and exports. Clearing the cache does not free disk space.

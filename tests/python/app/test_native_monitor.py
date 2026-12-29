@@ -5,7 +5,7 @@ OpenAI-Codex_Monitor, OpenAI-Codex_VisualStill, OpenAI-Codex_FrameEmitter
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import unittest
 from unittest.mock import patch
 
@@ -567,6 +567,159 @@ class NativeMonitorTests(unittest.TestCase):
         self.assert_error("invalid_request", "monitor_frame", {"extra": True})
         self.assert_error("not_authorized", "monitor_frame", {})
         self.assert_error("invalid_request", "unknown", {})
+
+
+
+
+# OpenAI-Codex_MonitorIdentityAP: Exercise the real identity comparison with
+# validated geometry and a synthetic backend, without opening a desktop.
+class MonitorIdentityTests(unittest.TestCase):
+    def setUp(self):
+        from shadowplayer_worker.app.scope_preview import Target as WindowTarget
+        from shadowplayer_worker.devices.window_geometry import MonitorGeometry, make_window_geometry
+
+        bounds = (0, 0, 1920, 1080)
+        topology = (MonitorGeometry(10, bounds, True),)
+        self.geometry = make_window_geometry((8, 6), (20, 30), (28, 36),
+                                             96, 10, bounds, topology)
+        self.target = WindowTarget(101, 201, 301, "Alpha", "Game", (8, 6), self.geometry)
+        self.backends = []
+
+        def factory():
+            backend = Backend()
+            backend.windows = [self.target]
+            backend.focus = self.target
+            self.backends.append(backend)
+            return backend
+
+        self.monitor = monitor.NativeMonitor(backend_factory=factory)
+        self.addCleanup(self.monitor.close)
+        self.capture = patch.object(monitor, "_capture_masked", side_effect=capture)
+        self.capture.start()
+        self.addCleanup(self.capture.stop)
+
+    def sources(self):
+        return self.monitor.handle("monitor_sources", {"scope_ids": True})
+
+    def authorize(self, scope_id):
+        return self.monitor.handle("monitor_authorize", {
+            "index": 0, "scope_id": scope_id, "region": [1, 1, 4, 3],
+            "masks": [[0, 0, 1, 1]], "confirmed": True,
+        })
+
+    def assert_error(self, code, op, params):
+        with self.assertRaises(monitor.MonitorError) as caught:
+            self.monitor.handle(op, params)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_relist_same_identity_requires_new_authorization(self):
+        first = self.sources()
+        self.assertEqual(set(first), {"sources", "scope_ids"})
+        self.assertEqual(first["sources"], ["Alpha"])
+        scope_id = first["scope_ids"][0]
+        self.assertRegex(scope_id, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(self.authorize(scope_id),
+                         {"name": "Alpha", "width": 4, "height": 3, "scope_id": scope_id})
+        previous = self.backends[-1]
+        self.assertEqual(self.sources(), first)
+        self.assertTrue(previous.closed)
+        self.assert_error("not_authorized", "monitor_frame", {})
+        self.sources()
+        self.authorize(scope_id)
+        frame = self.monitor.handle("monitor_frame", {})
+        self.assertEqual((frame["width"], frame["height"]), (4, 3))
+        self.assertEqual(bytes.fromhex(frame["rgb"])[:3], bytes(3))
+        self.assertEqual(len(self.backends[-1].captures), 1)
+
+    def test_same_name_different_identity_or_geometry_cannot_reuse_scope(self):
+        original = self.target
+        scope_id = self.sources()["scope_ids"][0]
+        moved = replace(self.geometry, client_origin=(21, 30), client_end=(29, 36))
+        for changes in ({"handle": 102}, {"pid": 202}, {"thread": 302},
+                        {"kind": "Other"}, {"geometry": moved},
+                        {"geometry": replace(self.geometry, dpi=120)}):
+            with self.subTest(changes=changes):
+                self.target = replace(original, **changes)
+                listed = self.sources()
+                self.assertEqual(listed["sources"], ["Alpha"])
+                self.assertNotEqual(listed["scope_ids"][0], scope_id)
+                self.assert_error("source_changed", "monitor_authorize", {
+                    "index": 0, "scope_id": scope_id, "region": None,
+                    "masks": [], "confirmed": True,
+                })
+                self.assertFalse(self.backends[-1].captures)
+                self.assert_error("not_authorized", "monitor_frame", {})
+                new_id = self.sources()["scope_ids"][0]
+                self.assertEqual(self.authorize(new_id)["scope_id"], new_id)
+
+    def test_changed_after_list_and_during_capture_are_rejected(self):
+        scope_id = self.sources()["scope_ids"][0]
+        backend = self.backends[-1]
+        changed = replace(self.target, pid=202)
+        backend.windows = [changed]
+        backend.focus = changed
+        with self.assertRaises(monitor.MonitorError) as caught:
+            self.authorize(scope_id)
+        self.assertEqual(caught.exception.code, "source_changed")
+        self.assertFalse(backend.captures)
+        self.authorize(self.sources()["scope_ids"][0])
+        backend = self.backends[-1]
+        backend.after_capture = lambda: setattr(backend, "focus", changed)
+        self.assert_error("source_changed", "monitor_frame", {})
+        self.assertTrue(backend.closed)
+        with self.assertRaises(ValueError):
+            backend.last_image.getpixel((0, 0))
+
+    def test_legacy_and_scoped_requests_cannot_mix(self):
+        scope_id = self.sources()["scope_ids"][0]
+        base = {"index": 0, "region": None, "masks": [], "confirmed": True}
+        self.assert_error("invalid_request", "monitor_authorize", base)
+        self.assertEqual(self.monitor.handle("monitor_sources", {}), {"sources": ["Alpha"]})
+        self.assert_error("invalid_request", "monitor_authorize", {**base, "scope_id": scope_id})
+        self.monitor.handle("monitor_sources", {})
+        self.assertEqual(self.monitor.handle("monitor_authorize", base),
+                         {"name": "Alpha", "width": 8, "height": 6})
+        for bad in (False, 1, None, "true"):
+            self.assert_error("invalid_request", "monitor_sources", {"scope_ids": bad})
+        self.assert_error("invalid_request", "monitor_sources", {"scope_ids": True, "extra": True})
+        for bad in (None, True, "A" * 64, "0" * 63, "g" * 64):
+            self.sources()
+            self.assert_error("invalid_request", "monitor_authorize", {**base, "scope_id": bad})
+        self.assertTrue(all(not b.captures for b in self.backends))
+
+
+    def test_valid_shaped_forgery_and_wrong_index_do_not_authorize(self):
+        other = replace(self.target, handle=102, pid=202, title="Beta")
+        factory = self.monitor._factory
+
+        def two_windows():
+            backend = factory()
+            backend.windows.append(other)
+            return backend
+
+        self.monitor._factory = two_windows
+        listed = self.sources()
+        self.assertEqual(listed["sources"], ["Alpha", "Beta"])
+        first, second = listed["scope_ids"]
+        self.assertNotEqual(first, second)
+        base = {"index": 0, "region": None, "masks": [], "confirmed": True}
+        self.assert_error("source_changed", "monitor_authorize", {**base, "scope_id": second})
+        self.sources()
+        self.assert_error("source_changed", "monitor_authorize", {**base, "scope_id": "0" * 64})
+        self.assertTrue(all(not b.captures for b in self.backends))
+
+    def test_duplicate_names_and_invalid_geometry_are_not_listed(self):
+        other = replace(self.target, handle=102, title="alpha")
+        invalid = replace(self.target, handle=103, title="Invalid", geometry=None)
+        factory = self.monitor._factory
+
+        def duplicates():
+            backend = factory()
+            backend.windows.extend((other, invalid))
+            return backend
+
+        self.monitor._factory = duplicates
+        self.assertEqual(self.sources(), {"sources": [], "scope_ids": []})
 
 
 if __name__ == "__main__":

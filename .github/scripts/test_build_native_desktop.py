@@ -588,7 +588,7 @@ class VideoContractTests(unittest.TestCase):
             binary = root / "example"
             binary.write_bytes(b"synthetic executable")
             cases = (
-                (0, "progress\n" + build.CENTER_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", None),
+                (0, "progress\n" + build.TIMING_QA_OK + "\n" + build.CENTER_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", None),
                 (0, build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
                 (0, build.MOTION_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n", "", "stage=terminal, case=unknown"),
                 (0, build.VIDEO_QA_OK + "\n" + build.MOTION_QA_OK + "\n", "", "stage=terminal, case=unknown"),
@@ -621,10 +621,115 @@ class VideoContractTests(unittest.TestCase):
                         self.assertEqual(captured.getvalue(), "")
                     else:
                         build.run_video_qa(binary, root, {})
-                        self.assertEqual(captured.getvalue(), build.CENTER_QA_OK + "\n" + build.MOTION_QA_OK + "\n" + build.VIDEO_QA_OK + "\n")
+                        self.assertEqual(captured.getvalue(), "\n".join((build.TIMING_QA_OK, build.CENTER_QA_OK, build.MOTION_QA_OK, build.VIDEO_QA_OK)) + "\n")
                     self.assertEqual(run.call_args.kwargs["timeout"], 480)
 
-    # OpenAI-Codex_MotionBuildAK: Exercise only synthetic data and mocked tools.
+    # OpenAI-Codex_TimingHostAP: Test the fixed decoded timeline and reject altered reports.
+    def test_timing_probe_requires_exact_stream_and_pts(self):
+        import json
+        report = {"streams": [{"codec_name": "ffv1", "width": 160, "height": 160, "time_base": "1/1000"}],
+                  "frames": [{"pts": n} for n in (2000, 2100, 2300, 2400)]}
+        self.assertIsNone(build.timing_probe_issue(json.dumps(report)))
+        for values in ((0, 100, 300, 400), (2000, 2100, 2200, 2300),
+                       (2000, 2100, 2400, 2300), (2000, 2100, 2100, 2400)):
+            report["frames"] = [{"pts": n} for n in values]
+            self.assertEqual(build.timing_probe_issue(json.dumps(report)), "timing")
+        report["frames"] = [{"pts": n} for n in (2000, 2100, 2300, 2400)]
+        for clock in ("0/1000", "1/0", "1/1000 extra", None):
+            report["streams"][0]["time_base"] = clock
+            self.assertEqual(build.timing_probe_issue(json.dumps(report)), "clock")
+        report["streams"][0]["time_base"] = "1/1000"
+        for frame in ({"pts": True}, {"pts": "2400"}, {"pts": 2400, "extra": 1}, {}):
+            report["frames"][-1] = frame
+            self.assertEqual(build.timing_probe_issue(json.dumps(report)), "fields")
+        self.assertEqual(build.timing_probe_issue('{"frames":[],"frames":[]}'), "fields")
+
+    def test_timing_receipt_requires_one_exact_ordered_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binary = root / "example"
+            binary.write_bytes(b"synthetic executable")
+            t, c, m, v = build.TIMING_QA_OK, build.CENTER_QA_OK, build.MOTION_QA_OK, build.VIDEO_QA_OK
+            for lines, valid in (((t, c, m, v), True), ((c, m, v), False), ((t, t, c, m, v), False),
+                                 ((c, t, m, v), False), ((t + " private", c, m, v), False),
+                                 ((t, c, m, v, "extra"), False)):
+                result = SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
+                with self.subTest(lines=lines), redirect_stdout(StringIO()), \
+                        patch.object(build.subprocess, "run", return_value=result):
+                    if valid:
+                        build.run_video_qa(binary, root, {})
+                    else:
+                        with self.assertRaises(ValueError):
+                            build.run_video_qa(binary, root, {})
+            result = SimpleNamespace(returncode=1, stdout="", stderr="VIDEO_DECODE_QA_FAILED stage=timing\n")
+            with patch.object(build.subprocess, "run", return_value=result), self.assertRaises(ValueError) as failure:
+                build.run_video_qa(binary, root, {})
+            self.assertEqual(str(failure.exception), "Video decode QA failed (stage=timing, case=unknown)")
+
+    def test_timing_fixture_requires_both_verified_tools_and_new_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            build_dir = temp / "shadowplayer-video-build"
+            build_dir.mkdir()
+            tools = temp / "shadowplayer-video-verified/VideoTools"
+            tools.mkdir(parents=True)
+            for name in ("ffmpeg", "ffprobe"):
+                (tools / name).write_bytes(b"synthetic tool")
+            digest = hashlib.sha256(b"synthetic tool").hexdigest()
+            hashes = {"ffmpeg": digest, "ffprobe": digest}
+            target = build_dir / "synthetic-timing.mkv"
+            target.write_bytes(b"occupied")
+            with patch.object(build.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    build.make_timing_fixture(temp, "linux", hashes, {})
+                run.assert_not_called()
+                self.assertEqual(target.read_bytes(), b"occupied")
+            # The occupied file is deliberately preserved; use a separate fresh directory below.
+            with tempfile.TemporaryDirectory() as fresh:
+                fresh = Path(fresh).resolve()
+                (fresh / "shadowplayer-video-build").mkdir()
+                fresh_tools = fresh / "shadowplayer-video-verified/VideoTools"
+                fresh_tools.mkdir(parents=True)
+                (fresh_tools / "ffmpeg").write_bytes(b"synthetic tool")
+                (fresh_tools / "ffprobe").write_bytes(b"changed")
+                encoded = b"\x1a\x45\xdf\xa3synthetic"
+                with patch.object(build.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=encoded)):
+                    with self.assertRaises(ValueError):
+                        build.make_timing_fixture(fresh, "linux", hashes, {})
+                self.assertFalse((fresh / "shadowplayer-video-build/synthetic-timing.mkv").exists())
+
+    # OpenAI-Codex_TimingHostAP: Exercise the command contract with synthetic tool results.
+    def test_timing_fixture_uses_verified_tools_and_exact_output(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory).resolve()
+            (temp / "shadowplayer-video-build").mkdir()
+            tools = temp / "shadowplayer-video-verified/VideoTools"
+            tools.mkdir(parents=True)
+            for name in ("ffmpeg", "ffprobe"):
+                (tools / name).write_bytes(b"synthetic tool")
+            digest = hashlib.sha256(b"synthetic tool").hexdigest()
+            hashes = {"ffmpeg": digest, "ffprobe": digest}
+            encoded = b"\x1a\x45\xdf\xa3synthetic"
+            report = {"streams": [{"codec_name": "ffv1", "width": 160, "height": 160, "time_base": "1/1000"}],
+                      "frames": [{"pts": n} for n in (2000, 2100, 2300, 2400)]}
+            results = [SimpleNamespace(returncode=0, stdout=encoded),
+                       SimpleNamespace(returncode=0, stdout=json.dumps(report).encode("utf-8"))]
+            with patch.object(build.subprocess, "run", side_effect=results) as run:
+                target = build.make_timing_fixture(temp, "linux", hashes, {"GITHUB_TOKEN": "private"})
+            self.assertEqual(target.read_bytes(), encoded)
+            encode, probe = run.call_args_list
+            args = encode.args[0]
+            self.assertEqual(args[0], str(tools / "ffmpeg"))
+            self.assertEqual(args[args.index("-threads") + 1], "1")
+            self.assertEqual(args[args.index("-vf") + 1], "setpts='PTS+if(gte(N,2),1,0)'")
+            self.assertEqual(args[args.index("-fps_mode") + 1], "passthrough")
+            self.assertEqual(args[args.index("-output_ts_offset") + 1], "2.0")
+            self.assertEqual(probe.args[0][0], str(tools / "ffprobe"))
+            self.assertEqual(probe.kwargs["input"], encoded)
+            self.assertNotIn("GITHUB_TOKEN", encode.kwargs["env"])
+            self.assertNotIn("GITHUB_TOKEN", probe.kwargs["env"])
+
     # OpenAI-Codex_CenterBuildAN: Check fixed synthetic frames without invoking FFmpeg.
     def test_center_frames_match_continuous_scene(self):
         data = build.center_frames()
@@ -677,13 +782,13 @@ class VideoContractTests(unittest.TestCase):
             for lines, valid in (((c, m, v), True), ((m, v), False), ((c, c, m, v), False),
                                  ((m, c, v), False), ((c + " private", m, v), False),
                                  ((c, m, v, "extra"), False)):
-                result = SimpleNamespace(returncode=0, stdout="\n".join(lines) + "\n", stderr="")
+                result = SimpleNamespace(returncode=0, stdout="\n".join((build.TIMING_QA_OK, *lines)) + "\n", stderr="")
                 captured = StringIO()
                 with self.subTest(valid=valid, lines=lines), redirect_stdout(captured), \
                         patch.object(build.subprocess, "run", return_value=result):
                     if valid:
                         build.run_video_qa(binary, root, {})
-                        self.assertEqual(captured.getvalue(), "\n".join((c, m, v)) + "\n")
+                        self.assertEqual(captured.getvalue(), "\n".join((build.TIMING_QA_OK, c, m, v)) + "\n")
                     else:
                         with self.assertRaises(ValueError):
                             build.run_video_qa(binary, root, {})

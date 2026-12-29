@@ -546,7 +546,7 @@ VIDEO_QA_STAGES = frozenset({
     "invalid_request", "lifetime", "mask", "nonlocal_path", "path_unavailable", "preview",
     "probe_cancel", "probe_dimensions", "probe_failed", "probe_lifetime", "probe_limit", "probe_memory_limit",
     "probe_source", "probe_timeout", "probe_tool", "probe_tools", "process_start", "process_wait",
-    "motion", "seek_feature", "seek_scope", "seek_start", "serialization", "source_changed", "start",
+    "motion", "timing", "seek_feature", "seek_scope", "seek_start", "serialization", "source_changed", "start",
     "terminal", "timeout", "timestamp", "tool_hash", "unsafe_path", "unsafe_tool",
     "unsupported_media", "unsupported_platform", "windows_rust_version", "worker_failed", "worker_start",
 })
@@ -583,7 +583,8 @@ def video_inputs(root: Path, temp: Path, platform: str) -> dict[str, str]:
     return expected
 
 
-# OpenAI-Codex_MotionBuildAK: Mirror the synthetic Rust patch scene in packed BGR0.
+# OpenAI-Codex_TimingHostAP: Preserve the ordered hosted timing receipt.
+TIMING_QA_OK = "VIDEO_TIMING_QA_OK frames=4 clip_frames=2"
 CENTER_QA_OK = "VIDEO_CENTER_QA_OK frames=4 dx_px=20 dy_px=0 masked=0 clip_frames=2"
 MOTION_QA_OK = "VIDEO_MOTION_QA_OK frames=4 patches=2 masked=0 clip_frames=2"
 MOTION_MAX_BYTES = 1024 * 1024
@@ -630,13 +631,13 @@ def center_frames() -> bytes:
     return bytes(frames)
 
 
-def _motion_ffmpeg(temp: Path, platform: str, hashes: dict[str, str]):
-    require(temp.is_absolute() and platform in ("win32", "linux")
+def _temporal_tool(temp: Path, platform: str, hashes: dict[str, str], name: str = "ffmpeg"):
+    require(temp.is_absolute() and platform in ("win32", "linux") and name in ("ffmpeg", "ffprobe")
             and type(hashes) is dict and set(hashes) == {"ffmpeg", "ffprobe"}
             and all(type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) for v in hashes.values()),
             "Invalid motion tool contract")
     path = temp / "shadowplayer-video-verified" / "VideoTools" / (
-        "ffmpeg.exe" if platform == "win32" else "ffmpeg")
+        name + (".exe" if platform == "win32" else ""))
     identity = probe_identity(probe_stat(path, single_link=True))
     with path.open("rb") as stream:
         opened = os.fstat(stream.fileno())
@@ -645,33 +646,107 @@ def _motion_ffmpeg(temp: Path, platform: str, hashes: dict[str, str]):
         finished = os.fstat(stream.fileno())
         require(probe_identity(finished) == identity and finished.st_ctime_ns == opened.st_ctime_ns,
                 "Motion tool changed")
-    require(digest == hashes["ffmpeg"] and probe_identity(probe_stat(path, single_link=True)) == identity,
+    require(digest == hashes[name] and probe_identity(probe_stat(path, single_link=True)) == identity,
             "Motion tool hash changed")
     return path, identity
 
 
+# OpenAI-Codex_TimingHostAP: Check actual decoded PTS without inferring frame duration.
+def timing_probe_issue(report: str) -> str | None:
+    """Return a fixed reason when the synthetic Matroska timeline is not exact."""
+    if type(report) is not str or not 0 < len(report) <= 16384:
+        return "fields"
+
+    def unique(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("Duplicate field")
+        return value
+
+    def invalid_constant(_value):
+        raise ValueError("Invalid constant")
+
+    try:
+        doc = json.loads(report, object_pairs_hook=unique, parse_constant=invalid_constant)
+        if (type(doc) is not dict or not {"streams", "frames"} <= doc.keys()
+                or not doc.keys() <= {"streams", "frames", "programs", "stream_groups"}
+                or any(type(doc[key]) is not list or doc[key]
+                       for key in ("programs", "stream_groups") if key in doc)):
+            return "fields"
+        streams, frames = doc["streams"], doc["frames"]
+        if (type(streams) is not list or len(streams) != 1 or type(streams[0]) is not dict
+                or set(streams[0]) != {"codec_name", "width", "height", "time_base"}
+                or type(frames) is not list or len(frames) != 4
+                or any(type(frame) is not dict or set(frame) != {"pts"}
+                       or type(frame["pts"]) is not int for frame in frames)):
+            return "fields"
+        stream = streams[0]
+        if (stream["codec_name"] != "ffv1" or type(stream["width"]) is not int
+                or type(stream["height"]) is not int or (stream["width"], stream["height"]) != (160, 160)):
+            return "stream"
+        if type(stream["time_base"]) is not str:
+            return "clock"
+        match = re.fullmatch(r"([1-9][0-9]{0,8})/([1-9][0-9]{0,8})", stream["time_base"])
+        if not match:
+            return "clock"
+        num, den = map(int, match.groups())
+        if any(frame["pts"] * num * 1000 != ms * den
+               for frame, ms in zip(frames, (2000, 2100, 2300, 2400))):
+            return "timing"
+        return None
+    except (ValueError, TypeError, OverflowError):
+        return "fields"
+
+
+def _verify_timing_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str],
+                           data: bytes, directory: Path) -> None:
+    ffprobe, identity = _temporal_tool(temp, platform, hashes, "ffprobe")
+    require(_temporal_tool(temp, platform, hashes, "ffprobe") == (ffprobe, identity),
+            "Timing fixture failed")
+    result = subprocess.run(
+        [str(ffprobe), "-v", "error", "-protocol_whitelist", "pipe", "-f", "matroska",
+         "-show_entries", "stream=codec_name,width,height,time_base:frame=pts",
+         "-of", "json", "-i", "pipe:0"],
+        input=data, cwd=directory, env=child_environment(env), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=60, check=False)
+    require(_temporal_tool(temp, platform, hashes, "ffprobe") == (ffprobe, identity),
+            "Timing fixture failed")
+    require(result.returncode == 0 and len(result.stdout) <= 16384, "Timing fixture failed")
+    try:
+        report = result.stdout.decode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ContractError("Timing fixture failed") from None
+    require(timing_probe_issue(report) is None, "Timing fixture failed")
+
 def _make_temporal_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str], kind: str) -> Path:
     """Create only the fixed hosted fixture from verified FFmpeg, without exposing tool output."""
     try:
-        require(kind in ("motion", "center"), "Invalid motion fixture kind")
-        ffmpeg, identity = _motion_ffmpeg(temp, platform, hashes)
+        require(kind in ("motion", "center", "timing"), "Invalid motion fixture kind")
+        ffmpeg, identity = _temporal_tool(temp, platform, hashes)
         directory = temp / "shadowplayer-video-build"
         initial = probe_stat(directory, directory=True)
-        destination = directory / ("synthetic-motion.mkv" if kind == "motion" else "synthetic-center.mkv")
+        destination = directory / {"motion": "synthetic-motion.mkv", "center": "synthetic-center.mkv",
+                                 "timing": "synthetic-timing.mkv"}[kind]
         require(not os.path.lexists(destination), "Motion fixture already exists")
         args = [str(ffmpeg), "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
                 "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", "160x160",
                 "-framerate", "10", "-i", "pipe:0", "-frames:v", "4", "-an", "-c:v",
                 "ffv1", "-pix_fmt", "bgr0", "-threads", "1", "-f", "matroska", "pipe:1"]
+        if kind == "timing":
+            # OpenAI-Codex_TimingHostAP: Preserve the nonzero origin and one variable gap.
+            args[-3:-3] = ["-vf", "setpts='PTS+if(gte(N,2),1,0)'", "-fps_mode", "passthrough",
+                           "-enc_time_base", "1:10", "-output_ts_offset", "2.0"]
         frames = motion_frames() if kind == "motion" else center_frames()
         # Recheck immediately before and after execution. No tool output is logged.
-        require(_motion_ffmpeg(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
+        require(_temporal_tool(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
         result = subprocess.run(args, input=frames, cwd=directory, env=child_environment(env),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=60, check=False)
-        require(_motion_ffmpeg(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
+        require(_temporal_tool(temp, platform, hashes) == (ffmpeg, identity), "Motion tool changed")
         require(result.returncode == 0 and 0 < len(result.stdout) <= MOTION_MAX_BYTES
                 and result.stdout.startswith(b"\x1a\x45\xdf\xa3"), "Motion fixture failed")
+        if kind == "timing":
+            _verify_timing_fixture(temp, platform, hashes, env, result.stdout, directory)
         current = probe_stat(directory, directory=True)
         require((current.st_dev, current.st_ino) == (initial.st_dev, initial.st_ino),
                 "Motion directory changed")
@@ -696,6 +771,14 @@ def make_motion_fixture(temp: Path, platform: str, hashes: dict[str, str], env: 
 
 def make_center_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
     return _make_temporal_fixture(temp, platform, hashes, env, "center")
+
+
+# OpenAI-Codex_TimingHostAP
+def make_timing_fixture(temp: Path, platform: str, hashes: dict[str, str], env: dict[str, str]) -> Path:
+    try:
+        return _make_temporal_fixture(temp, platform, hashes, env, "timing")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        raise ContractError("Timing fixture failed") from None
 
 
 def _video_qa_case(lines: list[str]) -> str:
@@ -728,11 +811,13 @@ def run_video_qa(binary: Path, cwd: Path, env: dict[str, str]) -> None:
                              stderr[-1] if stderr else "")
         stage = match.group(1) if match and match.group(1) in VIDEO_QA_STAGES else "terminal"
         raise ContractError(f"Video decode QA failed (stage={stage}, case={_video_qa_case(lines)})")
+    timing = [line for line in lines if line.startswith("VIDEO_TIMING_QA")]
     center = [line for line in lines if line.startswith("VIDEO_CENTER_QA")]
     motion = [line for line in lines if line.startswith("VIDEO_MOTION_QA")]
-    require(len(lines) >= 3 and lines[-3:] == [CENTER_QA_OK, MOTION_QA_OK, VIDEO_QA_OK]
-            and center == [CENTER_QA_OK] and motion == [MOTION_QA_OK] and lines.count(VIDEO_QA_OK) == 1,
+    require(len(lines) >= 4 and lines[-4:] == [TIMING_QA_OK, CENTER_QA_OK, MOTION_QA_OK, VIDEO_QA_OK]
+            and timing == [TIMING_QA_OK] and center == [CENTER_QA_OK] and motion == [MOTION_QA_OK] and lines.count(VIDEO_QA_OK) == 1,
             "Video decode QA failed (stage=terminal, case=unknown)")
+    print(TIMING_QA_OK)
     print(CENTER_QA_OK)
     print(MOTION_QA_OK)
     print(VIDEO_QA_OK)
@@ -838,6 +923,7 @@ def main() -> None:
     contained(regular(qa), temp / "shadowplayer-package-target")
     make_motion_fixture(temp, sys.platform, video_hashes, env)
     make_center_fixture(temp, sys.platform, video_hashes, env)
+    make_timing_fixture(temp, sys.platform, video_hashes, env)
     run_video_qa(qa, desktop, env)
     journey, journey_digest = journey_handoff(temp, sys.platform)
     binary = temp / "shadowplayer-package-target/release" / (

@@ -11,6 +11,7 @@
 //! OpenAI-Codex_StudioFontAJ
 //! OpenAI-Codex_EmptyLabelsProbeAK
 //! OpenAI-Codex_StudioShortProofAM
+//! OpenAI-Codex_FocusReviewAP
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Model, Timer, TimerMode};
@@ -594,13 +595,21 @@ fn short_step(active: &Rc<RefCell<DeskWindow>>, actions: &Rc<RefCell<Vec<String>
             if !empty() || !review(REVIEW_ORIGINAL)
                 || !path_restored(probe.origin.as_ref().ok_or(err("short-state"))?, &pixels()?)
             { return Err(err("short-path-restore")); }
+            // The shell and its panels must not intercept the review arrows.
+            if path_focus(&ui) != (false, false, false, false) {
+                return Err(err("short-review-context"));
+            }
             // Arrow keys stay in the review scroll area and must never invoke a button.
             for _ in 0..100 { key(&ui, "\u{f701}"); }
             probe.phase = ShortPhase::ScrollDown;
         }
         ShortPhase::ScrollDown => {
             if !empty() || !review(REVIEW_ORIGINAL) { return Err(err("short-scroll-action")); }
-            probe.tail = Some(pixels()?);
+            let scrolled = pixels()?;
+            if !short_text_changed(probe.origin.as_ref().ok_or(err("short-state"))?, &scrolled) {
+                return Err(err("short-scroll-action"));
+            }
+            probe.tail = Some(scrolled);
             studio.set_v_review_detail(short_detail(true).into());
             probe.phase = ShortPhase::TailChanged;
         }

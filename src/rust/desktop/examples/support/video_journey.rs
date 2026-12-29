@@ -5,12 +5,14 @@
 //! OpenAI-Codex_MomentJourneyX
 //! OpenAI-Codex_SourceCode01
 //! OpenAI-Codex_VideoJourneyAK
+//! OpenAI-Codex_CacheJourneyAP
 //! The fixture uses the production decoder's source fingerprint.
 
-use super::{absent, action, checked_directory, plain_file, Desk, DeskWindow, Studio};
+use super::{absent, action, checked_directory, plain_file, tap_key, Desk, DeskWindow, Studio};
 use slint::{ComponentHandle, Model, Timer, TimerMode};
 use std::cell::RefCell;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -109,7 +111,8 @@ enum Stage {
     LabelZero, LabelHalfDraft, LabelHalf, ReviewPick, ReviewClear, ReviewRepick, CorrectionDraft,
     Corrected, ConfirmPick, Confirmed, RejectPick, Rejected, RejectInspect, RejectClear,
     OriginalPick, OriginalConfirmed, RestorePick, RestoreDraft, Restored, RestoreConfirmPick, RestoreConfirmed,
-    ExportDraft, Exported, Return, Reload, ReloadSelect, Exit, Done,
+    ExportDraft, Exported, CachePreview, CacheSelect, CacheReview, CacheCancel, CacheReopen, CacheConfirmKey, CacheConfirmed,
+    Return, Reload, ReloadSelect, Exit, Done,
 }
 #[derive(Clone, Copy)]
 enum GuardFailure { Error, Authorized, Running, Preview, Page }
@@ -168,6 +171,13 @@ impl Stage {
                 | Self::RestoreDraft | Self::Restored | Self::RestoreConfirmPick | Self::RestoreConfirmed => "video_analyze",
             Self::ExportDraft => "video_export_draft",
             Self::Exported => "video_export_wait",
+            Self::CachePreview => "video_cache_preview",
+            Self::CacheSelect => "video_cache_select",
+            Self::CacheReview => "video_cache_review",
+            Self::CacheCancel => "video_cache_cancel",
+            Self::CacheReopen => "video_cache_reopen",
+            Self::CacheConfirmKey => "video_cache_confirmed",
+            Self::CacheConfirmed => "video_cache_confirmed",
             Self::Return => "video_return",
             Self::Reload => "video_reload_wait",
             Self::ReloadSelect => "video_reload_select",
@@ -189,8 +199,67 @@ struct Probe {
     alternate: String,
     knowledge: Vec<Vec<String>>,
     observations: Vec<(String, String, String)>,
+    cache_draft: Vec<String>,
+    cache_moments: Vec<(String, String, String)>,
+    cache_export: Vec<u8>,
+    cache_token: String,
     failure: Option<&'static str>,
     completed: bool,
+}
+
+// Compare only this hosted fixture's bounded export and the visible editor values.
+fn export_bytes(path: &Path) -> Option<Vec<u8>> {
+    const LIMIT: u64 = 32 * 1024 * 1024 + 65_536;
+    bounded_file(path, LIMIT).ok()?;
+    let size = fs::symlink_metadata(path).ok()?.len();
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    bounded_file(path, LIMIT).ok()?;
+    (bytes.len() as u64 == size && size <= LIMIT).then_some(bytes)
+}
+
+fn cache_draft(ui: &DeskWindow) -> Vec<String> {
+    let s = ui.global::<Studio>();
+    [
+        s.get_v_video_path().to_string(),
+        s.get_v_clip_start().to_string(),
+        s.get_v_clip_end().to_string(),
+        s.get_v_region_left().to_string(),
+        s.get_v_region_top().to_string(),
+        s.get_v_region_right().to_string(),
+        s.get_v_region_bottom().to_string(),
+        s.get_v_mask_left().to_string(),
+        s.get_v_mask_top().to_string(),
+        s.get_v_mask_right().to_string(),
+        s.get_v_mask_bottom().to_string(),
+        s.get_v_annotation_time().to_string(),
+        s.get_v_annotation_input_time().to_string(),
+        s.get_v_annotation_label().to_string(),
+        s.get_v_annotation_value().to_string(),
+        s.get_v_configuration_name().to_string(),
+        s.get_v_configuration_value().to_string(),
+        s.get_v_catalog_query().to_string(),
+        s.get_v_sync_source_clip().to_string(),
+        s.get_v_sync_target_clip().to_string(),
+        s.get_v_sync_source_time().to_string(),
+        s.get_v_sync_target_time().to_string(),
+        s.get_v_transfer_path().to_string(),
+        s.get_v_binding_label().to_string(),
+        s.get_v_object_label().to_string(),
+        s.get_v_card_label().to_string(),
+        s.get_v_binding_index().to_string(),
+        s.get_v_object_index().to_string(),
+        s.get_v_card_index().to_string(),
+    ].into_iter().collect()
+}
+
+fn cache_moments(ui: &DeskWindow) -> Option<Vec<(String, String, String)>> {
+    let rows = ui.global::<Studio>().get_v_moments();
+    if rows.row_count() != 2 { return None; }
+    (0..2).map(|i| {
+        let r = rows.row_data(i)?;
+        Some((r.title.to_string(), r.detail.to_string(), r.status.to_string()))
+    }).collect()
 }
 
 fn knowledge_rows(ui: &DeskWindow) -> Option<Vec<Vec<String>>> {
@@ -359,6 +428,46 @@ impl Probe {
             && rows.row_data(1).is_some_and(|r| r.title.as_str() == self.observations[1].0
                 && r.detail.as_str() == format!("500 ms · {}", self.entry) && r.status.as_str() == "Confirmed")
     }
+    fn cache_data_matches(&self, ui: &DeskWindow) -> bool {
+        let s = ui.global::<Studio>();
+        s.get_k_game_id().as_str() == self.game && self.clip_matches(ui) && self.mask_matches(ui)
+            && observations(ui, &self.entry).as_ref() == Some(&self.observations)
+            && cache_draft(ui) == self.cache_draft
+            && fixture_digest(&self.clip) == Ok(self.digest)
+            && export_bytes(&self.root.join("journey.spvideo")).as_ref() == Some(&self.cache_export)
+    }
+
+    fn cache_live_matches(&self, ui: &DeskWindow) -> bool {
+        let s = ui.global::<Studio>();
+        self.cache_data_matches(ui) && s.get_v_region_authorized()
+            && s.get_v_region_summary().as_str() == "0, 0, 64, 48"
+            && cache_moments(ui).as_ref() == Some(&self.cache_moments)
+            && s.get_v_observation_index() == -1 && s.get_v_has_preview()
+            && s.get_v_time_label().as_str() == "500 ms"
+    }
+
+    fn cache_review_matches(&self, ui: &DeskWindow) -> Option<String> {
+        let s = ui.global::<Studio>();
+        let token = s.get_v_review_token().to_string();
+        let row = s.get_v_storage_items().row_data(0)?;
+        let bytes = row.size.as_str().parse::<u64>().ok()?;
+        let sha: String = self.digest.iter().map(|b| format!("{b:02x}")).collect();
+        let expected = format!("Clear in-memory cache\nConfirmation stage: 1\nSource path: {}\nSHA-256: {sha}\nBytes: {bytes}\nReferences: 1\nThis only clears session memory. It does not free disk space or delete the original video.", self.clip.to_str()?);
+        // OpenAI-Codex_CacheJourneyAP: Check the exposed prerequisites of Slint review-valid.
+        let desk = ui.global::<Desk>();
+        (desk.get_page() == 5 && !desk.get_confirming() && s.get_tab() == 2 && s.get_v_verified()
+            && s.get_v_game_selected() && s.get_v_draft_owner().as_str() == self.game
+            && !s.get_v_can_discard_draft() && !s.get_v_busy() && !s.get_m_reviewing()
+            && !s.get_r_reviewing() && s.get_r_token().is_empty() && !s.get_v_recovery_manual()
+            && s.get_v_recovery_id().is_empty() && s.get_v_recovery_state().is_empty()
+            && self.cache_live_matches(ui) && s.get_v_storage_index() == 0 && row.title.as_str() == self.clip_id
+            && row.path.as_str() == self.clip.to_str()? && row.clip_sha256.as_str() == sha
+            && bytes > 0 && fs::symlink_metadata(&self.clip).ok()?.len() == bytes && row.size.as_str() == bytes.to_string() && row.references.as_str() == "1"
+            && s.get_v_review_stage() == 1 && s.get_v_review_kind().as_str() == "clear_cache"
+            && s.get_v_review_path().as_str() == self.clip.to_str()?
+            && s.get_v_review_detail().as_str() == expected && id(&token)).then_some(token)
+    }
+
     fn step(&mut self, ui: &DeskWindow) {
         if self.stage == Stage::Done { return; }
         if self.started.elapsed() > Duration::from_secs(360) || self.entered.elapsed() > Duration::from_secs(90) {
@@ -373,7 +482,9 @@ impl Probe {
         let guard = if desk.get_error() { Some(GuardFailure::Error) }
             else if desk.get_authorized() { Some(GuardFailure::Authorized) }
             else if desk.get_running() { Some(GuardFailure::Running) }
-            else if studio.get_v_has_preview() { Some(GuardFailure::Preview) } else { None };
+            else if studio.get_v_has_preview() && !matches!(self.stage, Stage::CachePreview | Stage::CacheSelect
+                | Stage::CacheReview | Stage::CacheCancel | Stage::CacheReopen | Stage::CacheConfirmKey | Stage::CacheConfirmed)
+            { Some(GuardFailure::Preview) } else { None };
         if let Some(reason) = guard { self.fail(self.stage.guard_code(reason)); return; }
         if !matches!(self.stage, Stage::Profile | Stage::Consent | Stage::Page) && desk.get_page() != 5 {
             self.fail(self.stage.guard_code(GuardFailure::Page)); return;
@@ -714,6 +825,67 @@ impl Probe {
                 if !ready || studio.get_v_status().as_str() != "Changes saved." { return; }
                 if !checked_directory(&self.root) || plain_file(&self.root.join("journey.spvideo")) != Ok(true)
                     || observations(ui, &self.entry).as_ref() != Some(&self.observations) { self.fail("video_export"); return; }
+                let Some(export) = export_bytes(&self.root.join("journey.spvideo")) else { self.fail("video_cache_select"); return; };
+                let Some(moments) = cache_moments(ui) else { self.fail("video_cache_select"); return; };
+                if !studio.get_v_region_authorized() || moment_index(ui, "500").is_none()
+                    || studio.get_v_region_summary().as_str() != "0, 0, 64, 48"
+                { self.fail("video_cache_select"); return; }
+                self.cache_export = export; self.cache_moments = moments; self.cache_draft = cache_draft(ui);
+                // Seek through the public route to display a real, masked preview.
+                self.go(Stage::CachePreview); action(ui, "video-seek", "0.5");
+            }
+            Stage::CachePreview => {
+                if !ready || !studio.get_v_has_preview() { return; }
+                if !self.cache_live_matches(ui) { self.fail("video_cache_preview"); return; }
+                self.go(Stage::CacheSelect); action(ui, "video-select-storage", "0");
+            }
+            Stage::CacheSelect => {
+                if !ready || studio.get_v_storage_index() != 0 { return; }
+                if !self.cache_live_matches(ui) || !studio.get_v_can_clear_cache()
+                    || studio.get_v_review_stage() != 0 || !studio.get_v_review_token().is_empty()
+                { self.fail("video_cache_select"); return; }
+                self.go(Stage::CacheReview); action(ui, "video-review-clear-cache", "0");
+            }
+            Stage::CacheReview => {
+                if !ready || studio.get_v_review_stage() == 0 { return; }
+                let Some(token) = self.cache_review_matches(ui) else { self.fail("video_cache_review"); return; };
+                self.cache_token = token.clone();
+                // Escape uses the review's cancel route. The dialog initially focuses Cancel.
+                self.go(Stage::CacheCancel); tap_key(ui, "\u{1b}");
+            }
+            Stage::CacheCancel => {
+                if !ready || studio.get_v_review_stage() != 0 { return; }
+                if !studio.get_v_review_token().is_empty() || !studio.get_v_review_detail().is_empty()
+                    || !self.cache_live_matches(ui) || studio.get_v_storage_index() != 0
+                    || !studio.get_v_can_clear_cache()
+                { self.fail("video_cache_cancel"); return; }
+                self.go(Stage::CacheReopen); action(ui, "video-review-clear-cache", "0");
+            }
+            Stage::CacheReopen => {
+                if !ready || studio.get_v_review_stage() == 0 { return; }
+                let Some(token) = self.cache_review_matches(ui) else { self.fail("video_cache_reopen"); return; };
+                if token == self.cache_token { self.fail("video_cache_reopen"); return; }
+                // OpenAI-Codex_CacheJourneyAP: Tab from the default Cancel button.
+                self.cache_token = token;
+                self.go(Stage::CacheConfirmKey); tap_key(ui, "\t");
+            }
+            Stage::CacheConfirmKey => {
+                if !ready || studio.get_v_review_stage() == 0 { return; }
+                let Some(token) = self.cache_review_matches(ui) else { self.fail("video_cache_confirmed"); return; };
+                if token != self.cache_token { self.fail("video_cache_confirmed"); return; }
+                self.go(Stage::CacheConfirmed); tap_key(ui, "\n");
+            }
+            Stage::CacheConfirmed => {
+                if !ready || studio.get_v_status().as_str() != "Changes saved." { return; }
+                if !self.cache_data_matches(ui) || studio.get_v_storage_index() != 0
+                    || studio.get_v_region_authorized() || studio.get_v_can_analyze()
+                    || studio.get_v_moments().row_count() != 0 || studio.get_v_observation_index() != -1
+                    || !studio.get_v_evidence_description().is_empty() || studio.get_v_can_confirm()
+                    || studio.get_v_can_correct() || studio.get_v_prediction_current()
+                    || studio.get_v_has_preview() || studio.get_v_preview_state() != 0
+                    || studio.get_v_review_stage() != 0 || !studio.get_v_review_token().is_empty()
+                    || !studio.get_v_review_detail().is_empty()
+                { self.fail("video_cache_confirmed"); return; }
                 self.go(Stage::Return); action(ui, "studio-tab", "1");
             }
             Stage::Return => {
@@ -776,7 +948,8 @@ pub(super) fn run(zip: PathBuf) {
     };
     let probe = Rc::new(RefCell::new(Probe { stage: Stage::Profile, started: Instant::now(),
         entered: Instant::now(), root, clip, digest, clip_id: String::new(), game: String::new(), entry: String::new(), alternate: String::new(),
-        knowledge: Vec::new(), observations: Vec::new(), failure: None, completed: false }));
+        knowledge: Vec::new(), observations: Vec::new(), cache_draft: Vec::new(), cache_moments: Vec::new(),
+        cache_export: Vec::new(), cache_token: String::new(), failure: None, completed: false }));
     let timer = Rc::new(Timer::default());
     let hook_probe = Rc::clone(&probe);
     let hook_timer = Rc::clone(&timer);

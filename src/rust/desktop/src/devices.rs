@@ -1105,4 +1105,107 @@ mod control_map_tests {
         assert!(!devices.bindings_ready(-1));
         assert!(!devices.bindings_ready(1 << 14));
     }
+
+    // OpenAI-Codex_InputMatrixAP: Synthetic source and binding contract coverage.
+    #[test]
+    fn source_labels_keep_the_five_language_identity_matrix() {
+        let expected = [
+            ["Keyboard", "Keyboard", "鍵盤", "鍵盤", "键盘"],
+            ["Mouse / touchpad pointer", "Mouse / touchpad pointer", "滑鼠／觸控板指標", "滑鼠／觸控板指標", "鼠标／触控板指针"],
+            ["Touchscreen", "Touchscreen", "觸控螢幕", "觸控螢幕", "触摸屏"],
+            ["Stylus / pen", "Stylus / pen", "觸控筆", "觸控筆", "触控笔"],
+            ["Game controller", "Game controller", "遊戲控制器", "遊戲控制器", "游戏控制器"],
+            ["Steering wheel", "Steering wheel", "軚盤", "方向盤", "方向盘"],
+            ["Accelerator pedal", "Accelerator pedal", "油門踏板", "油門踏板", "油门踏板"],
+            ["Brake pedal", "Brake pedal", "制動踏板", "煞車踏板", "刹车踏板"],
+            ["Clutch pedal", "Clutch pedal", "離合器踏板", "離合器踏板", "离合器踏板"],
+            ["Gear shifter", "Gear shifter", "排檔桿", "排檔桿", "换挡杆"],
+            ["Flight stick", "Flight stick", "飛行搖桿", "飛行搖桿", "飞行摇杆"],
+            ["Throttle lever", "Throttle lever", "油門桿", "油門桿", "油门杆"],
+            ["Rudder pedals", "Rudder pedals", "方向舵踏板", "方向舵踏板", "方向舵踏板"],
+            ["Arcade stick", "Arcade stick", "街機搖桿", "街機搖桿", "街机摇杆"],
+        ];
+        assert_eq!(super::LABELS, expected);
+        assert_eq!(super::DEVICE_MASK, (1 << 14) - 1);
+        assert_eq!(super::CONTROLLER_MASK, super::DEVICE_MASK & !0x0f);
+        let devices = Devices::default();
+        for source in 0..4 {
+            assert!(devices.bindings_ready(1 << source));
+            assert!(Binding::parse(&format!("{source},0,0")).is_none());
+        }
+        assert_eq!(1_i32 << 1, 2); // Mouse and touchpad share the pointer source.
+    }
+
+    #[test]
+    fn every_controller_keeps_its_index_calibration_and_complete_poll_set() {
+        let mut devices = Devices::default();
+        let mut states = Vec::new();
+        for source in 4..14 {
+            let slot = source - 4;
+            let axis = source % 6;
+            let unipolar = u8::from(matches!(source, 6 | 7 | 8 | 11));
+            let inverted = u8::from(source % 2 == 1);
+            let zero = u8::from(unipolar == 1 && source % 2 == 0);
+            let text = format!("{source},{slot},{axis},100,500,900,8,{unipolar},{inverted},{zero}");
+            let (actual_source, binding) = Binding::parse(&text).unwrap();
+            assert_eq!(actual_source, source);
+            let Control::Axis(actual_axis, Some(c)) = binding.control else { panic!("Expected calibrated axis") };
+            assert_eq!(usize::from(actual_axis), axis);
+            assert_eq!(c.values(), [100, 500, 900, 8, u32::from(unipolar), u32::from(inverted), u32::from(zero)]);
+            assert_eq!(binding.poll_value(source), json!([source, slot, axis, 100, 500, 900, 8, unipolar, inverted, zero]));
+            assert_eq!(binding.test_value(source), json!({"index": source, "slot": slot, "axis": axis,
+                "focused": true, "calibration": [100, 500, 900, 8, unipolar, inverted, zero]}));
+            let values = binding.applied_values(source);
+            assert_eq!(&values[0..5], &[slot as i32, 0, axis as i32, -1, -1]);
+            assert_eq!(&values[5..], &[100, 500, 900, 8, i32::from(unipolar), i32::from(inverted), i32::from(zero)]);
+            let summary = binding.summary(source, 0);
+            assert!(summary.contains(&format!("Slot {}", slot + 1)));
+            assert!(summary.contains(if unipolar == 1 { "Unipolar" } else { "Bipolar" }));
+            assert!(summary.contains(if inverted == 1 && unipolar == 1 { "Negative direction" }
+                else if inverted == 1 { "Inverted" } else { "Normal" }));
+            assert!(summary.contains(if zero == 1 { "Zero at max" }
+                else if unipolar == 1 { "Zero at min" } else { "Center zero" }));
+            devices.bindings[source] = Some(binding);
+            states.push(json!([source, "connected"]));
+        }
+        let selected = super::DEVICE_MASK;
+        let controllers = selected & super::CONTROLLER_MASK;
+        assert!(devices.bindings_ready(selected));
+        let model = applied_model(&devices.bindings);
+        for source in 0..4 { assert_eq!(&model[source * 12..(source + 1) * 12], &[-1; 12]); }
+        for source in 4..14 {
+            let binding = devices.bindings[source].take();
+            assert!(!devices.bindings_ready(selected));
+            assert!(devices.bindings_ready(selected & !(1 << source)));
+            devices.bindings[source] = binding;
+        }
+        for value in [-1.0, -0.25, 0.0, 0.25, 1.0] {
+            let reply = json!({"value": value, "states": states});
+            assert_eq!(read_value(&reply, controllers), Some(value));
+            assert_eq!(read_value(&reply, selected), None);
+        }
+        for source in 4..14 {
+            let mut missing = states.clone();
+            missing.remove(source - 4);
+            assert_eq!(read_value(&json!({"value": 0.0, "states": missing}), controllers), None);
+            for state in ["unfocused", "unavailable", "direction_conflict"] {
+                let mut invalid = states.clone();
+                invalid[source - 4] = json!([source, state]);
+                assert_eq!(read_value(&json!({"value": 0.0, "states": invalid}), controllers), None);
+            }
+        }
+        assert_eq!(read_value(&json!({"value": 0.0, "states": states, "focused": false}), controllers), None);
+        assert_eq!(read_value(&json!({"value": null, "states": states}), controllers), None);
+    }
+
+    #[test]
+    fn selected_controller_failure_does_not_block_manual_only_selection() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.blocked = true;
+        for source in 4..14 {
+            assert!(devices.polling_failed_at(1 << source, now));
+            assert!(!devices.polling_failed_at(0x0f, now));
+        }
+    }
 }

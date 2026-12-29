@@ -352,6 +352,7 @@ def verify_probe(probe, expected_hash, deadline):
 
 
 # OpenAI-Codex_JourneyDiagnosticsAG: only fixed Rust failure codes cross the diagnostic boundary.
+# OpenAI-Codex_CacheWireAP: Accept only the named cache journey failure stages.
 JOURNEY_FAILURES = frozenset("""
 arguments environment engine_location initial_file shutdown unsafe_path file_access
 export_file language_state language_export readiness_start readiness_single
@@ -377,6 +378,7 @@ video_reload_select_clip video_reload_select_game video_reload_select_mask video
 video_reload_select_timeout video_reload_tab_timeout video_reload_verify_timeout video_reload_wait
 video_return video_return_authority video_return_dirty video_return_game
 video_return_knowledge video_return_timeout
+video_cache_preview video_cache_select video_cache_review video_cache_cancel video_cache_reopen video_cache_confirmed
 editor_environment editor_exists editor_fixture editor_path editor_bytes editor_changed
 editor_tree editor_backup editor_replace editor_timeout editor_state editor_navigation
 editor_cancel editor_save editor_reload

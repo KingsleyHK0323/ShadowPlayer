@@ -817,6 +817,31 @@ def verify_engine(engine, home):
     check("file_open", state(**db_base, steps=updated_steps, records=record, changed=True), "2")
     check("record", state(**db_base, document=updated_document, steps=updated_steps,
                           records=record, record_index=0, changed=True), "0")
+
+    # OpenAI-Codex_GuardProbeAP: Bind the reopened row to the current root and database.
+    target = {"value": json.dumps(fields), "confirmed": True, "root_token": expected_root_token(root),
+              "database": database.name, "record_id": 1}
+    unchanged = state(**db_base, document=updated_document, steps=updated_steps,
+                      records=record, record_index=0)
+    require_same(engine.call("workspace_checked_record_save", target), unchanged,
+                 "workspace_record_noop")
+    require_record_unchanged(after_update, database, backups, "workspace_record_noop")
+
+    # No delete request below has a valid target. Reject it before any write.
+    wrong_token = "0" * 64
+    require(wrong_token != target["root_token"], "workspace_record_denied")
+    for op, overrides in (
+        ("workspace_checked_record_save", {"root_token": wrong_token}),
+        ("workspace_checked_record_delete", {"root_token": wrong_token, "value": ""}),
+        ("workspace_checked_record_delete", {"database": "../records.sqlite3", "value": ""}),
+        ("workspace_checked_record_delete", {"database": "other/records.sqlite3", "value": ""}),
+        ("workspace_checked_record_delete", {"record_id": True, "value": ""}),
+        ("workspace_checked_record_delete", {"record_id": 2, "value": ""}),
+        ("workspace_checked_record_delete", {"confirmed": 1, "value": ""}),
+    ):
+        engine.call(op, dict(target, **overrides), error="delegate_error")
+        require_record_unchanged(after_update, database, backups, "workspace_record_denied")
+        check("record", unchanged, "0")
     engine.call("workspace_new_json", {"value": "../outside.json", "confirmed": True},
                 error="delegate_error")
     require(not (home / "outside.json").exists(), "workspace_boundary")

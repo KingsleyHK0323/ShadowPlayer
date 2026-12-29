@@ -1,8 +1,10 @@
 # OpenAI-Codex_EditorExactU
 """Synthetic workspace session tests. OpenAI-Codex_WorkspaceData, OpenAI-Codex_RootSession."""
 
+from dataclasses import replace
 import hashlib
 import json
+import os
 import stat
 from types import SimpleNamespace
 from pathlib import Path
@@ -10,8 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from shadowplayer_worker.app.native_workspace import NativeWorkspace, _root_token
+from shadowplayer_worker.app.native_workspace import NativeWorkspace, _root_token, _step_display_target
 from shadowplayer_worker.workspace import learning_workspace_store as store
+from shadowplayer_worker.workspace import learning_workspace_steps as steps
 
 
 class NativeWorkspaceTests(unittest.TestCase):
@@ -361,6 +364,72 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.assertEqual(result["workspace_path"], str(target.resolve(strict=True)))
         self.assertEqual(result["roots"][1], str(target.resolve(strict=True)))
 
+    # OpenAI-Codex_RecordConfirmAP: A checked write must match the current database and row.
+    def test_checked_record_targets_reject_stale_or_malformed_requests(self):
+        first = self.first / "data.sqlite3"
+        second = self.second / "data.sqlite3"
+        store.create_database(self.first, first)
+        store.create_database(self.second, second)
+        initial = self.open_file(self.first, first.name)
+
+        def checked(action, snapshot, value="", **overrides):
+            params = {"value": value, "confirmed": True, "root_token": snapshot["root_token"],
+                      "database": snapshot["file_name"], "record_id": None}
+            params.update(overrides)
+            return self.session.handle("workspace_checked_record_" + action, params)
+
+        fields = {"label": "sample", "kind": "event", "payload": {"count": 1}}
+        created = checked("create", initial, json.dumps(fields))
+        self.assertTrue(created["changed"])
+        first_id = int(created["records"][0].split(": ", 1)[0])
+        fields["label"] = "other"
+        created = checked("create", created, json.dumps(fields), record_id=first_id)
+        second_id = int(created["records"][created["record_index"]].split(": ", 1)[0])
+        self.assertNotEqual(first_id, second_id)
+        selected = self.action("record", "0")
+        self.assertEqual(int(selected["records"][0].split(": ", 1)[0]), first_id)
+        before_rows = store.open_database(self.first, first).rows
+        before_steps = selected["steps"]
+        for action, overrides in (
+            ("save", {"root_token": "0" * 64, "record_id": first_id}),
+            ("save", {"database": "other.sqlite3", "record_id": first_id}),
+            ("save", {"record_id": second_id}),
+            ("save", {"record_id": True}),
+            ("save", {"record_id": None}),
+            ("delete", {"record_id": second_id}),
+            ("delete", {"record_id": first_id, "confirmed": False}),
+            ("delete", {"record_id": first_id, "extra": 1}),
+            ("create", {"record_id": None}),
+        ):
+            with self.assertRaisesRegex(ValueError, "workspace_request"):
+                checked(action, selected, json.dumps(fields) if action != "delete" else "", **overrides)
+            self.assertEqual(store.open_database(self.first, first).rows, before_rows)
+            self.assertEqual(self.session._snapshot()["steps"], before_steps)
+
+        fields["payload"]["count"] = 2
+        updated = checked("save", selected, json.dumps(fields), record_id=first_id)
+        self.assertTrue(updated["changed"])
+        self.assertEqual(json.loads(updated["document"]), fields)
+        other = self.open_file(self.second, second.name)
+        self.assertEqual(other["file_name"], selected["file_name"])
+        with self.assertRaisesRegex(ValueError, "workspace_request"):
+            checked("delete", selected, record_id=first_id)
+        self.assertEqual(store.open_database(self.second, second).rows, ())
+        selected = self.open_file(self.first, first.name)
+        selected = self.action("record", "0")
+        deleted = checked("delete", selected, record_id=first_id)
+        self.assertTrue(deleted["changed"])
+        self.assertEqual(len(store.open_database(self.first, first).rows), 1)
+        self.assertEqual(store.open_database(self.first, first).rows[0].id, second_id)
+        # A deleted row's index can be reused by another row.
+        remaining = self.action("record", "0")
+        self.assertEqual(remaining["record_index"], selected["record_index"])
+        rows_after_delete = store.open_database(self.first, first).rows
+        steps_after_delete = remaining["steps"]
+        with self.assertRaisesRegex(ValueError, "workspace_request"):
+            checked("delete", selected, record_id=first_id)
+        self.assertEqual(store.open_database(self.first, first).rows, rows_after_delete)
+        self.assertEqual(self.session._snapshot()["steps"], steps_after_delete)
     def test_sqlite_record_form_and_no_change(self):
         database = self.first / "data.sqlite3"
         store.create_database(self.first, database)
@@ -904,6 +973,37 @@ class NativeWorkspaceTests(unittest.TestCase):
 
 
     # OpenAI-Codex_WorkspaceOrganize: Use only synthetic workspace files.
+    def test_organization_step_display_uses_only_complete_safe_pairs(self):
+        history = steps.StepHistory()
+        pair = steps.path_snapshots((("a | b.json", "c → d.json"),))
+        item = history.record("a" * 64, "rename_item", "old.json", before=pair[0], after=pair[1])
+        self.assertIsNotNone(item)
+        self.assertEqual(_step_display_target(item), '"a \\u007c b.json" → "c \\u2192 d.json"')
+        for before in (
+            replace(item.before, paths=()),
+            replace(item.before, hidden_paths=("[path hidden]",)),
+            replace(item.before, paths=("../outside.json",)),
+            replace(item.before, paths=("/outside.json",)),
+            replace(item.before, paths=("bad\nname.json",)),
+            replace(item.before, paths=("[redacted]",)),
+            replace(item.before, paths=("x" * 161,)),
+            replace(item.before, omitted_count=1),
+        ):
+            self.assertEqual(_step_display_target(replace(item, before=before)), "old.json")
+        self.assertEqual(_step_display_target(replace(item, action="save_text")), "old.json")
+
+    def test_organization_case_follows_platform(self):
+        source = self.first / "case.json"
+        source.write_bytes(b'{}')
+        self.open_file(self.first, source.name)
+        renamed = self.action("rename_file", "CASE.json", confirmed=True)
+        if os.name == "nt":
+            self.assertFalse(renamed["changed"])
+            self.assertTrue(source.is_file())
+        else:
+            self.assertTrue(renamed["changed"])
+            self.assertEqual(renamed["file_name"], "CASE.json")
+            self.assertIn('"case.json" → "CASE.json"', renamed["steps"][-1])
     def test_organize_creates_renames_and_moves_selected_document(self):
         source = self.first / "data.jsonl"
         source.write_bytes(b'{"n":1}\n')
@@ -924,12 +1024,14 @@ class NativeWorkspaceTests(unittest.TestCase):
         self.assertEqual(renamed["file_name"], "renamed.jsonl")
         self.assertEqual(len(renamed["steps"]), len(nested["steps"]) + 1)
         self.assertIn("rename_item", renamed["steps"][-1])
+        self.assertIn('"data.jsonl" → "renamed.jsonl"', renamed["steps"][-1])
         self.assertFalse(source.exists())
         moved = self.action("move_file", "group/child", confirmed=True)
         self.assertEqual(moved["file_name"], "group/child/renamed.jsonl")
         self.assertEqual(moved["document"], '{"n":1}\n')
         self.assertEqual(len(moved["steps"]), len(renamed["steps"]) + 1)
         self.assertIn("move_items", moved["steps"][-1])
+        self.assertIn('"renamed.jsonl" → "group/child/renamed.jsonl"', moved["steps"][-1])
         self.assertEqual((self.first / "group" / "child" / "renamed.jsonl").read_bytes(), b'{"n":1}\n')
         self.assertEqual(neighbor.read_bytes(), b'{"n":2}\n')
         same = self.action("move_file", "group/child", confirmed=True)

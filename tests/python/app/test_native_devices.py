@@ -10,8 +10,14 @@ OpenAI-Codex_SharedButtonW
 """
 
 from dataclasses import replace
+from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
+
+from shadowplayer_worker.app import native_devices as native
 from shadowplayer_worker.app.native_devices import NativeDevices
 from shadowplayer_worker.devices.input_devices import JoystickReading
 
@@ -531,6 +537,136 @@ class NativeDevicesTests(unittest.TestCase):
             devices.handle("devices_unknown", {})
         self.assertEqual(backend.calls, [])
 
+
+# OpenAI-Codex_InputPollAP: Check actual service bindings and reader calls for
+# every source using synthetic readings only.
+class InputPollMatrixTests(unittest.TestCase):
+    sources = (
+        "Game controller", "Steering wheel", "Accelerator pedal", "Brake pedal",
+        "Clutch pedal", "Gear shifter", "Flight stick", "Throttle lever",
+        "Rudder pedals", "Arcade stick",
+    )
+
+    def test_each_source_axis_buttons_and_pov_use_the_selected_slot(self):
+        calibration = [0, 32767, 65535, 0, 0, 0, 0]
+        cases = (
+            ("axis", 0, 0, -1.0),
+            ("axis", 0, 32767, 0.0),
+            ("axis", 0, 65535, 1.0),
+            ("buttons", (3, 8), 1 << 3, -1.0),
+            ("buttons", (3, 8), 0, 0.0),
+            ("buttons", (3, 8), 1 << 8, 1.0),
+            ("pov", True, 27000, -1.0),
+            ("pov", True, 65535, 0.0),
+            ("pov", True, 9000, 1.0),
+        )
+        for index, source in enumerate(self.sources, 4):
+            slot = index - 4
+            for kind, control, raw, expected in cases:
+                with self.subTest(source=source, index=index, kind=kind, raw=raw):
+                    axis_raw = raw if kind == "axis" else 32767
+                    sample = JoystickReading(
+                        (axis_raw,) * 6, raw if kind == "buttons" else 0,
+                        pov=raw if kind == "pov" else 65535,
+                        observed_buttons=frozenset((3, 8)),
+                    )
+                    backend = FakeBackend({slot: sample}, {slot: "connected"})
+                    devices = NativeDevices(backend=backend)
+                    if kind == "axis":
+                        binding = [index, slot, control, *calibration]
+                        test_control = {"axis": control, "calibration": calibration}
+                    elif kind == "buttons":
+                        binding = [index, slot, "buttons", *control]
+                        test_control = {"buttons": list(control)}
+                    else:
+                        binding = [index, slot, "pov"]
+                        test_control = {"pov": True}
+                    components = native._joystick_reading_components
+                    with patch.object(native, "_joystick_reading_components", wraps=components) as mapped:
+                        polled = devices.handle("devices_poll", poll_params(
+                            (1 << index) | 0b1111, [binding],
+                        ))
+                        self.assertEqual(polled, {"value": expected, "states": [[index, "connected"]]})
+                        self.assertIs(type(polled["value"]), float)
+                        self.assertEqual(backend.calls, [((slot,), True, True)])
+                        self.assertEqual(backend.closes, 0)
+                        mapped.assert_called_once()
+                        actual_binding, actual_reading = mapped.call_args.args
+                        self.assertEqual((actual_binding.source, actual_binding.slot), (source, slot))
+                        self.assertIs(actual_reading, sample)
+                        if kind == "axis":
+                            self.assertEqual(actual_binding.axis, "X")
+                            self.assertEqual(actual_binding.calibration.deadzone, 0.0)
+                        devices.close()
+                        devices.close()
+                        self.assertEqual(backend.closes, 1)
+
+                    backend = FakeBackend({slot: sample}, {slot: "connected"})
+                    devices = NativeDevices(backend=backend)
+                    tested = devices.handle("devices_test", {
+                        "index": index, "slot": slot, "focused": True, **test_control,
+                    })
+                    self.assertEqual(tested, polled)
+                    self.assertEqual(backend.calls, [((slot,), True, True)])
+                    self.assertEqual(backend.closes, 1)
+                    self.assertFalse(devices._polling)
+
+    def test_all_sources_selected_and_each_missing_source_blocks_partial_input(self):
+        selected = sum(1 << index for index in range(4, 14)) | 0b1111
+        calibration = [0, 32767, 65535, 0, 0, 0, 0]
+        bindings = [[index, index - 4, 0, *calibration] for index in range(4, 14)]
+        neutral = JoystickReading((32767,) * 6, 0)
+        for missing in (None, *range(4, 14)):
+            with self.subTest(missing=missing):
+                readings = {slot: neutral for slot in range(10)}
+                statuses = {slot: "connected" for slot in range(10)}
+                if missing is not None:
+                    statuses[missing - 4] = "unavailable"
+                backend = FakeBackend(readings, statuses)
+                devices = NativeDevices(backend=backend)
+                with patch.object(native, "_joystick_reading_components",
+                                  wraps=native._joystick_reading_components) as mapped:
+                    result = devices.handle("devices_poll", poll_params(selected, bindings[::-1]))
+                self.assertEqual(backend.calls, [(tuple(range(10)), True, True)])
+                seen = [call.args[0].source for call in mapped.call_args_list]
+                self.assertEqual(seen, [source for index, source in enumerate(self.sources, 4)
+                                        if index != missing])
+                self.assertEqual(result["states"], [
+                    [index, "unavailable" if index == missing else "connected"]
+                    for index in range(4, 14)
+                ])
+                if missing is None:
+                    self.assertEqual(result["value"], 0.0)
+                    self.assertIs(type(result["value"]), float)
+                else:
+                    self.assertIsNone(result["value"])
+                devices.close()
+                self.assertEqual(backend.closes, 1)
+                self.assertFalse(devices._polling)
+
+    def test_non_controller_selections_and_stop_do_not_open_a_reader(self):
+        class NoOpenDevices(NativeDevices):
+            def _get_backend(self):
+                raise AssertionError("No controller reader should be opened")
+
+        for selected in (0, 1, 2, 4, 8, 15):
+            with self.subTest(selected=selected):
+                devices = NoOpenDevices()
+                self.assertEqual(devices.handle("devices_poll", poll_params(
+                    selected, [],
+                )), {"value": None, "states": []})
+                self.assertFalse(devices._polling)
+
+        backend = FakeBackend({0: JoystickReading((65535,) * 6, 0)}, {0: "connected"})
+        devices = NativeDevices(backend=backend)
+        self.assertEqual(devices.handle("devices_poll", poll_params(1 << 4, [[4, 0, 0]]))["value"], 1.0)
+        stopped = devices.handle("devices_poll", poll_params((1 << 4) | 15, [[4, 0, 0]], focused=False))
+        self.assertEqual(stopped, {"value": None, "states": []})
+        self.assertEqual(backend.calls, [((0,), True, True)])
+        self.assertEqual(backend.closes, 1)
+        self.assertFalse(devices._polling)
+        devices.close()
+        self.assertEqual(backend.closes, 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 # OpenAI-Codex_EditorExactU
 # OpenAI-Codex_RetirementX
+# OpenAI-Codex_WorkspaceNamesAP
 """Local, bounded learning workspace sessions. OpenAI-Codex_WorkspaceData."""
 
 from __future__ import annotations
@@ -31,6 +32,13 @@ _OPS = frozenset({
     "save", "discard", "edit", "trash", "restore", "db", "db_page", "record",
     "record_create", "record_save", "record_delete",
 })
+
+# OpenAI-Codex_RecordConfirmAP: Checked routes never fall back to the legacy routes.
+_CHECKED_RECORD_OPS = {
+    "workspace_checked_record_create": "record_create",
+    "workspace_checked_record_save": "record_save",
+    "workspace_checked_record_delete": "record_delete",
+}
 
 
 def _require(condition):
@@ -143,6 +151,32 @@ def _step_metrics(snapshot):
         metrics.append(value)
     return [present, count, *metrics], limited
 
+
+# OpenAI-Codex_WorkspaceNamesAP: Project only a complete, already redacted path pair.
+def _step_display_target(item):
+    if item.action not in {"rename_item", "move_items"} or item.scope != "saved":
+        return item.target
+    before, after = item.before, item.after
+    if any(snapshot.kind != "paths" or not snapshot.present or snapshot.count != 1
+           or not snapshot.changed or snapshot.hidden_paths or snapshot.omitted_count
+           or len(snapshot.paths) != 1 for snapshot in (before, after)):
+        return item.target
+    paths = (before.paths[0], after.paths[0])
+    for path in paths:
+        if (type(path) is not str or not path or not all(char.isprintable() for char in path)
+                or any(part in {"[redacted]", "[external path]", "[unsafe path]",
+                                "[workspace root]", "[path hidden]"} for part in path.split("/"))
+                or steps._sanitize_path(path) != (path, False)):
+            return item.target
+    if paths[0] == paths[1]:
+        return item.target
+
+    def quoted(path):
+        # Escape the visual and wire separators inside names.
+        return json.dumps(path, ensure_ascii=False).replace("|", "\\u007c").replace("→", "\\u2192")
+
+    display = f"{quoted(paths[0])} → {quoted(paths[1])}"
+    return display if len(display) <= steps.MAX_TARGET_LENGTH else item.target
 
 def _step_change(item):
     before, after = item.before, item.after
@@ -575,7 +609,7 @@ class NativeWorkspace:
             "file_index": file_index,
             "file_name": name,
             "document": document,
-            "steps": [f"{item.number}: {item.action} | {item.target} | {item.scope}" for item in history],
+            "steps": [f"{item.number}: {item.action} | {_step_display_target(item)} | {item.scope}" for item in history],
             "step_changes": [_step_change(item) for item in history],
             "records": records,
             "record_index": record_index,
@@ -743,6 +777,23 @@ class NativeWorkspace:
         self._organization_refresh(root, new_relative, previous)
         return True
 
+    def _check_record_target(self, action, params):
+        root = self._root()
+        database = self._database
+        _require(database is not None and self._document is None and database.root == root)
+        token, relative, expected = params["root_token"], params["database"], params["record_id"]
+        _require(type(token) is str and re.fullmatch(r"[0-9a-f]{64}", token, re.ASCII)
+                 and token == self._root_tokens[root])
+        # Compare the wire string to the selected path without resolving caller input.
+        _require(type(relative) is str and relative == database.path.relative_to(root).as_posix())
+        if expected is None:
+            _require(action == "record_create" and self._record_id is None)
+        else:
+            _require(type(expected) is int and 0 < expected <= (1 << 63) - 1
+                     and type(self._record_id) is int and expected == self._record_id)
+            start = self._page * _PAGE_SIZE
+            _require(any(row.id == expected for row in database.rows[start:start + _PAGE_SIZE]))
+
     def _database_change(self, op, value):
         _require(self._database is not None)
         previous = self._database
@@ -892,8 +943,14 @@ class NativeWorkspace:
         _require(not self._closed and type(op) is str and op.startswith("workspace_"))
         if op in {"workspace_studio", "workspace_knowledge", "workspace_video"}:
             return self._studio_handle(op, params)
-        action = op[len("workspace_"):]
-        _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
+        checked_action = _CHECKED_RECORD_OPS.get(op)
+        action = checked_action or op[len("workspace_"):]
+        if checked_action is not None:
+            _require(type(params) is dict and set(params) == {
+                "value", "confirmed", "root_token", "database", "record_id"})
+            _require(params["confirmed"] is True)
+        else:
+            _require(action in _OPS and type(params) is dict and set(params) == {"value", "confirmed"})
         value, confirmed = params["value"], params["confirmed"]
         _require(type(value) is str and type(confirmed) is bool and "\x00" not in value)
         limit = _DOCUMENT_LIMIT if action in {"edit", "save"} else _REQUEST_LIMIT
@@ -902,6 +959,8 @@ class NativeWorkspace:
         # Opening or switching checks the destination separately. Discard never writes.
         if self._root_index >= 0 and action not in {"root_open", "root_switch", "discard"}:
             self._root()
+        if checked_action is not None:
+            self._check_record_target(checked_action, params)
         if action in {"root_create", "new_json", "new_db", "new_folder", "rename_file", "move_file",
                       "save", "discard", "trash", "restore",
                       "record_create", "record_save", "record_delete"} and not confirmed:

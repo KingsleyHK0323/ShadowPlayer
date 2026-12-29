@@ -9,6 +9,7 @@
 //! OpenAI-Codex_SceneCueDecodeZ
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
+//! OpenAI-Codex_TimestampAP
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
@@ -1553,9 +1554,9 @@ fn stamp_covers_end(stamp: Stamp, end_ms: u64) -> VideoResult<bool> {
     Ok(end >= required)
 }
 
-// showinfo reports the actual presentation timestamp after setpts. Never expose
+// showinfo reports original PTS and duration after trim, before setpts. Never expose
 // diagnostic lines, which can contain container metadata.
-fn parse_stamp(line: &str, timebase: &mut Option<(u32, u32)>) -> VideoResult<Option<Stamp>> {
+fn parse_raw_stamp(line: &str, timebase: &mut Option<(u32, u32)>) -> VideoResult<Option<Stamp>> {
     if !line.contains("Parsed_showinfo_") { return Ok(None); }
     if let Some((_, rest)) = line.split_once("config in time_base: ") {
         if rest.contains("config in time_base: ") { return Err("timestamp"); }
@@ -1573,15 +1574,36 @@ fn parse_stamp(line: &str, timebase: &mut Option<(u32, u32)>) -> VideoResult<Opt
     let duration = show_field(&words, "duration:")?;
     if index.is_none() && pts.is_none() && duration.is_none() { return Ok(None); }
     let index = show_decimal(index.ok_or("timestamp")?)? as u64;
-    let pts = show_decimal(pts.ok_or("timestamp")?)?;
+    let pts = show_signed(pts.ok_or("timestamp")?)?;
     let duration = show_decimal(duration.ok_or("timestamp")?)?;
     let (numerator, denominator) = timebase.ok_or("timestamp")?;
     let stamp = Stamp { index, pts, duration, numerator, denominator };
-    // Zero duration is permitted provisionally when a later PTS follows.
-    // The terminal frame must still prove the requested end.
-    stamp_ms(stamp)?;
-    if duration > 0 { stamp_covers_end(stamp, 0)?; }
     Ok(Some(stamp))
+}
+
+// OpenAI-Codex_TimestampAP: Preserve signed source PTS until the measured origin is known.
+const MAX_EXACT_PTS: i64 = 9_007_199_254_740_991;
+
+fn show_signed(value: &str) -> VideoResult<i64> {
+    let (negative, digits) = match value.strip_prefix('-') {
+        Some(digits) => (true, digits), None => (false, value),
+    };
+    let magnitude = show_decimal(digits)?;
+    if magnitude > MAX_EXACT_PTS || (negative && magnitude == 0) { return Err("timestamp"); }
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+fn normalize_stamp(mut stamp: Stamp, origin: i64) -> VideoResult<Stamp> {
+    stamp.pts = stamp.pts.checked_sub(origin).ok_or("timestamp")?;
+    stamp_ms(stamp)?;
+    // A zero intermediate duration is provisional; the final frame must prove coverage.
+    if stamp.duration > 0 { stamp_covers_end(stamp, 0)?; }
+    Ok(stamp)
+}
+
+#[cfg(test)]
+fn parse_stamp(line: &str, timebase: &mut Option<(u32, u32)>) -> VideoResult<Option<Stamp>> {
+    parse_raw_stamp(line, timebase)?.map(|stamp| normalize_stamp(stamp, 0)).transpose()
 }
 
 fn read_stamps(stderr: std::process::ChildStderr, sender: mpsc::Sender<VideoResult<Stamp>>,
@@ -1598,7 +1620,7 @@ fn read_stamps(stderr: std::process::ChildStderr, sender: mpsc::Sender<VideoResu
         total = total.checked_add(n).ok_or("decode_limit")?;
         if n > 8192 || total > MAX_LOG { return Err("decode_limit"); }
         let line = String::from_utf8_lossy(&line);
-        if let Some(stamp) = parse_stamp(&line, &mut timebase)? {
+        if let Some(stamp) = parse_raw_stamp(&line, &mut timebase)? {
             count += 1;
             if count > limit + 2 { return Err("decode_limit"); }
             if sender.send(Ok(stamp)).is_err() { break; }
@@ -1646,14 +1668,70 @@ fn same_timebase(a: (u32, u32), b: (u32, u32)) -> bool {
         && u64::from(a.0) * u64::from(b.1) == u64::from(b.0) * u64::from(a.1)
 }
 
-fn time_filter(start_ms: u64, end_ms: u64, rect: Rect, base: (u32, u32)) -> VideoResult<String> {
+// OpenAI-Codex_TimestampAP: Trim in the original clock. showinfo must precede
+// setpts because setpts clears frame duration in the pinned FFmpeg version.
+fn time_filter(start_ms: u64, end_ms: u64, rect: Rect, base: (u32, u32), origin: i64) -> VideoResult<String> {
     let (start, end) = trim_ticks(start_ms, end_ms, base)?;
     if start == end { return Err("empty_clip"); }
-    let (num, den) = base;
-    // A mismatched filter clock is sent past the end immediately, before RGB
-    // conversion. showinfo independently verifies the clock on returned frames.
-    Ok(format!("setpts='if(eq(TB,{num}/{den}),PTS-STARTPTS,9007199254740991)',trim=start_pts={start}:end_pts={end},format=rgb24,crop={}:{}:{}:{}:exact=1,showinfo=checksum=0",
+    let absolute = |tick: i64| -> VideoResult<i64> {
+        let pts = origin.checked_add(tick).ok_or("timestamp")?;
+        if !(-MAX_EXACT_PTS..=MAX_EXACT_PTS).contains(&pts) { return Err("timestamp"); }
+        Ok(pts)
+    };
+    if !(-MAX_EXACT_PTS..=MAX_EXACT_PTS).contains(&origin) { return Err("timestamp"); }
+    let start = absolute(start)?;
+    let end = absolute(end)?;
+    Ok(format!("trim=start_pts={start}:end_pts={end},format=rgb24,crop={}:{}:{}:{}:exact=1,showinfo=checksum=0,setpts='PTS-({origin})'",
         rect.w, rect.h, rect.x, rect.y))
+}
+
+// OpenAI-Codex_TimestampAP: Both passes use the same pinned decoder options and open file.
+fn video_command(program: &Path, root: &Path, file: &File, format: &str, stream: u32) -> VideoResult<Command> {
+    let mut command = base_command(program, root);
+    command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-threads", "1", "-filter_threads", "1"]);
+    input_options(&mut command, format);
+    command.args(["-noautorotate", "-i", "fd:", "-map", &format!("0:{stream}"),
+        "-an", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
+    command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::piped());
+    Ok(command)
+}
+
+// Measure the first decoded presentation timestamp without retaining source pixels.
+// The sole output pixel is overwritten before it crosses the process boundary.
+fn video_origin(program: &Path, root: &Path, file: &File, format: &str, stream: u32,
+    base: (u32, u32), rect: Rect, control: &Arc<Control>) -> VideoResult<i64>
+{
+    let mut command = video_command(program, root, file, format, stream)?;
+    let filter = format!("trim=end_frame=1,showinfo=checksum=0,format=rgb24,crop=1:1:{}:{}:exact=1,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill", rect.x, rect.y);
+    command.args(["-vf", &filter, "-fps_mode", "passthrough", "-threads", "1",
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+    let (mut process, output, stderr) = Process::spawn(command, Arc::clone(control))?;
+    let stderr = stderr.ok_or("process_start")?;
+    let (send, receive) = mpsc::channel();
+    let logger = thread::Builder::new().name("video-origin".into()).spawn(move || {
+        let result = read_stamps(stderr, send.clone(), 1);
+        if let Err(code) = result { let _ = send.send(Err(code)); }
+        result
+    }).map_err(|_| "worker_start")?;
+    let result = (|| {
+        let mut pixel = Vec::new();
+        output.take(4).read_to_end(&mut pixel).map_err(|_| "decode_failed")?;
+        if pixel.len() != 3 { return Err("timestamp"); }
+        let stamp = next_stamp(&receive, control)?;
+        process.finish(control)?;
+        if stamp.index != 0 || !same_timebase((stamp.numerator, stamp.denominator), base) {
+            return Err("timestamp");
+        }
+        normalize_stamp(stamp, stamp.pts)?;
+        Ok(stamp.pts)
+    })();
+    drop(process);
+    let logged = logger.join().unwrap_or(Err("worker_failed"));
+    let origin = result?;
+    logged?;
+    if receive.try_recv().is_ok() { return Err("timestamp"); }
+    control.check()?;
+    Ok(origin)
 }
 
 fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, scope: Option<RegionScope>, control: Arc<Control>,
@@ -1684,17 +1762,17 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
     file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
     let ffmpeg = tool_path(&tools.install_root, "ffmpeg", tools.ffmpeg_sha256, &control)?;
     control.ready()?;
-    let mut command = base_command(&ffmpeg, &tools.install_root);
-    command.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "info", "-threads", "1", "-filter_threads", "1"]);
-    input_options(&mut command, format);
-    command.args(["-noautorotate", "-i", "fd:", "-map", &format!("0:{stream}"),
-        "-an", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
+    let origin = video_origin(&ffmpeg, &tools.install_root, &file, format, stream, timebase, request.rect, &control)?;
+    if source_identity(&file, &request.file)? != identity { return Err("source_changed"); }
+    file.seek(SeekFrom::Start(0)).map_err(|_| "input_read")?;
+    let ffmpeg = tool_path(&tools.install_root, "ffmpeg", tools.ffmpeg_sha256, &control)?;
+    control.ready()?;
+    let mut command = video_command(&ffmpeg, &tools.install_root, &file, format, stream)?;
     let r = request.rect;
-    let filter = time_filter(decode_start_ms, request.end_ms, r, timebase)?;
+    let filter = time_filter(decode_start_ms, request.end_ms, r, timebase, origin)?;
     let end = format!("{}.{:03}", request.end_ms / 1000, request.end_ms % 1000);
     command.args(["-vf", &filter, "-fps_mode", "passthrough", "-threads", "1", "-t", &end,
         "-frames:v", &(limit + 1).to_string(), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
-    command.stdin(Stdio::from(file.try_clone().map_err(|_| "input_read")?)).stderr(Stdio::piped());
     let (mut process, mut output, stderr) = Process::spawn(command, Arc::clone(&control))?;
     let stderr = stderr.ok_or("process_start")?;
     let (stamp_send, stamp_receive) = mpsc::channel();
@@ -1717,7 +1795,7 @@ fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, sc
             if n == 0 { break; }
             if index >= limit { return Err("decode_limit"); }
             output.read_exact(&mut rgb[1..]).map_err(|_| "decode_failed")?;
-            let stamp = next_stamp(&stamp_receive, &control)?;
+            let stamp = normalize_stamp(next_stamp(&stamp_receive, &control)?, origin)?;
             if !same_timebase((stamp.numerator, stamp.denominator), timebase)
                 || stamp.index != index || last_pts.is_some_and(|pts| stamp.pts <= pts) {
                 return Err("timestamp");
@@ -2173,14 +2251,41 @@ mod tests {
     #[test]
     fn selected_time_precedes_rgb_and_keeps_source_timestamps() {
         let rect = Rect { x: 12, y: 24, w: 800, h: 600 };
-        let filter = time_filter(12_345, 42_500, rect, (1, 1000)).unwrap();
-        assert!(filter.starts_with("setpts='if(eq(TB,1/1000),PTS-STARTPTS,9007199254740991)',trim=start_pts=12345:end_pts=42500,format=rgb24,crop=800:600:12:24:exact=1,showinfo="));
-        assert!(!filter.contains("PTS-STARTPTS,format"));
+        let filter = time_filter(12_345, 42_500, rect, (1, 1000), 700).unwrap();
+        assert!(filter.starts_with("trim=start_pts=13045:end_pts=43200,format=rgb24,crop=800:600:12:24:exact=1,showinfo=checksum=0,setpts="));
+        assert!(filter.ends_with("setpts='PTS-(700)'"));
         assert_eq!(stamp_ms(Stamp { index: 0, pts: 12_345, duration: 42, numerator: 1, denominator: 1000 }), Ok(12_345));
         assert_eq!(stamp_ms(Stamp { index: 1, pts: 12_387, duration: 42, numerator: 1, denominator: 1000 }), Ok(12_387));
         assert!(frame_limit(1920, 1080).unwrap() >= 120 * 60);
         assert!(frame_limit(3840, 2160).unwrap() >= 30 * 60);
         assert!(frame_limit(8192, 8192).is_err());
+    }
+
+    #[test]
+    fn source_origin_preserves_variable_frame_durations() {
+        let rect = Rect { x: 0, y: 0, w: 8, h: 8 };
+        for origin in [-900, 0, 12_000] {
+            let mut base = None;
+            let line = format!("[Parsed_showinfo_0 @ x] n: 0 pts: {origin} duration: 37");
+            // A negative source timestamp is valid only after measured-origin normalization.
+            let first = parse_raw_stamp("[Parsed_showinfo_0 @ x] config in time_base: 1/1000, frame_rate: 0/1", &mut base);
+            assert!(matches!(first, Ok(None)));
+            let raw = parse_raw_stamp(&line, &mut base).unwrap().unwrap();
+            let first = normalize_stamp(raw, origin).unwrap();
+            assert_eq!(first.pts, 0);
+            assert_eq!(first.duration, 37);
+            let next = normalize_stamp(Stamp { index: 1, pts: origin + 37, duration: 63,
+                numerator: 1, denominator: 1000 }, origin).unwrap();
+            assert_eq!(stamp_ms(next), Ok(37));
+            assert_eq!(stamp_covers_end(next, 100), Ok(true));
+            assert_eq!(stamp_covers_end(next, 101), Ok(false));
+            assert!(time_filter(37, 100, rect, (1, 1000), origin).is_ok());
+        }
+        assert!(time_filter(0, 100, rect, (1, 1000), MAX_EXACT_PTS).is_err());
+        assert!(time_filter(0, 100, rect, (1, 1000), i64::MIN).is_err());
+        assert!(show_signed("-0").is_err());
+        assert!(show_signed("+1").is_err());
+        assert!(show_signed("9007199254740992").is_err());
     }
 
     #[test]

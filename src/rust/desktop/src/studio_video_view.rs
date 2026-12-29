@@ -458,8 +458,12 @@ pub(super) fn storage_known(row: &Storage) -> bool {
     hex(&row.clip_sha256, 64) && !row.path.is_empty() && decimal(&row.size).is_some() && decimal(&row.references).is_some_and(|n| n > 0)
 }
 
-fn unknown(ui: &DeskWindow) -> slint::SharedString {
-    crate::messages::tr(ui.global::<Desk>().get_lang(), "Unknown", "Unknown", "未知", "未知", "未知")
+// OpenAI-Codex_StorageLocaleAP: Only service placeholders are translated.
+fn storage_label(value: &str, lang: i32) -> &str {
+    match value {
+        "" | "Unknown" | "未知" => locale_word(["Unknown", "Unknown", "未知", "未知", "未知"], lang),
+        _ => value,
+    }
 }
 
 pub(super) fn hex(value: &str, size: usize) -> bool {
@@ -962,6 +966,12 @@ impl View {
     pub fn paint_locale(&self, ui: &DeskWindow) {
         let s = ui.global::<Studio>();
         let lang = ui.global::<Desk>().get_lang();
+        // OpenAI-Codex_StorageLocaleAP: Repaint generated values without changing selection or authority.
+        s.set_v_storage_items(slint::ModelRc::new(slint::VecModel::from(self.storage_items.iter().map(|r| VideoStorageItem {
+            title: r.title.as_str().into(), path: r.path.as_str().into(), clip_sha256: r.clip_sha256.as_str().into(),
+            size: storage_label(&r.size, lang).into(), references: storage_label(&r.references, lang).into(),
+            delete_token: "".into(),
+        }).collect::<Vec<_>>())));
         s.set_v_clips(slint::ModelRc::new(slint::VecModel::from(self.clips.iter().enumerate().map(|(i, r)| VideoClip {
             title: numbered_label(&r.title, CLIP_WORDS, i, lang).into(), path: r.path.as_str().into(),
             start: r.start.as_str().into(), end: r.end.as_str().into(),
@@ -987,12 +997,6 @@ impl View {
         }).collect::<Vec<_>>()));
         self.paint_locale(ui);
         s.set_v_configurations(model(&self.configurations)); s.set_v_catalog(model(&self.catalog));
-        s.set_v_storage_items(slint::ModelRc::new(slint::VecModel::from(self.storage_items.iter().map(|r| VideoStorageItem {
-            title: r.title.as_str().into(), path: r.path.as_str().into(), clip_sha256: r.clip_sha256.as_str().into(),
-            size: if r.size.is_empty() { unknown(ui) } else { r.size.as_str().into() },
-            references: if r.references.is_empty() { unknown(ui) } else { r.references.as_str().into() },
-            delete_token: "".into(),
-        }).collect::<Vec<_>>())));
         s.set_v_clip_index(self.clip_index); s.set_v_mask_index(self.mask_index);
         s.set_v_observation_index(self.observation_index); s.set_v_configuration_index(self.configuration_index);
         let evidence = self.selected_evidence.as_ref().filter(|_| self.evidence_consistent());
@@ -1025,6 +1029,32 @@ impl View {
 
 #[cfg(test)]
 mod video_locale_tests {
+    // OpenAI-Codex_StorageLocaleAP: Placeholders never become storage authority.
+    #[test]
+    fn storage_placeholders_follow_language_without_granting_access() {
+        use super::{storage_label, storage_known, Storage};
+        for lang in [0, 1, 2, 3, 4, 0] {
+            let expected = if lang < 2 { "Unknown" } else { "未知" };
+            for placeholder in ["", "Unknown", "未知"] {
+                assert_eq!(storage_label(placeholder, lang), expected);
+            }
+            for number in ["0", "123456", "18446744073709551615"] {
+                assert_eq!(storage_label(number, lang), number);
+            }
+            let mut row = Storage { title: "a".repeat(32), path: "synthetic".into(),
+                clip_sha256: "b".repeat(64), size: "123".into(), references: "1".into(),
+                delete_token: String::new() };
+            assert!(storage_known(&row));
+            for invalid in ["", "Unknown", "未知", "01", "0", "not-a-count", "18446744073709551616"] {
+                row.references = invalid.into();
+                assert!(!storage_known(&row));
+                if !matches!(invalid, "" | "Unknown" | "未知") {
+                    assert_eq!(storage_label(invalid, lang), invalid);
+                }
+            }
+        }
+    }
+
     use super::{numbered_label, status_label, CLIP_WORDS, MASK_WORDS, CLIP_STATUSES, REVIEW_STATUSES};
 
     #[test]

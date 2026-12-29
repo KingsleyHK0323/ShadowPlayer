@@ -393,16 +393,25 @@ export component DeskWindow inherits Window {
         root.dismiss-status-on-context-change();
         if (!root.workspace-allowed) { root.restore-shell-focus(); }
     }
+    // OpenAI-Codex_FocusReviewAP: Preserve the review's default cancel focus when
+    // consent or page changes mount the visible video review at the same time.
+    property <bool> video-review-visible: root.workspace-allowed && !Desk.confirming &&
+        !root.status-open && !root.navigation-open && !(root.short-shell && root.language_open) &&
+        Desk.page == 5 && Studio.tab == 2 && Desk.roots.length > 0 &&
+        Studio.k_game_id != "" && Studio.v_game_selected && Studio.v_draft_owner == Studio.k_game_id &&
+        !Studio.m_reviewing && !Studio.r_reviewing && Studio.r_token == "" &&
+        Studio.v_review_stage != 0 && Studio.v_review_token != "";
+
     changed workspace-allowed => {
         root.navigation-open = false;
         root.dismiss-status-on-context-change();
-        root.restore-shell-focus();
+        if (!root.video-review-visible) { root.restore-shell-focus(); }
     }
     property <string> status-line: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
     changed status-page => {
         root.navigation-open = false;
         root.dismiss-status-on-context-change();
-        root.restore-shell-focus();
+        if (!root.video-review-visible) { root.restore-shell-focus(); }
     }
     function close-navigation() {
         root.navigation-open = false;
