@@ -161,6 +161,70 @@ class NativeDesktopVerifierTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, code)
             self.assertNotIn("private", str(caught.exception))
 
+    # OpenAI-Codex_RecordProbeAI: Exercise the verifier's disk checks against the real workspace.
+    def test_record_save_requires_confirmation_and_preserves_backups_on_noop(self):
+        source = str(Path(__file__).resolve().parents[3] / "src" / "python")
+        with patch.object(sys, "path", [source, *sys.path]):
+            from shadowplayer_worker.app.native_workspace import NativeWorkspace
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "workspace"
+            root.mkdir()
+            database = root / "records.sqlite3"
+            backups = root / ".shadowplayer-backups"
+            qa.create_database(database)
+            workspace = NativeWorkspace()
+            try:
+                def call(action, value="", confirmed=False):
+                    return workspace.handle("workspace_" + action, {
+                        "value": value, "confirmed": confirmed,
+                    })
+
+                fields = {"label": "sample", "kind": "event", "payload": {"count": 1}}
+                initial = json.dumps(fields, ensure_ascii=False, allow_nan=False, indent=2)
+                call("root_open", str(root))
+                call("file_open", "0")
+                created = call("record_create", json.dumps(fields), True)
+                steps = ["1: database_row_insert | records.sqlite3 | saved"]
+                changes = [{"number": 1, "kind": "sqlite_row", "before": [False, 0, None, None],
+                            "after": [True, 1, None, None], "fields": [], "limited": True}]
+                expected = dict(files=[database.name], file_index=0, file_name=database.name, document=initial,
+                                records=["1: sample (event)"], record_index=0,
+                                steps=steps, step_changes=changes)
+                qa.require_same(created, qa.workspace_state(root, **expected, changed=True), "create")
+                before = qa.record_disk_state(database, backups)
+                fields["payload"]["count"] = 2
+                denied = call("record_save", json.dumps(fields))
+                qa.require_same(denied, qa.workspace_state(root, **expected,
+                                                          warning="confirmation_required"), "denied")
+                qa.require_record_unchanged(before, database, backups, "unconfirmed")
+                saved = call("record_save", json.dumps(fields), True)
+                after = qa.require_record_publication(before, database, backups)
+                qa.require_record_row(database, fields)
+                expected.update(document=json.dumps(fields, ensure_ascii=False, allow_nan=False, indent=2),
+                                steps=steps + ["2: database_row_update | records.sqlite3 | saved"],
+                                step_changes=changes + [
+                                    {"number": 2, "kind": "sqlite_row", "before": [True, 1, None, None],
+                                     "after": [True, 1, None, None],
+                                     "fields": [["$.payload.count", 1, 2]], "limited": False}])
+                qa.require_same(saved, qa.workspace_state(root, **expected, changed=True), "saved")
+                qa.require_same(call("record_save", json.dumps(fields), True),
+                                qa.workspace_state(root, **expected), "noop")
+                qa.require_record_unchanged(after, database, backups, "noop")
+                qa.require_same(call("file_open", "0"), qa.workspace_state(root, **expected), "reopen")
+            finally:
+                workspace.close()
+
+    def test_record_publication_rejects_changed_or_extra_backup_inventory(self):
+        before = ("old", {"first.bak": "original"})
+        for after in (("old", {"first.bak": "original", "new.bak": "old"}),
+                      ("new", {"first.bak": "changed", "new.bak": "old"}),
+                      ("new", {"first.bak": "original", "new.bak": "wrong"}),
+                      ("new", {"first.bak": "original", "new.bak": "old", "extra.bak": "old"})):
+            with self.subTest(after=after), patch.object(qa, "record_disk_state", return_value=after), \
+                    self.assertRaises(qa.Failure):
+                qa.require_record_publication(before, Path("synthetic"), Path("backups"))
+
     def test_workspace_snapshot_preserves_confirmation_and_noop_contract(self):
         root = Path("synthetic").absolute()
         with patch.object(qa, "expected_root_token", return_value="a" * 64):

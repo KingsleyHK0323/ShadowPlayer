@@ -543,6 +543,44 @@ def expected_root_token(root):
     ).hexdigest()
 
 
+# OpenAI-Codex_RecordProbeAI: Compare only the synthetic database and its backup inventory.
+def record_disk_state(database, backups):
+    regular_path(backups, directory=True)
+    inventory = {}
+    for entry in backups.iterdir():
+        require(len(inventory) < 16 and entry.suffix == ".bak", "workspace_record_backup_shape")
+        inventory[entry.name] = digest(entry)
+    return digest(database), inventory
+
+
+def require_record_unchanged(before, database, backups, code):
+    require(record_disk_state(database, backups) == before, code)
+
+
+def require_record_row(database, fields):
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.deserialize(read_small(database, 4 * 1024 * 1024))
+        rows = connection.execute("SELECT id,label,kind,payload FROM records ORDER BY id").fetchall()
+        require(len(rows) == 1 and rows[0][0] == 1, "workspace_record_content")
+        _, label, kind, payload = rows[0]
+        require_same({"label": label, "kind": kind, "payload": json.loads(payload)},
+                     fields, "workspace_record_content")
+    finally:
+        connection.close()
+
+
+def require_record_publication(before, database, backups):
+    after = record_disk_state(database, backups)
+    old_digest, old_backups = before
+    new_digest, new_backups = after
+    added = set(new_backups) - set(old_backups)
+    require(new_digest != old_digest and len(added) == 1
+            and all(new_backups.get(name) == value for name, value in old_backups.items())
+            and new_backups[next(iter(added))] == old_digest, "workspace_record_confirmed")
+    return after
+
+
 # OpenAI-Codex_NativeContractQ3: Derive expectations only from synthetic fixture inputs.
 def fixture_text_change(number, kind, before, after):
     old, new = json.loads(before), json.loads(after)
@@ -757,15 +795,24 @@ def verify_engine(engine, home):
                           records=record, record_index=0), "0")
     check("record_save", state(**db_base, document=document, steps=created_steps,
                               records=record, record_index=0), raw, True)
-    before_update = digest(database)
+    backups = root / ".shadowplayer-backups"
+    before_update = record_disk_state(database, backups)
     fields["payload"]["count"] = 2
     updated_steps = created_steps + ["6: database_row_update | records.sqlite3 | saved"]
     updated_document = json.dumps(fields, ensure_ascii=False, allow_nan=False, indent=2)
-    check("record_save", state(**db_base, document=updated_document, steps=updated_steps,
+    # The unconfirmed request retains the selected row and the five existing Steps.
+    check("record_save", state(**db_base, document=document, steps=created_steps,
                               records=record, record_index=0, warning="confirmation_required"),
           json.dumps(fields))
+    require_record_unchanged(before_update, database, backups, "workspace_record_unconfirmed")
     check("record_save", state(**db_base, document=updated_document, steps=updated_steps,
                               records=record, record_index=0, changed=True), json.dumps(fields), True)
+    after_update = require_record_publication(before_update, database, backups)
+    require_record_row(database, fields)
+    check("record_save", state(**db_base, document=updated_document, steps=updated_steps,
+                              records=record, record_index=0), json.dumps(fields), True)
+    require_record_unchanged(after_update, database, backups, "workspace_record_noop")
+    before_update = before_update[0]
     check("file_open", state(**lines_base, document=draft, steps=updated_steps, changed=True), "1")
     check("file_open", state(**db_base, steps=updated_steps, records=record, changed=True), "2")
     check("record", state(**db_base, document=updated_document, steps=updated_steps,
@@ -783,6 +830,7 @@ def verify_engine(engine, home):
     current = dict(db_base, document=updated_document, steps=updated_steps,
                    records=record, record_index=0)
     disk_before_denials = {path: path.read_bytes() for path in (doc, lines, database)}
+    records_before_denials = record_disk_state(database, backups)
     for op, value in (
         ("root_create", str(home / "not-created")), ("new_json", "not-created.json"),
         ("new_db", "not-created.sqlite3"),
@@ -794,6 +842,7 @@ def verify_engine(engine, home):
             "workspace_confirmation")
     require(all(path.read_bytes() == data for path, data in disk_before_denials.items()),
             "workspace_confirmation")
+    require_record_unchanged(records_before_denials, database, backups, "workspace_record_denied")
     check("root_switch", state(**current), "0")
     check("db", state(**current))
     check("db_page", state(**current), "1")

@@ -229,6 +229,7 @@ class NativeWorkspace:
         self._restore_target = None
         self._transfer = None
         self._warning = ""
+        self._studio_step_warning = None
         self._closed = False
         self._studio = None
 
@@ -280,7 +281,12 @@ class NativeWorkspace:
                 if self._dirty() and action in {"select", "migration-preview", "migration-apply", "records-preview", "records-save"}:
                     studio.revoke()
                     return studio._view("dirty")
-                return studio.control(action, value, confirmed, root, check_root)
+                result = studio.control(action, value, confirmed, root, check_root)
+                # OpenAI-Codex_RecordStepsAI: Studio replies have a strict wire shape.
+                # Report completed file operations in the workspace history instead.
+                if confirmed and action in ("records-save", "migration-apply"):
+                    self._studio_file_step(action, result, root, key, check_root)
+                return result
             return studio.delegate(op, params)
         except Exception as error:
             try:
@@ -302,9 +308,58 @@ class NativeWorkspace:
                     return {"games": [], "game_id": "", "status": "unavailable"}
             raise ValueError("workspace_studio") from None
 
+    # OpenAI-Codex_RecordStepsAI: Only successful, revalidated file publications become Steps.
+    def _studio_file_step(self, action, result, root, key, check_root):
+        expected = "records_saved" if action == "records-save" else "migrated"
+        if type(result) is not dict or result.get("status") != expected:
+            return
+        token = dict(key[1]).get(root)
+        try:
+            _require(not self._closed and check_root() == root
+                     and key == (self._root(), tuple((item, self._root_tokens[item])
+                                                     for item in self._roots)))
+            if action == "records-save":
+                data = result.get("records")
+                _require(type(data) is dict and set(data) == {"destination", "bytes", "sha256"}
+                         and type(data["bytes"]) is int and 0 < data["bytes"] <= _DOCUMENT_LIMIT
+                         and type(data["sha256"]) is str
+                         and re.fullmatch(r"[0-9a-f]{64}", data["sha256"], re.ASCII))
+                raw_paths = (data["destination"],)
+                suffix = ".jsonl"
+                step_action = "database_export_jsonl"
+            else:
+                data = result.get("migration")
+                _require(type(data) is dict and set(data) == {"game_id", "backup", "destination"}
+                         and type(data["game_id"]) is str
+                         and re.fullmatch(r"[0-9a-f]{32}", data["game_id"], re.ASCII))
+                raw_paths = (data["backup"], data["destination"])
+                suffix = ".sqlite3"
+                step_action = "create_database"
+            relative = []
+            for raw in raw_paths:
+                _require(type(raw) is str and 0 < len(raw.encode("utf-8")) <= 4096
+                         and not any(ord(char) < 32 or ord(char) == 127 for char in raw))
+                path = _absolute(raw)
+                _require(str(path) == raw and path.suffix.casefold() == suffix)
+                item = path.relative_to(root).as_posix()
+                _require(item not in ("", ".") and "\\" not in item)
+                relative.append(item)
+            _require(len({os.path.normcase(item) for item in relative}) == len(relative))
+            target = steps._safe_target(relative[-1])
+            _require(target is not None)
+            pair = steps.path_snapshots((None, item) for item in relative)
+            # Use the workspace root identity, never the Studio's selected game.
+            recorded = self._history.record(store.game_identity(root), step_action, target,
+                                            before=pair[0], after=pair[1], scope="saved", count=1)
+            _require(recorded is not None)
+        except Exception:
+            # A history failure cannot undo or repeat an already completed publication.
+            self._studio_step_warning = (root, token)
+
     def close(self):
         """Drop session state without writing drafts or touching user files."""
         self._closed = True
+        self._studio_step_warning = None
         if self._studio is not None:
             self._studio.close()
             self._studio = None
@@ -533,6 +588,11 @@ class NativeWorkspace:
         }
         if self._warning:
             result["warning"] = self._warning
+        elif self._root_index >= 0:
+            root = self._roots[self._root_index]
+            if self._studio_step_warning == (root, self._root_tokens[root]):
+                result["warning"] = "step_unavailable"
+                self._studio_step_warning = None
         if self._restore_target is not None:
             result["restore_target"] = self._restore_target[1]
         return result

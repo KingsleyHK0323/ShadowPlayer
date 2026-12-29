@@ -12,6 +12,7 @@ OpenAI-Codex_VideoServiceFixZ
 OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_CatalogNamesAE
 OpenAI-Codex_VideoCasAF
+OpenAI-Codex_UnlinkedInventoryAI
 """
 # OpenAI-Codex_RecheckServiceAH
 import copy
@@ -1569,6 +1570,148 @@ class NativeVideoTests(unittest.TestCase):
         self.call("confirm-review", second["token"])
         self.call("confirm-review", second["token"])
         self.assertEqual(self.storage.completed, ["review-delete"])
+
+    def _inventory_view_fixture(self):
+        # The storage double supplies verified metadata; no media is opened.
+        for path, digest in (("/private/first.mp4", SHA), ("/private/second.mp4", "b" * 64)):
+            self.call("add-clip", edits={"video_path": path, "clip_start": "0", "clip_end": "1000"},
+                      payload={"clip_sha256": digest})
+        self.call("select-storage", "0")
+        clips = self.repo.read(GAME, "video")[1]["clips"]
+        original = self.storage.handle
+        mutations, calls = [None], []
+
+        def handle(action, **kwargs):
+            reply = original(action, **kwargs)
+            if action != "info":
+                return reply
+            calls.append(kwargs["clip_id"])
+            index = next(i for i, c in enumerate(clips) if c["id"] == kwargs["clip_id"])
+            clip = clips[index]
+            info = reply["info"]
+            info.update(path=clip["path"], bytes=42 if (GAME, clip["id"]) in self.storage.bound else None,
+                        shared_references=2 if (GAME, clip["id"]) in self.storage.bound else None,
+                        reference_pending=0, reference_suggestion="",
+                        clip_inventory={c["id"]: {"path": c["path"], "sha256": c["sha256"],
+                                                  "bytes": 42 if i == 0 else 900,
+                                                  "shared_references": 2 if i == 0 else 3}
+                                        for i, c in enumerate(clips) if c["path"]})
+            if mutations[0] is not None:
+                mutations[0](info)
+            return reply
+
+        return clips, handle, mutations, calls
+
+    def test_storage_inventory_is_display_only_and_never_selects_or_writes(self):
+        clips, handle, mutations, calls = self._inventory_view_fixture()
+        before = self.repo.writes
+        self.storage.bound.pop((GAME, clips[1]["id"]), None)
+        with patch.object(self.storage, "handle", side_effect=handle):
+            view = self.call("refresh")
+            self.assertEqual(calls, [clips[0]["id"]])
+            self.assertEqual([(r["size"], r["references"]) for r in view["storage_items"]],
+                             [("42", "2"), ("900", "3")])
+            self.assertTrue(all(r["delete_token"] == "" for r in view["storage_items"]))
+            self.assertFalse(view["can_delete_original"])
+            self.assertNotIn("confirmation", self.call("review-unlink", "1"))
+            self.assertEqual(self.repo.writes, before)
+            # Selecting a row uses its own info, even when inventory has a size.
+            selected = self.call("select-storage", "1")
+            self.assertEqual(selected["storage_items"][1]["size"], "Unknown")
+            self.assertEqual(selected["storage_items"][1]["references"], "Unknown")
+            self.assertFalse(selected["can_delete_original"])
+            self.assertNotIn("confirmation", self.call("review-delete", "1"))
+            self.assertEqual(self.repo.writes, before)
+            self.assertNotIn((GAME, clips[1]["id"]), self.storage.bound)
+
+    def test_storage_inventory_preserves_other_rows_for_explicitly_unlinked_selection(self):
+        clips, handle, mutations, calls = self._inventory_view_fixture()
+        revision, state = self.repo.read(GAME, "video")
+        state["clips"][0]["path"] = ""
+        clips[0]["path"] = ""
+        self.repo.write(GAME, "video", revision, state, "test:unlink")
+        before = self.repo.writes
+        with patch.object(self.storage, "handle", side_effect=handle):
+            view = self.call("select-storage", "0")
+            self.assertEqual([(r["size"], r["references"]) for r in view["storage_items"]],
+                             [("Unknown", "Unknown"), ("900", "3")])
+            self.assertFalse(view["can_delete_original"])
+            self.assertNotIn("confirmation", view)
+            self.assertNotIn((GAME, clips[0]["id"]), self.storage.bound)
+            bad = [
+                lambda i: i.pop("bound"),
+                lambda i: i.update(bound=True),
+                lambda i: i.pop("result_ready"),
+                lambda i: i.update(result_ready=True),
+                lambda i: i.pop("bytes"),
+                lambda i: i.pop("shared_references"),
+                lambda i: i.update(bytes=0),
+                lambda i: i.update(shared_references=1),
+                lambda i: i.update(path="/different.mp4"),
+                lambda i: i["clip_inventory"].update({clips[0]["id"]: {}}),
+                lambda i: i["clip_inventory"].pop(clips[1]["id"]),
+                lambda i: i["clip_inventory"][clips[1]["id"]].update(sha256="c" * 64),
+            ]
+            for mutate in bad:
+                with self.subTest(mutate=mutate):
+                    mutations[0] = mutate
+                    rejected = self.call("refresh")
+                    self.assertEqual(rejected["storage_items"][1]["size"], "Unknown")
+                    self.assertEqual(rejected["storage_items"][1]["references"], "Unknown")
+                    self.assertFalse(rejected["can_delete_original"])
+            mutations[0] = None
+        self.assertEqual(self.repo.writes, before)
+
+    def test_storage_inventory_rejects_incomplete_mismatched_and_unbounded_metadata(self):
+        clips, handle, mutations, calls = self._inventory_view_fixture()
+        second = clips[1]["id"]
+        before = self.repo.writes
+        mutations_to_check = [
+            lambda i: i.pop("clip_inventory"),
+            lambda i: i["clip_inventory"].pop(second),
+            lambda i: i["clip_inventory"].update({OTHER: i["clip_inventory"][second]}),
+            lambda i: i["clip_inventory"][second].update(path="/different.mp4"),
+            lambda i: i["clip_inventory"][second].update(sha256="c" * 64),
+            lambda i: i["clip_inventory"][second].update(extra=True),
+            lambda i: i["clip_inventory"][second].update(bytes=True),
+            lambda i: i["clip_inventory"][second].update(bytes=-1),
+            lambda i: i["clip_inventory"][second].update(bytes=1 << 64),
+            lambda i: i["clip_inventory"][second].update(shared_references=0),
+            lambda i: i["clip_inventory"][second].update(shared_references=1.0),
+            lambda i: i["clip_inventory"][second].update(shared_references=1 << 64),
+            lambda i: i.update(bytes=43),
+            lambda i: i.update(path="/different.mp4"),
+            lambda i: i.update(reference_pending=1),
+            lambda i: i.update(reference_pending=-1),
+            lambda i: i.update(reference_pending=False),
+            lambda i: i.update(manual_recovery_required=True),
+            lambda i: i.update(recoveries=[{"id": "c" * 32, "state": "prepared"}]),
+        ]
+        with patch.object(self.storage, "handle", side_effect=handle):
+            for mutate in mutations_to_check:
+                with self.subTest(mutate=mutate):
+                    mutations[0] = mutate
+                    view = self.call("refresh")
+                    self.assertEqual(view["storage_items"][1]["size"], "Unknown")
+                    self.assertEqual(view["storage_items"][1]["references"], "Unknown")
+                    if view["reference_pending"] != 0:
+                        self.assertEqual(view["storage_items"][0]["references"], "Unknown")
+                        self.assertFalse(view["can_delete_original"])
+            mutations[0] = None
+            self.assertEqual(self.call("refresh")["storage_items"][1]["size"], "900")
+        self.assertEqual(self.repo.writes, before)
+
+    def test_clear_cache_explains_memory_only_in_every_language(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        expected = ("does not free disk space", "does not free disk space", "不會釋放磁碟空間",
+                    "不會釋放磁碟空間", "不会释放磁盘空间")
+        for language, phrase in zip(native_video._LANG, expected, strict=True):
+            with self.subTest(language=language):
+                view = self.call("review-clear-cache", "0", language=language)
+                detail = view["review_detail"]
+                self.assertIn(phrase, detail)
+                self.call("cancel-review", view["confirmation"]["token"], language=language)
 
     def test_storage_view_has_separate_digest_and_busy_does_not_revoke(self):
         self.authorize()

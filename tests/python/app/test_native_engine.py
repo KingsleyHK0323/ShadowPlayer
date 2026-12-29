@@ -1,4 +1,4 @@
-"""Synthetic local protocol tests. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport, OpenAI-Codex_FrameEmitter."""
+"""Synthetic local protocol tests. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport, OpenAI-Codex_FrameEmitter, OpenAI-Codex_ZipDataAI."""
 
 import hashlib
 import io
@@ -281,6 +281,256 @@ class NativeEngineTests(unittest.TestCase):
             {"id": 1, "ok": False, "error": "response_too_large"},
             {"id": 2, "ok": False, "error": "close_failed"},
         ])
+
+    def test_zip_preview_all_versions_and_confirmed_adoption(self):
+        from shadowplayer_worker.learning import learning_package as package
+        from shadowplayer_worker.learning.learning_review import examples_from_rows
+        from shadowplayer_worker.learning.temporal_imitation import TemporalImitation
+        from shadowplayer_worker.teaching import visual_teaching as visual
+
+        discrete = [[i / 32, -80 if i < 10 else 80, 5, -1 if i < 10 else 1]
+                    for i in range(20)]
+        policy = engine._policy(discrete)
+        quality = {"schema": "shadowplayer-teach-quality/1", "observations": 20,
+                   "direction_labels": 20, "merged_short_press_intervals": 0,
+                   "merged_short_press_extra_taps": 0, "ambiguous_skipped_intervals": 0}
+        continuous = engine._policy([[t, x, y, float(a) * 0.75] for t, x, y, a in discrete])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True)
+            files = []
+            for version, model, q in ((1, policy, None), (2, policy, quality), (3, continuous, None)):
+                path = root / f"v{version}.zip"
+                package.save_package(model, path, q)
+                files.append((version, path.read_bytes(), False, 0, 0, 0, False, version == 2))
+            policy.teach_quality = None
+            options = dict(source_category="manual_keyboard", consent_scope="this_local_export_only")
+            v4 = package.prepare_package_preview(policy, **options)
+            files.append((4, v4.data, False, 0, 0, 0, False, False))
+            samples, segments = [], []
+            for i in range(8):
+                t = i / 10
+                samples.extend(((t, 10, 50, 0), (t + 0.05, 0, 50, -1),
+                                (t + 0.06, 0, 50, 0), (t + 0.08, 10, 50, 1)))
+                segments.extend((i * 2, i * 2, i * 2 + 1, i * 2 + 1))
+            model = engine._policy([list(row) for row in samples])
+            sources = ("manual_keyboard",) * len(samples)
+            temporal = TemporalImitation.fit(samples, segments)
+            temporal_args = dict(temporal_policy=temporal, temporal_indices=tuple(range(len(samples))))
+            v5 = package.prepare_package_preview(model, **options, sample_sources=sources, **temporal_args)
+            feature = visual.VisualFeature(luma_grid=(128,) * visual.LUMA_VALUE_COUNT,
+                                           chroma_grid=(85,) * visual.CHROMA_VALUE_COUNT,
+                                           aspect_ratio_milli=1000, mean_luminance_q255=128,
+                                           contrast_q255=32, pillow_version=None)
+            example = visual.VisualExample(example_id=1, feature=feature, label_id=1,
+                                           confirmed_label="Target", relative_time_ms=0, segment_id=1,
+                                           action=None, normalized_region=(0.1, 0.1, 0.9, 0.9),
+                                           input_source="no_action")
+            v6 = package.prepare_learning_bundle_preview(
+                model, **options, sample_sources=sources, visual_examples=(example,), **temporal_args)
+            v7 = package.prepare_multi_visual_bundle_preview(
+                model, **options, sample_sources=sources, visual_projects=((example,), (example,)),
+                **temporal_args)
+            reviewed = examples_from_rows(samples, sources, tuple(range(len(samples))), tuple(segments),
+                                          round_completed=True)
+            v8 = package.prepare_review_provenance_preview(v5, reviewed)
+            files.extend((v, p.data, True, len(samples), projects, examples, review, False)
+                         for v, p, projects, examples, review in (
+                             (5, v5, 0, 0, False), (6, v6, 1, 1, False),
+                             (7, v7, 2, 2, False), (8, v8, 0, 0, True)))
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            for version, data, has_temporal, temporal_rows, projects, examples, review, has_quality in files:
+                with self.subTest(version=version):
+                    path = root / f"input-{version}.zip"
+                    path.write_bytes(data)
+                    old = session._loaded
+                    preview = session.handle("load_zip", {"path": str(path), "preview": True})
+                    self.assertIs(session._loaded, old)
+                    self.assertEqual(set(preview), {"version", "sha256", "bytes", "extra", "base_rows",
+                                                    "temporal", "temporal_rows", "visual_projects",
+                                                    "visual_examples", "review", "quality"})
+                    self.assertEqual(preview["version"], version)
+                    self.assertEqual(preview["sha256"], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(preview["bytes"], len(data))
+                    self.assertEqual(preview["base_rows"], 20 if version <= 4 else len(samples))
+                    self.assertIs(preview["extra"], version not in (1, 3))
+                    self.assertEqual((preview["temporal"], preview["temporal_rows"],
+                                      preview["visual_projects"], preview["visual_examples"],
+                                      preview["review"], preview["quality"]),
+                                     (has_temporal, temporal_rows, projects, examples, review, has_quality))
+                    loaded = session.handle("load_zip", {"path": str(path),
+                                                        "expected_sha256": preview["sha256"]})
+                    self.assertIs(session._loaded, old)
+                    self.assertEqual(set(loaded), {"rows", "version", "sha256", "bytes", "extra"})
+                    self.assertEqual(len(loaded["rows"]), preview["base_rows"])
+                    for key in ("version", "sha256", "bytes", "extra"):
+                        self.assertEqual(loaded[key], preview[key])
+                    target = root / f"copy-{version}.zip"
+                    session.handle("export_zip", {"rows": loaded["rows"], "path": str(target),
+                                                 "original_path": str(path), "original_sha256": loaded["sha256"]})
+                    self.assertEqual(target.read_bytes(), data)
+                    self.assertEqual(path.read_bytes(), data)
+
+    def test_zip_preview_wire_and_malformed_request_revoke_pending(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve(strict=True) / "local.zip"
+            plan = prepare_package_preview(engine._policy(rows()), source_category="unknown",
+                                           consent_scope="unknown")
+            path.write_bytes(plan.data)
+            digest = hashlib.sha256(plan.data).hexdigest()
+            status, replies = exchange(
+                request(1, "load_zip", path=str(path), preview=True)
+                + b'{"id":2,"op":"load_zip","params":'
+                + b'\n'
+                + request(3, "load_zip", path=str(path), expected_sha256=digest)
+                + request(4, "stop"))
+            self.assertEqual(status, 0)
+            self.assertTrue(replies[0]["ok"])
+            self.assertNotIn("rows", replies[0]["result"])
+            self.assertNotIn(str(path), json.dumps(replies[0]["result"]))
+            self.assertEqual(replies[1]["error"], "bad_request")
+            self.assertEqual(replies[2]["error"], "original_mismatch")
+            self.assertTrue(replies[3]["ok"])
+            self.assertEqual(path.read_bytes(), plan.data)
+            _, replies = exchange(request(5, "load_zip", path=str(path), preview=True)
+                                  + request(6, "load_zip", path=str(path), expected_sha256=digest))
+            self.assertTrue(replies[0]["ok"] and replies[1]["ok"])
+            self.assertEqual(len(replies[1]["result"]["rows"]), 12)
+
+    def test_uninstalled_candidate_preserves_legacy_original(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True)
+            a, b = root / "a.zip", root / "b.zip"
+            first = prepare_package_preview(engine._policy(rows()), source_category="unknown",
+                                            consent_scope="unknown")
+            second = prepare_package_preview(engine._policy(rows()), source_category="manual_pointer",
+                                             consent_scope="this_local_export_only")
+            self.assertNotEqual(first.data, second.data)
+            a.write_bytes(first.data)
+            b.write_bytes(second.data)
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            adopted = session.handle("load_zip", {"path": str(a)})
+            original = session._loaded
+            preview = session.handle("load_zip", {"path": str(b), "preview": True})
+            candidate = session.handle("load_zip", {"path": str(b), "expected_sha256": preview["sha256"]})
+            self.assertIs(session._loaded, original)
+            self.assertEqual(candidate["rows"], adopted["rows"])
+            # A discarded candidate cannot replace the legacy original.
+            copy_a, copy_b = root / "copy-a.zip", root / "copy-b.zip"
+            session.handle("export_zip", {"rows": adopted["rows"], "path": str(copy_a),
+                                          "original_sha256": adopted["sha256"]})
+            self.assertEqual(copy_a.read_bytes(), first.data)
+            with self.assertRaises(engine.EngineError):
+                session.handle("export_zip", {"rows": candidate["rows"], "path": str(copy_b),
+                                              "original_sha256": candidate["sha256"]})
+            self.assertFalse(copy_b.exists())
+            # An installed candidate uses the explicit source and digest contract.
+            session.handle("export_zip", {"rows": candidate["rows"], "path": str(copy_b),
+                                          "original_path": str(b), "original_sha256": candidate["sha256"]})
+            self.assertEqual(copy_b.read_bytes(), second.data)
+            self.assertEqual(a.read_bytes(), first.data)
+            self.assertEqual(b.read_bytes(), second.data)
+            self.assertIs(session._loaded, original)
+            with self.assertRaises(engine.EngineError):
+                session.handle("load_zip", {"path": str(b), "expected_sha256": preview["sha256"]})
+
+    def test_zip_preview_failure_and_cancel_preserve_adopted_original(self):
+        from shadowplayer_worker.learning.learning_package import prepare_package_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(strict=True)
+            source, other, bad = (root / name for name in ("source.zip", "other.zip", "bad.zip"))
+            first = prepare_package_preview(engine._policy(rows()), source_category="unknown",
+                                            consent_scope="unknown")
+            second = prepare_package_preview(engine._policy(rows()), source_category="manual_pointer",
+                                             consent_scope="this_local_export_only")
+            source.write_bytes(first.data)
+            other.write_bytes(second.data)
+            bad.write_bytes(b"invalid archive")
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            adopted = session.handle("load_zip", {"path": str(source)})
+            original = session._loaded
+            for failure in ("changed", "corrupt", "oversize", "digest", "path", "cancel", "extra", "false"):
+                with self.subTest(failure=failure):
+                    other.write_bytes(second.data)
+                    preview = session.handle("load_zip", {"path": str(other), "preview": True})
+                    params = {"path": str(other), "expected_sha256": preview["sha256"]}
+                    if failure == "changed":
+                        other.write_bytes(first.data)
+                    elif failure == "corrupt":
+                        other.write_bytes(b"broken")
+                    elif failure == "oversize":
+                        other.write_bytes(b"x" * (2 * 1024 * 1024 + 1))
+                    elif failure == "digest":
+                        params["expected_sha256"] = "0" * 64
+                    elif failure == "path":
+                        params["path"] = str(source)
+                    elif failure == "cancel":
+                        session.handle("ping", {})
+                    elif failure == "extra":
+                        params["extra"] = True
+                    else:
+                        params = {"path": str(other), "preview": False}
+                    with self.assertRaises(engine.EngineError):
+                        session.handle("load_zip", params)
+                    self.assertIs(session._loaded, original)
+                    with self.assertRaises(engine.EngineError):
+                        session.handle("load_zip", {"path": str(other), "expected_sha256": preview["sha256"]})
+            with self.assertRaises(engine.EngineError):
+                session.handle("load_zip", {"path": str(bad), "preview": True})
+            self.assertIs(session._loaded, original)
+            target = root / "original-copy.zip"
+            session.handle("export_zip", {"rows": adopted["rows"], "path": str(target),
+                                          "original_sha256": adopted["sha256"]})
+            self.assertEqual(target.read_bytes(), first.data)
+            self.assertEqual(source.read_bytes(), first.data)
+            self.assertFalse((root / "unexpected.zip").exists())
+
+    def test_visual_only_preview_never_adopts_or_exports_as_base(self):
+        from shadowplayer_worker.learning.learning_package import prepare_learning_bundle_preview
+        from shadowplayer_worker.teaching import visual_teaching as visual
+
+        feature = visual.VisualFeature(luma_grid=(128,) * visual.LUMA_VALUE_COUNT,
+                                       chroma_grid=(85,) * visual.CHROMA_VALUE_COUNT,
+                                       aspect_ratio_milli=1000, mean_luminance_q255=128,
+                                       contrast_q255=32, pillow_version=None)
+        example = visual.VisualExample(example_id=1, feature=feature, label_id=1,
+                                       confirmed_label="Target", relative_time_ms=0, segment_id=1,
+                                       action=None, normalized_region=(0.1, 0.1, 0.9, 0.9),
+                                       input_source="no_action")
+        plan = prepare_learning_bundle_preview(None, source_category="unknown", consent_scope="unknown",
+                                               sample_sources=(), visual_examples=(example,))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).absolute()
+            base, only = root / "base.zip", root / "visual.zip"
+            package_data = engine._policy(rows())
+            from shadowplayer_worker.learning.learning_package import prepare_package_preview
+            base.write_bytes(prepare_package_preview(package_data, source_category="unknown",
+                                                      consent_scope="unknown").data)
+            only.write_bytes(plan.data)
+            session = engine._Engine()
+            self.addCleanup(session.close)
+            loaded = session.handle("load_zip", {"path": str(base)})
+            original = session._loaded
+            preview = session.handle("load_zip", {"path": str(only), "preview": True})
+            self.assertEqual((preview["base_rows"], preview["visual_projects"], preview["visual_examples"]),
+                             (0, 1, 1))
+            with self.assertRaises(engine.EngineError):
+                session.handle("load_zip", {"path": str(only), "expected_sha256": preview["sha256"]})
+            self.assertIs(session._loaded, original)
+            legacy = session.handle("load_zip", {"path": str(only)})
+            self.assertEqual(legacy["rows"], [])
+            self.assertIs(session._loaded, original)
+            copy = root / "base-copy.zip"
+            session.handle("export_zip", {"rows": loaded["rows"], "path": str(copy),
+                                          "original_sha256": loaded["sha256"]})
+            self.assertEqual(copy.read_bytes(), base.read_bytes())
 
     def test_zip_round_trip_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:

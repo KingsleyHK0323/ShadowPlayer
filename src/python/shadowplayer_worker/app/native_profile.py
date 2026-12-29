@@ -126,7 +126,7 @@ def _writable_snapshot(expected_plan, expected_preferences, expected_decision):
     return preferences, decision
 
 @contextmanager
-def _profile_transaction(plan, preferences, decision, *, create=False, grant_updates=False):
+def _profile_transaction(plan, preferences, decision, *, create=False, grant_updates=False, expected_stamp=None):
     """Serialize native writers and merge only after rechecking the reviewed state."""
     if plan.read_only:
         raise ProfileError("read_only")
@@ -153,6 +153,8 @@ def _profile_transaction(plan, preferences, decision, *, create=False, grant_upd
                 != getattr(preferences, "preference_item", None)):
             # Even a repeated withdrawal replaces the file and invalidates a pending grant.
             raise ProfileError("preferences_changed")
+        if expected_stamp is not None and _state_stamp(actual, latest, current_decision) != expected_stamp:
+            raise ProfileError("consent_changed")
         store._check_directory()
         yield latest, current_decision
         store._check_directory()
@@ -182,6 +184,7 @@ class NativeProfile:
     """One engine session. Notice consent and preference storage are independent."""
 
     def __init__(self):
+        self._language_blocked = False
         self._plan = None
         self._accepted = False
         self._session_notice = None
@@ -273,6 +276,7 @@ class NativeProfile:
         if op == "profile_check":
             _params(params, ())
             plan, preferences, decision = _snapshot()
+            self._language_blocked = False
             self._plan = plan if plan.items else None
             if plan.items:
                 self._accepted = False
@@ -314,7 +318,14 @@ class NativeProfile:
             self._session_notice = _notice_marker(preferences, decision) if not remember else None
             self._language = lang
             self._plan = None
-            return self._publish_view(*_snapshot())
+            snapshot = _snapshot()
+            result = self._publish_view(*snapshot)
+            # A notice decision may change here, but a replaced preference file or plan
+            # must not authorize a language-only save based on the earlier choice.
+            if (snapshot[0] != plan or getattr(snapshot[1], "preference_item", None)
+                    != getattr(preferences, "preference_item", None)):
+                self._language_blocked = True
+            return result
         if op not in ("profile_forget", "profile_updates", "profile_preferences"):
             raise ProfileError("invalid_operation")
         if op == "profile_forget":
@@ -324,9 +335,12 @@ class NativeProfile:
             _params(params, ("enabled",))
             _boolean(params["enabled"])
         else:
-            _params(params, ("remember", "lang"))
+            language_only = type(params) is dict and "language_only" in params
+            _params(params, ("remember", "lang", "language_only") if language_only else ("remember", "lang"))
             _boolean(params["remember"])
             _language(params["lang"])
+            if language_only and (params["language_only"] is not True or params["remember"] is not True):
+                raise ProfileError("invalid_params")
 
         plan, preferences, decision = _snapshot()
         if plan.items:
@@ -366,6 +380,18 @@ class NativeProfile:
                     latest, remember=latest.get("storage_consent") is True,
                     language=language, updates=enabled,
                 )
+        elif language_only:
+            # OpenAI-Codex_ConsentLanguageAI: A language change cannot grant or restore storage consent.
+            stamp = _state_stamp(plan, preferences, decision)
+            if (self._language_blocked or self._authority is None or self._authority != stamp
+                    or preferences.get("storage_consent") is not True):
+                raise ProfileError("consent_changed")
+            with _profile_transaction(plan, preferences, decision, expected_stamp=stamp) as (latest, _):
+                if latest.get("storage_consent") is not True:
+                    raise ProfileError("consent_changed")
+                _save_preferences(latest, remember=True, language=params["lang"],
+                                  updates=latest.get("update_check_permission"))
+            self._language = params["lang"]
         else:
             remember, language = params["remember"], params["lang"]
             write = remember or preferences.get("storage_consent") is True

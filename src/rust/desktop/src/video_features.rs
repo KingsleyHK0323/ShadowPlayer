@@ -3,6 +3,7 @@
 //! OpenAI-Codex_SceneCueZ
 //! OpenAI-Codex_FrameMonotonicAB
 //! OpenAI-Codex_SceneCueTestAA
+//! OpenAI-Codex_AreaCueAI
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +117,46 @@ impl RegionCue {
     }
 }
 
+/// A local estimate for a fixed 4-by-4 patch of the 16-by-16 grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchCue {
+    pub grid_x: u8,
+    pub grid_y: u8,
+    pub motion: RegionCue,
+}
+
+impl PatchCue {
+    fn end_for(self, rect: Rect) -> Option<(i32, i32)> {
+        if self.grid_x > 12 || self.grid_y > 12 || !self.motion.valid_for(rect) {
+            return None;
+        }
+        let x = i32::from(self.grid_x) + self.motion.dx_px / (rect.w / 16) as i32;
+        let y = i32::from(self.grid_y) + self.motion.dy_px / (rect.h / 16) as i32;
+        ((0..=12).contains(&x) && (0..=12).contains(&y)).then_some((x, y))
+    }
+
+    pub fn valid_for(self, rect: Rect) -> bool { self.end_for(rect).is_some() }
+}
+
+/// Local review evidence only; never part of the serialized frame feature.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchCues(pub [Option<PatchCue>; 2]);
+
+impl PatchCues {
+    pub fn valid_for(self, rect: Rect) -> bool {
+        let Some(first) = self.0[0] else { return self.0[1].is_none(); };
+        let Some(first_end) = first.end_for(rect) else { return false; };
+        let Some(second) = self.0[1] else { return true; };
+        let Some(second_end) = second.end_for(rect) else { return false; };
+        let overlap = |a: (i32, i32), b: (i32, i32)| {
+            (a.0 - b.0).abs() < 4 && (a.1 - b.1).abs() < 4
+        };
+        first.motion.elapsed_ms == second.motion.elapsed_ms
+            && !overlap((i32::from(first.grid_x), i32::from(first.grid_y)),
+                (i32::from(second.grid_x), i32::from(second.grid_y)))
+            && !overlap(first_end, second_end)
+    }
+}
 /// Caller-owned, nonzero epochs unique to a session and its current authorization.
 /// Never reuse an epoch after revocation or across clips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +177,8 @@ pub struct FeatureFrame {
     pub preview: Option<MaskedPreview>,
     /// Local review only. This is deliberately outside the serialized FrameFeature.
     pub region_cue: Option<RegionCue>,
+    /// Local multi-region estimates, separate from the wire feature.
+    pub patches: PatchCues,
 }
 
 // The legacy grid and the local cue share the same observation boundary.
@@ -315,14 +358,14 @@ impl FeatureExtractor {
             }
             Some(MaskedPreview { width, height, rgb: pixels })
         } else { None };
-        let region_cue = match (region_grid, scope) {
+        let (region_cue, patches) = match (region_grid, scope) {
             (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope),
-            _ => { self.region.clear(); None }
+            _ => { self.region.clear(); (None, PatchCues::default()) }
         };
         self.previous = Some(luma);
         self.last_ms = Some(at_ms);
         Ok(FeatureFrame { feature: FrameFeature { at_ms, luma, change_milli, dx, dy },
-            candidate_change: change_milli >= CHANGE_THRESHOLD, preview, region_cue })
+            candidate_change: change_milli >= CHANGE_THRESHOLD, preview, region_cue, patches })
     }
 }
 

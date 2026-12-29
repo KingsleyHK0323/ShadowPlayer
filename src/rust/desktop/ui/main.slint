@@ -1,4 +1,4 @@
-import { AboutSlint, ScrollView } from "std-widgets.slint";
+import { AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 import { Desk } from "state.slint";
 import { HomePage, DeskButton } from "home.slint";
 import { MonitorPage } from "monitor.slint";
@@ -108,11 +108,21 @@ component ConfirmationPage inherits Rectangle {
                 horizontal-stretch: 1;
                 min-height: 44px;
                 preferred-height: 44px;
+                property <string> down-key: "";
                 accessible-role: button;
                 accessible-label: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                changed has-focus => { if (!cancel_focus.has-focus) { cancel_focus.down-key = ""; } }
                 key-pressed(event) => {
-                    if (event.text == Key.Return || event.text == " ") {
-                        Desk.action("confirm", "no");
+                    if (cancel_focus.has-focus && (event.text == Key.Return || event.text == " ")) {
+                        if (!event.repeat && cancel_focus.down-key == "") { cancel_focus.down-key = event.text; }
+                        return accept;
+                    }
+                    return reject;
+                }
+                key-released(event) => {
+                    if (cancel_focus.down-key != "" && event.text == cancel_focus.down-key) {
+                        cancel_focus.down-key = "";
+                        if (cancel_focus.has-focus) { Desk.action("confirm", "no"); }
                         return accept;
                     }
                     return reject;
@@ -120,7 +130,8 @@ component ConfirmationPage inherits Rectangle {
                 Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: cancel_touch.has-hover ? #24343d : #141c22;
+                    background: (cancel_touch.pressed || cancel_focus.down-key != "") ? #31515a :
+                                cancel_touch.has-hover ? #24343d : #141c22;
                     border-radius: 5px;
                     border-width: cancel_focus.has-focus ? 2px : 1px;
                     border-color: cancel_focus.has-focus ? #eef5fa : #26323b;
@@ -135,7 +146,11 @@ component ConfirmationPage inherits Rectangle {
                     cancel_touch := TouchArea {
                         width: parent.width;
                         height: parent.height;
-                        clicked => { Desk.action("confirm", "no"); }
+                        changed pressed => { if (cancel_touch.pressed) { cancel_focus.down-key = ""; } }
+                        clicked => {
+                            cancel_focus.down-key = "";
+                            Desk.action("confirm", "no");
+                        }
                     }
                 }
             }
@@ -152,35 +167,57 @@ component ConfirmationPage inherits Rectangle {
     }
 }
 
+// OpenAI-Codex_AboutFitAI
 component AboutPage inherits Rectangle {
     background: #0c1014;
-    VerticalLayout {
-        padding: 20px;
-        spacing: 12px;
-        Text {
-            text: Desk.tx("About ShadowPlayer", "About ShadowPlayer", "關於 ShadowPlayer", "關於 ShadowPlayer", "关于 ShadowPlayer");
-            color: #eef5fa;
-            font-size: 24px;
-            font-weight: 700;
-            wrap: word-wrap;
+    about_scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        content-width: about_content.width;
+        content-height: max(self.height, about_content.preferred-height);
+        about_content := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: max(about_scroll.width, self.min-width);
+            height: self.preferred-height;
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: Desk.tx("About ShadowPlayer", "About ShadowPlayer", "關於 ShadowPlayer", "關於 ShadowPlayer", "关于 ShadowPlayer");
+                color: #eef5fa;
+                font-size: 24px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Desk.tx("ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1");
+                color: #eef5fa;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Desk.tx("KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial");
+                color: #a8bbc5;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Desk.tx("Made with Slint", "Made with Slint", "使用 Slint 製作", "使用 Slint 製作", "使用 Slint 制作");
+                color: #a8bbc5;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                // Match the standard widget palette in both system color schemes.
+                background: Palette.background;
+                min-height: about_layout.min-height;
+                preferred-height: about_layout.preferred-height;
+                vertical-stretch: 0;
+                about_layout := VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    padding: 8px;
+                    AboutSlint { }
+                }
+            }
         }
-        Text {
-            text: Desk.tx("ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1");
-            color: #eef5fa;
-            wrap: word-wrap;
-        }
-        Text {
-            text: Desk.tx("KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial");
-            color: #a8bbc5;
-            wrap: word-wrap;
-        }
-        Text {
-            text: Desk.tx("Made with Slint", "Made with Slint", "使用 Slint 製作", "使用 Slint 製作", "使用 Slint 制作");
-            color: #a8bbc5;
-            wrap: word-wrap;
-        }
-        AboutSlint { }
-        Rectangle { vertical-stretch: 1; background: transparent; }
     }
 }
 

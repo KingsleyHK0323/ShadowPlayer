@@ -1470,11 +1470,17 @@ export component VideoLearning inherits Rectangle {
                     spacing: 8px;
                     VideoHeading { text: Desk.tx("Storage references", "Storage references", "儲存引用", "儲存引用", "存储引用"); }
                     VideoCopy {
-                        text: Desk.tx("This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "This links to the original video without copying it. Keep it or reconnect the same file to review it later.", "只連結原始影片，不會複製影片。如需日後重看，請保留原片或重新連結同一檔案。", "僅連結原始影片，不會複製影片。若要日後回看，請保留原片或重新連結同一檔案。", "仅链接原始视频，不会复制视频。若要日后回看，请保留原片或重新链接同一文件。");
+                        text: Desk.tx("Links do not copy the original. Keep or reconnect the same file. Analysis needs separate area authorization.", "Links do not copy the original. Keep or reconnect the same file. Analysis needs separate area authorization.", "只連結原片，不會複製。請保留或重新連結同一檔案。分析須另行授權範圍。", "僅連結原片，不會複製。請保留或重新連結同一檔案。分析須另行授權範圍。", "仅链接原片，不会复制。请保留或重新链接同一文件。分析须另行授权范围。");
+                    }
+                    // OpenAI-Codex_VS_Designer02: Sizes are not a live scan.
+                    VideoCopy {
+                        text: Desk.tx("Sizes are not live. Deletion review rechecks the original.", "Sizes are not live. Deletion review rechecks the original.", "大小並非即時掃描。檢視刪除時會再次核對原片。", "大小並非即時掃描。檢視刪除時會再次核對原片。", "大小并非实时扫描。审阅删除时会再次核对原片。");
                     }
                     for item[index] in root.storage-items : VideoRow {
                         title: item.title;
-                        detail: (index == root.storage-index && !root.recovery-blocked) ? "\{item.path}\n\{item.size}\n\{item.references}" : "\{item.size}\n\{item.references}";
+                        detail: Desk.tx("Last checked size (bytes)", "Last checked size (bytes)", "最近核對的大小（位元組）", "最近核對的大小（位元組）", "上次核对的大小（字节）") + ": " + item.size + " · " +
+                            Desk.tx("Registered references", "Registered references", "已登記引用", "已登記參照", "已登记引用") + ": " + item.references +
+                            ((index == root.storage-index && !root.recovery-blocked) ? "\n" + item.path : "");
                         status: "";
                         selected: index == root.storage-index;
                         available: !root.busy;
@@ -1592,11 +1598,11 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.begin-recovery(); }
                     }
                     if root.recovery-blocked && !root.recovery-ready : VideoCopy {
-                        text: Desk.tx("Keep the original, temporary file and workspace. Inspect them manually. Do not retry or delete here.",
-                            "Keep the original, temporary file and workspace. Inspect them manually. Do not retry or delete here.",
-                            "請保留原片、暫存檔及工作區並手動核對。請勿在此重送或刪除。",
-                            "請保留原片、暫存檔及工作區並手動核對。請勿在此重送或刪除。",
-                            "请保留原片、临时文件和工作区并手动核对。请勿在此重试或删除。");
+                        text: Desk.tx("Keep the workspace, original and any temporary files. In the original folder, show hidden files and look for .shadowplayer-stage- followed by 32 hex digits. It may be absent. Never rely on the name alone. Do not delete, rename or retry.",
+                            "Keep the workspace, original and any temporary files. In the original folder, show hidden files and look for .shadowplayer-stage- followed by 32 hex digits. It may be absent. Never rely on the name alone. Do not delete, rename or retry.",
+                            "請保留工作區、原片及暫存檔。在原片資料夾顯示隱藏檔，尋找 .shadowplayer-stage- 開頭、後接 32 位十六進位字元的檔案；它可能不存在。勿只憑檔名判定，亦勿刪除、改名或重試。",
+                            "請保留工作區、原片及暫存檔。在原片資料夾顯示隱藏檔，尋找 .shadowplayer-stage- 開頭、後接 32 位十六進位字元的檔案；它可能不存在。勿只憑檔名判定，亦勿刪除、改名或重試。",
+                            "请保留工作区、原片和临时文件。在原片文件夹显示隐藏文件，查找以 .shadowplayer-stage- 开头、后接 32 位十六进制字符的文件；它可能不存在。勿仅凭文件名判断，也勿删除、改名或重试。");
                         color: #ffce8d;
                         wrap: word-wrap;
                     }
@@ -1613,13 +1619,13 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.begin-review("review-unlink", "\{root.storage-index}"); }
                     }
                     VideoButton {
-                        caption: Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除");
+                        caption: Desk.tx("Review memory cache clearing", "Review memory cache clearing", "檢視清除記憶體快取", "檢視清除記憶體快取", "查看清除内存缓存");
                         available: root.verified && root.game-selected && root.can-clear-cache && !root.recovery-blocked && !Desk.confirming && root.review-stage == 0 && !root.busy && !root.review-pending &&
                             root.storage-index >= 0 && root.storage-index < root.storage-items.length;
                         invoke => { root.begin-review("review-clear-cache", "\{root.storage-index}"); }
                     }
                     VideoCopy {
-                        text: Desk.tx("Unlinking removes the reference. Clearing cache removes cached data. Neither deletes the original video. Deleting the original is permanent.", "Unlinking removes the reference. Clearing cache removes cached data. Neither deletes the original video. Deleting the original is permanent.", "解除引用只移除引用，清除快取只移除快取資料，兩者都不會刪除原片。刪除原片屬永久操作。", "解除參照只移除參照，清除快取只移除快取資料，兩者都不會刪除原片。刪除原片屬永久操作。", "解除引用只移除引用，清除缓存只移除缓存数据，两者都不会删除原片。删除原片是永久操作。");
+                        text: Desk.tx("Unlink removes the reference. Clearing memory cache removes temporary data only. Neither deletes the original. Deleting the original is permanent.", "Unlink removes the reference. Clearing memory cache removes temporary data only. Neither deletes the original. Deleting the original is permanent.", "解除只移除引用。清除記憶體快取只移除暫存資料。兩者都不會刪除原片。刪除原片是永久操作。", "解除只移除參照。清除記憶體快取只移除暫存資料。兩者都不會刪除原片。刪除原片是永久操作。", "解除只移除引用。清除内存缓存只移除临时数据。两者都不会删除原片。删除原片是永久操作。");
                     }
                     VideoCopy {
                         text: Desk.tx("On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "On Linux, deleting an original requires a private source directory owned by your account, with owner write and search access and no group or other access. Read-only originals and sources shared by games cannot be deleted here.", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，刪除原片需要由目前帳戶擁有的私有來源目錄，擁有者須可寫入及搜尋，群組與其他人不可存取。唯讀原片與遊戲共用的來源無法在此刪除。", "在 Linux，删除原片需要由当前账户拥有的私有来源目录，所有者须有写入和搜索权限，组和其他人不可访问。只读原片与游戏共享的来源无法在此删除。");
@@ -1659,7 +1665,7 @@ export component VideoLearning inherits Rectangle {
                           root.review-kind == "recovery" ? Desk.tx("Review recovery", "Review recovery", "檢視復原", "檢視復原", "审阅恢复") :
                           root.review-kind == "delete_source" ? Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片") :
                           root.review-kind == "unlink_reference" ? Desk.tx("Review unlink", "Review unlink", "檢視解除引用", "檢視解除引用", "审阅解除引用") :
-                          root.review-kind == "clear_cache" ? Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除") :
+                          root.review-kind == "clear_cache" ? Desk.tx("Review memory cache clearing", "Review memory cache clearing", "檢視清除記憶體快取", "檢視清除記憶體快取", "查看清除内存缓存") :
                           root.review-kind == "merge" ? Desk.tx("Review merge", "Review merge", "檢視合併", "檢視合併", "审阅合并") :
                           root.review-kind == "reload" ? Desk.tx("Review reload", "Review reload", "檢視重載", "檢視重新載入", "审阅重载") :
                           Desk.tx("Review unavailable", "Review unavailable", "無法檢視", "無法檢視", "无法审阅");
@@ -1669,24 +1675,32 @@ export component VideoLearning inherits Rectangle {
                     vertical-stretch: 1;
                     min-height: 0px;
                     content-width: self.width;
-                    content-height: max(self.height, review_content.preferred-height + 8px);
+                    content-height: max(self.height, review_content.preferred-height + (root.review-kind == "delete_source" ? 4px : 8px));
                     review_content := VerticalLayout {
                         x: 6px;
                         y: 0px;
                         width: max(1px, review-scroll.width - 24px);
                         height: self.preferred-height;
-                        spacing: 6px;
+                        spacing: root.review-kind == "delete_source" ? 3px : 6px;
                         if root.review-kind != "recovery" : VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
+                        if root.review-kind != "recovery" : VideoCopy { text: root.review-detail; wrap: char-wrap; }
                         if root.review-kind == "delete_source" : VideoCopy {
-                            text: Desk.tx("Only the listed original is permanently deleted. Saved features, annotations and exports remain. The deleted original cannot be replayed locally.",
-                                "Only the listed original is permanently deleted. Saved features, annotations and exports remain. The deleted original cannot be replayed locally.",
-                                "只會永久刪除所列原片。已儲存的特徵、標註及匯出檔會保留。刪除後無法在本機回播該原片。",
-                                "只會永久刪除所列原片。已儲存的特徵、標註及匯出檔會保留。刪除後無法在本機重播該原片。",
-                                "只会永久删除所列原片。已保存的特征、标注和导出文件会保留。删除后无法在本地回放该原片。");
+                            text: Desk.tx("Saved results remain. The deleted original cannot be replayed locally.",
+                                "Saved results remain. The deleted original cannot be replayed locally.",
+                                "已儲存的成果會保留。刪除後無法在本機回播原片。",
+                                "已儲存的成果會保留。刪除後無法在本機重播原片。",
+                                "已保存的成果会保留。删除后无法在本地回放原片。");
                             color: #ffce8d;
                             wrap: word-wrap;
                         }
-                        if root.review-kind != "recovery" : VideoCopy { text: root.review-detail; wrap: char-wrap; }
+                        if root.review-kind == "clear_cache" : VideoCopy {
+                            text: Desk.tx("Only temporary memory data is cleared. No disk space is freed; the original stays.",
+                                "Only temporary memory data is cleared. No disk space is freed; the original stays.",
+                                "只清除記憶體暫存，不會釋放磁碟空間或刪除原片。",
+                                "只清除記憶體暫存，不會釋放磁碟空間或刪除原片。",
+                                "只清除内存临时数据，不会释放磁盘空间或删除原片。");
+                            wrap: word-wrap;
+                        }
                         if root.review-kind == "recovery" && root.recovery-current && !root.review-invalid : VideoCopy {
                             text: Desk.tx("Original and temporary locations", "Original and temporary locations", "原片及暫存位置", "原片及暫存位置", "原片和临时位置");
                             color: #ffce8d;
@@ -1727,11 +1741,11 @@ export component VideoLearning inherits Rectangle {
                 }
                 if root.review-kind == "delete_source" : VideoCopy {
                     vertical-stretch: 0;
-                    text: Desk.tx("Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
-                        "Back up the original yourself before deleting. ShadowPlayer does not make a backup.",
-                        "刪除前請自行備份原片。ShadowPlayer 不會建立備份。",
-                        "刪除前請自行備份原片。ShadowPlayer 不會建立備份。",
-                        "删除前请自行备份原片。ShadowPlayer 不会创建备份。");
+                    text: Desk.tx("Back up the original yourself. ShadowPlayer makes no backup.",
+                        "Back up the original yourself. ShadowPlayer makes no backup.",
+                        "請自行備份原片。ShadowPlayer 不會備份。",
+                        "請自行備份原片。ShadowPlayer 不會備份。",
+                        "请自行备份原片。ShadowPlayer 不会备份。");
                     color: #ffce8d;
                     wrap: word-wrap;
                 }
@@ -1741,11 +1755,19 @@ export component VideoLearning inherits Rectangle {
                 }
                 if root.review-kind == "delete_source" && root.review-stage == 1 : VideoCopy {
                     vertical-stretch: 0;
-                    text: Desk.tx("Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "Step 1 of 2. Check the full path. Continue to final confirmation; nothing is deleted yet.", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核對完整路徑。繼續至最後確認，此時尚未刪除。", "第 1 步，共 2 步。核对完整路径。继续至最终确认，此时尚未删除。");
+                    text: Desk.tx("Step 1 of 2. Check the path. Nothing is deleted yet.",
+                        "Step 1 of 2. Check the path. Nothing is deleted yet.",
+                        "第 1 步，共 2 步。核對路徑，尚未刪除。",
+                        "第 1 步，共 2 步。核對路徑，尚未刪除。",
+                        "第 1 步，共 2 步。核对路径，尚未删除。");
                 }
                 if root.review-stage == 2 : VideoCopy {
                     vertical-stretch: 0;
-                    text: Desk.tx("Step 2 of 2. Permanently delete the original at the listed path. This cannot be undone.", "Step 2 of 2. Permanently delete the original at the listed path. This cannot be undone.", "第 2 步，共 2 步。永久刪除所列路徑的原片，無法復原。", "第 2 步，共 2 步。永久刪除所列路徑的原片，無法復原。", "第 2 步，共 2 步。永久删除所列路径的原片，无法撤销。");
+                    text: Desk.tx("Step 2 of 2. Delete the listed original permanently. This cannot be undone.",
+                        "Step 2 of 2. Delete the listed original permanently. This cannot be undone.",
+                        "第 2 步，共 2 步。永久刪除所列原片，無法復原。",
+                        "第 2 步，共 2 步。永久刪除所列原片，無法復原。",
+                        "第 2 步，共 2 步。永久删除所列原片，无法撤销。");
                     color: #ffce8d;
                 }
                 HorizontalLayout {
@@ -1797,3 +1819,4 @@ export component VideoLearning inherits Rectangle {
 }
 // OpenAI-Codex_VS_Designer01
 // OpenAI-Codex_RecheckSurfaceAH
+// OpenAI-Codex_StorageSurfaceAI

@@ -6,6 +6,7 @@ OpenAI-Codex_SavedResultWireAB
 OpenAI-Codex_SavedResultWireAC
 OpenAI-Codex_ColdEngineAE
 OpenAI-Codex_ColdUnboundAG
+OpenAI-Codex_RelinkJourneyAI
 """
 
 from hashlib import sha256
@@ -514,7 +515,8 @@ class StudioStorageWireTests(unittest.TestCase):
                     "action": action, "value": value, "edits": edits or {},
                     "payload": payload or {}, "language": "en-US", "game_id": game})
 
-            # OpenAI-Codex_ColdUnboundAG: A remaining registered path requires independent verification.
+            # OpenAI-Codex_ColdUnboundAG
+OpenAI-Codex_RelinkJourneyAI: A remaining registered path requires independent verification.
             unbound_notice = ("Export saved and read back. Independent source binding could not be verified. "
                               "Keep the export and inspect the source before managing it.")
 
@@ -725,6 +727,42 @@ class StudioStorageWireTests(unittest.TestCase):
                 process_open(second_engine)
                 process_reload(second_engine, process_export, process_bytes)
                 process_denied(second_engine)
+                # OpenAI-Codex_RelinkJourneyAI: A new path requires an explicit relink.
+                # Only the synthetic bytes created by this hosted fixture are used.
+                replacement = root / "relinked-synthetic.mp4"
+                self.assertTrue(not replacement.exists(), "relink_destination")
+                with replacement.open("xb") as stream:
+                    self.assertEqual(stream.write(_SYNTHETIC), len(_SYNTHETIC))
+                self.assertTrue(sha256(_cold_file(replacement)).hexdigest() == digest, "relink_fixture")
+                before = cold_video(second_engine, "select-storage", "0")
+                no_grant(before)
+                self.assertTrue(before["storage_items"][0]["title"] == job["clip_id"]
+                                and before["storage_items"][0]["path"] == "", "relink_selection")
+                linked = cold_video(second_engine, "relink",
+                                    payload={"clip_sha256": digest, "path": str(replacement)})
+                self.assertTrue(linked.get("status_code") == "saved" and "confirmation" not in linked,
+                                "relink_saved")
+                no_grant(linked)
+                selected = cold_video(second_engine, "select-clip", "0")
+                no_grant(selected)
+                item = selected["storage_items"][0]
+                self.assertTrue(item["title"] == job["clip_id"] and item["clip_sha256"] == digest
+                                and item["path"] == str(replacement)
+                                and selected["clips"][0]["path"] == str(replacement), "relink_identity")
+                self.assertTrue(selected["moments"] == [] and selected["can_analyze"] is False
+                                and selected["observations"] == before["observations"], "relink_no_grant")
+                result = cold_video(second_engine, "predict", payload={"evidence_id": evidence})
+                self.assertTrue(result.get("prediction") == prediction, "relink_prediction")
+                seek = cold_video(second_engine, "seek", "0.5", edits=_AREA)
+                no_grant(seek)
+                self.assertTrue("preview_job" not in seek and "job" not in seek, "relink_no_preview")
+                cold_video(second_engine, "select-storage", "0")
+                denied = cold_video(second_engine, "review-delete", "0")
+                self.assertTrue("confirmation" not in denied and denied["can_delete_original"] is False,
+                                "relink_no_delete")
+                no_grant(denied)
+                self.assertTrue(_cold_file(replacement) == _SYNTHETIC and not source.exists(),
+                                "relink_source_unchanged")
             self.assertTrue(second_engine.exited, "cold_engine_stop")
             self.assertTrue(_cold_file(process_export) == process_bytes
                             and _cold_file(archive) == original_export

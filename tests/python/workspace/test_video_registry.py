@@ -1,5 +1,6 @@
 """Hosted synthetic checks for the video registry and durable removal journal."""
 
+# OpenAI-Codex_ReceiptGuardAI
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_VideoResultBounded58
 # OpenAI-Codex_SourceCode03
@@ -268,6 +269,136 @@ class VideoRegistryTests(unittest.TestCase):
                 tx.reference_rows()
             with self.assertRaisesRegex(StorageError, "registry_changed"):
                 tx.snapshot()
+
+
+    def _bind_reference_peer(self, *, nested=False):
+        self.bind()
+        game, clip = self.repo.create_game("Synthetic peer"), uuid4().hex
+        folder = self.root / "peer-dir" if nested else self.root
+        if nested:
+            folder.mkdir()
+        path = folder / "peer.mp4"
+        data = b"\x00\x00\x00\x18ftypisom" + b"synthetic peer"
+        path.write_bytes(data)
+        digest = sha256(data).hexdigest()
+        state = native_video._empty()
+        state["clips"] = [{"id": clip, "sha256": digest, "path": str(path),
+                            "start": 0, "end": 1000, "masks": [], "area": None}]
+        self.repo.write(game, "video", 0, state, "Synthetic peer")
+        self.assertEqual(self.storage.bind_source(self.repo, game, clip, str(path), digest)["status"], "ok")
+        return path, self.root / "peer-original.mp4"
+
+    def test_delete_rechecks_peer_at_each_confirmation_and_after_staging(self):
+        from shadowplayer_worker.workspace import video_storage_io as io
+
+        peer, saved = self._bind_reference_peer()
+
+        def replace_peer():
+            peer.rename(saved)
+            peer.write_bytes(b"synthetic replacement")
+
+        def restore_peer():
+            peer.unlink()
+            saved.rename(peer)
+
+        # A changed peer prevents even the first challenge.
+        replace_peer()
+        denied = self.call("review-delete")
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        restore_peer()
+
+        first = self.call("review-delete")
+        self.assertEqual(first["status"], "confirm")
+        replace_peer()
+        denied = self.call("confirm-review", first["token"])
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        self.assertEqual(self.call("confirm-review", first["token"])["error"], "invalid_token")
+        restore_peer()
+
+        first = self.call("review-delete")
+        second = self.call("confirm-review", first["token"])
+        self.assertEqual(second["stage"], "delete_source")
+        replace_peer()
+        denied = self.call("confirm-review", second["token"])
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        restore_peer()
+
+        # A final-stage failure retires the result binding. Rebind explicitly.
+        self.assertEqual(self.storage.bind_result(self.repo, self.game, str(self.archive))["status"], "ok")
+
+        first = self.call("review-delete")
+        second = self.call("confirm-review", first["token"])
+        move = io._StagedFile.move
+
+        def move_then_change(staged):
+            move(staged)
+            replace_peer()
+
+        with patch.object(io._StagedFile, "move", move_then_change):
+            denied = self.call("confirm-review", second["token"])
+        self.assertEqual((denied["status"], denied["error"]), ("error", "original_restored"))
+        self.assertTrue(self.source.exists())
+        self.assertTrue(self.archive.exists())
+        self.assertEqual(peer.read_bytes(), b"synthetic replacement")
+        restore_peer()
+        self.assertEqual(self.call("confirm-review", second["token"])["error"], "invalid_token")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux no-follow identity checks")
+    def test_delete_rejects_linked_peer_and_linked_parent(self):
+        peer, saved = self._bind_reference_peer(nested=True)
+        peer.rename(saved)
+        peer.symlink_to(saved)
+        denied = self.call("review-delete")
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        peer.unlink()
+        saved.rename(peer)
+
+        os.link(peer, saved)
+        denied = self.call("review-delete")
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        saved.unlink()
+
+        folder = peer.parent
+        moved = self.root / "peer-dir-original"
+        folder.rename(moved)
+        folder.symlink_to(moved, target_is_directory=True)
+        denied = self.call("review-delete")
+        self.assertEqual((denied["status"], denied["error"]), ("error", "reference_identity"))
+        folder.unlink()
+        moved.rename(folder)
+        first = self.call("review-delete")
+        self.assertEqual(first["status"], "confirm")
+        self.assertEqual(self.call("cancel-review", first["token"])["status"], "cancelled")
+        self.assertTrue(self.source.exists())
+        self.assertTrue(self.archive.exists())
+
+    def test_peer_change_after_commit_retains_the_staged_original(self):
+        from shadowplayer_worker.workspace import video_registry as registry_api
+
+        peer, saved = self._bind_reference_peer()
+        first = self.call("review-delete")
+        second = self.call("confirm-review", first["token"])
+        commit = registry_api._Transaction.commit
+
+        def commit_then_change(tx, *args, **kwargs):
+            commit(tx, *args, **kwargs)
+            peer.rename(saved)
+            peer.write_bytes(b"synthetic replacement")
+
+        with patch.object(registry_api._Transaction, "commit", commit_then_change):
+            result = self.call("confirm-review", second["token"])
+        self.assertEqual((result["status"], result["error"]), ("error", "committed_stage_retained"))
+        registry, _ = self.storage._registry(self.repo)
+        with registry.transaction() as tx:
+            pending = tx.pending_intents()
+        self.assertEqual(len(pending), 1)
+        intent, state = pending[0]
+        self.assertEqual(state, "committed")
+        self.assertTrue(Path(intent.staging_path).exists())
+        self.assertFalse(self.source.exists())
+        self.assertTrue(self.archive.exists())
+        self.assertEqual(peer.read_bytes(), b"synthetic replacement")
+        self.assertEqual(self.call("confirm-review", second["token"])["error"], "invalid_token")
 
     def test_two_confirmations_preserve_result_and_allow_explicit_relink(self):
         self.bind()

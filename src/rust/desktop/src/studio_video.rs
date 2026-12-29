@@ -1,4 +1,5 @@
 // OpenAI-Codex_RecheckHostAH
+// OpenAI-Codex_AreaHostAI
 // OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
 // OpenAI-Codex_VideoLanguageAE
@@ -37,7 +38,7 @@ use serde_json::{json, Value};
 use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use std::path::{Path, PathBuf};
-use video_features::{FrameFeature, RegionCue, RegionScope};
+use video_features::{FrameFeature, PatchCues, RegionCue, RegionScope};
 use std::thread::{self, JoinHandle};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -105,6 +106,10 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
         "m_export_portable" => ["Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "Portable export saved and read back. No verifiable source binding is available. Reload this file to review it. This export grants no deletion permission.", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重載此檔以審閱；本次匯出不授予刪除權限。", "可攜成果已匯出並讀回。沒有可核實的來源綁定。可重新載入此檔案以檢視；本次匯出不授予刪除權限。", "可携成果已导出并读回。没有可核实的来源绑定。可重新加载此文件以审阅；本次导出不授予删除权限。"],
         "m_export_unbound" => ["Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "Export saved and read back. Independent source binding could not be verified. Keep the export and inspect the source before managing it.", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔，管理來源前先檢查來源。", "成果已匯出並讀回，但無法核實獨立來源綁定。請保留匯出檔案，管理來源前先檢查來源。", "成果已导出并读回，但无法核实独立来源绑定。请保留导出文件，管理来源前先检查来源。"],
         "m_unbound" => ["Changes were saved, but storage could not be verified. Relink the source before managing it.", "Changes were saved, but storage could not be verified. Relink the source before managing it.", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "變更已儲存，但無法核實儲存來源。管理前請重新連結來源。", "更改已保存，但无法核实存储来源。管理前请重新关联来源。"],
+        "local_error" => ["The video operation could not be verified. Review the selection again.", "The video operation could not be verified. Review the selection again.", "無法核實影片操作，請重新檢視選取項目。", "無法核實影片操作，請重新檢視選取項目。", "无法核实视频操作，请重新查看所选项目。"],
+        "local_add_unknown" => ["The save could not be verified. Check the workspace before adding files again.", "The save could not be verified. Check the workspace before adding files again.", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "無法核實儲存結果。再次新增檔案前請先檢查工作區。", "无法核实保存结果。再次添加文件前请先检查工作区。"],
+        "local_export_unknown" => ["Export outcome is unknown. Check the destination before restarting the app.", "Export outcome is unknown. Check the destination before restarting the app.", "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "导出结果未知。重启程序前请先检查目标文件。"],
+        "local_write_unknown" => ["The write outcome is unknown. Reopen the video page to check the saved state.", "The write outcome is unknown. Reopen the video page to check the saved state.", "寫入結果不明。請重新開啟影片頁以核對已儲存狀態。", "寫入結果不明。請重新開啟影片頁以核對已儲存狀態。", "写入结果未知。请重新打开视频页以核对已保存状态。"],
         _ => return None,
     };
     Some(words.get(usize::try_from(lang).unwrap_or(0)).copied().unwrap_or(words[0]))
@@ -114,6 +119,8 @@ fn video_word(lang: i32, key: &str) -> Option<&'static str> {
 struct StatusDisplay { key: &'static str, counts: Option<(u64, u64)>, shown: String }
 
 impl StatusDisplay {
+    fn still_shown(&self, current: &str) -> bool { self.shown == current }
+
     fn render(&self, lang: i32) -> Option<String> {
         let text = video_word(lang, self.key)?.to_owned();
         if self.key == "m_analyzed" {
@@ -762,7 +769,7 @@ fn visual_generation_current(requested: Option<u64>, current: u64, focused: bool
 struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
-    reference: Option<ReferenceTarget>, cue_scope: Option<RegionScope>, ingest_cues: Vec<Option<RegionCue>>,
+    reference: Option<ReferenceTarget>, cue_scope: Option<RegionScope>, ingest_cues: Vec<Option<RegionCue>>, ingest_patches: Vec<PatchCues>,
     ingest_first_ms: Option<u64>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
     batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
@@ -773,7 +780,7 @@ struct Pending {
 #[derive(Clone)]
 struct DecodedEvidence {
     grant: Grant, epoch: u64, job: Job, interval: (u64, u64), area_revision: i64, at_ms: u64,
-    metrics: (u16, Option<i32>, Option<i32>), cue: Option<(RegionScope, Option<RegionCue>, u64)>,
+    metrics: (u16, Option<i32>, Option<i32>), cue: Option<(RegionScope, Option<RegionCue>, u64)>, patches: PatchCues,
 }
 
 // A local epoch is tied to one authorized analysis and is never reused by this host.
@@ -825,12 +832,32 @@ fn cue_batch_valid(scope: Option<RegionScope>, first: Option<u64>, times: &[u64]
         })
 }
 
+// Patches remain local to the sampled frame. The sampler checked the actual
+// preceding decoded timestamp before selection, not the preceding retained row.
+fn patch_at_valid(patches: PatchCues, at: u64, first: u64, interval: (u64, u64),
+                  rect: [u32; 4], central: Option<RegionCue>) -> bool {
+    patches.valid_for(Rect { x:rect[0], y:rect[1], w:rect[2], h:rect[3] })
+        && at >= first && at < interval.1 && first >= interval.0
+        && patches.0.iter().flatten().all(|p|
+            central.map_or(true, |c| c.elapsed_ms == p.motion.elapsed_ms)
+                && at.checked_sub(p.motion.elapsed_ms).is_some_and(|t| t >= first && t < at))
+}
+
+fn patch_batch_valid(p: &Pending, interval: (u64, u64), rect: [u32; 4]) -> bool {
+    if p.cue_scope.is_none() { return p.ingest_patches.is_empty(); }
+    let Some(first) = p.ingest_first_ms else { return false; };
+    p.ingest_patches.len() == p.ingest_times.len() && p.ingest_cues.len() == p.ingest_times.len()
+        && p.ingest_times.iter().zip(&p.ingest_cues).zip(&p.ingest_patches)
+            .all(|((&at, &central), &patches)| patch_at_valid(patches, at, first, interval, rect, central))
+}
+
 fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Option<Vec<DecodedEvidence>> {
     let job = p.job.as_ref()?;
     let interval = supported_interval(&p.edits.clip_start, &p.edits.clip_end)?;
     let revision = scope_revision(old)?;
     let retained = fresh.extra.get("analysis_counts")?.get("retained")?.as_u64()?;
     if !cue_batch_valid(p.cue_scope, p.ingest_first_ms, &p.ingest_times, &p.ingest_cues, interval, job.rect)
+        || !patch_batch_valid(p, interval, job.rect)
         || p.action != "ingest" || !p.write || fresh.status_code != view::StatusCode::Analyzed
         || scope_revision(fresh) != Some(revision) || retained != p.ingest_times.len() as u64
         || p.ingest_times.is_empty() || p.ingest_times.len() > job.review_budget
@@ -842,6 +869,7 @@ fn decoded_ingest(p: &Pending, old: &View, fresh: &View, grant: &Grant) -> Optio
     Some(p.ingest_times.iter().zip(&p.ingest_metrics).enumerate().map(|(i, (at_ms, metrics))| DecodedEvidence {
         grant:grant.clone(), epoch:p.epoch, job:job.clone(), interval, area_revision:revision, at_ms:*at_ms, metrics:*metrics,
         cue:p.cue_scope.and_then(|scope| p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))),
+        patches:p.ingest_patches.get(i).copied().unwrap_or_default(),
     }).collect())
 }
 
@@ -903,6 +931,7 @@ fn rechecked_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant, basi
         || p.ingest_times.iter().any(|t| *t < interval.0 || *t >= interval.1)
         || p.ingest_times.windows(2).any(|w| w[0] >= w[1])
         || !cue_batch_valid(p.cue_scope, p.ingest_first_ms, &p.ingest_times, &p.ingest_cues, interval, job.rect)
+        || !patch_batch_valid(p, interval, job.rect)
         || p.context != basis.context || p.epoch != basis.epoch || *grant != basis.grant
         || !same_observation_scope(&p.edits, &basis.edits) || revision != basis.revision
         || scope_revision(fresh) != Some(revision) || !same_recheck_job(&basis.job, job)
@@ -913,7 +942,8 @@ fn rechecked_evidence(p: &Pending, old: &View, fresh: &View, grant: &Grant, basi
     let decoded: Vec<_> = p.ingest_times.iter().zip(&p.ingest_metrics).enumerate().map(|(i,(at,metrics))|
         DecodedEvidence { grant:grant.clone(), epoch:p.epoch, job:job.clone(), interval, area_revision:revision,
             at_ms:*at, metrics:*metrics, cue:p.cue_scope.and_then(|scope|
-                p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))) }).collect();
+                p.ingest_first_ms.map(|first| (scope, p.ingest_cues[i], first))),
+            patches:p.ingest_patches.get(i).copied().unwrap_or_default() }).collect();
     let mut reviews = Vec::new();
     for id in ids {
         let id = id.as_str()?;
@@ -1322,7 +1352,7 @@ impl VideoHost {
         if self.busy() || worker.busy() || self.review.is_some()
             || !self.view.as_ref().is_some_and(|v| v.can_recheck() && v.observation_index == -1)
             || !self.recheck_live(ui, self.recheck_serial) || !self.available_moments(ui).is_empty()
-        { Self::error(ui); return; }
+        { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return; }
         if self.submit(ui, worker, "analyze", "", json!({"review_only":true}), false, None, None) {
             if let Some(p) = self.pending.as_mut() { p.recheck = Some(self.recheck_serial); }
             ui.global::<Studio>().set_v_can_recheck(false);
@@ -1373,7 +1403,7 @@ impl VideoHost {
         if self.context.as_ref() == Some(&p.context) && self.epoch == p.epoch {
             self.clear_cues(ui); Self::clear_preview(ui);
             ui.global::<Studio>().set_v_can_recheck(false);
-            if live { Self::error(ui); }
+            if live { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
         }
     }
 
@@ -1393,7 +1423,7 @@ impl VideoHost {
 
     fn clear_visual_cues(&mut self, ui: &DeskWindow) {
         self.cue_session = None;
-        for d in &mut self.decoded_evidence { d.cue = None; }
+        for d in &mut self.decoded_evidence { d.cue = None; d.patches = PatchCues::default(); }
         self.published_cues.clear(); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
     }
@@ -1413,14 +1443,16 @@ impl VideoHost {
             if matches.next().is_some() || d.metrics != (moment.change_milli, moment.dx, moment.dy) { return None; }
             let (scope, cue, first) = d.cue?;
             if scope != session.scope || moment.frame_ms < first { return None; }
-            if moment.frame_ms == first { return cue.is_none().then_some(view::LocalCue::NoHistory); }
-            match cue {
-                Some(c) if cue_valid(c, moment.frame_ms, d.interval, d.job.rect)
-                    && moment.frame_ms.checked_sub(c.elapsed_ms).is_some_and(|t| t >= first) =>
-                        Some(view::LocalCue::Estimate(c)),
-                None => Some(view::LocalCue::Unknown),
-                _ => None,
+            if moment.frame_ms == first {
+                return (cue.is_none() && d.patches == PatchCues::default()).then_some(view::LocalCue::NoHistory);
             }
+            if cue.is_some_and(|c| !cue_valid(c, moment.frame_ms, d.interval, d.job.rect)
+                || !moment.frame_ms.checked_sub(c.elapsed_ms).is_some_and(|t| t >= first))
+                || !patch_at_valid(d.patches, moment.frame_ms, first, d.interval, d.job.rect, cue)
+            { return None; }
+            if d.patches != PatchCues::default() {
+                Some(view::LocalCue::Patches(cue, d.patches))
+            } else { Some(cue.map_or(view::LocalCue::Unknown, view::LocalCue::Estimate)) }
         };
         resolve().unwrap_or(view::LocalCue::NoHistory)
     }
@@ -1755,7 +1787,7 @@ impl VideoHost {
     fn begin_batch(&mut self, ui: &DeskWindow) {
         let Some(context) = self.context.clone() else { return; };
         let Some(v) = self.view.as_ref().filter(|v| v.can_edit && !v.busy) else {
-            Self::error(ui); return;
+            self.status_display = Some(StatusDisplay::local(ui, "local_error")); return;
         };
         let edits = Edits::read(ui);
         let draft = batch_draft(ui);
@@ -1783,16 +1815,16 @@ impl VideoHost {
         if !current { return; }
         let output = match result {
             Ok(output) if batch_output_matches(&work.plan, &output) => output,
-            Ok(_) => { Self::error(ui); return; }
+            Ok(_) => { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return; }
             Err(error) => { self.status_display = batch_notice(ui, error); return; }
         };
         if self.busy() || worker.busy() || self.review.is_some() || self.faulted {
-            Self::error(ui); return;
+            self.status_display = Some(StatusDisplay::local(ui, "local_error")); return;
         }
         let clips: Vec<Value> = output.clips.iter().map(|c|
             json!({"path":c.path, "clip_sha256":c.clip_sha256})).collect();
         if !self.submit(ui, worker, "add-clips", "", json!({"clips":clips}), true, None, None) {
-            Self::error(ui); return;
+            self.status_display = Some(StatusDisplay::local(ui, "local_error")); return;
         }
         // Submission is the write boundary. Never cancel or submit it again.
         if let Some(p) = self.pending.as_mut() {
@@ -1846,13 +1878,6 @@ impl VideoHost {
         s.set_v_batch_summary(summary);
     }
 
-    fn error(ui: &DeskWindow) {
-        let s = ui.global::<Studio>();
-        s.set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(), "The video operation could not be verified. Review the selection again.",
-            "The video operation could not be verified. Review the selection again.",
-            "無法核實影片操作，請重新檢視選取項目。", "無法核實影片操作，請重新檢視選取項目。",
-            "无法核实视频操作，请重新查看所选项目。"));
-    }
     fn uncertain_write(&mut self, ui: &DeskWindow, p: &Pending) {
         self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         self.clear_cues(ui);
@@ -1870,25 +1895,9 @@ impl VideoHost {
         s.set_v_verified(false); s.set_v_region_authorized(false);
         s.set_v_can_edit(false); s.set_v_can_analyze(false); s.set_v_can_review(false);
         s.set_v_can_configure(false); s.set_v_can_transfer(false); s.set_v_can_relink(false);
-        let lang = ui.global::<Desk>().get_lang();
-        s.set_v_status(if matches!(p.action.as_str(), "add-clip" | "add-clips") {
-            crate::messages::tr(lang, "The save could not be verified. Check the workspace before adding files again.",
-                "The save could not be verified. Check the workspace before adding files again.",
-                "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
-                "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
-                "无法核实保存结果。再次添加文件前请先检查工作区。")
-        } else if p.action == "export" {
-            crate::messages::tr(lang, "Export outcome is unknown. Check the destination before restarting the app.",
-                "Export outcome is unknown. Check the destination before restarting the app.",
-                "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "匯出結果不明。重新啟動程式前請先檢查目的檔案。",
-                "导出结果未知。重启程序前请先检查目标文件。")
-        } else {
-            crate::messages::tr(lang, "The write outcome is unknown. Reopen the video page to check the saved state.",
-                "The write outcome is unknown. Reopen the video page to check the saved state.",
-                "寫入結果不明。請重新開啟影片頁以核對已儲存狀態。",
-                "寫入結果不明。請重新開啟影片頁以核對已儲存狀態。",
-                "写入结果未知。请重新打开视频页以核对已保存状态。")
-        });
+        let key = if matches!(p.action.as_str(), "add-clip" | "add-clips") { "local_add_unknown" }
+            else if p.action == "export" { "local_export_unknown" } else { "local_write_unknown" };
+        self.status_display = Some(StatusDisplay::local(ui, key));
     }
     fn storage_details(context: &Context, st: &StorageReview) -> Option<Value> {
         let mut details = json!({"game_id":context.game, "clip_id":st.clip, "path":st.path,
@@ -2260,13 +2269,13 @@ impl VideoHost {
         let is_recheck = action == "analyze" && payload == json!({"review_only":true});
         let params = json!({"action":action, "value":value, "edits":wire,
             "language":view::language(ui), "game_id":context.game, "payload":payload});
-        let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
+        let Ok(id) = worker.submit("workspace_video", params) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false; };
         if (write && action != "ingest") || matches!(action, "select-clip" | "review-area" | "leave" | "reload" | "merge")
             || (action == "analyze" && !is_recheck) {
             self.recheck_basis = None; ui.global::<Studio>().set_v_can_recheck(false);
         }
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
         // Capture focus at submission, never at reply time.
         if matches!(action, "analyze" | "seek" | "select-clip")
             && self.visual_current(ui, Some(self.recheck_serial)) {
@@ -2303,7 +2312,7 @@ impl VideoHost {
                 self.render_links(ui); return;
             }
         }
-        Self::error(ui);
+        self.status_display = Some(StatusDisplay::local(ui, "local_error"));
     }
     fn reconcile_links(&mut self, ui: &DeskWindow, v: &View) {
         // A search may hide a selected ID. Keep the explicit selection and its label.
@@ -2325,9 +2334,9 @@ impl VideoHost {
             let id = v.extra.get(*key).and_then(Value::as_str).unwrap_or("");
             if id.is_empty() { continue; }
             let Some((i, row)) = v.catalog.iter().enumerate().find(|(_,r)| r.status == *kind && r.detail == id) else {
-                self.links = [None, None, None]; self.render_links(ui); Self::error(ui); return;
+                self.links = [None, None, None]; self.render_links(ui); self.status_display = Some(StatusDisplay::local(ui, "local_error")); return;
             };
-            if !valid_link_id(kind, id) { Self::error(ui); return; }
+            if !valid_link_id(kind, id) { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return; }
             links[slot] = Some((id.into(), row.title.clone(), i));
         }
         self.links = links;
@@ -2344,11 +2353,11 @@ impl VideoHost {
 
     fn begin_reference(&mut self, ui: &DeskWindow, worker: &mut Worker) -> bool {
         let Some(target) = self.view.as_ref().and_then(reference_target)
-            .filter(|t| self.reference_current(ui, t)) else { Self::error(ui); return false; };
+            .filter(|t| self.reference_current(ui, t)) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false; };
         let edits = Edits::read(ui);
         // This is lexical validation only. The service resolves the registered
         // digest and verifies the file after checking the live metadata.
-        let Some(payload) = reference_payload(&edits) else { Self::error(ui); return false; };
+        let Some(payload) = reference_payload(&edits) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false; };
         if !self.submit(ui, worker, "check-reference", "", payload, false, None, None) { return false; }
         if let Some(p) = self.pending.as_mut() { p.reference = Some(target); }
         true
@@ -2368,10 +2377,10 @@ impl VideoHost {
                 (edits.transfer_path.clone(), Some((row.title.clone(), row.clip_sha256.clone())))
             }
         };
-        let Some(file) = local_video_path(&path) else { Self::error(ui); return false; };
+        let Some(file) = local_video_path(&path) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false; };
         let Ok(handle) = thread::Builder::new().name("video-fingerprint".into()).spawn(move ||
             video_decoder::fingerprint_source(&file, Duration::from_secs(20))) else {
-                Self::error(ui); return false;
+                self.status_display = Some(StatusDisplay::local(ui, "local_error")); return false;
             };
         self.fingerprint = Some(Fingerprint { thread:handle, context, epoch:self.epoch, edits,
             purpose, path, clip });
@@ -2453,7 +2462,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -2494,7 +2503,7 @@ impl VideoHost {
             || !self.media_scope(ui).zip(self.view.as_ref()).is_some_and(|(m, v)|
                 r.job.valid(&r.context, &m.grant, &r.edits, v)) { return; }
         let size = (r.image.width as usize).checked_mul(r.image.height as usize).and_then(|n| n.checked_mul(3));
-        if size != Some(r.image.rgb.len()) || r.image.width == 0 || r.image.height == 0 { Self::error(ui); return; }
+        if size != Some(r.image.rgb.len()) || r.image.width == 0 || r.image.height == 0 { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return; }
         let mut pixels = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(r.image.width, r.image.height);
         pixels.make_mut_bytes().copy_from_slice(&r.image.rgb);
         let s = ui.global::<Studio>();
@@ -2611,13 +2620,13 @@ impl VideoHost {
             }
             if action == "pause" { if let Some(d) = &self.decode { d.decoder.pause(); } }
             if !self.submit(ui, worker, action, "", json!({}), false, None, None) {
-                self.retire(); Self::error(ui);
+                self.retire(); self.status_display = Some(StatusDisplay::local(ui, "local_error"));
             }
             return true;
         }
         if self.busy() { return true; }
         if action == "recheck" {
-            if value.is_empty() { self.begin_recheck(ui, worker); } else { Self::error(ui); }
+            if value.is_empty() { self.begin_recheck(ui, worker); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             return true;
         }
         if action == "read-size" && value.is_empty() {
@@ -2626,7 +2635,7 @@ impl VideoHost {
                 if self.submit(ui, worker, "read-size", "", json!({}), false, None, None) {
                     self.size_state = 1;
                 } else { self.size_state = 3; }
-            } else { self.size_state = 3; Self::error(ui); }
+            } else { self.size_state = 3; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             return true;
         }
         if action == "preview-play" && value.is_empty() {
@@ -2641,7 +2650,7 @@ impl VideoHost {
                     self.last_frame = None; Self::clear_preview(ui);
                     ui.global::<Studio>().set_v_prediction_current(false);
                 } else { self.play_state = 5; }
-            } else { self.play_state = 5; Self::error(ui); }
+            } else { self.play_state = 5; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             return true;
         }
         if matches!(action, "review-area" | "seek" | "preview-moment" | "predict" | "analyze") && mask_pending(&Edits::read(ui)) {
@@ -2670,7 +2679,7 @@ impl VideoHost {
             return true;
         }
         if action == "confirm-review" {
-            let Some(r) = self.review.take() else { Self::error(ui); return true; };
+            let Some(r) = self.review.take() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
             if r.kind == "review-area" && mask_pending(&Edits::read(ui)) {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); mask_notice(ui); return true;
@@ -2696,7 +2705,7 @@ impl VideoHost {
                         })));
             if !valid {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
-                self.clear_review(ui); Self::error(ui); return true;
+                self.clear_review(ui); self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true;
             }
             let payload = r.trusted_sha.as_ref().map_or_else(|| json!({}), |sha| json!({"trusted_sha256":sha}));
             self.clear_review(ui);
@@ -2706,7 +2715,7 @@ impl VideoHost {
                 }
             } else {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
-                Self::error(ui);
+                self.status_display = Some(StatusDisplay::local(ui, "local_error"));
             }
             return true;
         }
@@ -2722,11 +2731,7 @@ impl VideoHost {
             }
             "export" => {
                 if self.export_uncertain {
-                    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
-                        "Export outcome is unknown. Check the destination before restarting the app.",
-                        "Export outcome is unknown. Check the destination before restarting the app.",
-                        "匯出結果不明。重新啟動程式前請先檢查目的檔案。", "匯出結果不明。重新啟動程式前請先檢查目的檔案。",
-                        "导出结果未知。重启程序前请先检查目标文件。"));
+                    self.status_display = Some(StatusDisplay::local(ui, "local_export_unknown"));
                     return true;
                 }
                 // Export the complete game, never a selected storage row. The repository
@@ -2738,10 +2743,10 @@ impl VideoHost {
                         && !p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)));
                 if allowed {
                     let _ = self.submit(ui, worker, "export", "", json!({}), true, None, None);
-                } else { Self::error(ui); }
+                } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             }
             "review-unlink" | "review-clear-cache" | "review-delete" => {
-                let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
+                let Some(v) = self.view.as_ref() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 let index = usize::try_from(v.storage_index).ok();
                 let allowed = match action { "review-unlink" => v.can_unlink,
                     "review-clear-cache" => v.can_clear_cache, _ => v.can_delete_original };
@@ -2749,18 +2754,18 @@ impl VideoHost {
                     || !index.is_some_and(|i| value == i.to_string()
                     && v.storage_items.get(i).is_some_and(view::storage_known))
                     || ui.global::<Studio>().get_v_storage_index() != v.storage_index {
-                    Self::error(ui); return true;
+                    self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true;
                 }
                 let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
             }
             "review-recovery" => {
-                let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
-                let Some(choice) = v.recovery_choice() else { Self::error(ui); return true; };
+                let Some(v) = self.view.as_ref() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
+                let Some(choice) = v.recovery_choice() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 let s = ui.global::<Studio>();
                 if value != choice.id || s.get_v_recovery_id().to_string() != choice.id
                     || s.get_v_recovery_state().to_string().as_str() != choice.state.wire().unwrap_or("")
                     || s.get_v_recovery_manual() || s.get_v_storage_index() != v.storage_index
-                { Self::error(ui); return true; }
+                { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; }
                 let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
             }
             "preview-moment" => {
@@ -2776,7 +2781,7 @@ impl VideoHost {
             }
             "seek" => {
                 let Some(position) = value.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                    else { Self::error(ui); return true; };
+                    else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 self.last_frame = None; Self::clear_preview(ui);
                 ui.global::<Studio>().set_v_prediction_current(false);
                 self.seek = Some(Seek { position, playback:false, cancelled:false, moment:None });
@@ -2801,13 +2806,13 @@ impl VideoHost {
                         let payload = json!({"clip_id":job.clip_id, "clip_sha256":job.clip_sha256,
                             "scope_id":job.scope_id, "authorization_id":job.authorization_id, "frame":frame});
                         let _ = self.submit(ui, worker, "predict", "", payload, false, None, None);
-                    } else { Self::error(ui); }
-                } else { Self::error(ui); }
+                    } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
+                } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             }
             "select-observation" => {
                 let index = value.parse::<usize>().ok().filter(|i| i.to_string() == value);
                 let target = index.and_then(|i| self.view.as_ref().and_then(|v| observation_target(v, i, false)));
-                let Some(target) = target else { Self::error(ui); return true; };
+                let Some(target) = target else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 let payload = json!({"proposal_id":target.proposal});
                 self.clear_moment(ui);
                 let s = ui.global::<Studio>();
@@ -2827,9 +2832,9 @@ impl VideoHost {
                 }
             }
             "confirm-observation" | "reject-observation" | "correct-observation" => {
-                let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
-                let Some(index) = usize::try_from(v.observation_index).ok() else { Self::error(ui); return true; };
-                let Some(target) = observation_target(v, index, true) else { Self::error(ui); return true; };
+                let Some(v) = self.view.as_ref() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
+                let Some(index) = usize::try_from(v.observation_index).ok() else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
+                let Some(target) = observation_target(v, index, true) else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; };
                 let current = value == index.to_string() && self.review_current(ui, v, &target.proposal);
                 let evidence = v.selected_evidence.as_ref();
                 let allowed = match action {
@@ -2861,7 +2866,7 @@ impl VideoHost {
                 if !self.grant.as_ref().is_some_and(|g| self.view.as_ref().and_then(View::selected)
                     .is_some_and(|(c,r)| c.path == g.path && r.title == g.clip && r.clip_sha256 == g.digest
                         && Edits::read(ui).video_path == g.path)) {
-                    Self::error(ui); return true;
+                    self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true;
                 }
                 // A new region review cannot retain the previous authorization's cues.
                 self.clear_cues(ui);
@@ -2873,7 +2878,7 @@ impl VideoHost {
             "save-annotation" | "save-configuration" | "save-sync" => {
                 if matches!(action, "reload" | "merge") && (!ui.global::<Studio>().get_v_trust_import()
                     || self.trust_path.as_ref() != Some(&Edits::read(ui).transfer_path)) {
-                    Self::error(ui); return true;
+                    self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true;
                 }
                 if matches!(action, "analyze" | "save-annotation" | "confirm-observation")
                     && !self.media_scope(ui).is_some_and(|_| self.view.as_ref().is_some_and(|v| v.region_authorized))
@@ -2886,12 +2891,12 @@ impl VideoHost {
                     if supported_interval(&edits.clip_start, &edits.clip_end).is_none() {
                         self.status_display = Some(interval_error(ui)); return true;
                     }
-                    if self.grant.is_none() { Self::error(ui); return true; }
+                    if self.grant.is_none() { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true; }
                     // Starting a new analysis invalidates the previous local cue history.
                     self.clear_cues(ui);
                 }
                 if matches!(action, "save-annotation" | "save-configuration") && !self.links.iter().any(Option::is_some) {
-                    Self::error(ui); return true;
+                    self.status_display = Some(StatusDisplay::local(ui, "local_error")); return true;
                 }
                 let write = matches!(action, "add-mask" | "remove-mask" | "save-annotation" |
                     "save-configuration" | "save-sync");
@@ -2901,7 +2906,7 @@ impl VideoHost {
                 }
                 let _ = self.submit(ui, worker, action, value, json!({}), write, None, None);
             }
-            _ => Self::error(ui),
+            _ => self.status_display = Some(StatusDisplay::local(ui, "local_error")),
         }
         true
     }
@@ -2982,7 +2987,7 @@ impl VideoHost {
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
                     self.review = Some(Review { token:st.token.clone(), kind:st.kind.clone(), edits:Edits::read(ui),
                         context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st), display });
-                } else { self.revoke_needed = true; Self::error(ui); }
+                } else { self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             } else {
                 let mapped = match kind { "review-area" => "area", "reload" => "reload", "merge" => "merge", _ => "" };
                 let trusted_sha = if matches!(kind, "reload" | "merge") {
@@ -3025,7 +3030,7 @@ impl VideoHost {
 
                     s.set_v_review_stage(1);
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
-                } else { self.revoke_needed = true; Self::error(ui); }
+                } else { self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             }
         } else { self.clear_review(ui); }
         // A receipt is never carried through a different operation or source.
@@ -3167,7 +3172,7 @@ impl VideoHost {
             if f.epoch == self.epoch && self.context.as_ref() == Some(&f.context) && active.as_ref() == Some(&f.context)
                 && f.edits == Edits::read(ui) {
                 if let Some(hash) = result {
-                    if f.clip.as_ref().is_some_and(|(_, expected)| *expected != hash) { Self::error(ui); return; }
+                    if f.clip.as_ref().is_some_and(|(_, expected)| *expected != hash) { self.status_display = Some(StatusDisplay::local(ui, "local_error")); return; }
                     let clip = f.clip.map(|(id, _)| id).unwrap_or_default();
                     let (action, payload) = match f.purpose {
                         Purpose::Add => ("add-clip", json!({"clip_sha256":hash})),
@@ -3175,7 +3180,7 @@ impl VideoHost {
                     };
                     let _ = self.submit(ui, worker, action, "", payload, true,
                         Some((f.purpose, f.path, clip, hash)), None);
-                } else { Self::error(ui); }
+                } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
             }
         }
         if self.pending.is_some() {
@@ -3196,7 +3201,7 @@ impl VideoHost {
                 if p.recheck.is_some() {
                     self.recheck_reply(ui, &p, v.as_ref(), valid);
                 } else if v.as_ref().is_some_and(View::review_only) {
-                    self.revoke_needed = true; Self::error(ui);
+                    self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                 } else if availability_reply {
                     // A refresh is read-only and scoped to the exact page generation.
                     // Never paint an old view or restore a discarded draft.
@@ -3207,7 +3212,7 @@ impl VideoHost {
                             let old_status = self.view.as_ref().map(|old| old.status.clone());
                             let updated = v.as_ref().is_some_and(|fresh|
                                 self.view.as_mut().is_some_and(|old| old.update_availability(fresh)));
-                            if !updated { self.revoke_needed = true; Self::error(ui); }
+                            if !updated { self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                             else if old_status.as_deref() == Some(ui.global::<Studio>().get_v_status().to_string().as_str()) {
                                 if let Some(old) = self.view.as_ref() {
                                     ui.global::<Studio>().set_v_status(old.status.as_str().into());
@@ -3220,7 +3225,7 @@ impl VideoHost {
                     // Even a malformed placement must never be treated as a success.
                     if v.as_ref().is_some_and(|v| v.status_code.uncertain_save_for(&p.action)) && p.write {
                         self.uncertain_write(ui, &p);
-                    } else { Self::error(ui); }
+                    } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                     self.revoke_needed = true;
                 } else if let Some(code) = v.as_ref().map(|v| v.status_code).filter(|code|
                     matches!(code, view::StatusCode::CommittedStageRetained | view::StatusCode::RecoveryRequired |
@@ -3236,7 +3241,7 @@ impl VideoHost {
                         self.status_display = Some(if unbound {
                             StatusDisplay::local(ui, "m_export_unbound")
                         } else { recovery_notice(ui, code) });
-                    } else { Self::error(ui); }
+                    } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
                 } else if v.as_ref().is_some_and(|v| (v.extra.contains_key("size_job") && p.action != "read-size")
@@ -3305,16 +3310,16 @@ impl VideoHost {
                     if p.action == "check-reference" && (!edits_match
                         || !p.reference.as_ref().is_some_and(|t| self.reference_current(ui, t)
                             && self.view.as_ref().is_some_and(|old| reference_reply(old, &v, t)))) {
-                        self.revoke_needed = true; Self::error(ui);
+                        self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                     } else if matches!(p.action.as_str(), "select-observation" | "clear-observation")
                         && !observation_reply(&p, &v) {
-                        self.invalidate_observation(ui); self.revoke_needed = true; Self::error(ui);
+                        self.invalidate_observation(ui); self.revoke_needed = true; self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                     } else if p.write && (!Self::write_ack(&p, &v) || (!edits_match && p.action != "add-clips")) {
                         self.abandon_reply(&p, Some(&v)); self.uncertain_write(ui, &p); self.revoke_needed = true;
                     } else if !edits_match && !matches!(p.action.as_str(), "pause" | "resume" | "cancel-job" | "refresh" | "clear-observation") {
                         if p.action == "select-observation" { self.revoke_needed = true; }
                         self.abandon_reply(&p, Some(&v)); self.retire(); self.last_frame = None;
-                        self.clear_review(ui); Self::clear_preview(ui); Self::error(ui);
+                        self.clear_review(ui); Self::clear_preview(ui); self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                     } else if edits_match || p.action != "refresh" || !same_draft(&p.edits, &Edits::read(ui)) {
                         if p.write && !(p.storage_review.as_ref().is_some_and(|r| r.kind == "review-delete" && r.stage == 1)) {
                             self.mark_committed(&p);
@@ -3362,7 +3367,7 @@ impl VideoHost {
                                 s.set_v_prediction_status(prediction_caption(lang, predicted));
                                 s.set_v_prediction_label(if predicted { names.into() } else { "".into() });
                                 s.set_v_prediction_support(count.to_string().into()); s.set_v_prediction_current(true);
-                            } else { Self::error(ui); }
+                            } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                         }
                         if let Some((purpose, path, clip, hash)) = p.fingerprint.as_ref() {
                             let row = if *purpose == Purpose::Add { v.selected().map(|(_, r)| r) }
@@ -3377,7 +3382,7 @@ impl VideoHost {
                                     self.grant = Some(grant);
                                     ui.global::<Studio>().set_v_video_path(path.as_str().into());
                                 }
-                            } else { self.grant = None; Self::error(ui); }
+                            } else { self.grant = None; self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                         }
                         self.view = Some(v.clone());
                         if p.action == "read-size" {
@@ -3388,7 +3393,7 @@ impl VideoHost {
                             if !job.is_some_and(|j| self.start_decode(ui, j, None, false, p.visual_focus)) {
                                 if let Some(id) = id { self.release(p.context.clone(), p.epoch, p.edits.clone(), "cancel-job", id); }
                                 else { self.revoke_needed = true; }
-                                Self::error(ui);
+                                self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                             }
                         } else if p.action == "seek" {
                             if let Some(seek) = self.seek.take() {
@@ -3414,7 +3419,7 @@ impl VideoHost {
                                         else { self.revoke_needed = true; }
                                         if seek.playback { self.play_state = if self.play_cancelled { 0 } else { 5 }; }
                                         if !seek.cancelled && moment_request { retained_moment_notice(ui); }
-                                        else if !seek.cancelled && (!seek.playback || !self.play_cancelled) { Self::error(ui); }
+                                        else if !seek.cancelled && (!seek.playback || !self.play_cancelled) { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                                     }
                                 } else {
                                     if seek.playback { self.play_state = 5; self.revoke_needed = true; }
@@ -3433,7 +3438,7 @@ impl VideoHost {
                             if matched {
                                 self.paused = expected;
                                 if !expected { if let Some(d) = &self.decode { d.decoder.resume(); } }
-                            } else { self.retire(); Self::error(ui); }
+                            } else { self.retire(); self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                         }
                     }
                 } else {
@@ -3454,7 +3459,7 @@ impl VideoHost {
                     retained_moment_notice(ui); break;
                 }
                 if d.epoch != self.epoch || active.as_ref() != Some(&d.context) || d.edits != Edits::read(ui) {
-                    self.retire(); self.last_frame = None; Self::clear_preview(ui); Self::error(ui); break;
+                    self.retire(); self.last_frame = None; Self::clear_preview(ui); self.status_display = Some(StatusDisplay::local(ui, "local_error")); break;
                 }
                 match self.decode.as_mut().and_then(|d| d.decoder.poll()) {
                     Some(DecoderEvent::Frame(frame)) => {
@@ -3466,12 +3471,12 @@ impl VideoHost {
                         let d = self.decode.as_mut().unwrap();
                         if let Some(sampler) = d.sampler.as_mut() {
                             if d.first_frame_ms.is_none() {
-                                if frame.region_cue.is_some() { self.retire(); Self::error(ui); break; }
+                                if frame.region_cue.is_some() || frame.patches != PatchCues::default() { self.retire(); self.status_display = Some(StatusDisplay::local(ui, "local_error")); break; }
                                 d.first_frame_ms = Some(frame.feature.at_ms);
                             }
                             let at = frame.feature.at_ms;
-                            if !sampler.push_with_cue(frame.feature, frame.region_cue) {
-                                self.retire(); Self::error(ui); break;
+                            if !sampler.push_with_patches(frame.feature, frame.region_cue, frame.patches) {
+                                self.retire(); self.status_display = Some(StatusDisplay::local(ui, "local_error")); break;
                             }
                             if let Some(progress) = d.progress.as_mut() { progress.observe(at, self.paused); }
                         } else if d.preview.is_none() && frame.preview.is_some() {
@@ -3486,7 +3491,7 @@ impl VideoHost {
                             self.clear_cues(ui); Self::clear_preview(ui); break;
                         }
                         if let Some(sampler) = d.sampler.take() {
-                            if let (Some(job), Some((processed, frames, cues))) = (d.job.as_ref(), sampler.finish_with_cues()) {
+                            if let (Some(job), Some((processed, frames, cues, patches))) = (d.job.as_ref(), sampler.finish_with_patches()) {
                                 let mut payload = job.payload();
                                 payload["complete"] = json!(true); payload["processed_frames"] = json!(processed);
                                 payload["frames"] = json!(frames);
@@ -3494,7 +3499,7 @@ impl VideoHost {
                                 let times: Vec<u64> = frames.iter().map(|f| f.at_ms).collect();
                                 let visual_current = self.visual_current(ui, d.visual_focus);
                                 if !self.submit(ui, worker, "ingest", "", payload, d.recheck.is_none(), None, Some(job.clone())) {
-                                    self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); Self::error(ui);
+                                    self.release(d.context, d.epoch, d.edits, "cancel-job", job.job_id.clone()); self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                                 } else if let Some(p) = self.pending.as_mut() {
                                     p.recheck = d.recheck;
                                     p.visual_focus = d.visual_focus;
@@ -3504,10 +3509,11 @@ impl VideoHost {
                                     p.cue_scope = d.cue_scope;
                                     p.ingest_first_ms = d.first_frame_ms;
                                     p.ingest_cues = if visual_current { cues } else { vec![None; p.ingest_times.len()] };
+                                    p.ingest_patches = if visual_current { patches } else { vec![PatchCues::default(); p.ingest_times.len()] };
                                 }
                             } else {
                                 let id = d.job.as_ref().map(|j| j.job_id.clone()).unwrap_or_default();
-                                self.release(d.context, d.epoch, d.edits, "cancel-job", id); Self::error(ui);
+                                self.release(d.context, d.epoch, d.edits, "cancel-job", id); self.status_display = Some(StatusDisplay::local(ui, "local_error"));
                             }
                         } else {
                             let id = d.job.as_ref().map(|j| j.job_id.clone()).filter(|id| view::hex(id,32));
@@ -3522,7 +3528,7 @@ impl VideoHost {
                                 (d.job.take(), d.feature.take(), d.preview.take(), id.as_ref()) {
                                 self.preview_result = Some(PreviewResult { context:d.context.clone(), epoch:d.epoch,
                                     edits:d.edits.clone(), job, feature, image, moment:d.moment_preview.take(), visual_focus:d.visual_focus });
-                            } else if moment_request { retained_moment_notice(ui); } else { Self::error(ui); }
+                            } else if moment_request { retained_moment_notice(ui); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                             if let Some(id) = id { self.release(d.context, d.epoch, d.edits, "finish-preview", id); }
                             else { self.revoke_needed = true; }
                         }
@@ -3536,7 +3542,7 @@ impl VideoHost {
                         self.last_frame = None; Self::clear_preview(ui);
                         if analysis && matches!(reason, "timeout" | "decode_limit") {
                             self.status_display = Some(StatusDisplay::limit(ui, reason == "timeout"));
-                        } else if moment_request { retained_moment_notice(ui); } else { Self::error(ui); }
+                        } else if moment_request { retained_moment_notice(ui); } else { self.status_display = Some(StatusDisplay::local(ui, "local_error")); }
                         break;
                     }
                     None => break,
@@ -3679,7 +3685,7 @@ impl VideoHost {
                 }
             }
             if let Some(display) = self.status_display.as_mut() {
-                if s.get_v_status().as_str() == display.shown {
+                if display.still_shown(s.get_v_status().as_str()) {
                     if let Some(text) = display.render(lang) {
                         if text != display.shown { s.set_v_status(text.as_str().into()); display.shown = text; }
                     }
@@ -4021,6 +4027,47 @@ mod tests {
         assert_eq!(AnalysisProgress::new(100, 1100).unwrap().percent(), None);
     }
 
+
+    #[test]
+    fn patches_require_the_same_frame_scope_geometry_and_time() {
+        use super::video_features::PatchCue;
+        let rect = [0, 0, 160, 160];
+        let motion = RegionCue { dx_px:10, dy_px:0, change_milli:125, elapsed_ms:40 };
+        let first = PatchCue { grid_x:2, grid_y:2, motion };
+        let second = PatchCue { grid_x:8, grid_y:8, motion };
+        let pair = PatchCues([Some(first), Some(second)]);
+        assert!(patch_at_valid(pair, 200, 100, (0, 1000), rect, Some(motion)));
+        assert!(!patch_at_valid(pair, 100, 100, (0, 1000), rect, None));
+        assert!(!patch_at_valid(pair, 200, 100, (0, 1000), [0, 0, 48, 48], None));
+        assert!(!patch_at_valid(pair, 200, 100, (0, 1000), rect, Some(RegionCue { elapsed_ms:41, ..motion })));
+        assert!(!patch_at_valid(PatchCues([None, Some(second)]), 200, 100, (0, 1000), rect, None));
+        assert!(!patch_at_valid(PatchCues([Some(first), Some(first)]), 200, 100, (0, 1000), rect, None));
+        let mut p = pending_review("ingest", true);
+        p.ingest_times = vec![100, 200]; p.ingest_cues = vec![None, Some(motion)];
+        p.ingest_first_ms = Some(100); p.cue_scope = Some(RegionScope { session:1, authorization:1 });
+        p.ingest_patches = vec![PatchCues::default(), pair];
+        assert!(patch_batch_valid(&p, (0, 1000), rect));
+        p.ingest_patches.pop();
+        assert!(!patch_batch_valid(&p, (0, 1000), rect));
+        p.cue_scope = None;
+        assert!(!patch_batch_valid(&p, (0, 1000), rect));
+    }
+
+    #[test]
+    fn failure_and_unknown_statuses_only_repaint_while_current() {
+        for key in ["local_error", "local_add_unknown", "local_export_unknown", "local_write_unknown"] {
+            let mut d = StatusDisplay { key, counts:None, shown:String::new() };
+            d.shown = d.render(0).unwrap();
+            assert!(d.still_shown(&d.shown));
+            let translated = d.render(4).unwrap();
+            assert_ne!(translated, d.shown);
+            d.shown = translated;
+            assert!(d.still_shown(&d.shown));
+            assert_eq!(d.render(0).as_deref(), video_word(0, key));
+            assert!(!d.still_shown(""));
+            assert!(!d.still_shown("a newer result"));
+        }
+    }
 
     #[test]
     fn local_cues_require_same_scope_geometry_and_time() {
@@ -4590,7 +4637,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
         }
     }
 
@@ -4662,7 +4709,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None, cue_scope:None, ingest_cues:vec![], ingest_patches:vec![], ingest_first_ms:None, recheck:None, ingest_wire:None, visual_focus:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;

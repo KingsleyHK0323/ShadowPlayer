@@ -11,6 +11,7 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_InventoryCountZ
 # OpenAI-Codex_SharedReferenceCheck
 # OpenAI-Codex_RegistryFixtureAG
+# OpenAI-Codex_StorageInfoAI
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -815,6 +816,107 @@ class ReferenceInventoryTests(unittest.TestCase):
         registry, _ = self.storage._registry(self.repo)
         self.assertNotIn(game + "/" + clip, registry.sources)
 
+
+    def test_complete_inventory_is_game_scoped_and_counts_physical_references(self):
+        from shadowplayer_worker.app import native_video
+        from shadowplayer_worker.workspace import video_registry as registry_api
+
+        revision, state = self.repo.read(self.games[1], "video")
+        shared, distinct = uuid4().hex, uuid4().hex
+        for clip, index in ((shared, 1), (distinct, 0)):
+            state["clips"].append({"id": clip, "sha256": self.digests[index],
+                                   "path": str(self.paths[index]), "start": 0, "end": 1000,
+                                   "masks": [], "area": None})
+        native_video._state(state)
+        revision = self.repo.write(self.games[1], "video", revision, state, "Synthetic inventory")
+        self.assertNotIn("clip_inventory", self.info())
+        self.check(0, revision=revision)
+        self.check(2, revision=revision)
+        self.check(1, revision=revision)
+        before = [self.repo.read(game, "video") for game in self.games]
+        with patch.object(api, "inspect_source", side_effect=AssertionError("media opened")), \
+                patch.object(registry_api, "_open_verified", side_effect=AssertionError("media opened")):
+            info = self.info()
+        inventory = info["clip_inventory"]
+        self.assertEqual(set(inventory), {self.clips[1], shared, distinct})
+        for clip, index, references in ((self.clips[1], 1, 2), (shared, 1, 2), (distinct, 0, 2)):
+            self.assertEqual(inventory[clip], {"path": str(self.paths[index]), "sha256": self.digests[index],
+                                               "bytes": self.paths[index].stat().st_size,
+                                               "shared_references": references})
+        self.assertNotIn(self.clips[0], inventory)
+        self.assertNotIn(self.clips[2], inventory)
+        self.assertEqual([self.repo.read(game, "video") for game in self.games], before)
+        registry, _ = self.storage._registry(self.repo)
+        self.assertEqual(set(registry.sources), {self.games[1] + "/" + self.clips[1]})
+
+    def test_inventory_omitted_for_stale_conflicting_and_recovery_state(self):
+        from shadowplayer_worker.app import native_video
+        from shadowplayer_worker.workspace import video_registry as registry_api
+
+        self.check(0)
+        self.check(2)
+        self.assertIn("clip_inventory", self.info())
+        # A failure after projection must discard the entire optional inventory.
+        with patch.object(api, "_clip_inventory", return_value={"synthetic": {}}), \
+                patch.object(api, "_identity", side_effect=ValueError("unverified")):
+            failed = self.info()
+        self.assertEqual(failed["reference_pending"], -1)
+        self.assertNotIn("clip_inventory", failed)
+        revision, state = self.repo.read(self.games[0], "video")
+        state["clips"][0]["end"] = 999
+        self.repo.write(self.games[0], "video", revision, state, "Synthetic change")
+        self.assertNotIn("clip_inventory", self.info())
+        revision, state = self.repo.read(self.games[0], "video")
+        state["clips"][0]["path"] = str(self.paths[1])
+        state["clips"][0]["sha256"] = "0" * 64
+        native_video._state(state)
+        self.repo.write(self.games[0], "video", revision, state, "Synthetic conflict")
+        info = self.info()
+        self.assertEqual(info["reference_pending"], -1)
+        self.assertNotIn("clip_inventory", info)
+        with patch.object(registry_api._Transaction, "pending_intents",
+                          return_value=((SimpleNamespace(reference_id="other"), "prepared"),)):
+            info = self.info()
+        self.assertEqual(info["reference_pending"], -1)
+        self.assertNotIn("clip_inventory", info)
+
+    def test_inventory_counts_other_roots_without_disclosing_their_rows(self):
+        from shadowplayer_worker.app import native_video
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        other = Path(temp.name).resolve(strict=True)
+        roots = (self.root, other)
+        repo = StudioRepository(self.root, registered_roots=roots)
+        other_repo = StudioRepository(other, registered_roots=roots)
+        game = other_repo.create_game("Other synthetic game")
+        shared, private = uuid4().hex, uuid4().hex
+        path = other / "private.mp4"
+        data = b"\x00\x00\x00\x18ftypisom" + b"private"
+        path.write_bytes(data)
+        digest = sha256(data).hexdigest()
+        state = native_video._empty()
+        state["clips"] = [
+            {"id": shared, "sha256": self.digests[1], "path": str(self.paths[1]),
+             "start": 0, "end": 1000, "masks": [], "area": None},
+            {"id": private, "sha256": digest, "path": str(path),
+             "start": 0, "end": 1000, "masks": [], "area": None},
+        ]
+        other_repo.write(game, "video", 0, state, "Synthetic other root")
+        for target_repo, target_game, clip, file, expected in (
+            (repo, self.games[1], self.clips[1], self.paths[1], self.digests[1]),
+            (other_repo, game, shared, self.paths[1], self.digests[1]),
+            (other_repo, game, private, path, digest),
+        ):
+            self.assertEqual(self.storage.bind_source(target_repo, target_game, clip, str(file), expected)["status"], "ok")
+        for index in (0, 2):
+            self.storage.check_reference(repo, self.games[1], self.clips[1], str(self.paths[index]), expected_revision=1)
+        info = self.storage.handle("info", repository=repo, game_id=self.games[1], clip_id=self.clips[1])["info"]
+        self.assertEqual(set(info["clip_inventory"]), {self.clips[1]})
+        self.assertEqual(info["clip_inventory"][self.clips[1]]["shared_references"], 2)
+        self.assertNotIn(str(path), repr(info["clip_inventory"]))
+        self.assertNotIn(private, repr(info["clip_inventory"]))
 
 if __name__ == "__main__":
     unittest.main()

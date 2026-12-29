@@ -19,6 +19,9 @@
 
 ## Unreleased — Studio publication and review refinements
 
+- Describe knowledge export and separate-game restore using .json or .spknowledge, including the reviewed scope and counts. The source path is not copied into the new workspace history.
+- Record one workspace step after a successful independent JSONL save or SQLite migration. Explain how to refresh files and view Steps, and that drafts, cancellations and unchanged operations add no step.
+- Limit video reference counts to verifiable registered sources. Note the remaining POSIX same-user concurrent replacement race and the need to inspect uncertain outcomes. <!-- OpenAI-Codex_studio_docs_finish_ai -->
 - Describe creating a game with its initial knowledge record in one publication. Refresh after duplicate, stale or uncertain results before starting another review.
 - Clarify that saved video results can be reloaded and exported after original removal without restoring source or deletion permission.
 - Update candidate guidance for consent, review controls and the five display languages. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_studio_docs_ae -->
@@ -138,6 +141,14 @@
 - Group recorded sources and retain exact per-row provenance in the opt-in v5 learning ZIP export. Keep older ZIPs readable without restoring permissions.
 - Show bounded public before-and-after values for completed workspace steps, newest first. Retain the draft when a save response cannot be verified. Keep unsubmitted changes out of completed steps. Protect drafts when switching or closing.
 - Keep controller guidance and the notice consistent across English (US/UK), Traditional Chinese (Hong Kong/Taiwan) and Simplified Chinese (China). Language preference storage remains separate from notice consent and network permission. Reject stale monitor frames and require separate update check, download and launch consent. The planned native journey uses synthetic actions. Human use, physical devices, external games and 360 Hz performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_learning_docs -->
+
+- Show bounded short-term local video motion cues for up to two regions when the authorized frame pair supports them. Masks, timing and ambiguity can suppress a cue. These estimates do not identify objects or prove input.
+- Show optional validated legacy database inventory counts in the preview. An independent JSONL copy contains old records only and does not include the inventory, full history or training permission.
+- Review ZIP metadata before a separate choice to adopt an available base model. Preview does not enable a strategy or restore capture or input access.
+- Respect existing preference-storage consent when remembering the consent-screen language. Localize fixed Knowledge labels and adjust Practice controls for short windows. Require fresh matching X11 pen-hold evidence.
+- Show verified clip sizes and shared reference counts in video storage. Block unsafe original removal, require a fresh verified export for another original sharing a result, and retain uncertain states for manual inspection. Identity checks cannot exclude all same-user concurrent replacement races on every POSIX filesystem.
+- These additions describe unpublished source candidates. Hosted acceptance, physical-device behavior and real-game verification remain pending. <!-- OpenAI-Codex_studio_docs_ai -->
+
 
 ## 2026-12-28 — Snapshot Version 1.1.0
 

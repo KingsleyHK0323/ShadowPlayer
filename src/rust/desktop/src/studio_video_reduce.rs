@@ -1,14 +1,16 @@
 //! Bounded, deterministic review sampling of a fully processed clip.
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_SceneCueSamplerZ
+//! OpenAI-Codex_AreaSampleAI
 
-use super::video_features::{FrameFeature, RegionCue};
+use super::video_features::{FrameFeature, PatchCues, RegionCue};
 
 // Keep the cue with its frame through every selection and fallback.
 #[derive(Clone)]
 struct Sample {
     frame: FrameFeature,
     cue: Option<RegionCue>,
+    patches: PatchCues,
 }
 
 pub(super) struct ReviewSampler {
@@ -36,18 +38,26 @@ impl ReviewSampler {
     }
 
     pub fn push_with_cue(&mut self, frame: FrameFeature, cue: Option<RegionCue>) -> bool {
+        self.push_with_patches(frame, cue, PatchCues::default())
+    }
+
+    fn interval_cue(cue: RegionCue, gap: Option<u64>) -> bool {
+        (1..=1000).contains(&cue.change_milli) && (1..=250).contains(&cue.elapsed_ms)
+            && (cue.dx_px != 0 || cue.dy_px != 0) && gap == Some(cue.elapsed_ms)
+    }
+
+    pub fn push_with_patches(&mut self, frame: FrameFeature, cue: Option<RegionCue>, patches: PatchCues) -> bool {
         if !frame.valid() || frame.at_ms < self.start || frame.at_ms >= self.end
             || self.last.as_ref().is_some_and(|last| last.frame.at_ms >= frame.at_ms)
         { return false; }
-        // A cue describes the interval from the immediately preceding accepted frame.
-        if let Some(cue) = cue {
-            if !(1..=1000).contains(&cue.change_milli) || !(1..=250).contains(&cue.elapsed_ms)
-                || (cue.dx_px == 0 && cue.dy_px == 0)
-                || self.last.as_ref().and_then(|last| frame.at_ms.checked_sub(last.frame.at_ms))
-                    != Some(cue.elapsed_ms)
-            { return false; }
-        }
-        let sample = Sample { frame, cue };
+        // Compare against the preceding decoded frame, never a retained review bin.
+        // The caller validates crop geometry and the current authorization scope.
+        let gap = self.last.as_ref().and_then(|last| frame.at_ms.checked_sub(last.frame.at_ms));
+        if cue.is_some_and(|c| !Self::interval_cue(c, gap))
+            || (patches.0[0].is_none() && patches.0[1].is_some())
+            || patches.0.iter().flatten().any(|p| !Self::interval_cue(p.motion, gap))
+        { return false; }
+        let sample = Sample { frame, cue, patches };
         self.count += 1;
         if let Some(small) = self.small.as_mut() {
             if small.len() < self.budget { small.push(sample.clone()); } else { self.small = None; }
@@ -77,9 +87,20 @@ impl ReviewSampler {
     }
 
     pub fn finish_with_cues(self) -> Option<(u64, Vec<FrameFeature>, Vec<Option<RegionCue>>)> {
-        fn split(count: u64, samples: Vec<Sample>) -> (u64, Vec<FrameFeature>, Vec<Option<RegionCue>>) {
-            let (frames, cues) = samples.into_iter().map(|s| (s.frame, s.cue)).unzip();
-            (count, frames, cues)
+        self.finish_with_patches().map(|(count, frames, cues, _)| (count, frames, cues))
+    }
+
+    pub fn finish_with_patches(self) -> Option<(u64, Vec<FrameFeature>, Vec<Option<RegionCue>>, Vec<PatchCues>)> {
+        fn split(count: u64, samples: Vec<Sample>) -> (u64, Vec<FrameFeature>, Vec<Option<RegionCue>>, Vec<PatchCues>) {
+            let mut frames = Vec::with_capacity(samples.len());
+            let mut cues = Vec::with_capacity(samples.len());
+            let mut patches = Vec::with_capacity(samples.len());
+            for sample in samples {
+                frames.push(sample.frame);
+                cues.push(sample.cue);
+                patches.push(sample.patches);
+            }
+            (count, frames, cues, patches)
         }
         if self.count == 0 { return None; }
         if let Some(small) = self.small { return Some(split(self.count, small)); }
@@ -222,6 +243,73 @@ mod tests {
             dx_px: 1, dy_px: 0, change_milli: 1, elapsed_ms: 1,
         })));
         assert!(fresh.push(frame(0, 0)));
+    }
+
+    #[test]
+    fn patches_require_the_immediately_previous_decoded_frame() {
+        use super::super::video_features::PatchCue;
+        let motion = RegionCue { dx_px: 4, dy_px: 0, change_milli: 9, elapsed_ms: 10 };
+        let patch = PatchCue { grid_x: 0, grid_y: 0, motion };
+        let second = PatchCue { grid_x: 8, grid_y: 8, motion };
+        let pair = PatchCues([Some(patch), Some(second)]);
+        let mut sampler = ReviewSampler::new(0, 1000, 4).unwrap();
+        assert!(!sampler.push_with_patches(frame(10, 0), None, pair));
+        assert!(sampler.push(frame(10, 0)));
+        assert!(!sampler.push_with_patches(frame(20, 1), None, PatchCues([None, Some(second)])));
+        assert!(!sampler.push_with_patches(frame(20, 1), None, PatchCues([Some(PatchCue {
+            motion: RegionCue { elapsed_ms: 9, ..motion }, ..patch
+        }), None])));
+        for invalid in [RegionCue { dx_px: 0, dy_px: 0, ..motion },
+            RegionCue { change_milli: 0, ..motion }, RegionCue { change_milli: 1001, ..motion }] {
+            assert!(!sampler.push_with_patches(frame(20, 1), None, PatchCues([Some(PatchCue {
+                motion: invalid, ..patch
+            }), None])));
+        }
+        assert!(sampler.push_with_patches(frame(20, 1), None, pair));
+        assert!(sampler.push_with_patches(frame(300, 2), None, PatchCues::default()));
+        assert!(!sampler.push_with_patches(frame(310, 3), Some(motion),
+            PatchCues([Some(PatchCue { motion: RegionCue { elapsed_ms: 290, ..motion }, ..patch }), None])));
+        assert!(sampler.push_with_patches(frame(310, 3), Some(motion), pair));
+        let (count, frames, cues, patches) = sampler.finish_with_patches().unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), [10, 20, 300, 310]);
+        assert_eq!(cues, [None, None, None, Some(motion)]);
+        assert_eq!(patches, [PatchCues::default(), pair, PatchCues::default(), pair]);
+    }
+
+    #[test]
+    fn patches_follow_legacy_sparse_and_dense_selection_beyond_budget() {
+        use super::super::video_features::PatchCue;
+        for stride in [3u64, 300] {
+            let frames: Vec<_> = (0u64..300).map(|i|
+                frame(i * stride, ((i * 73 ^ (i >> 3)) % 1001) as u16)).collect();
+            let end = frames.last().unwrap().at_ms + 1;
+            for budget in [1, 2, 8, 48] {
+                let mut sampler = ReviewSampler::new(0, end, budget).unwrap();
+                for (i, f) in frames.iter().enumerate() {
+                    let patches = if i > 0 && stride <= 250 && i % 2 == 0 {
+                        PatchCues([Some(PatchCue { grid_x: 2, grid_y: 3, motion: RegionCue {
+                            dx_px: -4, dy_px: 0, change_milli: 7, elapsed_ms: stride,
+                        }}), None])
+                    } else { PatchCues::default() };
+                    assert!(sampler.push_with_patches(f.clone(), None, patches));
+                }
+                let (count, chosen, cues, patches) = sampler.finish_with_patches().unwrap();
+                assert_eq!(count, frames.len() as u64);
+                assert_eq!(chosen, reference(&frames, 0, end, budget));
+                assert_eq!(chosen.len(), cues.len());
+                assert_eq!(chosen.len(), patches.len());
+                for (f, p) in chosen.iter().zip(patches) {
+                    let i = (f.at_ms / stride) as usize;
+                    let expected = if i > 0 && stride <= 250 && i % 2 == 0 {
+                        PatchCues([Some(PatchCue { grid_x: 2, grid_y: 3, motion: RegionCue {
+                            dx_px: -4, dy_px: 0, change_milli: 7, elapsed_ms: stride,
+                        }}), None])
+                    } else { PatchCues::default() };
+                    assert_eq!(p, expected);
+                }
+            }
+        }
     }
 
     // Independent reference for the original frame-only selection policy.

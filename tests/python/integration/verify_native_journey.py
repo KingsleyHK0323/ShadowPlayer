@@ -710,6 +710,18 @@ def verify_studio(home, deadline):
     within_budget(deadline)
 
 
+# OpenAI-Codex_JourneyOrderAI: Keep the Studio probe bound to the original replay archive.
+def verify_hosted_studio(home, child_env, system, deadline, probe, archive_hash):
+    within_budget(deadline)
+    archive = home / "journey.zip"
+    require_archive_unchanged(archive, archive_hash)
+    qa.require(not os.path.lexists(home / "studio"), "studio_exists")
+    run_phase(probe, "studio", studio_environment(child_env, system), system, deadline)
+    require_archive_unchanged(archive, archive_hash)
+    verify_studio(home, deadline)
+    within_budget(deadline)
+
+
 def verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, probe):
     """Prepare the fixed fixture, exercise the hosted UI, and verify its persisted result."""
     journey = sys.modules[__name__]
@@ -767,13 +779,12 @@ def verify(executable):
     qa.require(tree_manifest(home, deadline) == home_before, "windows_profile_modified")
     verify_engine_profile(sandbox_engine, child_env, system, deadline)
     qa.require(tree_manifest(home, deadline) == home_before, "profile_engine_modified")
+    qa.require(not os.path.lexists(archive), "archive_exists")
     run_phase(sandbox_probe, "teach", child_env, system, deadline)
     archive_hash = archive_digest(archive)
     run_phase(sandbox_probe, "replay", child_env, system, deadline)
     require_archive_unchanged(archive, archive_hash)
-    qa.require(not os.path.lexists(home / "studio"), "studio_exists")
-    run_phase(sandbox_probe, "studio", studio_environment(child_env, system), system, deadline)
-    verify_studio(home, deadline)
+    verify_hosted_studio(home, child_env, system, deadline, sandbox_probe, archive_hash)
     verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
     verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
     require_archive_unchanged(archive, archive_hash)

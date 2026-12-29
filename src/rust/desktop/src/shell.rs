@@ -1,4 +1,5 @@
 //! Desktop coordination. All UI and permission transitions run on the UI thread.
+//! OpenAI-Codex_ZipGateAI
 //! OpenAI-Codex_PracticeFeedbackAF
 //! OpenAI-Codex_ManualGateAC
 //! OpenAI-Codex_native111_shell
@@ -552,6 +553,12 @@ impl Shell {
 
     // Invalidate an unsubmitted transfer ticket before dropping its shell prompt.
     fn cancel_pending_prompt(&mut self, ui: &DeskWindow) {
+        // OpenAI-Codex_ZipGateAI: Cancel only the matching workspace ZIP prompt.
+        if !self.smoke {
+            if let Some((op, path)) = self.pending.as_ref() {
+                if op == "load" { self.workspace.cancel_zip_prompt(path); }
+            }
+        }
         if !self.smoke && matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
             self.workspace.cancel_transfer_prompt(ui);
         }
@@ -587,6 +594,11 @@ impl Shell {
     }
 
     fn confirm(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        if !self.smoke {
+            if let Some((pending_op, path)) = self.pending.as_ref() {
+                if pending_op == "load" { self.workspace.cancel_zip_prompt(path); }
+            }
+        }
         if matches!(self.pending.as_ref(), Some((op, _)) if op == "transfer-apply") {
             self.cancel_pending_prompt(ui);
         }
@@ -659,6 +671,11 @@ impl Shell {
             }
             let accepted = confirmation_is_current(desk.get_confirming(), self.pending.is_some(), value);
             let pending = self.pending.take();
+            if !accepted && !self.smoke {
+                if let Some((op, path)) = pending.as_ref() {
+                    if op == "load" { self.workspace.cancel_zip_prompt(path); }
+                }
+            }
             if !accepted && !self.smoke
                 && matches!(pending.as_ref(), Some((op, _)) if op == "transfer-apply")
             {
@@ -1041,6 +1058,15 @@ impl Shell {
         if !self.smoke {
             self.monitor.tick(ui);
             self.workspace.tick(ui);
+            // A second ZIP confirmation is created asynchronously by the workspace.
+            // Never replace a different shell confirmation.
+            if let Some(path) = self.workspace.zip_prompt().map(str::to_owned) {
+                if desk.get_page() == 5 && desk.get_confirming() && self.pending.is_none() {
+                    self.pending = Some(("load".to_owned(), path));
+                } else if !matches!(self.pending.as_ref(), Some((op, value)) if op == "load" && value == &path) {
+                    self.workspace.cancel_zip_prompt(&path);
+                }
+            }
             self.profile.tick(ui);
             self.devices.tick(ui);
             let observation = self.devices.take_observation();

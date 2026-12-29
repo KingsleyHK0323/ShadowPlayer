@@ -1,5 +1,6 @@
 """Local line-oriented engine for the desktop shell. OpenAI-Codex_Engine, OpenAI-Codex_SourceExport, OpenAI-Codex_FrameEmitter."""
 
+# OpenAI-Codex_ZipDataAI
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -226,6 +227,12 @@ def _rows_json(rows):
     return json.dumps(rows, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
 
 
+# OpenAI-Codex_ZipAdoptionAI: bind the next confirmation without retaining a path.
+def _zip_path_digest(value):
+    _require(type(value) is str and 0 < len(value) <= 4096 and "\x00" not in value)
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+
+
 def _read_zip(value):
     from shadowplayer_worker.learning.learning_package import LEARNING_BUNDLE_LIMIT
 
@@ -284,24 +291,44 @@ def _base_summary(project):
     return _rows(policy), bool(extra)
 
 
-def _load(params):
+def _inspect_zip(value):
     from shadowplayer_worker.learning.learning_package import load_learning_project_bytes
 
-    _keys(params, "path")
-    path, data = _read_zip(params["path"])
+    path, data = _read_zip(value)
     try:
         project = load_learning_project_bytes(data)
-        # The versioned loader has already validated the bounded canonical archive.
+        # Read the version from the same fully validated outer archive.
         with ZipFile(io.BytesIO(data)) as archive:
             version = json.loads(archive.read("manifest.json").decode("ascii"))["version"]
         _require(type(version) is int and 1 <= version <= 8, "invalid_zip")
         rows, extra = _base_summary(project)
+        temporal = getattr(project, "temporal_model", getattr(project, "temporal_policy", None))
+        indices = getattr(project, "temporal_indices", ())
+        projects = getattr(project, "visual_projects", ())
+        examples = getattr(project, "visual_examples", ())
+        project_count = len(projects) if projects else int(bool(examples))
+        example_count = sum(len(group) for group in projects) if projects else len(examples)
+        policy = getattr(project, "model", getattr(project, "play_style", project))
+        _require(0 <= len(rows) <= MAX_ROWS and 0 <= len(indices) <= MAX_ROWS
+                 and 0 <= project_count <= 512 and 0 <= example_count <= 512, "invalid_zip")
+        summary = {"version": version, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+                   "extra": extra, "base_rows": len(rows), "temporal": temporal is not None,
+                   "temporal_rows": len(indices), "visual_projects": project_count,
+                   "visual_examples": example_count,
+                   "review": getattr(project, "review_provenance", None) is not None,
+                   "quality": getattr(policy, "teach_quality", None) is not None}
     except (ValueError, KeyError, OSError, UnicodeError):
         raise EngineError("invalid_zip") from None
-    digest = hashlib.sha256(data).hexdigest()
+    return path, data, rows, summary
+
+
+def _load(params):
+    _keys(params, "path")
+    path, data, rows, summary = _inspect_zip(params["path"])
+    digest = summary["sha256"]
     cached = _LoadedZip(path, data, digest, _rows_json(rows)) if rows else None
-    return {"rows": rows, "version": version, "sha256": digest, "bytes": len(data),
-            "extra": extra}, cached
+    return {"rows": rows, "version": summary["version"], "sha256": digest, "bytes": len(data),
+            "extra": summary["extra"]}, cached
 
 
 def _export_original(params, cached):
@@ -351,8 +378,11 @@ class _Engine:
         self._delegates = {}
         self._visual_error = ()
         self._loaded = None
+        self._zip_preview = None
 
     def handle(self, op, params):
+        if op != "load_zip":
+            self._zip_preview = None
         if op == "ping":
             _keys(params)
             return {"version": VERSION}
@@ -364,7 +394,26 @@ class _Engine:
                 return _export_original(params, self._loaded)
             return _export(params)
         if op == "load_zip":
-            result, loaded = _load(params)
+            preview, self._zip_preview = self._zip_preview, None
+            if type(params) is dict and "preview" in params:
+                _keys(params, "path", "preview")
+                _require(params["preview"] is True)
+                _path, _data, _rows_unused, summary = _inspect_zip(params["path"])
+                if summary["base_rows"]:
+                    # Retain only single-use digests, never the path or preview model.
+                    self._zip_preview = (_zip_path_digest(params["path"]), summary["sha256"])
+                return summary
+            if type(params) is dict and "expected_sha256" in params:
+                _keys(params, "path", "expected_sha256")
+                digest = params["expected_sha256"]
+                _require(type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest, re.ASCII)
+                         and preview == (_zip_path_digest(params["path"]), digest), "original_mismatch")
+                result, loaded = _load({"path": params["path"]})
+                _require(loaded is not None and result["sha256"] == digest, "original_mismatch")
+                # The host may still reject this candidate. Only the legacy load updates _loaded.
+                return result
+            else:
+                result, loaded = _load(params)
             # Failed or non-base loads never replace a previously adopted model.
             if loaded is not None:
                 self._loaded = loaded
@@ -394,6 +443,7 @@ class _Engine:
         raise EngineError("unsupported_op")
 
     def close(self):
+        self._zip_preview = None
         self._loaded = None
         delegates, self._delegates = self._delegates, {}
         self._visual_error = ()
@@ -515,8 +565,10 @@ def run_engine(stdin=None, stdout=None) -> int:
                 else:
                     response = _encode_response(identifier, result=result, workspace=op.startswith("workspace_"))
             except EngineError as error:
+                engine._zip_preview = None
                 response = _encode_response(identifier, error=error.code)
             except Exception:
+                engine._zip_preview = None
                 response = _encode_response(identifier, error="internal_error")
             # A failed write terminates the stream; never append a JSON error to a partial frame.
             result = None

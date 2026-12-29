@@ -1,6 +1,7 @@
 // OpenAI-Codex_RestorePanelY
 // OpenAI-Codex_KnowledgeUI53
 // OpenAI-Codex_EditorFocusAC
+// OpenAI-Codex_KnowledgeLocaleAI
 // OpenAI-Codex_BindingSurfaceAF
 // Game knowledge is a view of caller-owned data. The caller validates all requests,
 // preserves drafts on navigation, and supplies localized field labels and values.
@@ -28,6 +29,8 @@ export struct KnowledgeRow {
     device: string,
     conflict-id: string,
     conflict-text: string,
+    origin-texts: [string],
+    detail-texts: [string],
 }
 export struct KnowledgeField {
     id: string,
@@ -40,6 +43,13 @@ export struct KnowledgeField {
     help: string,
     error: string,
     choices: [string],
+    // Fixed schema captions follow the language without replacing the editor.
+    label-texts: [string],
+    type-texts: [string],
+    help-texts: [string],
+    choice-texts: [string],
+    choice-values: [string],
+    selected-choice: string,
 }
 
 component BodyText inherits Text {
@@ -256,6 +266,7 @@ export component GameKnowledge inherits Rectangle {
     in property <string> notice;
     callback request(string, string);
     callback field-edited(string, string);
+    property <int> display-language: (Desk.lang >= 0 && Desk.lang < 5) ? Desk.lang : 0;
     property <bool> locked: root.busy || root.reviewing;
     property <bool> can-navigate: !root.locked && !root.dirty;
     function navigate(name: string, value: string) {
@@ -275,6 +286,7 @@ export component GameKnowledge inherits Rectangle {
     changed editing => { if (!root.editing) { root.raw-strokes-open = false; } }
     // New and restored games have no selected game or list to search.
     property <bool> game-form: root.editing && root.game-id == "" && root.section == 0 && root.view == 0;
+    property <bool> restore-form: root.game-form && root.fields.length == 2 && root.fields[1].id == "restore-path";
     property <bool> games-open: false;
     property <bool> return-pending: false;
     property <string> submitted-review: "";
@@ -291,11 +303,15 @@ export component GameKnowledge inherits Rectangle {
         }
         init => { if (self.game-form-visible) { self.viewport-y = 0px; } }
         VerticalLayout {
-            width: root.width - 32px;
+            width: max(0px, root.width - 32px);
+            // The ScrollView measures the content independently of its visible height.
+            height: self.preferred-height;
             padding: 10px;
             spacing: 10px;
             Text {
-                text: Desk.tx("Game knowledge", "Game knowledge", "遊戲資料庫", "遊戲知識庫", "游戏知识库");
+                text: root.restore-form ? Desk.tx("Create game from backup", "Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏")
+                    : root.game-form ? Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏")
+                    : Desk.tx("Game knowledge", "Game knowledge", "遊戲資料庫", "遊戲知識庫", "游戏知识库");
                 color: #eef5fa;
                 font-size: 22px;
                 font-weight: 700;
@@ -308,13 +324,7 @@ export component GameKnowledge inherits Rectangle {
             }
             if !root.reviewing : VerticalLayout {
                 spacing: 10px;
-                if root.game-form : Text {
-                    text: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
-                    color: #eef5fa;
-                    font-size: 18px;
-                    font-weight: 700;
-                    wrap: word-wrap;
-                }
+
                 if !root.game-form : VerticalLayout {
                     spacing: 10px;
                     KnowledgeAction {
@@ -414,7 +424,12 @@ export component GameKnowledge inherits Rectangle {
                                 available: root.can-navigate;
                                 invoke => { root.navigate("select", row.id); }
                             }
-                            if row.id == root.selected-id : BodyText { value: row.origin + " · " + row.detail; }
+                            if row.id == root.selected-id : BodyText {
+                                value: (root.game-id != "" && !root.reviewing && row.origin-texts.length == 5
+                                    ? row.origin-texts[root.display-language] : row.origin) + " · " +
+                                    (root.game-id != "" && !root.reviewing && row.detail-texts.length == 5
+                                    ? row.detail-texts[root.display-language] : row.detail);
+                            }
                             if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
                                 value: row.profile + " · " + row.combination + " · " + row.duration + " · " + row.device;
                             }
@@ -461,7 +476,10 @@ export component GameKnowledge inherits Rectangle {
                                 }
                             }
                             if row.id == root.selected-id && root.section == 2 && root.view == 0 : BodyText {
-                                value: row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
+                                value: root.game-id != "" && !root.reviewing && row.detail-texts.length == 5
+                                    ? Desk.tx("ID", "ID", "識別碼", "識別碼", "标识") + ": " + row.id + " · " +
+                                      Desk.tx("Version", "Version", "版本", "版本", "版本") + ": " + row.version
+                                    : row.id + " · " + row.version + " · " + row.cost + " · " + row.effect + " · " + row.trigger;
                             }
                         }
                         HorizontalLayout {
@@ -512,19 +530,32 @@ export component GameKnowledge inherits Rectangle {
                         spacing: 8px;
                         for field in root.fields : VerticalLayout {
                             spacing: 3px;
-                            BodyText { value: (field.id == "strokes" && root.binding-steps ? Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤") : field.label) + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
-                            if field.type-label != "" : BodyText { value: field.type-label; }
-                            if field.help != "" : BodyText { value: field.help; }
+                            BodyText { value: (field.id == "strokes" && root.binding-steps ? Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤") :
+                                root.game-id != "" && !root.reviewing && field.label-texts.length == 5 ? field.label-texts[root.display-language] : field.label)
+                                + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
+                            if field.type-label != "" : BodyText {
+                                value: root.game-id != "" && !root.reviewing && field.type-texts.length == 5
+                                    ? field.type-texts[root.display-language] : field.type-label;
+                            }
+                            if field.help != "" : BodyText {
+                                value: root.game-id != "" && !root.reviewing && field.help-texts.length == 5
+                                    ? field.help-texts[root.display-language] : field.help;
+                            }
                              if field.id == "restore-path" : BodyText {
-                                 value: Desk.tx("Choose a JSON backup in the current workspace. Save changes opens a review. Confirm to create a separate game with a new ID. Training, permissions, videos and workspace steps are not copied.", "Choose a JSON backup in the current workspace. Save changes opens a review. Confirm to create a separate game with a new ID. Training, permissions, videos and workspace steps are not copied.", "請選擇目前工作區內的 JSON 備份。儲存變更後會先預覽，確認後才以新識別碼建立獨立遊戲。訓練、權限、影片及工作區步驟不會複製。", "請選擇目前工作區內的 JSON 備份。儲存變更後會先預覽，確認後才以新識別碼建立獨立遊戲。訓練、權限、影片及工作區步驟不會複製。", "请选择当前工作区内的 JSON 备份。保存更改后会先预览，确认后才用新标识创建独立游戏。训练、权限、视频和工作区步骤不会复制。");
+                                 value: Desk.tx("Choose a .json or .spknowledge backup in this workspace. Review before creating a separate game. Training, permissions, videos and workspace steps are not copied.", "Choose a .json or .spknowledge backup in this workspace. Review before creating a separate game. Training, permissions, videos and workspace steps are not copied.", "選擇此工作區內的 .json 或 .spknowledge 備份。預覽後才建立獨立遊戲，不複製訓練、權限、影片及工作區步驟。", "選擇此工作區內的 .json 或 .spknowledge 備份。預覽後才建立獨立遊戲，不複製訓練、權限、影片及工作區步驟。", "选择此工作区内的 .json 或 .spknowledge 备份。预览后才创建独立游戏，不复制训练、权限、视频及工作区步骤。");
                              }
                             if field.kind == "choice" : VerticalLayout {
                                 spacing: 3px;
-                                for choice in field.choices : DeskButton {
-                                    caption: choice;
-                                    selected: choice == field.value;
+                                for choice[index] in field.choices : DeskButton {
+                                    caption: root.game-id != "" && !root.reviewing && field.choice-texts.length == field.choices.length * 5
+                                        ? field.choice-texts[index * 5 + root.display-language] : choice;
+                                    selected: field.choice-values.length == field.choices.length
+                                        ? field.choice-values[index] == field.selected-choice : choice == field.value;
                                     enabled: !root.locked && !field.readonly;
-                                    activated => { root.field-edited(field.id, choice); }
+                                    activated => {
+                                        root.field-edited(field.id, field.choice-values.length == field.choices.length
+                                            ? field.choice-values[index] : choice);
+                                    }
                                 }
                             }
                             if field.id == "strokes" && root.binding-steps : VerticalLayout {
@@ -581,6 +612,9 @@ export component GameKnowledge inherits Rectangle {
                 }
                 if root.section == 3 : VerticalLayout {
                     spacing: 8px;
+                    BodyText {
+                        value: Desk.tx("Knowledge export needs a new .json or .spknowledge file. Catalogue batches use .json.", "Knowledge export needs a new .json or .spknowledge file. Catalogue batches use .json.", "知識匯出須使用新的 .json 或 .spknowledge 檔案。圖鑑批次使用 .json。", "知識匯出須使用新的 .json 或 .spknowledge 檔案。圖鑑批次使用 .json。", "知识导出须使用新的 .json 或 .spknowledge 文件。图鉴批次使用 .json。");
+                    }
                     if root.game-id != "" : BodyText {
                         value: Desk.tx("Current game ID", "Current game ID", "目前遊戲識別碼", "目前遊戲識別碼", "当前游戏标识") + " · " + root.game-id;
                     }

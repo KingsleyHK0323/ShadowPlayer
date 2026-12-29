@@ -549,7 +549,7 @@ export component PracticePage inherits Rectangle {
         root.inputs-open = true;
         input-scroll.content-y = 0px;
     }
-    changed inputs-open => { if (!root.inputs-open) { root.setup-focus-pending = false; } }
+    changed inputs-open => { input-scroll.content-y = 0px; if (!root.inputs-open) { root.setup-focus-pending = false; } }
     property <bool> conflict-pending: false;
     property <bool> conflict-reset-ready: Desk.paused || !Desk.running;
     changed conflict-reset-ready => { if (root.conflict-reset-ready) { root.conflict-pending = false; } }
@@ -662,7 +662,11 @@ export component PracticePage inherits Rectangle {
     changed teaching => { root.release-input(); root.inputs-open = false; }
     property <bool> operation-active: Desk.running || Desk.paused;
     changed operation-active => {
-        if (root.operation-active) { root.inputs-open = false; root.release-input(); }
+        if (root.operation-active) {
+            root.inputs-open = false;
+            root.release-input();
+            if (root.compact-operation) { input-scroll.content-y = 0px; }
+        }
     }
     function begin-teaching() {
         if (root.input-setup-needed || Desk.busy || Desk.confirming || Desk.running || Desk.paused) { return; }
@@ -672,6 +676,35 @@ export component PracticePage inherits Rectangle {
         Desk.action("teach", "");
     }
     // Pause and resume use fixed intents in their respective controls. OpenAI-Codex_ManualDirectionsAC
+    // OpenAI-Codex_PracticeFitAI: Keep the device list visible in short windows.
+    property <bool> compact-inputs: root.inputs-open && root.height < 480px;
+    // OpenAI-Codex_PracticeFitAI: Reserve a full device control in short active views.
+    property <bool> compact-operation: root.height < 480px && (Desk.running || Desk.paused || Desk.busy || Desk.confirming);
+    property <bool> compact-status: root.height < 480px && (root.inputs-open || (!Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming));
+    property <string> practice-status: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
+                : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
+                : root.teaching && Desk.running && Desk.teach-pending
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Hold Left or Right in the play area. Previous samples stay until the first valid input.", "Hold Left or Right in the play area. Previous samples stay until the first valid input.", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在游戏区按住左右键。首次有效输入前会保留上轮样本。")
+                        : Desk.tx("Use a selected input. Previous samples stay until the first valid input.", "Use a selected input. Previous samples stay until the first valid input.", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已选输入。首次有效输入前会保留上轮样本。"))
+                : root.teaching && Desk.running && Desk.training-ready
+                    ? Desk.tx("Ready · Stop, then select Train.", "Ready · Stop, then select Train.", "已就緒 · 請停止，再按訓練。", "已就緒 · 請停止，再按訓練。", "已就绪 · 请停止，再按训练。")
+                : root.teaching && Desk.running && Desk.samples < 12
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Collect 12 samples. Hold Left or Right in the play area.", "Collect 12 samples. Hold Left or Right in the play area.", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 个样本。在游戏区按住左右键。")
+                        : Desk.tx("Collect 12 samples using the selected inputs.", "Collect 12 samples using the selected inputs.", "使用已選裝置收集 12 筆樣本。", "使用已選裝置收集 12 筆樣本。", "使用已选设备收集 12 个样本。"))
+                : root.teaching && Desk.running && Desk.samples-need-variety
+                    ? (root.keyboard-enabled
+                        ? Desk.tx("Try both Left and Right in the play area.", "Try both Left and Right in the play area.", "請在遊戲區試用左右鍵。", "請在遊戲區試用左右鍵。", "请在游戏区试用左右键。")
+                        : Desk.tx("Try two different inputs or values.", "Try two different inputs or values.", "請試用兩種不同輸入或數值。", "請試用兩種不同輸入或數值。", "请试用两种不同输入或数值。"))
+                : root.teaching && Desk.running
+                    ? Desk.tx("Stop to check readiness.", "Stop to check readiness.", "請停止以查看訓練條件。", "請停止以查看訓練條件。", "请停止以查看训练条件。")
+                : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
+                : root.teaching && Desk.training-ready ? Desk.tx("Samples ready. Select Train.", "Samples ready. Select Train.", "樣本已就緒，請按訓練。", "樣本已就緒，請按訓練。", "样本已就绪，请按训练。")
+                : root.teaching && Desk.samples-need-variety ? Desk.tx("Start a new round. Try two different inputs or values.", "Start a new round. Try two different inputs or values.", "請開始新一輪，試用兩種不同輸入或數值。", "請開始新一輪，試用兩種不同輸入或數值。", "请开始新一轮，试用两种不同输入或数值。")
+                : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 个样本后，按停止，再按训练。")
+                : Desk.trained ? Desk.tx("Start imitation to use the existing model. Train in Teach to update it.", "Start imitation to use the existing model. Train in Teach to update it.", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "开始模仿会使用现有模型。要更新模型，请到示范页训练。")
+                : Desk.tx("Open Teach to train a model first.", "Open Teach to train a model first.", "請先到示範頁訓練模型。", "請先到示範頁訓練模型。", "请先到示范页训练模型。");
     // The play area stays in view while secondary device settings scroll.
     VerticalLayout {
         padding: 6px;
@@ -799,7 +832,7 @@ export component PracticePage inherits Rectangle {
             }
         }
         }
-        if root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
+        if root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused && !root.compact-status : Text {
             text: Desk.selected-devices == 0
                 ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
                 : root.selected-draft
@@ -809,31 +842,8 @@ export component PracticePage inherits Rectangle {
             font-size: 14px;
             wrap: word-wrap;
         }
-        Text {
-            text: Desk.paused ? Desk.tx("Paused · Resume or stop", "Paused · Resume or stop", "已暫停 · 繼續或停止", "已暫停 · 繼續或停止", "已暂停 · 继续或停止")
-                : Desk.busy ? Desk.tx("Working · Please wait", "Working · Please wait", "處理中 · 請稍候", "處理中 · 請稍候", "处理中 · 请稍候")
-                : root.teaching && Desk.running && Desk.teach-pending
-                    ? (root.keyboard-enabled
-                        ? Desk.tx("Hold Left or Right in the play area. Previous samples stay until the first valid input.", "Hold Left or Right in the play area. Previous samples stay until the first valid input.", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在遊戲區按住左右鍵。首次有效輸入前會保留上輪樣本。", "在游戏区按住左右键。首次有效输入前会保留上轮样本。")
-                        : Desk.tx("Use a selected input. Previous samples stay until the first valid input.", "Use a selected input. Previous samples stay until the first valid input.", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已選輸入。首次有效輸入前會保留上輪樣本。", "使用已选输入。首次有效输入前会保留上轮样本。"))
-                : root.teaching && Desk.running && Desk.training-ready
-                    ? Desk.tx("Ready · Stop, then select Train.", "Ready · Stop, then select Train.", "已就緒 · 請停止，再按訓練。", "已就緒 · 請停止，再按訓練。", "已就绪 · 请停止，再按训练。")
-                : root.teaching && Desk.running && Desk.samples < 12
-                    ? (root.keyboard-enabled
-                        ? Desk.tx("Collect 12 samples. Hold Left or Right in the play area.", "Collect 12 samples. Hold Left or Right in the play area.", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 筆樣本。在遊戲區按住左右鍵。", "收集 12 个样本。在游戏区按住左右键。")
-                        : Desk.tx("Collect 12 samples using the selected inputs.", "Collect 12 samples using the selected inputs.", "使用已選裝置收集 12 筆樣本。", "使用已選裝置收集 12 筆樣本。", "使用已选设备收集 12 个样本。"))
-                : root.teaching && Desk.running && Desk.samples-need-variety
-                    ? (root.keyboard-enabled
-                        ? Desk.tx("Try both Left and Right in the play area.", "Try both Left and Right in the play area.", "請在遊戲區試用左右鍵。", "請在遊戲區試用左右鍵。", "请在游戏区试用左右键。")
-                        : Desk.tx("Try two different inputs or values.", "Try two different inputs or values.", "請試用兩種不同輸入或數值。", "請試用兩種不同輸入或數值。", "请试用两种不同输入或数值。"))
-                : root.teaching && Desk.running
-                    ? Desk.tx("Stop to check readiness.", "Stop to check readiness.", "請停止以查看訓練條件。", "請停止以查看訓練條件。", "请停止以查看训练条件。")
-                : Desk.running ? Desk.tx("Running · Stop at any time", "Running · Stop at any time", "進行中 · 可隨時停止", "進行中 · 可隨時停止", "进行中 · 可随时停止")
-                : root.teaching && Desk.training-ready ? Desk.tx("Samples ready. Select Train.", "Samples ready. Select Train.", "樣本已就緒，請按訓練。", "樣本已就緒，請按訓練。", "样本已就绪，请按训练。")
-                : root.teaching && Desk.samples-need-variety ? Desk.tx("Start a new round. Try two different inputs or values.", "Start a new round. Try two different inputs or values.", "請開始新一輪，試用兩種不同輸入或數值。", "請開始新一輪，試用兩種不同輸入或數值。", "请开始新一轮，试用两种不同输入或数值。")
-                : root.teaching ? Desk.tx("Collect at least 12 samples, then Stop and Train.", "Collect at least 12 samples, then Stop and Train.", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 筆樣本後，按停止，再按訓練。", "收集至少 12 个样本后，按停止，再按训练。")
-                : Desk.trained ? Desk.tx("Start imitation to use the existing model. Train in Teach to update it.", "Start imitation to use the existing model. Train in Teach to update it.", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "開始模仿會使用現有模型。要更新模型，請到示範頁訓練。", "开始模仿会使用现有模型。要更新模型，请到示范页训练。")
-                : Desk.tx("Open Teach to train a model first.", "Open Teach to train a model first.", "請先到示範頁訓練模型。", "請先到示範頁訓練模型。", "请先到示范页训练模型。");
+        if !root.compact-status : Text {
+            text: root.practice-status;
             color: Desk.paused ? #ffce8d : #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;
@@ -841,7 +851,9 @@ export component PracticePage inherits Rectangle {
         arena-focus := FocusScope {
             accessible-label: Desk.tx("Signal Catch play area", "Signal Catch play area", "Signal Catch 遊戲區", "Signal Catch 遊戲區", "Signal Catch 游戏区");
             accessible-role: text;
-            height: root.inputs-open ? 48px : max(40px, min(min(root.width * 0.50, 400px), max(40px, root.height - (root.width < 600px ? 192px : 160px))));
+            height: root.inputs-open ? 48px : root.compact-operation
+                ? max(80px, min(min(root.width * 0.50, 400px), root.height - (root.width < 600px ? 224px : 208px)))
+                : max(40px, min(min(root.width * 0.50, 400px), max(40px, root.height - (root.width < 600px ? 192px : (root.compact-status ? 176px : 160px)))));
             changed has-focus => {
                 if (!arena-focus.has-focus) { root.clear-arena-input(); }
             }
@@ -918,10 +930,27 @@ export component PracticePage inherits Rectangle {
         }
         input-scroll := ScrollView {
             vertical-stretch: 1;
-            min-height: 32px;
-            VerticalLayout {
+            min-height: root.inputs-open ? 124px : ((root.compact-status || root.compact-operation) ? 64px : 32px);
+            content-height: max(self.height, input-content.preferred-height); // OpenAI-Codex_VS_Designer02
+            input-content := VerticalLayout {
                 width: root.width - 32px;
                 spacing: 12px;
+                if root.compact-status && !root.inputs-open : Text {
+                    text: root.practice-status;
+                    color: Desk.paused ? #ffce8d : #a8bbc5;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                if root.compact-status && !root.inputs-open && root.teaching && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
+                    text: Desk.selected-devices == 0
+                        ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
+                        : root.selected-draft
+                            ? Desk.tx("Apply or discard selected device changes first.", "Apply or discard selected device changes first.", "請先套用或捨棄所選裝置的變更。", "請先套用或捨棄所選裝置的變更。", "请先应用或放弃所选设备的更改。")
+                            : Desk.tx("Bind each selected controller in Input devices.", "Bind each selected controller in Input devices.", "請在輸入裝置中綁定每個已選控制器。", "請在輸入裝置中綁定每個已選控制器。", "请在输入设备中绑定每个已选控制器。");
+                    color: #ffce8d;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
                 if !root.teaching && (Desk.imitation-supported > 0 || Desk.imitation-insufficient > 0 || Desk.imitation-conflicting > 0) : VerticalLayout {
                     spacing: 6px;
                     Text {
@@ -972,38 +1001,6 @@ export component PracticePage inherits Rectangle {
                     }
                     if root.inputs-open : VerticalLayout {
                         spacing: 8px;
-                        Text {
-                            text: root.settings-locked
-                                ? Desk.tx("Device settings are locked during operation.", "Device settings are locked during operation.", "操作期間已鎖定裝置設定。", "操作期間已鎖定裝置設定。", "操作期间已锁定设备设置。")
-                                : Desk.tx("Select the inputs you want to use.", "Select the inputs you want to use.", "選擇要使用的輸入裝置。", "選擇要使用的輸入裝置。", "选择要使用的输入设备。");
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: Desk.tx("Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "选择键盘后，可用方向键，或聚焦左右按钮并按住空格键或 Enter。指针可使用画布或按住按钮。");
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: Desk.tx("Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置亦使用此指標。系統識別為筆時才會獨立記錄。", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置也使用此指標。系統識別為筆時才會獨立記錄。", "请选择实际发送移动的来源。鼠标和触控板共用系统指针，模拟鼠标的设备也使用此指针。系统识别为笔时才会单独记录。");
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
-                        Text {
-                            text: Desk.tx("If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "若只選手寫筆卻沒有記錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只選手寫筆卻沒有紀錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只选手写笔却没有记录，请检查设备、窗口焦点和来源。未识别的输入不会记为手写笔。");
-                            color: #a8bbc5;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
-                        if root.inputs-open : Text {
-                            text: Desk.tx("Settings close when you start. Apply or discard device changes first.", "Settings close when you start. Apply or discard device changes first.", "開始時會收起設定。請先套用或捨棄裝置變更。", "開始時會收起設定。請先套用或捨棄裝置變更。", "开始时会收起设置。请先应用或放弃设备更改。");
-                            color: #ffce8d;
-                            font-size: 14px;
-                            wrap: word-wrap;
-                        }
                         if Desk.devices.length > 0 : VerticalLayout {
                             VerticalLayout {
                                 width: root.width - 48px;
@@ -1023,6 +1020,54 @@ export component PracticePage inherits Rectangle {
                                     }
                                 }
                             }
+                        }
+                        if root.compact-inputs : Text {
+                            text: root.practice-status;
+                            color: Desk.paused ? #ffce8d : #a8bbc5;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                        if root.compact-inputs && root.input-setup-needed && !Desk.running && !Desk.paused : Text {
+                            text: Desk.selected-devices == 0
+                                ? Desk.tx("Choose at least one input device.", "Choose at least one input device.", "請至少選擇一個輸入裝置。", "請至少選擇一個輸入裝置。", "请至少选择一个输入设备。")
+                                : root.selected-draft
+                                    ? Desk.tx("Apply or discard selected device changes first.", "Apply or discard selected device changes first.", "請先套用或捨棄所選裝置的變更。", "請先套用或捨棄所選裝置的變更。", "请先应用或放弃所选设备的更改。")
+                                    : Desk.tx("Bind each selected controller in Input devices.", "Bind each selected controller in Input devices.", "請在輸入裝置中綁定每個已選控制器。", "請在輸入裝置中綁定每個已選控制器。", "请在输入设备中绑定每个已选控制器。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+                                        Text {
+                                            text: root.settings-locked
+                                                ? Desk.tx("Device settings are locked during operation.", "Device settings are locked during operation.", "操作期間已鎖定裝置設定。", "操作期間已鎖定裝置設定。", "操作期间已锁定设备设置。")
+                                                : Desk.tx("Select the inputs you want to use.", "Select the inputs you want to use.", "選擇要使用的輸入裝置。", "選擇要使用的輸入裝置。", "选择要使用的输入设备。");
+                                            color: #a8bbc5;
+                                            font-size: 14px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: Desk.tx("Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "Use arrow keys or hold Space or Enter on a focused left/right button when Keyboard is selected. Pointer input uses the canvas or hold buttons.", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "選取鍵盤後，可用方向鍵，或聚焦左右按鈕並按住空白鍵或 Enter。指標可使用畫布或按住按鈕。", "选择键盘后，可用方向键，或聚焦左右按钮并按住空格键或 Enter。指针可使用画布或按住按钮。");
+                                            color: #a8bbc5;
+                                            font-size: 14px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: Desk.tx("Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "Select the source that sends movement. Mouse and touchpad share the system pointer, including devices that emulate a mouse. Pen is separate only when the system identifies it.", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置亦使用此指標。系統識別為筆時才會獨立記錄。", "請選擇實際傳送移動的來源。滑鼠與觸控板共用系統指標，模擬滑鼠的裝置也使用此指標。系統識別為筆時才會獨立記錄。", "请选择实际发送移动的来源。鼠标和触控板共用系统指针，模拟鼠标的设备也使用此指针。系统识别为笔时才会单独记录。");
+                                            color: #a8bbc5;
+                                            font-size: 14px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: Desk.tx("If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "If only Pen is selected and nothing is recorded, check the device, window focus and source. Unidentified input is not recorded as Pen.", "若只選手寫筆卻沒有記錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只選手寫筆卻沒有紀錄，請檢查裝置、視窗焦點及來源。未識別的輸入不會記為手寫筆。", "若只选手写笔却没有记录，请检查设备、窗口焦点和来源。未识别的输入不会记为手写笔。");
+                                            color: #a8bbc5;
+                                            font-size: 14px;
+                                            wrap: word-wrap;
+                                        }
+                        if root.inputs-open : Text {
+                            text: Desk.tx("Settings close when you start. Apply or discard device changes first.", "Settings close when you start. Apply or discard device changes first.", "開始時會收起設定。請先套用或捨棄裝置變更。", "開始時會收起設定。請先套用或捨棄裝置變更。", "开始时会收起设置。请先应用或放弃设备更改。");
+                            color: #ffce8d;
+                            font-size: 14px;
+                            wrap: word-wrap;
                         }
                         Text {
                             text: Desk.device-status;

@@ -1,3 +1,4 @@
+//! OpenAI-Codex_KnowledgeLocaleAI
 //! OpenAI-Codex_BindingsHostAD
 //! OpenAI-Codex_KnowledgeLanguageAC
 //! Local game knowledge presentation and request coordination.
@@ -59,6 +60,33 @@ struct Field {
     choices: Vec<String>,
 }
 
+// Display keys are fixed schema identifiers, never user text.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayField {
+    label: String,
+    type_label: String,
+    help: String,
+    choices: Vec<String>,
+    selected: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayRow {
+    origin: String,
+    detail_key: String,
+    value: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplaySchema {
+    fields: BTreeMap<String, DisplayField>,
+    rows: BTreeMap<String, DisplayRow>,
+    texts: BTreeMap<String, Vec<String>>,
+}
+
 // Only the selected profile's stored bindings are projected here.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +129,8 @@ struct Snapshot {
     binding_profile_name: String,
     #[serde(default)]
     binding_conflicts: Vec<BindingConflict>,
+    #[serde(default)]
+    display: Option<DisplaySchema>,
 }
 
 fn game_id(s: &str) -> bool {
@@ -468,11 +498,95 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
     }
 }
 
+fn display_key(key: &str) -> bool {
+    matches!(key, "name" | "cost" | "value" | "effect" | "trigger" | "game-name"
+        | "restore-path" | "field-key" | "field-label" | "field-kind" | "required"
+        | "profile-name" | "binding-action" | "strokes" | "strokes-help"
+        | "text" | "integer" | "number" | "boolean" | "yes" | "no" | "manual" | "active-profile")
+}
+
+fn choice_value(key: &str) -> &str {
+    match key { "yes" => "true", "no" => "false", other => other }
+}
+
+fn valid_display(s: &Snapshot) -> bool {
+    let Some(d) = s.display.as_ref() else { return true };
+    if s.reviewing || !game_id(&s.game_id) || d.fields.len() != s.fields.len()
+        || d.rows.len() != s.rows.len() || d.texts.len() > 32 || !d.texts.iter().all(|(key, texts)|
+            display_key(key) && texts.len() == 5
+                && texts.iter().all(|text| text.len() <= 512 && !text.contains('\0')))
+    { return false; }
+    let rows_ok = s.rows.iter().all(|r| d.rows.get(&r.id).is_some_and(|p| {
+        let key_ok = match p.detail_key.as_str() {
+            "record" => matches!(s.section, 0 | 2) && s.view == 0
+                && ["cost", "value", "effect", "trigger"].iter().all(|k| d.texts.contains_key(*k)),
+            "text" | "integer" | "number" | "boolean" => matches!(s.section, 0 | 2)
+                && s.view == 1 && d.texts.contains_key(&p.detail_key),
+            "active-profile" => s.section == 1 && s.view == 2 && d.texts.contains_key("active-profile"),
+            "" => s.section == 1 && matches!(s.view, 0 | 2),
+            _ => false,
+        };
+        p.origin == "manual" && d.texts.contains_key("manual") && key_ok
+            && p.value.len() <= 128 && p.value.bytes().all(|b| b != 0)
+            && (p.detail_key == "record" || p.value.is_empty())
+    }));
+    rows_ok && s.fields.iter().all(|f| d.fields.get(&f.id).is_some_and(|p| {
+        let present = |key: &str| key.is_empty() || (display_key(key) && d.texts.contains_key(key));
+        let label_ok = p.label.is_empty() || (p.label == f.id && matches!(p.label.as_str(),
+            "name" | "cost" | "value" | "effect" | "trigger" | "game-name" | "restore-path"
+            | "field-key" | "field-label" | "field-kind" | "required" | "profile-name"
+            | "binding-action" | "strokes"));
+        let type_ok = p.type_label.is_empty() || (!f.type_label.is_empty()
+            && matches!(p.type_label.as_str(), "text" | "integer" | "number" | "boolean"));
+        let help_ok = p.help.is_empty() || (p.help == "strokes-help" && f.id == "strokes"
+            && s.section == 1 && s.view == 0);
+        let choice_keys: Vec<&str> = p.choices.iter().map(String::as_str).collect();
+        let choices_ok = if f.kind != "choice" { choice_keys.is_empty() }
+            else if f.id == "field-kind" && s.view == 1 {
+                choice_keys == ["text", "integer", "number", "boolean"]
+            } else if f.id == "required" && s.view == 1 {
+                choice_keys == ["yes", "no"]
+            } else { choice_keys == ["yes", "no"] || choice_keys == ["", "yes", "no"] };
+        let selected_ok = p.selected.is_empty()
+            || p.choices.iter().any(|key| choice_value(key) == p.selected);
+        label_ok && type_ok && help_ok && choices_ok && selected_ok
+            && present(&p.label) && present(&p.type_label) && present(&p.help)
+            && p.choices.len() == f.choices.len() && p.choices.iter().all(|key| present(key))
+    }))
+}
+
+fn display_texts(d: &DisplaySchema, key: &str) -> Vec<String> {
+    d.texts.get(key).cloned().unwrap_or_default()
+}
+
+// A choice retains its original wire value even when its caption changes.
+fn field_display(s: &Snapshot, f: &Field, value: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let Some(d) = s.display.as_ref() else { return Default::default() };
+    let Some(p) = d.fields.get(&f.id) else { return Default::default() };
+    let labels = display_texts(d, &p.label);
+    let help = if p.help == "strokes-help" && s.section == 1 && s.view == 0 && f.id == "strokes" {
+        (0..5).map(|lang| {
+            let fallback = if value.is_empty() {
+                super::tr(lang, "No steps", "No steps", "沒有步驟", "沒有步驟", "没有步骤")
+            } else {
+                super::tr(lang, "Check the stroke JSON.", "Check the stroke JSON.",
+                    "請核對按鍵序列 JSON。", "請核對按鍵序列 JSON。", "请核对按键序列 JSON。")
+            };
+            binding_help(lang, value, fallback.as_str())
+        }).collect()
+    } else { display_texts(d, &p.help) };
+    let choices = p.choices.iter().flat_map(|key| {
+        if key.is_empty() { vec![String::new(); 5] } else { display_texts(d, key) }
+    }).collect();
+    (labels, help, choices)
+}
+
 fn valid(s: &Snapshot) -> bool {
     (s.game_id.is_empty() || game_id(&s.game_id))
         && (0..=5).contains(&s.section) && (0..=2).contains(&s.view)
         && (0..=1).contains(&s.filter) && (s.filter == 0 || filter_view(s)) && s.page >= 0 && !s.busy
         && s.games.len() <= 256 && s.games.iter().all(|g| game_id(&g.id))
+        && valid_display(s)
         && valid_binding_projection(s)
         && s.rows.len() <= 100 && s.steps.len() <= 100 && s.fields.len() <= 100
         && s.rows.iter().all(|r| item_id(&r.id))
@@ -514,18 +628,22 @@ fn game_start_reply(old: &Snapshot, action: &str, next: &Snapshot) -> bool {
         && !next.can_confirm && next.review_id.is_empty() && next.review_lines.is_empty()
 }
 
-// The Python review has nine ordered, localized lines. Values are never searched
-// for in other lines, including the user-supplied source path and game name.
+// The review uses ordered fixed labels. User values never select a label.
 fn restore_preview_id(s: &Snapshot) -> Option<&str> {
     let (name, path) = restore_fields(s)?;
     if !s.reviewing || !s.can_confirm || !game_id(&s.review_id) || name.trim().is_empty()
-        || path.is_empty() || s.review_lines.len() != 9 { return None; }
+        || path.is_empty() || s.review_lines.len() != 14 { return None; }
     let labels = [
-        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256", "Manual records", "Catalogue records", "Binding profiles"],
-        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256", "Manual records", "Catalogue records", "Binding profiles"],
-        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256", "手動資料", "圖鑑項目", "按鍵配置"],
-        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256", "手動資料", "圖鑑項目", "按鍵配置"],
-        ["原游戏标识", "备份来源", "游戏名称", "新游戏标识", "备份 SHA-256", "手动数据", "图鉴条目", "按键配置"],
+        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256",
+         "Manual records", "Manual fields", "Catalogue records", "Catalogue fields", "Binding profiles", "Bindings", "Record history steps"],
+        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256",
+         "Manual records", "Manual fields", "Catalogue records", "Catalogue fields", "Binding profiles", "Bindings", "Record history steps"],
+        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256",
+         "手動資料", "手動欄位", "圖鑑項目", "圖鑑欄位", "按鍵配置", "按鍵項目", "資料歷史步驟"],
+        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256",
+         "手動資料", "手動欄位", "圖鑑項目", "圖鑑欄位", "按鍵配置", "按鍵項目", "資料歷史步驟"],
+        ["原游戏标识", "备份来源", "游戏名称", "新游戏标识", "备份 SHA-256",
+         "手动数据", "手动字段", "图鉴条目", "图鉴字段", "按键配置", "按键项", "数据历史步骤"],
     ];
     let notes = [
         "Create a separate game. Workspace changes, training, permissions and video are not copied.",
@@ -534,13 +652,22 @@ fn restore_preview_id(s: &Snapshot) -> Option<&str> {
         "建立獨立遊戲。不複製工作區變更、訓練、權限及影片。",
         "创建独立游戏。不复制工作区更改、训练、权限和视频。",
     ];
+    let scope = [
+        "Manual knowledge only. Training, video and permissions are excluded.",
+        "Manual knowledge only. Training, video and permissions are excluded.",
+        "僅包含手動知識，不含訓練、影片及權限。",
+        "僅包含手動知識，不含訓練、影片及權限。",
+        "仅包含手动知识，不含训练、视频和权限。",
+    ];
     for (language, words) in labels.into_iter().enumerate() {
-        if s.review_lines[0] != notes[language] { continue; }
-        let value = |index: usize| s.review_lines[index + 1]
-            .strip_prefix(words[index])?.strip_prefix(" · ");
+        if s.review_lines[0] != notes[language] || s.review_lines[6] != scope[language] { continue; }
+        let value = |index: usize| {
+            let line = if index < 5 { index + 1 } else { index + 2 };
+            s.review_lines[line].strip_prefix(words[index])?.strip_prefix(" · ")
+        };
         let (Some(source), Some(source_path), Some(game_name), Some(new_id), Some(digest)) =
             (value(0), value(1), value(2), value(3), value(4)) else { continue };
-        let counts = (5..8).all(|i| value(i).is_some_and(|n|
+        let counts = (5..12).all(|i| value(i).is_some_and(|n|
             !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
                 && (n == "0" || !n.starts_with('0'))));
         if game_id(source) && game_id(new_id) && source != new_id && source_path == path
@@ -552,7 +679,6 @@ fn restore_preview_id(s: &Snapshot) -> Option<&str> {
     }
     None
 }
-
 fn restore_preview(s: &Snapshot) -> bool { restore_preview_id(s).is_some() }
 
 fn restore_request(s: &Snapshot, action: &str, value: &str, local_edits: bool) -> bool {
@@ -605,11 +731,6 @@ fn visible_suspended_game(suspended: bool, snapshot: Option<&Snapshot>, game: &s
     suspended && game_id(game) && visible == game && snapshot.is_some_and(|s| s.game_id == game)
 }
 
-fn needs_language_refresh(requested: bool, rendered: Option<&str>, current: &str,
-    suspended: bool, has_edits: bool, draining: bool) -> bool
-{
-    requested && rendered != Some(current) && !suspended && !has_edits && !draining
-}
 // A stale translation is never inferred from the contents of a field.
 fn stale_labels(rendered: Option<&str>, current: &str) -> bool {
     rendered.is_some_and(|previous| previous != current)
@@ -654,7 +775,34 @@ fn conflict_row(c: &BindingConflict) -> KnowledgeRow {
         cost: "".into(), effect: "".into(), trigger: "".into(), profile: "".into(),
         combination: "".into(), duration: "".into(), device: "".into(),
         conflict_id: "".into(), conflict_text: "".into(),
+        origin_texts: strings(&[]), detail_texts: strings(&[]),
     }
+}
+
+fn display_row(r: &Row, s: &Snapshot) -> KnowledgeRow {
+    let mut out = row(r);
+    let Some(d) = s.display.as_ref() else { return out };
+    let Some(p) = d.rows.get(&r.id) else { return out };
+    out.origin_texts = strings(&display_texts(d, &p.origin));
+    if p.detail_key == "record" {
+        let mut details = Vec::new();
+        for lang in 0..5 {
+            let mut parts = Vec::new();
+            for (key, value) in [("cost", r.cost.as_str()), ("value", p.value.as_str()),
+                ("effect", r.effect.as_str()), ("trigger", r.trigger.as_str())] {
+                if !value.is_empty() {
+                    if let Some(label) = d.texts.get(key).and_then(|texts| texts.get(lang)) {
+                        parts.push(format!("{label}: {value}"));
+                    }
+                }
+            }
+            details.push(parts.join(" · "));
+        }
+        out.detail_texts = strings(&details);
+    } else {
+        out.detail_texts = strings(&display_texts(d, &p.detail_key));
+    }
+    out
 }
 
 fn row(r: &Row) -> KnowledgeRow {
@@ -666,6 +814,7 @@ fn row(r: &Row) -> KnowledgeRow {
         profile: r.profile.as_str().into(), combination: r.combination.as_str().into(),
         duration: r.duration.as_str().into(), device: r.device.as_str().into(),
         conflict_id: r.conflict_id.as_str().into(), conflict_text: r.conflict_text.as_str().into(),
+        origin_texts: strings(&[]), detail_texts: strings(&[]),
     }
 }
 
@@ -684,6 +833,8 @@ pub(super) struct KnowledgeHost {
     edits: BTreeMap<String, String>,
     suspended: bool,
     language_pending: bool,
+    review_language_locked: bool,
+    language_edits_held: bool,
     rendered_language: Option<&'static str>,
     review_rearm: bool,
     edited_after_binding: BTreeSet<String>,
@@ -741,7 +892,8 @@ impl KnowledgeHost {
     }
 
     fn review_id_for<'a>(&self, snapshot: &'a Snapshot, ui: &DeskWindow) -> &'a str {
-        let locked = self.pending.is_some() || self.suspended || self.review_rearm || !self.edits.is_empty();
+        let locked = self.pending.is_some() || self.suspended || self.review_rearm
+            || self.review_language_locked || !self.edits.is_empty();
         review_button_id(snapshot, self.rendered_language, language(ui), locked)
     }
 
@@ -758,18 +910,41 @@ impl KnowledgeHost {
         let base: slint::SharedString = if self.suspended {
             super::text(lang, "draft")
         } else { snapshot.notice.as_str().into() };
-        if stale_labels(self.rendered_language, language(ui)) {
-            format!("{base} {}", draft_language_notice(lang)).into()
+        if snapshot.reviewing && self.review_language_locked {
+            let guidance = super::tr(lang, "Language changed. Cancel this review and start it again to confirm.",
+                "Language changed. Cancel this review and start it again to confirm.",
+                "語言已更改。請取消此預覽，再重新預覽以確認。",
+                "語言已變更。請取消此檢閱，再重新檢閱以確認。",
+                "语言已更改。请取消此预览，再重新预览以确认。");
+            format!("{base} {guidance}").into()
+        } else if self.language_edits_held && !self.edits.is_empty() {
+            let guidance = super::tr(lang, "Draft synchronization is paused. Edit a field to resume validation.",
+                "Draft synchronization is paused. Edit a field to resume validation.",
+                "草稿同步已暫停。請編輯一個欄位以繼續驗證。",
+                "草稿同步已暫停。請編輯一個欄位以繼續驗證。",
+                "草稿同步已暂停。请编辑一个字段以继续验证。");
+            format!("{base} {guidance}").into()
+        } else if self.suspended {
+            // A suspended draft remains local until the existing recovery flow verifies it.
+            base
+        } else if stale_labels(self.rendered_language, language(ui)) {
+            let guidance = if snapshot.display.is_some() {
+                super::tr(lang, "Standard field labels follow the selected language. Draft values are unchanged.",
+                    "Standard field labels follow the selected language. Draft values are unchanged.",
+                    "標準欄位標籤會跟隨所選語言。草稿值保持不變。",
+                    "標準欄位標籤會依所選語言顯示。草稿值保持不變。",
+                    "标准字段标签会跟随所选语言。草稿值保持不变。")
+            } else { draft_language_notice(lang) };
+            format!("{base} {guidance}").into()
         } else { base }
     }
 
     pub(super) fn language_changed(&mut self) {
-        if !self.suspended && (self.snapshot.is_some() || self.pending.is_some()) {
-            self.language_pending = true;
-            // Keep the exposed review ID empty across a UI tick so the same
-            // token can be submitted again after a language switch.
-            self.review_rearm |= self.snapshot.as_ref().is_some_and(|s| s.reviewing);
-        }
+        // A language change never requests storage or rearms a review.
+        self.language_pending = false;
+        self.language_edits_held |= !self.edits.is_empty();
+        self.review_language_locked |= self.pending.is_some()
+            || self.snapshot.as_ref().is_some_and(|s| s.reviewing);
     }
 
     // Update only the notice for the same visible game; never republish
@@ -780,10 +955,17 @@ impl KnowledgeHost {
             if let Some(snapshot) = self.snapshot.as_ref() {
                 st.set_k_notice(self.notice_text(ui, snapshot));
             }
-            self.publish_review_controls(ui);
+            if self.review_language_locked || self.suspended {
+                st.set_k_review_id("".into());
+                st.set_k_can_confirm(false);
+            }
         } else {
             st.set_k_review_id("".into());
             st.set_k_can_confirm(false);
+            // A draft without a verifiable visible game remains local and unarmed.
+            if self.dirty() || self.suspended {
+                st.set_k_notice(draft_language_notice(ui.global::<Desk>().get_lang()));
+            }
         }
     }
 
@@ -825,7 +1007,8 @@ impl KnowledgeHost {
         st.set_k_game_id(s.game_id.as_str().into());
         st.set_k_section(s.section);
         st.set_k_view(s.view);
-        st.set_k_rows(model(s.rows.iter().map(row).collect()));
+        st.set_k_rows(model(s.rows.iter().map(|r|
+            if self.suspended { row(r) } else { display_row(r, s) }).collect()));
         // Do not expose a previous selection while a request is in flight or suspended.
         let show_bindings = binding_scope(s) && !self.suspended && self.pending.is_none()
             && st.get_k_game_id().as_str() == s.game_id;
@@ -834,15 +1017,31 @@ impl KnowledgeHost {
             s.binding_conflicts.iter().map(conflict_row).collect()
         } else { Vec::new() }));
         st.set_k_selected_id(s.selected_id.as_str().into());
-        st.set_k_fields(model(s.fields.iter().map(|f| KnowledgeField {
+        st.set_k_fields(model(s.fields.iter().map(|f| {
+            let value = self.edits.get(&f.id).unwrap_or(&f.value);
+            let (labels, help, choices) = if self.suspended { Default::default() }
+                else { field_display(s, f, value) };
+            let projected = if self.suspended { None }
+                else { s.display.as_ref().and_then(|d| d.fields.get(&f.id)) };
+            let type_texts = projected.and_then(|p| s.display.as_ref().map(|d|
+                display_texts(d, &p.type_label))).unwrap_or_default();
+            let choice_values: Vec<String> = projected.map_or_else(Vec::new, |p|
+                p.choices.iter().map(|key| choice_value(key).to_string()).collect());
+            let selected = projected.map_or("", |p| {
+                if choice_values.iter().any(|v| v == value) { value.as_str() } else { p.selected.as_str() }
+            });
+            KnowledgeField {
             id: f.id.as_str().into(), label: f.label.as_str().into(), kind: f.kind.as_str().into(),
+            label_texts: strings(&labels), type_texts: strings(&type_texts),
+            help_texts: strings(&help), choice_texts: strings(&choices),
+            choice_values: strings(&choice_values), selected_choice: selected.into(),
             value: self.edits.get(&f.id).unwrap_or(&f.value).as_str().into(),
             mandatory: f.mandatory, readonly: f.readonly, type_label: f.type_label.as_str().into(),
             help: if s.section == 1 && s.view == 0 && f.id == "strokes" {
                 binding_help(ui.global::<Desk>().get_lang(), self.edits.get(&f.id).unwrap_or(&f.value), &f.help).into()
             } else { f.help.as_str().into() },
             error: f.error.as_str().into(), choices: strings(&f.choices),
-        }).collect()));
+        }}).collect()));
         st.set_k_query(s.query.as_str().into());
         st.set_k_filter(s.filter);
         st.set_k_page(s.page);
@@ -850,7 +1049,10 @@ impl KnowledgeHost {
         st.set_k_editing(s.editing);
         st.set_k_dirty(self.dirty());
         let locked = self.pending.is_some() || self.suspended || !self.edits.is_empty();
-        st.set_k_can_save(s.can_save && !locked);
+        // A held draft can be explicitly submitted for review after a language switch.
+        let held_save = self.language_edits_held && s.editing && !s.reviewing
+            && self.pending.is_none() && !self.suspended;
+        st.set_k_can_save(s.can_save && (!locked || held_save));
         st.set_k_can_delete(s.can_delete && !locked);
         st.set_k_busy(self.pending.is_some());
         st.set_k_transfer_path(s.transfer_path.as_str().into());
@@ -865,12 +1067,12 @@ impl KnowledgeHost {
     }
 
     fn submit(&mut self, ui: &DeskWindow, worker: &mut Worker, action: &str, value: &str) -> bool {
-        if self.pending.is_some() || worker.busy() { return false; }
+        if self.pending.is_some() || worker.busy() || self.language_edits_held { return false; }
         let st = ui.global::<Studio>();
         let params = json!({
             "action": action, "value": value, "edits": self.edits,
             "query": st.get_k_query().as_str(), "filter": st.get_k_filter(),
-            "language": language(ui),
+            "language": language(ui), "display_schema": 1,
         });
         match worker.submit("workspace_knowledge", params) {
             Ok(id) => {
@@ -914,6 +1116,7 @@ impl KnowledgeHost {
                 if self.pending.as_ref().is_some_and(|p| p.action == "binding-step") {
                     self.edited_after_binding.insert(id.into());
                 }
+                self.language_edits_held = false; // A new explicit edit resumes synchronization.
                 self.edits.insert(id.into(), value.into());
                 if self.pending.is_none() && !worker.busy() {
                     let _ = self.submit(ui, worker, "edit", "");
@@ -972,7 +1175,8 @@ impl KnowledgeHost {
             let allowed = self.snapshot.as_ref().is_some_and(|s| {
                 let st = ui.global::<Studio>();
                 let Some((_, strokes)) = binding_context(s) else { return false };
-                self.rendered_language == Some(language(ui)) && !self.language_pending && !self.review_rearm
+                (self.rendered_language == Some(language(ui)) || s.display.is_some())
+                    && !self.language_pending && !self.review_rearm
                     && st.get_k_game_id().as_str() == s.game_id
                     && self.edits.keys().all(|k| k == "binding-action" || k == "strokes")
                     && binding_step(self.edits.get("strokes").unwrap_or(&strokes.value), value).is_some()
@@ -1005,6 +1209,8 @@ impl KnowledgeHost {
                 return true;
             }
         }
+        // Only a new user action can release a language-held draft.
+        self.language_edits_held = false;
         let _ = self.submit(ui, worker, action, value);
         true
     }
@@ -1071,20 +1277,16 @@ impl KnowledgeHost {
             // A reply may have been produced before the most recent language change.
             if request.action == "binding-step" { self.edited_after_binding.clear(); }
             self.rendered_language = Some(request.language);
-            self.language_pending = !self.suspended && !draining && request.language != language(ui);
+            if self.edits.is_empty() { self.language_edits_held = false; }
+            self.language_pending = false;
+            if !next.reviewing { self.review_language_locked = false; }
+            else if request.language != language(ui) { self.review_language_locked = true; }
             self.snapshot = Some(next);
             self.publish(ui);
         }
         if self.background_allowed(draining, worker.busy()) {
-            if !self.edits.is_empty() {
+            if !self.edits.is_empty() && !self.language_edits_held {
                 let _ = self.submit(ui, worker, "edit", "");
-            } else if self.language_pending {
-                let refresh = needs_language_refresh(true, self.rendered_language, language(ui),
-                    self.suspended, !self.edits.is_empty(), draining);
-                self.language_pending = false;
-                if refresh {
-                    let _ = self.submit(ui, worker, "refresh", "");
-                }
             }
         }
     }
@@ -1094,6 +1296,8 @@ impl KnowledgeHost {
         self.rendered_language = None;
         self.edited_after_binding.clear();
         self.review_rearm = false;
+        self.review_language_locked = false;
+        self.language_edits_held = false;
         self.pending = None;
         self.edits.clear();
         self.suspended = false;
@@ -1362,7 +1566,7 @@ mod tests {
         assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", false), "ticket");
         assert_eq!(review_button_id(&snapshot, Some("en-US"), "zh-TW", false), "");
         assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", true), "");
-        // Switching back or receiving a refreshed snapshot can expose the same token.
+        // The host also locks a review after any language change, including a switch back.
         assert_eq!(review_button_id(&snapshot, Some("en-US"), "en-US", false), "ticket");
         assert_eq!(review_button_id(&snapshot, Some("zh-TW"), "zh-TW", false), "ticket");
         assert_eq!(review_button_id(&snapshot, None, "zh-TW", false), "");
@@ -1371,50 +1575,95 @@ mod tests {
     }
 
     #[test]
-    fn language_changes_during_initial_load_refresh_only_the_latest_read_only_view() {
+    fn language_changes_preserve_drafts_and_never_rearm_review() {
         let mut host = KnowledgeHost::default();
         let mut review = audit_snapshot(0, &[], false);
         review.reviewing = true;
         review.can_confirm = true;
         review.review_id = "ticket".into();
         host.snapshot = Some(review);
+        host.rendered_language = Some("en-US");
+        host.edits.insert("name".into(), "private draft".into());
         host.language_changed();
-        assert!(host.review_rearm && host.busy());
-        host = KnowledgeHost::default();
-        host.pending = Some(Request { id: 1, language: "en-US", action: "refresh".into(),
-            value: String::new(), edits: BTreeMap::new() });
         host.language_changed();
-        assert!(host.language_pending); // No snapshot exists yet.
-        host.language_changed();
-        assert!(needs_language_refresh(true, Some("en-US"), "zh-HK", false, false, false));
-        assert!(!needs_language_refresh(true, Some("en-US"), "en-US", false, false, false));
-        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", true, false, false));
-        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", false, true, false));
-        assert!(!needs_language_refresh(true, Some("en-US"), "zh-TW", false, false, true));
-        assert!(!needs_language_refresh(false, None, "zh-TW", false, false, false));
+        assert!(host.review_language_locked && host.language_edits_held);
+        assert!(!host.language_pending && !host.busy());
+        assert_eq!(host.edits.get("name").map(String::as_str), Some("private draft"));
+        assert_eq!(host.snapshot.as_ref().unwrap().review_id, "ticket");
+        assert_eq!(review_button_id(host.snapshot.as_ref().unwrap(), Some("en-US"), "en-US",
+            host.review_language_locked), "");
         host.suspended = true;
-        host.language_pending = false;
         host.language_changed();
-        assert!(!host.language_pending);
+        assert!(host.suspended && host.review_language_locked);
+        assert!(!host.background_allowed(false, false));
     }
 
     #[test]
-    fn failed_submission_retains_latest_edits_and_never_retries() {
-        let mut host = KnowledgeHost::default();
-        host.edits.insert("name".into(), "first".into());
-        host.edits.insert("name".into(), "最新草稿".into());
-        host.language_pending = true;
-        host.submission_failed();
-        assert_eq!(host.edits.get("name").map(String::as_str), Some("最新草稿"));
-        assert!(host.suspended && !host.language_pending);
-        assert_eq!(host.take_failure(), Some(false));
-        for _ in 0..3 {
-            host.language_changed();
-            assert!(!host.background_allowed(false, false));
-            assert!(!host.language_pending);
-        }
-        assert_eq!(host.edits.get("name").map(String::as_str), Some("最新草稿"));
+    fn catalogue_projection_keeps_values_and_rejects_unknown_keys() {
+        use slint::Model;
+        let mut s = audit_snapshot(0, &[], false);
+        s.section = 2;
+        s.view = 0;
+        s.rows = serde_json::from_value(json!([{
+            "id":"card", "title":"Name", "detail":"", "origin":"Manual", "version":"1",
+            "cost":"0", "effect":"Cost · Name", "trigger":"Yes", "profile":"",
+            "combination":"", "duration":"", "device":"", "conflict_id":"", "conflict_text":""
+        }])).unwrap();
+        s.display = Some(serde_json::from_value(json!({
+            "fields": {}, "rows": {"card": {"origin":"manual", "detail_key":"record", "value":"0"}},
+            "texts": {
+                "manual":["Manual","Manual","手動","手動","手动"],
+                "cost":["Cost","Cost","費用","費用","费用"],
+                "value":["Value","Value","數值","數值","数值"],
+                "effect":["Effect","Effect","效果","效果","效果"],
+                "trigger":["Trigger condition","Trigger condition","觸發條件","觸發條件","触发条件"]
+            }
+        })).unwrap());
+        assert!(valid_display(&s));
+        let projected = display_row(&s.rows[0], &s);
+        assert_eq!(projected.title.as_str(), "Name");
+        assert_eq!(projected.detail_texts.row_data(2).unwrap().as_str(),
+            "費用: 0 · 數值: 0 · 效果: Cost · Name · 觸發條件: Yes");
+        s.display.as_mut().unwrap().rows.get_mut("card").unwrap().detail_key = "Name".into();
+        assert!(!valid_display(&s));
     }
+
+    #[test]
+    fn display_projection_uses_schema_keys_and_preserves_wire_choices() {
+        let mut s = audit_snapshot(0, &[], false);
+        s.section = 0;
+        s.editing = true;
+        s.fields = serde_json::from_value(json!([
+            {"id":"name","label":"Name","kind":"text","value":"Name","mandatory":true,
+             "readonly":false,"type_label":"","help":"","error":"","choices":[]},
+            {"id":"custom","label":"Name","kind":"choice","value":"Yes","mandatory":false,
+             "readonly":false,"type_label":"","help":"","error":"","choices":["","Yes","No"]}
+        ])).unwrap();
+        s.display = Some(serde_json::from_value(json!({
+            "rows": {},
+            "fields": {
+                "name":{"label":"name","type_label":"","help":"","choices":[],"selected":""},
+                "custom":{"label":"","type_label":"","help":"","choices":["","yes","no"],"selected":"true"}
+            },
+            "texts":{"name":["Name","Name","名稱","名稱","名称"],
+                     "yes":["Yes","Yes","是","是","是"],"no":["No","No","否","否","否"]}
+        })).unwrap());
+        assert!(valid_display(&s));
+        let (labels, _, _) = field_display(&s, &s.fields[0], "Name");
+        assert_eq!(labels[4], "名称");
+        let (labels, _, choices) = field_display(&s, &s.fields[1], "Yes");
+        assert!(labels.is_empty());
+        assert_eq!(&choices[0..5], &["", "", "", "", ""]);
+        assert_eq!(&choices[5..10], &["Yes", "Yes", "是", "是", "是"]);
+        assert_eq!(&choices[10..15], &["No", "No", "否", "否", "否"]);
+        assert_eq!(s.fields[1].value, "Yes");
+        s.display.as_mut().unwrap().fields.get_mut("custom").unwrap().label = "name".into();
+        assert!(!valid_display(&s));
+        s.display.as_mut().unwrap().fields.get_mut("custom").unwrap().label.clear();
+        s.display.as_mut().unwrap().texts.get_mut("yes").unwrap().pop();
+        assert!(!valid_display(&s));
+    }
+
 
     #[test]
     fn failed_reply_keeps_newer_edits_and_stops_language_work() {
@@ -1652,8 +1901,11 @@ mod tests {
             "Create a separate game. Workspace changes, training, permissions and video are not copied.".into(),
             format!("Original game ID · {}", "a".repeat(32)), format!("Backup source · {path}"),
             format!("Game name · {name}"), format!("New game ID · {new_id}"),
-            format!("Backup SHA-256 · {}", "b".repeat(64)), "Manual records · 2".into(),
-            "Catalogue records · 1".into(), "Binding profiles · 0".into()];
+            format!("Backup SHA-256 · {}", "b".repeat(64)),
+            "Manual knowledge only. Training, video and permissions are excluded.".into(),
+            "Manual records · 2".into(), "Manual fields · 0".into(), "Catalogue records · 1".into(),
+            "Catalogue fields · 0".into(), "Binding profiles · 1".into(), "Bindings · 0".into(),
+            "Record history steps · 3".into()];
         assert!(restore_request(&preview, "confirm", &preview.review_id, false));
         assert!(!restore_request(&preview, "confirm", "wrong", false));
         assert!(!restore_request(&preview, "confirm", &preview.review_id, true));
@@ -1739,8 +1991,11 @@ mod tests {
             "Create a separate game. Workspace changes, training, permissions and video are not copied.".into(),
             format!("Original game ID · {source}"), "Backup source · /local/knowledge.json".into(),
             "Game name · New game".into(), format!("New game ID · {target}"),
-            format!("Backup SHA-256 · {}", "b".repeat(64)), "Manual records · 2".into(),
-            "Catalogue records · 1".into(), "Binding profiles · 0".into(),
+            format!("Backup SHA-256 · {}", "b".repeat(64)),
+            "Manual knowledge only. Training, video and permissions are excluded.".into(),
+            "Manual records · 2".into(), "Manual fields · 0".into(), "Catalogue records · 1".into(),
+            "Catalogue fields · 0".into(), "Binding profiles · 1".into(), "Bindings · 0".into(),
+            "Record history steps · 3".into(),
         ];
         assert_eq!(restore_preview_id(&s), Some(target.as_str()));
         for wrong in [format!("New game ID · {source}"), format!("New game ID · {target}0"),
@@ -1749,6 +2004,18 @@ mod tests {
             bad.review_lines[4] = wrong;
             assert!(restore_preview_id(&bad).is_none());
         }
+        let mut bad = s.clone();
+        bad.review_lines[6] = "All data is copied.".into();
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s.clone();
+        bad.review_lines[7] = "Manual records · 02".into();
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s.clone();
+        bad.review_lines.swap(7, 8);
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s.clone();
+        bad.review_lines.push("Unexpected".into());
+        assert!(restore_preview_id(&bad).is_none());
         let mut bad = s.clone();
         bad.review_lines.swap(1, 4);
         assert!(restore_preview_id(&bad).is_none());

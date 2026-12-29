@@ -1,8 +1,9 @@
 //! Hosted Studio journey through the public desktop actions.
 //! OpenAI-Codex_StudioJourneyR
+//! OpenAI-Codex_StudioJourneyAI
 //! This probe never selects media, opens a chooser, or removes sandbox files.
 
-use super::{absent, action, checked_directory, Desk, DeskWindow, Studio};
+use super::{absent, action, checked_directory, plain_file, Desk, DeskWindow, Studio};
 use slint::{ComponentHandle, Model, Timer, TimerMode};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,7 +17,10 @@ const ENTRY: &str = "Journey manual entry";
 enum Stage {
     Profile, Consent, Page, RootPrompt, RootReady, GameTab, NewGame, GameName,
     GameReview, GameCreated, Selected, NewEntry, EntryName, EntryReview,
-    EntrySaved, Video, VideoReady, Return, Returned, Done,
+    EntrySaved, BindingSection, BindingProfiles, BindingNew, BindingName, BindingReview,
+    BindingCancelled, BindingDiscarded, BindingEntries, CatalogueSection, CatalogueNew,
+    CatalogueName, CatalogueReview, CatalogueCancelled, CatalogueDiscarded, ManualRestored,
+    Video, VideoReady, Return, Returned, Done,
 }
 
 impl Stage {
@@ -26,7 +30,11 @@ impl Stage {
             Self::Page | Self::RootPrompt | Self::RootReady => "studio_root",
             Self::GameTab | Self::NewGame | Self::GameName | Self::GameReview
             | Self::GameCreated | Self::Selected => "studio_game",
-            Self::NewEntry | Self::EntryName | Self::EntryReview | Self::EntrySaved => "studio_entry",
+            Self::NewEntry | Self::EntryName | Self::EntryReview | Self::EntrySaved
+            | Self::BindingSection | Self::BindingProfiles | Self::BindingNew | Self::BindingName
+            | Self::BindingReview | Self::BindingCancelled | Self::BindingDiscarded | Self::BindingEntries
+            | Self::CatalogueSection | Self::CatalogueNew | Self::CatalogueName | Self::CatalogueReview
+            | Self::CatalogueCancelled | Self::CatalogueDiscarded | Self::ManualRestored => "studio_entry",
             Self::Video | Self::VideoReady => "studio_video",
             Self::Return | Self::Returned => "studio_return",
             Self::Done => "studio_exit",
@@ -69,6 +77,31 @@ fn entry_id(ui: &DeskWindow) -> Option<String> {
     let row = rows.row_data(0)?;
     if row.title.as_str() != ENTRY || row.id.is_empty() { return None; }
     Some(row.id.to_string())
+}
+
+// Check the committed data and its two revisions without changing the selected game.
+fn manual_intact(ui: &DeskWindow, game: &str, entry: &str) -> bool {
+    let studio = ui.global::<Studio>();
+    let steps = studio.get_k_steps();
+    studio.get_k_game_id().as_str() == game && game_matches(ui, game)
+        && studio.get_k_section() == 0 && studio.get_k_view() == 0
+        && entry_id(ui).as_deref() == Some(entry)
+        && steps.row_count() == 2
+        && [(0, "2"), (1, "1")].iter().all(|(i, number)|
+            steps.row_data(*i).is_some_and(|s| s.id.as_str() == *number && s.version.as_str() == *number))
+}
+
+fn review_cleared(ui: &DeskWindow) -> bool {
+    let studio = ui.global::<Studio>();
+    !studio.get_k_reviewing() && !studio.get_k_can_confirm()
+        && studio.get_k_review_id().is_empty() && studio.get_k_review_lines().row_count() == 0
+}
+
+fn draft_review_ready(ui: &DeskWindow) -> bool {
+    let studio = ui.global::<Studio>();
+    studio.get_k_editing() && studio.get_k_dirty() && studio.get_k_reviewing()
+        && studio.get_k_can_confirm() && !studio.get_k_review_id().is_empty()
+        && studio.get_k_review_lines().row_count() > 0
 }
 
 impl Probe {
@@ -211,6 +244,133 @@ impl Probe {
                 }
                 let Some(id) = entry_id(ui) else { return };
                 self.entry = id;
+                if !manual_intact(ui, &self.game, &self.entry) { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingSection);
+                action(ui, "knowledge-section", "1");
+            }
+            Stage::BindingSection => {
+                if !ready || studio.get_k_section() != 1 || studio.get_k_view() != 0 { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_editing()
+                    || studio.get_k_dirty() || !review_cleared(ui)
+                    || studio.get_k_rows().row_count() != 0 || !studio.get_k_binding_profile_name().is_empty()
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingProfiles);
+                action(ui, "knowledge-profiles", "");
+            }
+            Stage::BindingProfiles => {
+                if !ready || studio.get_k_section() != 1 || studio.get_k_view() != 2 { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_rows().row_count() != 0
+                    || studio.get_k_editing() || studio.get_k_dirty() || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingNew);
+                action(ui, "knowledge-new-profile", "");
+            }
+            Stage::BindingNew => {
+                if !ready || !studio.get_k_editing() || !field(ui, "profile-name", Some("")) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 1
+                    || studio.get_k_view() != 2 || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingName);
+                action(ui, "field-profile-name", "Journey draft profile");
+            }
+            Stage::BindingName => {
+                if !ready || !studio.get_k_can_save() || !studio.get_k_dirty()
+                    || !field(ui, "profile-name", Some("Journey draft profile")) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 1
+                    || studio.get_k_view() != 2 || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingReview);
+                action(ui, "knowledge-save", "");
+            }
+            Stage::BindingReview => {
+                if !ready || !draft_review_ready(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 1
+                    || studio.get_k_view() != 2
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingCancelled);
+                action(ui, "knowledge-cancel-review", "");
+            }
+            Stage::BindingCancelled => {
+                if !ready || !review_cleared(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 1
+                    || studio.get_k_view() != 2 || !studio.get_k_editing() || !studio.get_k_dirty()
+                    || !field(ui, "profile-name", Some("Journey draft profile"))
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingDiscarded);
+                action(ui, "knowledge-discard", "");
+            }
+            Stage::BindingDiscarded => {
+                if !ready || studio.get_k_editing() || studio.get_k_dirty() || !review_cleared(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 1
+                    || studio.get_k_view() != 2 || studio.get_k_rows().row_count() != 0
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::BindingEntries);
+                action(ui, "knowledge-profiles", "");
+            }
+            Stage::BindingEntries => {
+                if !ready || studio.get_k_section() != 1 || studio.get_k_view() != 0 { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_rows().row_count() != 0
+                    || !studio.get_k_binding_profile_name().is_empty() || studio.get_k_editing()
+                    || studio.get_k_dirty() || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueSection);
+                action(ui, "knowledge-section", "2");
+            }
+            Stage::CatalogueSection => {
+                if !ready || studio.get_k_section() != 2 || studio.get_k_view() != 0 { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_rows().row_count() != 0
+                    || studio.get_k_editing() || studio.get_k_dirty() || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueNew);
+                action(ui, "knowledge-new", "");
+            }
+            Stage::CatalogueNew => {
+                if !ready || !studio.get_k_editing() || !field(ui, "name", Some("")) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 2
+                    || studio.get_k_view() != 0 || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueName);
+                action(ui, "field-name", "Journey catalogue draft");
+            }
+            Stage::CatalogueName => {
+                if !ready || !studio.get_k_can_save() || !studio.get_k_dirty()
+                    || !field(ui, "name", Some("Journey catalogue draft")) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 2
+                    || studio.get_k_view() != 0 || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueReview);
+                action(ui, "knowledge-save", "");
+            }
+            Stage::CatalogueReview => {
+                if !ready || !draft_review_ready(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 2
+                    || studio.get_k_view() != 0
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueCancelled);
+                action(ui, "knowledge-cancel-review", "");
+            }
+            Stage::CatalogueCancelled => {
+                if !ready || !review_cleared(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 2
+                    || studio.get_k_view() != 0 || !studio.get_k_editing() || !studio.get_k_dirty()
+                    || !field(ui, "name", Some("Journey catalogue draft"))
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::CatalogueDiscarded);
+                action(ui, "knowledge-discard", "");
+            }
+            Stage::CatalogueDiscarded => {
+                if !ready || studio.get_k_editing() || studio.get_k_dirty() || !review_cleared(ui) { return; }
+                if studio.get_k_game_id().as_str() != self.game || studio.get_k_section() != 2
+                    || studio.get_k_view() != 0 || studio.get_k_rows().row_count() != 0
+                { self.fail("studio_entry"); return; }
+                self.go(Stage::ManualRestored);
+                action(ui, "knowledge-section", "0");
+            }
+            Stage::ManualRestored => {
+                if !ready || studio.get_k_section() != 0 || studio.get_k_view() != 0 { return; }
+                if !manual_intact(ui, &self.game, &self.entry) || studio.get_k_editing()
+                    || studio.get_k_dirty() || !review_cleared(ui)
+                { self.fail("studio_entry"); return; }
                 self.go(Stage::Video);
                 action(ui, "studio-tab", "2");
             }
@@ -258,7 +418,7 @@ pub(super) fn run(zip: PathBuf) {
         && std::env::var_os("RUNNER_ENVIRONMENT").as_deref() == Some(std::ffi::OsStr::new("github-hosted"))
         && std::env::var_os("RUNNER_OS").as_deref() == Some(std::ffi::OsStr::new(if cfg!(windows) { "Windows" } else { "Linux" }));
     let root = zip.parent().map(|home| home.join("studio"));
-    let Some(root) = root.filter(|p| hosted && absent(&zip) && absent(p)) else {
+    let Some(root) = root.filter(|p| hosted && plain_file(&zip) == Ok(true) && absent(p)) else {
         eprintln!("SHADOWPLAYER_JOURNEY_FAILED studio_environment");
         std::process::exit(1);
     };

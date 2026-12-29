@@ -9,6 +9,7 @@
 //! OpenAI-Codex_windows_journey_audit
 //! OpenAI-Codex_StudioJourneyR
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_ZipJourneyAI
 //! OpenAI-Codex_editor_wire_v
 
 #[path = "../src/cadence.rs"]
@@ -97,6 +98,9 @@ enum Phase {
     Exporting,
     ExportLanguage,
     LoadPrompt,
+    LoadRead,
+    LoadPreview,
+    LoadCancelled,
     Loading,
     Exiting,
 }
@@ -119,7 +123,7 @@ impl Phase {
             Self::Workspace | Self::ExportPrompt | Self::CancelExport
             | Self::ExportAgain | Self::Exporting => "export",
             Self::ExportLanguage => "export_language",
-            Self::LoadPrompt | Self::Loading => "load",
+            Self::LoadPrompt | Self::LoadRead | Self::LoadPreview | Self::LoadCancelled | Self::Loading => "load",
             Self::Exiting => "exit",
         }
     }
@@ -281,6 +285,109 @@ const EXPORT_STATUS: [&str; 5] = [
     "Local ZIP exported.", "Local ZIP exported.", "本機 ZIP 已匯出。", "本機 ZIP 已匯出。", "本地 ZIP 已导出。",
 ];
 
+/// Independent SHA-256 for the small hosted fixture, checked against a standard vector.
+fn journey_sha256(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn block(h: &mut [u32; 8], bytes: &[u8], k: &[u32; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in bytes.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let a = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let b = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[i] = w[i - 16].wrapping_add(a).wrapping_add(w[i - 7]).wrapping_add(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = z.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            z = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut h = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks { block(&mut h, chunk, &K); }
+    let tail = chunks.remainder();
+    let mut padded = [0u8; 128];
+    padded[..tail.len()].copy_from_slice(tail);
+    padded[tail.len()] = 0x80;
+    let size = if tail.len() < 56 { 64 } else { 128 };
+    padded[size - 8..size].copy_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    for chunk in padded[..size].chunks_exact(64) { block(&mut h, chunk, &K); }
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+// Read only the first stored member of the hosted export. The engine validates the
+// entire archive; this independent view supplies expected metadata to the probe.
+fn journey_zip_manifest(bytes: &[u8]) -> Option<serde_json::Value> {
+    let u16_at = |offset: usize| -> Option<usize> {
+        Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?) as usize)
+    };
+    let u32_at = |offset: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize)
+    };
+    if bytes.len() > 2 * 1024 * 1024 || bytes.get(..4)? != b"PK\x03\x04"
+        || u16_at(6)? != 0 || u16_at(8)? != 0 || u16_at(28)? != 0
+    { return None; }
+    let size = u32_at(18)?;
+    if size != u32_at(22)? || size == 0 || size > 16 * 1024 || u16_at(26)? != 13
+        || bytes.get(30..43)? != b"manifest.json"
+    { return None; }
+    serde_json::from_slice(bytes.get(43..43usize.checked_add(size)?)?).ok()
+}
+
+fn zip_preview_detail(ui: &DeskWindow, path: &str, file: &[u8]) -> Option<String> {
+    let manifest = journey_zip_manifest(file)?;
+    let version = manifest.get("version")?.as_u64()?;
+    let count = manifest.get("count")?.as_u64()?;
+    // This journey exports a v5 base model without temporal or visual data.
+    // The local export consent makes "Additional data" true in the preview.
+    if version != 5 || !(1..=2048).contains(&count)
+        || manifest.pointer("/sample_counts/total")?.as_u64()? != count
+        || manifest.pointer("/temporal/count")?.as_u64()? != 0
+        || manifest.pointer("/provenance/consent_scope")?.as_str()? != "this_local_export_only"
+    { return None; }
+    let quality = match manifest.get("teach_quality") {
+        Some(value) if value.is_object() => true,
+        None => false,
+        _ => return None,
+    };
+    let desk = ui.global::<Desk>();
+    if !matches!(desk.get_lang(), 0 | 1)
+        || desk.get_prompt().to_string() != "Adopt the base model?"
+        || desk.get_confirm_label().to_string() != "Adopt"
+    { return None; }
+    let detail = desk.get_prompt_detail().to_string();
+    let sha = journey_sha256(file);
+    let quality = if quality { "Yes" } else { "No" };
+    // Match every displayed field and the adoption scope in the actual review.
+    let expected = format!(
+        "{path}\nOnly the base imitation model will be adopted. Other data, capture and AI will not be enabled.\n\
+         Version: {version} · Bytes: {}\nSHA-256 {sha}\nBase rows: {count}\n\
+         Temporal model: No · Temporal rows: 0\nVisual projects: 0 · Visual examples: 0\n\
+         Review: No · Quality: {quality} · Additional data: Yes", file.len());
+    (detail == expected).then_some(detail)
+}
 struct LanguageCheck {
     original: i32,
     next: usize,
@@ -390,6 +497,8 @@ struct Journey {
     failure: Option<&'static str>,
     completed: bool,
     load_confirmed: bool,
+    load_cancelled: bool,
+    preview_detail: Option<String>,
     held: Option<&'static str>,
     conflict_right: bool,
     blur_tabs: u8,
@@ -401,6 +510,7 @@ impl Journey {
         let now = Instant::now();
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
             count: 0, probe_samples: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
+            load_cancelled: false, preview_detail: None,
             held: None, conflict_right: false, blur_tabs: 0, language_check: None }
     }
 
@@ -835,18 +945,51 @@ impl Journey {
                     self.fail(ui, "load_state"); return;
                 }
                 if desk.get_page() != 5 { action(ui, "page", "5"); return; }
+                self.go(Phase::LoadRead);
                 action(ui, "load", &path);
-                // The next tick observes the actual confirmation, not a synthetic result.
-                self.go(Phase::Loading);
             }
-            Phase::Loading => {
+            Phase::LoadRead => {
+                if desk.get_trained() { self.fail(ui, "load_confirmation"); return; }
                 if desk.get_confirming() {
-                    if !self.load_confirmed {
+                    if !matches!(desk.get_lang(), 0 | 1) || desk.get_page() != 5
+                        || desk.get_prompt().to_string() != "Read the local ZIP for review?"
+                        || desk.get_confirm_label().to_string() != "Confirm"
+                        || desk.get_prompt_detail().to_string() != format!(
+                            "Read and validate the local ZIP to show its contents for review. No model will be adopted at this stage.\n{path}")
+                    { self.fail(ui, "load_confirmation"); return; }
+                    self.go(Phase::LoadPreview);
+                    action(ui, "confirm", "yes");
+                } else if desk.get_error() { self.fail(ui, "load"); }
+            }
+            Phase::LoadPreview => {
+                if desk.get_trained() { self.fail(ui, "load_confirmation"); return; }
+                if desk.get_confirming() {
+                    let detail = journey_zip_bytes(&self.zip).ok()
+                        .and_then(|bytes| zip_preview_detail(ui, &path, &bytes));
+                    let Some(detail) = detail else { self.fail(ui, "load_confirmation"); return; };
+                    if !self.load_cancelled {
+                        self.preview_detail = Some(detail);
+                        self.go(Phase::LoadCancelled);
+                        action(ui, "confirm", "no");
+                    } else {
+                        if self.preview_detail.as_ref() != Some(&detail) {
+                            self.fail(ui, "load_confirmation"); return;
+                        }
                         self.load_confirmed = true;
+                        self.go(Phase::Loading);
                         action(ui, "confirm", "yes");
                     }
-                    return;
-                }
+                } else if desk.get_error() { self.fail(ui, "load"); }
+            }
+            Phase::LoadCancelled => {
+                if desk.get_trained() { self.fail(ui, "load_confirmation"); return; }
+                if desk.get_confirming() || desk.get_busy() { return; }
+                if desk.get_error() { self.fail(ui, "load"); return; }
+                self.load_cancelled = true;
+                self.go(Phase::LoadPrompt);
+            }
+            Phase::Loading => {
+                if desk.get_confirming() { self.fail(ui, "load_confirmation"); return; }
                 if desk.get_trained() && !self.load_confirmed {
                     self.fail(ui, "load_confirmation"); return;
                 }
@@ -902,6 +1045,10 @@ fn main() {
         std::process::exit(1);
     }
 
+    // OpenAI-Codex_ZipJourneyAI: Check the local digest helper in the hosted probe.
+    if mode == Mode::Replay && journey_sha256(b"abc") !=
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    { eprintln!("SHADOWPLAYER_JOURNEY_FAILED load_confirmation"); std::process::exit(1); }
     if mode == Mode::Teach {
         if let Err(code) = check_readiness_boundary() {
             eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}");

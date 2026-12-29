@@ -9,6 +9,7 @@ supply file capabilities to the physical-removal service.
 # OpenAI-Codex_WindowProofX
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_VideoGroupAF
+# OpenAI-Codex_ReceiptGuardAI
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -550,6 +551,32 @@ class _Transaction:
                     identities[physical] = identity
                 rows.append((ref, clip, source))
         return tuple(rows)
+
+
+    def delete_reference_files(self, reference_id):
+        """Freeze only currently registered, explicitly verified peer identities."""
+        rows = self.reference_rows()
+        selected = [source for ref, _, source in rows if ref == reference_id]
+        if (len(selected) != 1 or selected[0] is None
+                or self.registry.sources.get(reference_id) != selected[0]):
+            raise StorageError("source_not_bound")
+        files = []
+        for ref, _, source in rows:
+            if source is None:
+                raise StorageError("incomplete_registry")
+            if ref == reference_id:
+                # The selected source is verified through its held staging handle.
+                continue
+            files.append(source)
+            binding = self.registry.results.get(ref)
+            if binding is not None:
+                game, _ = _split(ref)
+                if (binding.source_revision != self.docs[game][0]
+                        or binding.receipt.source_reference_id != ref
+                        or binding.receipt.source_digest != source.digest):
+                    raise StorageError("independent_result_stale")
+                files.extend((binding.receipt.file, binding.archive))
+        return tuple(dict.fromkeys(files))
 
     def snapshot(self):
         entries = []

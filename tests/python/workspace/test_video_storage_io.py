@@ -1,5 +1,6 @@
 """Synthetic storage checks and hosted-only temporary-file removal tests."""
 
+# OpenAI-Codex_ReceiptGuardAI
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_WinStorageU
 # OpenAI-Codex_VideoResultBounded58
@@ -125,6 +126,72 @@ class FakeStage:
         self.moved = False
 
 
+class ReferenceMetadataTests(unittest.TestCase):
+    def test_only_matching_regular_single_link_metadata_is_accepted(self):
+        platform = "windows" if os.name == "nt" else "posix"
+        path = r"C:\synthetic\clip.mp4" if os.name == "nt" else "/synthetic/clip.mp4"
+        file = evidence(path, 1, platform)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_dev=1, st_ino=1,
+                               st_size=5, st_nlink=1)
+        lookup_name = "_windows_reference_stat" if os.name == "nt" else "_linux_reference_stat"
+        with patch.object(storage, lookup_name, return_value=info) as lookup:
+            storage._verify_reference_metadata(file)
+            lookup.assert_called_once_with(file)
+        for change in ({"st_mode": stat.S_IFLNK | 0o600}, {"st_nlink": 2},
+                       {"st_dev": 2}, {"st_ino": 2}, {"st_size": 6},
+                       {"st_file_attributes": 0x400}):
+            with self.subTest(change=change), patch.object(
+                    storage, lookup_name, return_value=SimpleNamespace(**(vars(info) | change))):
+                with self.assertRaisesRegex(storage.StorageError, "reference_identity"):
+                    storage._verify_reference_metadata(file)
+        with patch.object(storage, lookup_name, side_effect=OSError):
+            with self.assertRaisesRegex(storage.StorageError, "reference_identity"):
+                storage._verify_reference_metadata(file)
+        with patch.object(storage, lookup_name) as lookup:
+            with self.assertRaisesRegex(storage.StorageError, "reference_identity"):
+                storage._verify_reference_metadata(replace(file, links=2))
+            lookup.assert_not_called()
+
+    def test_posix_finish_requires_the_held_inode_to_lose_its_last_link(self):
+        file = evidence("/synthetic/clip.mp4", 1)
+        stage = replace(file, path="/synthetic/.stage")
+        before = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_dev=1, st_ino=1,
+                                 st_size=5, st_nlink=1)
+        for links, inode in ((0, 1), (1, 1), (0, 2)):
+            with self.subTest(links=links, inode=inode):
+                held = object.__new__(storage._StagedFile)
+                held.fd, held.parent = 8, 7
+                held.file, held.staged, held.staging, held.moved = file, stage, "/synthetic", True
+                after = SimpleNamespace(**(vars(before) | {"st_nlink": links, "st_ino": inode}))
+                with patch.object(storage._StagedFile, "verify"), patch.object(storage, "_private_parent"), \
+                        patch.object(storage.os, "fstat", side_effect=(before, after)), \
+                        patch.object(storage.os, "stat", return_value=before), \
+                        patch.object(storage.os, "unlink") as unlink:
+                    if links == 0 and inode == 1:
+                        held.finish()
+                    else:
+                        with self.assertRaisesRegex(storage.StorageError, "recovery_uncertain"):
+                            held.finish()
+                unlink.assert_called_once_with(".stage", dir_fd=7)
+                self.assertEqual(held.moved, links != 0 or inode != 1)
+
+    def test_posix_finish_refuses_a_changed_name_before_unlink(self):
+        file = evidence("/synthetic/clip.mp4", 1)
+        held = object.__new__(storage._StagedFile)
+        held.fd, held.parent = 8, 7
+        held.file, held.staged, held.staging, held.moved = (
+            file, replace(file, path="/synthetic/.stage"), "/synthetic", True)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_dev=1, st_ino=1,
+                               st_size=5, st_nlink=1)
+        with patch.object(storage._StagedFile, "verify"), patch.object(storage, "_private_parent"), \
+                patch.object(storage.os, "fstat", return_value=info), \
+                patch.object(storage.os, "stat", return_value=SimpleNamespace(**(vars(info) | {"st_ino": 2}))), \
+                patch.object(storage.os, "unlink") as unlink:
+            with self.assertRaisesRegex(storage.StorageError, "file_identity"):
+                held.finish()
+        unlink.assert_not_called()
+        self.assertTrue(held.moved)
+
 class StoragePlanTests(unittest.TestCase):
     def setUp(self):
         self.registry = Registry((registration(),))
@@ -180,6 +247,18 @@ class StoragePlanTests(unittest.TestCase):
         self.assertEqual(state, "finalized")
         self.assertEqual(tuple(a.stage for a in intent.approvals), ("review", "delete_source"))
         self.assertEqual(intent.staging_path, storage._stage_path(intent.target, intent.intent_id))
+        with self.assertRaisesRegex(storage.StorageError, "invalid_token"):
+            self.service.confirm(second.token, True)
+
+    def test_uncertain_unlink_keeps_committed_journal_and_never_retries(self):
+        second = self.delete()
+        with patch.object(self.stage, "finish", side_effect=storage.StorageError(
+                "recovery_uncertain", phase="final_remove")):
+            with self.assertRaisesRegex(storage.StorageError, "recovery_uncertain"):
+                self.service.confirm(second.token, True)
+        _, state = next(iter(self.registry.intents.values()))
+        self.assertEqual(state, "committed")
+        self.assertEqual(self.registry.commits, [("video", "delete_source")])
         with self.assertRaisesRegex(storage.StorageError, "invalid_token"):
             self.service.confirm(second.token, True)
 

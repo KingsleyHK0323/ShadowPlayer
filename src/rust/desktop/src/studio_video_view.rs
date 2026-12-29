@@ -2,6 +2,7 @@
 // OpenAI-Codex_VideoLocaleAG
 // OpenAI-Codex_MomentPreviewAF
 //! OpenAI-Codex_SceneCueHostZ
+//! OpenAI-Codex_AreaHostAI
 //! OpenAI-Codex_MomentHostX
 //! OpenAI-Codex_InventoryHostY
 //! Strict local video view and Slint projection.
@@ -85,7 +86,10 @@ fn required_i32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i32>, D
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocalCue { NoHistory, Unknown, Estimate(super::video_features::RegionCue) }
+pub(super) enum LocalCue {
+    NoHistory, Unknown, Estimate(super::video_features::RegionCue),
+    Patches(Option<super::video_features::RegionCue>, super::video_features::PatchCues),
+}
 
 impl Moment {
     pub fn valid_for(&self, start: u64, end: u64) -> bool {
@@ -134,8 +138,12 @@ impl Moment {
             "僅為局部畫面估計，無法識別人物或物件。",
             "僅為局部畫面估算，無法識別人物或物件。",
             "仅为局部画面估计，无法识别人物或物体。");
+        let (cue, patches) = match cue {
+            LocalCue::Patches(central, patches) => (central.map_or(LocalCue::Unknown, LocalCue::Estimate), patches),
+            cue => (cue, super::video_features::PatchCues::default()),
+        };
         let local = match cue {
-            LocalCue::NoHistory => String::new(),
+            LocalCue::Patches(..) | LocalCue::NoHistory => String::new(),
             LocalCue::Unknown => format!(" · {unavailable}"),
             LocalCue::Estimate(c) => match self.frame_ms.checked_sub(c.elapsed_ms) {
                 Some(start) if start < self.frame_ms && c.elapsed_ms <= 250
@@ -145,8 +153,21 @@ impl Moment {
                 _ => format!(" · {unavailable}"),
             },
         };
+        let mut patch_text = String::new();
+        let patch_label = crate::messages::tr(lang, "Local patch estimate", "Local patch estimate",
+            "局部區塊估計", "局部區塊估算", "局部区块估计");
+        let grid_label = crate::messages::tr(lang, "Grid top-left (0-based)", "Grid top-left (0-based)",
+            "格子左上位置（從 0 起）", "格子左上位置（由 0 起）", "格子左上位置（从 0 起）");
+        for patch in patches.0.iter().flatten() {
+            let c = patch.motion;
+            let Some(start) = self.frame_ms.checked_sub(c.elapsed_ms) else { continue; };
+            if patch.grid_x > 12 || patch.grid_y > 12 || !(1..=250).contains(&c.elapsed_ms)
+                || !(1..=1000).contains(&c.change_milli) || (c.dx_px == 0 && c.dy_px == 0) { continue; }
+            patch_text.push_str(&format!(" · {patch_label} · {grid_label}: ({}, {}) · {start}→{} ms · {horizontal}: {:+} {unit} · {vertical}: {:+} {unit} · {label}: {} / 1000 · {disclaimer}",
+                patch.grid_x, patch.grid_y, self.frame_ms, c.dx_px, c.dy_px, c.change_milli));
+        }
         VideoEntry { title: self.frame_ms.to_string().into(),
-            detail: format!("{label}: {} / 1000 · {movement}{local}", self.change_milli).into(),
+            detail: format!("{label}: {} / 1000 · {movement}{local}{patch_text}", self.change_milli).into(),
             status: format!("{window}: {}–{} ms", self.start_ms, self.end_ms - 1).into() }
     }
 }
@@ -618,7 +639,33 @@ mod video_locale_tests {
 #[cfg(test)]
 mod scene_cue_rows {
     use super::{LocalCue, Moment};
-    use super::super::video_features::RegionCue;
+    use super::super::video_features::{PatchCue, PatchCues, RegionCue};
+
+    #[test]
+    fn patches_are_localized_and_do_not_change_the_moment() {
+        let moment = Moment { frame_ms:500, start_ms:0, end_ms:1000, change_milli:25, dx:None, dy:None };
+        let motion = RegionCue { dx_px:8, dy_px:-8, change_milli:125, elapsed_ms:40 };
+        let patches = PatchCues([Some(PatchCue { grid_x:2, grid_y:3, motion }), None]);
+        for (lang, label, disclaimer) in [
+            (0, "Local patch estimate", "It does not identify a person or object."),
+            (1, "Local patch estimate", "It does not identify a person or object."),
+            (2, "局部區塊估計", "無法識別人物或物件。"),
+            (3, "局部區塊估算", "無法識別人物或物件。"),
+            (4, "局部区块估计", "无法识别人物或物体。"),
+        ] {
+            let plain = moment.row(lang, LocalCue::Unknown);
+            let row = moment.row(lang, LocalCue::Patches(None, patches));
+            assert_eq!(plain.title, row.title); assert_eq!(plain.status, row.status);
+            for text in [label, disclaimer, "(2, 3)", "460→500 ms", "+8", "-8"] {
+                assert!(row.detail.as_str().contains(text));
+            }
+            assert!(!plain.detail.as_str().contains(label));
+        }
+        let invalid = PatchCues([Some(PatchCue { grid_x:2, grid_y:3,
+            motion:RegionCue { elapsed_ms:501, ..motion } }), None]);
+        assert_eq!(moment.row(0, LocalCue::Unknown).detail,
+            moment.row(0, LocalCue::Patches(None, invalid)).detail);
+    }
 
     #[test]
     fn local_details_are_optional_and_localized() {

@@ -343,6 +343,16 @@ _IMPORT_ERRORS = {
 # Cover the store limit of 200,000 changes at 20 per page.
 _MAX_CHANGE_PAGES = 10000
 _TEXT.update({
+    "knowledge-path-format": _words("Use a local .json or .spknowledge file for knowledge.",
+        "知識資料請使用本機 .json 或 .spknowledge 檔案。", "知識資料請使用本機 .json 或 .spknowledge 檔案。",
+        "知识数据请使用本地 .json 或 .spknowledge 文件。"),
+    "scope-note": _words("Manual knowledge only. Training, video and permissions are excluded.",
+        "僅包含手動知識，不含訓練、影片及權限。", "僅包含手動知識，不含訓練、影片及權限。",
+        "仅包含手动知识，不含训练、视频和权限。"),
+    "manual-fields": _words("Manual fields", "手動欄位", "手動欄位", "手动字段"),
+    "catalogue-fields": _words("Catalogue fields", "圖鑑欄位", "圖鑑欄位", "图鉴字段"),
+    "binding-count": _words("Bindings", "按鍵項目", "按鍵項目", "按键项"),
+    "nested-history": _words("Record history steps", "資料歷史步驟", "資料歷史步驟", "数据历史步骤"),
     "change-knowledge": _words("Knowledge", "知識資料", "知識資料", "知识数据"),
     "change-video": _words("Video", "影片", "影片", "视频"),
     "change-revision": _words("Revision", "修訂", "修訂", "修订"),
@@ -617,15 +627,19 @@ def _game_name(value):
     return value
 
 
-def _backup_path(value):
+def _knowledge_path(value):
     _path(value)
     tail = value[2:] if re.match(r"^[A-Za-z]:[\\/]", value) else value
-    _require(":" not in tail and value.casefold().endswith(".json"))
+    _require(":" not in tail)
+    _require(value.casefold().endswith((".json", ".spknowledge")), "knowledge-path-format")
     return value
+
+def _backup_path(value):
+    return _knowledge_path(value)
 
 
 def _transfer_bytes(repository, path):
-    data = repository.read_import(_path(path))
+    data = repository.read_import(_knowledge_path(path))
     _require(type(data) is bytes and 0 < len(data) <= MAX_BYTES)
     try:
         return data.decode("utf-8", "strict")
@@ -662,6 +676,20 @@ def _copy_for_game(source_id, data, game_id):
 
 def _game_bindings(domain):
     return domain.bindings.games[0]
+
+
+def _scope_lines(domain):
+    # Count the validated knowledge only; do not include other workspace domains.
+    manual, catalogue = domain.manual, domain.catalogue
+    profiles = _game_bindings(domain).profiles
+    counts = (("manual-records", len(manual.search(include_deleted=True))),
+              ("manual-fields", len(manual.fields)),
+              ("catalogue", len(catalogue.search(include_deleted=True))),
+              ("catalogue-fields", len(catalogue.fields)),
+              ("profiles", len(profiles)),
+              ("binding-count", sum(len(p.bindings) for p in profiles)),
+              ("nested-history", len(manual.steps) + len(catalogue.steps)))
+    return (("scope-note", ""),) + tuple((key, str(count)) for key, count in counts)
 
 
 def _set_bindings(domain, game):
@@ -1177,10 +1205,7 @@ class NativeKnowledge:
             candidate = _copy_for_game(source_id, data, new_id)
             digest = _hash(raw)
             lines = (("restore-copy-note", ""), ("source-id", source_id), ("source-path", path),
-                     ("game-name", name), ("new-id", new_id), ("source-digest", digest),
-                     ("manual-records", str(len(candidate.manual.search(include_deleted=True)))),
-                     ("catalogue", str(len(candidate.catalogue.search(include_deleted=True)))),
-                     ("profiles", str(len(_game_bindings(candidate).profiles))))
+                     ("game-name", name), ("new-id", new_id), ("source-digest", digest)) + _scope_lines(candidate)
             self._queue("restore-game", {"name": name, "game_id": new_id, "domain": candidate.data()},
                         source_path=path, source_hash=digest, lines=lines)
             return
@@ -1242,9 +1267,10 @@ class NativeKnowledge:
         _require(self._domain is not None and not self._dirty(), "dirty")
         candidate = self._domain.clone()
         if action in ("review-export", "preview-import", "preview-restore-file"):
-            self._transfer_path = _path(value)
+            self._transfer_path = _knowledge_path(value)
         if action == "review-export":
-            self._queue("export", target_path=_path(value), lines=(("export", value),))
+            self._queue("export", target_path=_knowledge_path(value),
+                        lines=(("export", value),) + _scope_lines(candidate))
             return
         source_path = source_hash = ""
         if action == "review-restore":
@@ -1252,7 +1278,7 @@ class NativeKnowledge:
             incoming = self._history_domain(repository, int(value))
             subject = value
         else:
-            source_path = _path(value)
+            source_path = _knowledge_path(value)
             raw = _transfer_bytes(repository, source_path)
             source_hash = _hash(raw)
             parsed = _parse(raw)
@@ -1260,7 +1286,7 @@ class NativeKnowledge:
                     and parsed.get("format") == "shadowplayer-catalogue/1"):
                 # Only this explicit import route accepts a catalogue batch.
                 # The existing source hash and revision are rechecked on confirm.
-                _backup_path(source_path)
+                _require(source_path.casefold().endswith(".json"), "knowledge-path-format")
                 _keys(parsed, ("format", "game_id", "rows"))
                 _require(_game_id(parsed["game_id"]) == self._game, "stale")
                 rows = parsed["rows"]
@@ -1308,7 +1334,7 @@ class NativeKnowledge:
                 self._notice = "unchanged"
                 return
             self._queue_domain("restore", candidate, subject="", source_path=source_path,
-                               source_hash=source_hash, lines=(("restore", subject or source_path),),
+                               source_hash=source_hash, lines=(("restore", subject or source_path),) + _scope_lines(candidate),
                                history_revision=int(subject) if subject else 0,
                                history_hash=_hash(_json(incoming.data())) if subject else "")
 
@@ -1374,7 +1400,7 @@ class NativeKnowledge:
         elif review.kind == "export":
             data = _json(self._domain.data()).encode("utf-8")
             try:
-                repository.write_export(review.target_path, data)
+                repository.write_export(_knowledge_path(review.target_path), data)
             except Exception:
                 self._uncertain = True
                 self._notice = "uncertain"
@@ -1690,11 +1716,13 @@ class NativeKnowledge:
                 elif query and query not in record.id.casefold() and not any(
                         query in _format(value).casefold() for value in values.values()):
                     continue
+                detail = " · ".join(f"{t(k)}: {_format(values[k])}"
+                                    for k in ("cost", "value", "effect", "trigger")
+                                    if values.get(k) is not None and _format(values[k]) != "")
                 rows.append(_row(id=record.id, title=values["name"], origin=t("manual"),
                                  version=str(record.version), cost=_format(values.get("cost")),
                                  effect=_format(values.get("effect")), trigger=_format(values.get("trigger")),
-                                 detail=" · ".join(_format(values[k]) for k in ("cost", "value", "effect", "trigger")
-                                                   if values.get(k) is not None)))
+                                 detail=detail))
         elif self._section == 1:
             game = _game_bindings(self._domain)
             if self._profile:
@@ -1812,7 +1840,102 @@ class NativeKnowledge:
             "notice": notice_text,
         }
 
+    def _display_schema(self, snapshot):
+        """Project fixed presentation keys without storage access."""
+        if (snapshot["reviewing"] or not self._game or snapshot["game_id"] != self._game
+                or self._domain is None):
+            return None
+        mode = self._editor["mode"] if self._editor is not None else ""
+        fields = {}
+        keys = set()
+        builtin = {"name", "cost", "value", "effect", "trigger"}
+        labels = {"game-name", "restore-path", "field-key", "field-label", "field-kind",
+                  "required", "profile-name", "binding-action", "strokes"}
+        specs = {}
+        if mode in ("record", "new-record"):
+            game = self._domain.manual if self._section == 0 else self._domain.catalogue
+            specs = {field.key: field for field in game.all_fields}
+        for row in snapshot["fields"]:
+            key = row["id"]
+            label, type_key, help_key, choices = "", "", "", []
+            if mode in ("record", "new-record"):
+                field = specs.get(key)
+                if field is None:
+                    return None
+                label = key if key in builtin else ""
+                if field.kind in ("text", "integer", "number", "boolean"):
+                    type_key = field.kind
+                if field.kind == "boolean":
+                    choices = ([] if field.required else [""]) + ["yes", "no"]
+            elif key in labels:
+                label = key
+                if key == "field-kind":
+                    choices = ["text", "integer", "number", "boolean"]
+                elif key == "required":
+                    choices = ["yes", "no"]
+                elif key == "strokes":
+                    help_key = "strokes-help"
+            else:
+                return None
+            if len(choices) != len(row["choices"]):
+                return None
+            # Choice captions and wire values are separate. The editor stores
+            # canonical booleans and field kinds, never translated captions.
+            raw = self._editor["values"].get(key, "") if choices else ""
+            wire = ["true" if c == "yes" else "false" if c == "no" else c for c in choices]
+            selected = raw if raw in wire else ""
+            fields[key] = {"label": label, "type_label": type_key, "help": help_key,
+                           "choices": choices, "selected": selected}
+            keys.update(k for k in (label, type_key, help_key, *choices) if k)
+        rows = {}
+        for row in snapshot["rows"]:
+            detail_key, value = "", ""
+            if self._section in (0, 2) and self._view == "entries":
+                game = self._domain.manual if self._section == 0 else self._domain.catalogue
+                record = game.get(row["id"])
+                if record is None:
+                    return None
+                detail_key = "record"
+                value = _format(record.values.get("value"))
+                keys.update(("cost", "value", "effect", "trigger"))
+            elif self._section in (0, 2) and self._view == "fields":
+                game = self._domain.manual if self._section == 0 else self._domain.catalogue
+                field = next((f for f in game.fields if f.key == row["id"]), None)
+                if field is None:
+                    return None
+                detail_key = field.kind
+            elif self._section == 1 and self._view == "profiles":
+                if row["id"] == _game_bindings(self._domain).active_profile_id:
+                    detail_key = "active-profile"
+            elif self._section != 1 or self._view != "entries":
+                return None
+            rows[row["id"]] = {"origin": "manual", "detail_key": detail_key, "value": value}
+            keys.add("manual")
+            if detail_key and detail_key != "record":
+                keys.add(detail_key)
+        if not (fields or rows) or len(fields) > 100 or len(rows) > 100 or len(keys) > 32:
+            return None
+        # User labels and values never select a translation key.
+        return {"fields": fields, "rows": rows, "texts": {key: list(_TEXT[key]) for key in sorted(keys)}}
+
     def handle(self, op, params, *, repository):
+        """Optionally attach bounded display metadata to the existing response."""
+        if type(params) is dict and "display_schema" in params:
+            _require(type(params["display_schema"]) is int and params["display_schema"] == 1)
+            base = {key: value for key, value in params.items() if key != "display_schema"}
+            snapshot = self._handle(op, base, repository=repository)
+            display = self._display_schema(snapshot)
+            if display is not None:
+                # The opt-in client also receives a localized fallback for older renderers.
+                for row in snapshot["fields"]:
+                    key = display["fields"][row["id"]]["type_label"]
+                    if key:
+                        row["type_label"] = _t(self._language, key)
+            snapshot["display"] = display
+            return snapshot
+        return self._handle(op, params, repository=repository)
+
+    def _handle(self, op, params, *, repository):
         """Handle one local request. Route field-edited through edit or refresh with edits."""
         _require(op == "workspace_knowledge")
         _keys(params, ("action", "value", "edits", "query", "filter", "language"))
@@ -1874,7 +1997,7 @@ class NativeKnowledge:
                     self._page = 0
                 self._query, self._filter = query, effective_filter
             if action in ("preview-import", "review-export", "preview-restore-file"):
-                _path(value)
+                _knowledge_path(value)
             self._dispatch(action, value, repository, games)
             if action == "discard" and self._game and self._game not in games:
                 self._game, self._domain, self._revision = "", None, 0
@@ -1903,3 +2026,4 @@ class NativeKnowledge:
 
 # OpenAI-Codex_RestoreKnowledgeY
 # OpenAI-Codex_RequiredFieldAH
+# OpenAI-Codex_KnowledgeLocaleAI

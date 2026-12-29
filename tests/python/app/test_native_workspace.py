@@ -48,6 +48,153 @@ class NativeWorkspaceTests(unittest.TestCase):
             revoke.assert_called_once_with()
 
     # OpenAI-Codex_StepMetrics: Project only the selected game's safe Step values.
+    # OpenAI-Codex_RecordStepsAI: Real publications belong to Files, not a Studio game.
+    def test_studio_file_publications_record_one_root_scoped_step_each(self):
+        from shadowplayer_worker.workspace import learning_store_v2 as learning
+
+        self.action("root_open", str(self.first))
+        game_id = "0123456789abcdef0123456789abcdef"
+        current = learning.LearningStore.create(game_id)
+        try:
+            current.import_records(b'{"n":1}\n', format="jsonl")
+            source = self.first / "current.sqlite3"
+            source.write_bytes(current.to_bytes())
+        finally:
+            current.close()
+        legacy_db = learning._connection()
+        try:
+            learning._install(legacy_db, game_id)
+            legacy = learning.LearningStore(legacy_db, game_id)
+            old_bytes = legacy.to_bytes()
+        finally:
+            legacy_db.close()
+        old = self.first / "old.sqlite3"
+        old.write_bytes(old_bytes)
+        output = self.first / "export.jsonl"
+        backup = self.first / "backup.sqlite3"
+        converted = self.first / "converted.sqlite3"
+
+        def studio(action, value="", confirmed=False):
+            return self.session.handle("workspace_studio", {
+                "action": action, "value": value, "confirmed": confirmed,
+            })
+
+        plan = studio("records-preview", json.dumps({
+            "source": str(source), "destination": str(output),
+        }))
+        self.assertEqual(plan["status"], "records_preview")
+        saved = studio("records-save", plan["records"]["ticket"], True)
+        self.assertEqual(saved["status"], "records_saved")
+        self.assertTrue(output.is_file())
+        plan = studio("migration-preview", json.dumps({
+            "source": str(old), "backup": str(backup), "destination": str(converted),
+        }))
+        self.assertEqual(plan["status"], "preview")
+        migrated = studio("migration-apply", plan["migration"]["ticket"], True)
+        self.assertEqual(migrated["status"], "migrated")
+        self.assertEqual(backup.read_bytes(), old_bytes)
+        self.assertTrue(converted.is_file())
+        self.assertEqual(old.read_bytes(), old_bytes)
+
+        snapshot = self.action("files")
+        self.assertEqual(len(snapshot["steps"]), 2)
+        self.assertIn("database_export_jsonl | export.jsonl | saved", snapshot["steps"][0])
+        self.assertIn("create_database | converted.sqlite3 | saved", snapshot["steps"][1])
+        history = self.session._history.for_game(store.game_identity(self.first))
+        self.assertEqual(history[1].before.count, 0)
+        self.assertEqual(history[1].after.paths, ("backup.sqlite3", "converted.sqlite3"))
+        self.assertEqual(history[1].count, 1)
+        encoded = json.dumps(snapshot["step_changes"]) + json.dumps(snapshot["steps"])
+        for private in (str(self.first), game_id, plan["migration"]["ticket"], saved["records"]["sha256"]):
+            self.assertNotIn(private, encoded)
+        self.action("root_open", str(self.second))
+        self.assertEqual(self.action("files")["steps"], [])
+        self.action("root_switch", "0")
+        self.assertEqual(self.action("files")["steps"], snapshot["steps"])
+
+    # OpenAI-Codex_RecordStepsAI: Uncertain and cancelled replies cannot publish history.
+    def test_studio_file_steps_ignore_unconfirmed_unknown_and_invalid_results(self):
+        self.action("root_open", str(self.first))
+        studio = self.session._studio_session()
+        valid = {"status": "records_saved", "records": {
+            "destination": str(self.first / "export.jsonl"), "bytes": 1, "sha256": "a" * 64,
+        }}
+        cases = (
+            ("records-save", False, valid),
+            ("records-cancel", False, {"status": "cancelled"}),
+            ("records-save", True, {"status": "records_stale"}),
+            ("migration-apply", True, {"status": "migration_incomplete"}),
+            ("migration-apply", False, {"status": "cancelled"}),
+        )
+        with patch.object(studio, "bind"), patch.object(self.session._history, "record") as record:
+            for action, confirmed, reply in cases:
+                with self.subTest(action=action, status=reply["status"]):
+                    with patch.object(studio, "control", return_value=reply):
+                        result = self.session.handle("workspace_studio", {
+                            "action": action, "value": "", "confirmed": confirmed,
+                        })
+                    self.assertIs(result, reply)
+            record.assert_not_called()
+        snapshot = self.action("files")
+        self.assertEqual(snapshot["steps"], [])
+        self.assertNotIn("warning", snapshot)
+
+    def test_studio_file_step_failure_preserves_completed_reply_and_root_boundary(self):
+        self.action("root_open", str(self.first))
+        self.action("root_open", str(self.second))
+        self.action("root_switch", "0")
+        studio = self.session._studio_session()
+        reply = {"status": "records_saved", "records": {
+            "destination": str(self.first / "export.jsonl"), "bytes": 1, "sha256": "a" * 64,
+        }}
+        request = {"action": "records-save", "value": "ticket", "confirmed": True}
+        with patch.object(studio, "bind"), patch.object(studio, "control", return_value=reply) as control:
+            for failure in (None, OSError("synthetic")):
+                with self.subTest(failure=type(failure).__name__):
+                    with patch.object(self.session._history, "record", side_effect=failure,
+                                      return_value=None) as record:
+                        self.assertIs(self.session.handle("workspace_studio", request), reply)
+                    record.assert_called_once()
+                    self.action("root_switch", "1")
+                    other = self.action("files")
+                    self.assertNotIn("warning", other)
+                    self.assertEqual(other["steps"], [])
+                    self.action("root_switch", "0")
+                    self.assertEqual(self.action("files")["warning"], "step_unavailable")
+                    self.assertNotIn("warning", self.action("files"))
+            self.assertEqual(control.call_count, 2)
+
+        def changed_root(*args):
+            self.session._root_index = 1
+            return reply
+
+        with patch.object(studio, "bind"), patch.object(studio, "control", side_effect=changed_root):
+            try:
+                self.assertIs(self.session.handle("workspace_studio", request), reply)
+            finally:
+                self.session._root_index = 0
+        snapshot = self.action("files")
+        self.assertEqual(snapshot["steps"], [])
+        self.assertEqual(snapshot["warning"], "step_unavailable")
+
+    def test_studio_file_step_rejects_external_or_malformed_paths(self):
+        self.action("root_open", str(self.first))
+        studio = self.session._studio_session()
+        for path in (str(self.second / "outside.jsonl"), "relative.jsonl",
+                     str(self.first / "wrong.sqlite3"), str(self.first / "bad\n.jsonl")):
+            reply = {"status": "records_saved", "records": {
+                "destination": path, "bytes": 1, "sha256": "a" * 64,
+            }}
+            with self.subTest(path=path), patch.object(studio, "bind"), \
+                    patch.object(studio, "control", return_value=reply):
+                result = self.session.handle("workspace_studio", {
+                    "action": "records-save", "value": "ticket", "confirmed": True,
+                })
+                self.assertIs(result, reply)
+            snapshot = self.action("files")
+            self.assertEqual(snapshot["steps"], [])
+            self.assertEqual(snapshot["warning"], "step_unavailable")
+
     def test_step_changes_include_same_length_jsonl_without_private_values(self):
         file = self.first / "private-file.jsonl"
         initial = '{"count":1,"password":"secret-before","name":"private-before"}\n'

@@ -26,7 +26,7 @@ component WorkButton inherits FocusScope {
     accessible-label: root.spoken-label == "" ? root.label : root.spoken-label;
     accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
     Rectangle {
-        background: !root.usable ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.selected ? #21414a : #182229;
+        background: !root.usable ? #182128 : (hit.pressed || root.down-key != "") ? #31515a : hit.has-hover ? #223b43 : root.selected ? #21414a : #182229;
         border-width: root.has-focus ? 2px : 1px;
         border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
         border-radius: 5px;
@@ -322,21 +322,12 @@ export component WorkspacePage inherits Rectangle {
         Desk.record-dirty = false;
     }
 
+    // OpenAI-Codex_ZipSurfaceAI: Keep navigation compact and let the content scroll.
     VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-        Text {
-            text: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据");
-            color: #eef5fa;
-            font-size: 24px;
-            font-weight: 700;
-        }
-        Text {
-            text: Desk.status;
-            color: #a8bbc5;
-            font-size: 14px;
-            wrap: word-wrap;
-        }
+        width: parent.width;
+        height: parent.height;
+        padding: root.height < 480px ? 8px : 16px;
+        spacing: root.height < 480px ? 6px : 10px;
         if Desk.confirming : Rectangle {
             background: #302519;
             border-color: #ffce8d;
@@ -353,36 +344,43 @@ export component WorkspacePage inherits Rectangle {
             }
         }
         HorizontalLayout {
+            height: max(48px, max(files-tab.min-height, max(database-tab.min-height, steps-tab.min-height)));
+            vertical-stretch: 0;
             spacing: 6px;
-            WorkButton {
+            files-tab := WorkButton {
                 label: Desk.tx("Files", "Files", "檔案", "檔案", "文件");
                 selected: root.section == 0;
                 available: !root.record-draft;
                 invoke => { root.section = 0; }
             }
-            WorkButton {
+            database-tab := WorkButton {
                 label: Desk.tx("Database", "Database", "資料庫", "資料庫", "数据库");
                 selected: root.section == 1;
                 available: root.database && !root.record-draft;
                 invoke => { root.section = 1; Desk.action("db", ""); }
             }
-            WorkButton {
+            steps-tab := WorkButton {
                 label: Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤");
                 selected: root.section == 2;
                 available: !root.record-draft;
                 invoke => { root.section = 2; }
             }
         }
-        if root.section == 0 && Desk.root-index >= 0 && !root.database && Desk.files.length > 0 : Text {
-            text: Desk.tx("For Database, open a .sqlite3 file in Files or select New SQLite database.", "For Database, open a .sqlite3 file in Files or select New SQLite database.", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "使用“数据库”前，请在“文件”中打开 .sqlite3 文件，或选择“新增 SQLite 数据库”。");
-            color: #a8bbc5;
-            font-size: 14px;
-            wrap: word-wrap;
-        }
-        ScrollView {
-            VerticalLayout {
-                width: root.width - 32px;
-                spacing: 12px;
+        workspace-scroll := ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            content-width: self.width;
+            content-height: max(self.height, workspace-content.preferred-height);
+            workspace-content := VerticalLayout {
+                width: max(0px, workspace-scroll.width - 8px);
+                height: self.preferred-height;
+                spacing: root.height < 480px ? 8px : 12px;
+                if root.section == 0 && Desk.root-index >= 0 && !root.database && Desk.files.length > 0 : Text {
+                    text: Desk.tx("For Database, open a .sqlite3 file in Files or select New SQLite database.", "For Database, open a .sqlite3 file in Files or select New SQLite database.", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "如需使用「資料庫」，請在「檔案」開啟 .sqlite3 檔案，或選擇「新增 SQLite 資料庫」。", "使用“数据库”前，请在“文件”中打开 .sqlite3 文件，或选择“新增 SQLite 数据库”。");
+                    color: #a8bbc5;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
                 if root.json-file || root.database : VerticalLayout {
                     spacing: 6px;
                     WorkButton {
@@ -625,7 +623,10 @@ export component WorkspacePage inherits Rectangle {
                             font-size: 14px;
                         }
                         Text {
-                            text: Desk.tx("Enter an absolute local file path ending in .zip. Load an existing ZIP, or export to a new file. Existing files are never overwritten.", "Enter an absolute local file path ending in .zip. Load an existing ZIP, or export to a new file. Existing files are never overwritten.", "請輸入以 .zip 結尾的本機檔案絕對路徑。載入現有 ZIP，或匯出至新檔案。匯出不會覆寫現有檔案。", "請輸入以 .zip 結尾的本機檔案絕對路徑。載入現有 ZIP，或匯出至新檔案。匯出不會覆寫現有檔案。", "请输入以 .zip 结尾的本地文件绝对路径。载入现有 ZIP，或导出到新文件。导出不会覆盖现有文件。");
+                            // OpenAI-Codex_ZipSurfaceAI: Review the file before choosing a base model.
+                            text: root.zip-mode == 1
+                                ? Desk.tx("Enter the full local .zip path. Review ZIP asks to read and verify the file first. Then choose whether to use its base model, if available. Other data is not enabled.", "Enter the full local .zip path. Review ZIP asks to read and verify the file first. Then choose whether to use its base model, if available. Other data is not enabled.", "輸入本機 .zip 完整路徑。檢視 ZIP 會先要求讀取及核對檔案，再由你選擇是否採用可用的基礎模型。其他資料不會自動啟用。", "輸入本機 .zip 完整路徑。檢視 ZIP 會先要求讀取及核對檔案，再由你選擇是否採用可用的基礎模型。其他資料不會自動啟用。", "输入本地 .zip 完整路径。查看 ZIP 会先要求读取并核对文件，再由你选择是否采用可用的基础模型。其他数据不会自动启用。")
+                                : Desk.tx("Enter a new absolute local .zip file path. Export never overwrites an existing file.", "Enter a new absolute local .zip file path. Export never overwrites an existing file.", "輸入新本機 .zip 檔案的絕對路徑。匯出不會覆寫現有檔案。", "輸入新本機 .zip 檔案的絕對路徑。匯出不會覆寫現有檔案。", "输入新本地 .zip 文件的绝对路径。导出不会覆盖现有文件。");
                             color: #a8bbc5;
                             font-size: 14px;
                             wrap: word-wrap;
@@ -655,7 +656,7 @@ export component WorkspacePage inherits Rectangle {
                         }
                         WorkButton {
                             label: root.zip-mode == 1
-                                ? Desk.tx("Load", "Load", "載入", "載入", "载入")
+                                ? Desk.tx("Review ZIP", "Review ZIP", "檢視 ZIP", "檢視 ZIP", "查看 ZIP")
                                 : Desk.tx("Export", "Export", "匯出", "匯出", "导出");
                             available: root.zip-path != "" && !Desk.busy && !Desk.record-dirty && (root.zip-mode != 1 || !root.pending-game-form);
                             invoke => { Desk.action(root.zip-mode == 1 ? "load" : "export", root.zip-path); }
@@ -1284,6 +1285,18 @@ export component WorkspacePage inherits Rectangle {
                 }
                 if root.section == 2 : VerticalLayout {
                     spacing: 8px;
+                    // OpenAI-Codex_ZipSurfaceAI: Refresh only on an explicit request.
+                    WorkButton {
+                        label: Desk.tx("Refresh steps and files", "Refresh steps and files", "更新步驟與檔案", "更新步驟與檔案", "刷新步骤与文件");
+                        available: root.transfer-stable && root.section == 2 && !root.record-editing && !root.new-record
+                            && root.transfer-path == "";
+                        invoke => {
+                            if (root.transfer-stable && root.section == 2 && !root.record-editing && !root.new-record
+                                && root.transfer-path == "") {
+                                Desk.action("files", "");
+                            }
+                        }
+                    }
                     Text {
                         text: Desk.tx("Step history", "Step history", "步驟紀錄", "步驟紀錄", "步骤记录");
                         color: #eef5fa;

@@ -10,8 +10,10 @@ OpenAI-Codex_WindowProofX
 OpenAI-Codex_InventoryServiceY
 OpenAI-Codex_PostRemoveExportAA
 OpenAI-Codex_CatalogNamesAE
+OpenAI-Codex_StorageRowsAI
 """
 # OpenAI-Codex_RecheckServiceAH
+# OpenAI-Codex_UnlinkedInventoryAI
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -99,7 +101,13 @@ _MESSAGES = {
 _STORAGE_WORDS = {
     "delete_source": ("Delete original", "Delete original", "刪除原片", "刪除原始影片", "删除原始视频"),
     "unlink_reference": ("Unlink reference", "Unlink reference", "解除參照", "解除參照", "解除引用"),
-    "clear_cache": ("Clear cache", "Clear cache", "清除快取", "清除快取", "清除缓存"),
+    "clear_cache": ("Clear in-memory cache", "Clear in-memory cache", "清除記憶體快取", "清除記憶體快取", "清除内存缓存"),
+    "clear_cache_effect": (
+        "This only clears session memory. It does not free disk space or delete the original video.",
+        "This only clears session memory. It does not free disk space or delete the original video.",
+        "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原片。",
+        "此操作只清除工作階段記憶體，不會釋放磁碟空間或刪除原始影片。",
+        "此操作只清除会话内存，不会释放磁盘空间或删除原始视频。"),
     "recovery": ("Restore pending operation", "Restore pending operation", "還原未完成操作", "還原未完成操作", "恢复未完成操作"),
     "bytes": ("Bytes", "Bytes", "位元組", "位元組", "字节"),
     "references": ("References", "References", "參照數", "參照數", "引用数"),
@@ -259,6 +267,72 @@ def _media_range(start, end):
     _number(start, 3_600_000)
     _number(end, 3_600_000)
     _need(start < end and end - start <= 120_000)
+
+
+def _storage_number(value, *, positive=False):
+    # Match the canonical unsigned decimal range accepted by the desktop.
+    return type(value) is int and (1 if positive else 0) <= value <= (1 << 64) - 1
+
+
+def _storage_inventory(info, clips, selected):
+    """Project only a complete, internally consistent metadata inventory."""
+    if (type(info) is not dict or type(info.get("reference_pending")) is not int
+            or info["reference_pending"] != 0 or info.get("manual_recovery_required") is not False
+            or type(info.get("recoveries")) is not list or info["recoveries"]
+            or type(clips) is not list or len(clips) > 256 or type(selected) is not int
+            or not 0 <= selected < len(clips)):
+        return None
+    inventory = info.get("clip_inventory")
+    if (type(inventory) is not dict or type(clips[selected]) is not dict
+            or info.get("path") != clips[selected].get("path")):
+        return None
+    expected, ids = {}, set()
+    for clip in clips:
+        if type(clip) is not dict:
+            return None
+        clip_id, path, digest = clip.get("id"), clip.get("path"), clip.get("sha256")
+        if (type(clip_id) is not str or not _GAME.fullmatch(clip_id) or clip_id in ids
+                or type(path) is not str or len(path) > 4096):
+            return None
+        ids.add(clip_id)
+        if type(digest) is not str or not _SHA.fullmatch(digest):
+            return None
+        if not path:
+            continue
+        try:
+            _display_path(path)
+        except (ValueError, UnicodeError):
+            return None
+        expected[clip_id] = (path, digest)
+    if set(inventory) != set(expected):
+        return None
+    by_path = {}
+    for clip_id, (path, digest) in expected.items():
+        row = inventory[clip_id]
+        if (type(row) is not dict or set(row) != {"path", "sha256", "bytes", "shared_references"}
+                or row["path"] != path or row["sha256"] != digest
+                or not _storage_number(row["bytes"])
+                or not _storage_number(row["shared_references"], positive=True)):
+            return None
+        # A repeated exact path must describe the same verified file.
+        metadata = (digest, row["bytes"], row["shared_references"])
+        if path in by_path and by_path[path] != metadata:
+            return None
+        by_path[path] = metadata
+    selected_row = inventory.get(clips[selected]["id"])
+    if selected_row is None:
+        # An explicitly unlinked selection has no inventory row or source authority.
+        if (clips[selected]["path"] != "" or info.get("bound") is not False
+                or info.get("result_ready") is not False
+                or any(key not in info or info[key] is not None for key in ("bytes", "shared_references"))):
+            return None
+        return inventory
+    for key in ("bytes", "shared_references"):
+        value = info.get(key)
+        if value is not None and (not _storage_number(value, positive=key == "shared_references")
+                                  or value != selected_row[key]):
+            return None
+    return inventory
 
 
 def _canonical(value):
@@ -521,6 +595,8 @@ class NativeVideo:
             lines.append(f'{word(key)}: {value if type(value) is int else word("unknown")}')
         if info.get("staging_path"):
             lines.append(f'{word("staging")}: {_display_path(info["staging_path"])}')
+        if pending["kind"] == "clear_cache":
+            lines.append(word("clear_cache_effect"))
         if pending["kind"] == "recovery":
             lines.append(word(pending["details"]["intent_state"]))
             lines.append(word("recovery_effect"))
@@ -658,7 +734,7 @@ class NativeVideo:
         if 0 <= selected < len(state["clips"]):
             clip = state["clips"][selected]
             reply = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
-            if reply["status"] == "ok":
+            if reply.get("status") == "ok" and type(reply.get("info")) is dict:
                 info = reply["info"]
             else:
                 info = {"manual_recovery_required": True}
@@ -667,15 +743,6 @@ class NativeVideo:
                 or info.get("manual_recovery_required") or info.get("recoveries")):
             self._clear_reference_checks()
             info = {**info, "shared_references": None, "reference_pending": -1, "reference_suggestion": ""}
-        rows = []
-        for index, clip in enumerate(state["clips"]):
-            current = info if index == selected else {}
-            size, refs = current.get("bytes"), current.get("shared_references")
-            rows.append({"title": clip["id"], "path": clip["path"],
-                         "size": str(size) if type(size) is int else unknown,
-                         "references": str(refs) if type(refs) is int else unknown,
-                         "delete_token": "", "clip_sha256": clip["sha256"]})
-        view["storage_items"] = rows
         pending = info.get("reference_pending", -1)
         suggestion = info.get("reference_suggestion", "")
         if type(pending) is not int or not 0 <= pending <= 2147483647:
@@ -683,6 +750,17 @@ class NativeVideo:
         if (type(suggestion) is not str or len(suggestion) > 255 or not suggestion.isprintable()
                 or suggestion in (".", "..") or any(c in suggestion for c in "/\\:")):
             suggestion = ""
+        # Inventory is display-only and never replaces the selected item's info.
+        inventory = _storage_inventory(info, state["clips"], selected) if pending == 0 else None
+        rows = []
+        for index, clip in enumerate(state["clips"]):
+            current = info if index == selected else (inventory or {}).get(clip["id"], {})
+            size, refs = current.get("bytes"), current.get("shared_references")
+            rows.append({"title": clip["id"], "path": clip["path"],
+                         "size": str(size) if _storage_number(size) else unknown,
+                         "references": str(refs) if pending == 0 and _storage_number(refs, positive=True) else unknown,
+                         "delete_token": "", "clip_sha256": clip["sha256"]})
+        view["storage_items"] = rows
         view["reference_pending"] = pending
         view["reference_suggestion"] = suggestion if pending > 0 else ""
         if (pending == 0 and info.get("bound") is True and info.get("result_ready") is False

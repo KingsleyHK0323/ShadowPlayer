@@ -1,6 +1,7 @@
 //! Scoped X11 pen evidence for the focused teaching window.
 //! OpenAI-Codex_PenSignalX
 //! OpenAI-Codex_PenImportZ
+//! OpenAI-Codex_PenHoldAI
 
 use slint::winit_030::{winit, WinitWindowAccessor};
 use std::ffi::{c_char, c_void, CStr};
@@ -141,9 +142,37 @@ fn tool_source(tool: Option<&[u8]>) -> ContactSource {
     }
 }
 
+/// Require one matching button class, an unremapped device and only button 1 down.
+/// XI2 button masks use bit 1 for button 1; bit 0 is not a button.
+fn primary_down<'a>(
+    id: u16, mut buttons: impl Iterator<Item = (u16, &'a [u32], &'a [u32])>,
+    left: u32, mapping: &[u8],
+) -> bool {
+    let Some((source, state, labels)) = buttons.next() else { return false };
+    if buttons.next().is_some() || source != id || left == 0 || labels.first() != Some(&left)
+        || labels[1..].contains(&left) || labels.len() != mapping.len()
+        || mapping.is_empty() || mapping.len() > 255
+        || !mapping.iter().enumerate().all(|(i, &n)| usize::from(n) == i + 1)
+        || state.len() > (labels.len() + 32) / 32
+    {
+        return false;
+    }
+    state.first() == Some(&2) && state[1..].iter().all(|&word| word == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heartbeat { Drain, Alive, Invalid }
+
+fn heartbeat_result(queued: bool, focused: bool, same_pen: bool, fresh: bool) -> Heartbeat {
+    if !fresh || !focused { Heartbeat::Invalid }
+    else if queued { Heartbeat::Drain }
+    else if same_pen { Heartbeat::Alive }
+    else { Heartbeat::Invalid }
+}
+
 // Only the driver-reported Wacom tool type can identify a stylus. Do not infer
 // it from a name, pressure alone, a touch event, or an emulated pointer.
-fn source_for(conn: &RustConnection, id: u16) -> Option<ContactSource> {
+fn source_for(conn: &RustConnection, id: u16, require_down: bool) -> Option<ContactSource> {
     let reply = xinput::xi_query_device(conn, id).ok()?.reply().ok()?;
     let [device] = reply.infos.as_slice() else { return None };
     if device.deviceid != id || !device.enabled || u16::from(device.type_) != 3 {
@@ -158,7 +187,23 @@ fn source_for(conn: &RustConnection, id: u16) -> Option<ContactSource> {
     let xinput::XIGetPropertyItems::Data32(items) = value.items else { return None };
     let [atom] = items.as_slice() else { return None };
     let name = conn.get_atom_name(*atom).ok()?.reply().ok()?.name;
-    Some(tool_source(Some(&name)))
+    let source = tool_source(Some(&name));
+    if require_down {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64", target_endian = "little"))
+            || source != ContactSource::Pen || id == 0 || id > 127 { return None; }
+        let left = conn.intern_atom(true, b"Button Left").ok()?.reply().ok()?.atom;
+        // XInput 1 exposes the device button map. Reject non-identity mappings
+        // rather than treating a logical button as a verified physical primary.
+        let mapping = xinput::get_device_button_mapping(conn, u8::try_from(id).ok()?)
+            .ok()?.reply().ok()?.map;
+        let buttons = device.classes.iter().filter_map(|class| match &class.data {
+            xinput::DeviceClassData::Button(button) =>
+                Some((class.sourceid, button.state.as_slice(), button.labels.as_slice())),
+            _ => None,
+        });
+        if !primary_down(id, buttons, left, &mapping) { return None; }
+    }
+    Some(source)
 }
 
 fn listen(display: String, window: u32, stop: Arc<AtomicBool>, tx: mpsc::SyncSender<Notice>) {
@@ -177,6 +222,7 @@ fn listen(display: String, window: u32, stop: Arc<AtomicBool>, tx: mpsc::SyncSen
         let mut last_heartbeat = last_poll;
         let mut last_time: Option<u32> = None;
         let mut sequence = 0u64;
+        let mut queued: Option<Event> = None;
         // The source ID exists only while verifying this single held contact.
         let mut held: Option<(u16, u64)> = None;
         let send = |n| tx.try_send(n).ok();
@@ -184,7 +230,8 @@ fn listen(display: String, window: u32, stop: Arc<AtomicBool>, tx: mpsc::SyncSen
             let now = Instant::now();
             let timely = now.duration_since(last_poll) <= MAX_AGE;
             last_poll = now;
-            match conn.poll_for_event().ok()? {
+            let event = match queued.take() { Some(event) => Some(event), None => conn.poll_for_event().ok()? };
+            match event {
                 Some(Event::XinputButtonPress(e)) if e.event == window => {
                     if held.take().is_some() { send(Notice::Invalid)?; }
                     if e.detail != 1 { continue; }
@@ -196,7 +243,7 @@ fn listen(display: String, window: u32, stop: Arc<AtomicBool>, tx: mpsc::SyncSen
                     last_time = Some(e.time);
                     let focused = conn.get_input_focus().ok()?.reply().ok()?.focus == window;
                     let source = if timely && ordered && focused && u32::from(e.flags) & (1 << 16) == 0 {
-                        source_for(&conn, e.sourceid).unwrap_or(ContactSource::Unavailable)
+                        source_for(&conn, e.sourceid, false).unwrap_or(ContactSource::Unavailable)
                     } else { ContactSource::Unavailable };
                     if now.elapsed() > MAX_AGE || stop.load(Ordering::Acquire) { return None; }
                     if source == ContactSource::Pen {
@@ -234,13 +281,21 @@ fn listen(display: String, window: u32, stop: Arc<AtomicBool>, tx: mpsc::SyncSen
                             // A round trip proves the connection is still responding. A stalled
                             // server cannot refresh the UI's independent deadline.
                             let focused = conn.get_input_focus().ok()?.reply().ok()?.focus == window;
-                            let same_pen = source_for(&conn, source) == Some(ContactSource::Pen);
-                            if !focused || !same_pen || now.elapsed() > MAX_AGE || stop.load(Ordering::Acquire) {
-                                held = None;
-                                send(Notice::Invalid)?;
-                            } else {
-                                send(Notice::Alive(seq, now))?;
-                                last_heartbeat = now;
+                            let same_pen = source_for(&conn, source, true) == Some(ContactSource::Pen);
+                            // Reply processing may have queued a release or focus event.
+                            // Process it before issuing any new heartbeat; never discard it.
+                            queued = conn.poll_for_event().ok()?;
+                            let fresh = now.elapsed() <= MAX_AGE && !stop.load(Ordering::Acquire);
+                            match heartbeat_result(queued.is_some(), focused, same_pen, fresh) {
+                                Heartbeat::Drain => continue,
+                                Heartbeat::Invalid => {
+                                    held = None;
+                                    send(Notice::Invalid)?;
+                                }
+                                Heartbeat::Alive => {
+                                    send(Notice::Alive(seq, now))?;
+                                    last_heartbeat = now;
+                                }
                             }
                         }
                     }
@@ -577,6 +632,45 @@ mod tests {
         assert!(!same_release(9, 9, 2, 0, true));
         assert!(!same_release(9, 9, 1, 1 << 16, true));
         assert!(!same_release(9, 9, 1, 0, false));
+    }
+
+    #[test]
+    fn primary_requires_one_matching_class_and_an_unmapped_button() {
+        let valid = |source, state: &[u32], labels: &[u32], left, mapping: &[u8]| {
+            primary_down(9, std::iter::once((source, state, labels)), left, mapping)
+        };
+        assert!(valid(9, &[2], &[42, 43], 42, &[1, 2]));
+        let labels: Vec<u32> = (1..=33).collect();
+        let mapping: Vec<u8> = (1..=33).collect();
+        assert!(valid(9, &[2, 0], &labels, 1, &mapping));
+        assert!(!valid(9, &[2, 1], &labels, 1, &mapping));
+        assert!(!valid(8, &[2], &[42], 42, &[1]));
+        assert!(!valid(9, &[], &[42], 42, &[1]));
+        assert!(!valid(9, &[0], &[42], 42, &[1]));
+        assert!(!valid(9, &[1], &[42], 42, &[1]));
+        assert!(!valid(9, &[6], &[42, 43], 42, &[1, 2]));
+        assert!(!valid(9, &[2, 1], &[42], 42, &[1]));
+        assert!(!valid(9, &[2], &[], 42, &[]));
+        assert!(!valid(9, &[2], &[0], 0, &[1]));
+        assert!(!valid(9, &[2], &[43, 42], 42, &[1, 2]));
+        assert!(!valid(9, &[2], &[42, 42], 42, &[1, 2]));
+        assert!(!valid(9, &[2], &[42, 43], 42, &[2, 1]));
+        assert!(!valid(9, &[2], &[42, 43], 42, &[1, 0]));
+        assert!(!valid(9, &[2], &[42], 42, &[]));
+        assert!(!primary_down(9, std::iter::empty(), 42, &[1]));
+        assert!(!primary_down(9, [(9, &[2][..], &[42][..]), (9, &[2][..], &[42][..])].into_iter(), 42, &[1]));
+        assert!(!primary_down(9, [(9, &[2][..], &[42][..]), (8, &[2][..], &[42][..])].into_iter(), 42, &[1]));
+    }
+
+    #[test]
+    fn a_queued_release_is_processed_before_a_heartbeat() {
+        assert_eq!(heartbeat_result(false, true, true, true), Heartbeat::Alive);
+        assert_eq!(heartbeat_result(true, true, true, true), Heartbeat::Drain);
+        assert_eq!(heartbeat_result(true, true, false, true), Heartbeat::Drain);
+        assert_eq!(heartbeat_result(false, true, false, true), Heartbeat::Invalid);
+        assert_eq!(heartbeat_result(true, false, true, true), Heartbeat::Invalid);
+        assert_eq!(heartbeat_result(true, true, true, false), Heartbeat::Invalid);
+        assert_eq!(release_snapshot(None), PenHold::Invalid);
     }
 
     #[test]

@@ -24,13 +24,14 @@ const INSTALLED_SNAPSHOT: bool = true;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
-    Profile, Restore, Reset, Accept, Forget, Updates, Preferences, Check, AutoCheck, Download, Install,
+    Profile, Restore, Reset, Accept, Forget, Updates, Preferences, LanguagePreferences, LanguageRecheck,
+    Check, AutoCheck, Download, Install,
 }
 
 // OpenAI-Codex_UpdateRecheck: bind confirmation to the verified profile identity.
 // OpenAI-Codex_UpdateIntent: local revalidation never authorizes a network operation.
 #[derive(Clone, Copy, PartialEq)]
-enum LocalIntent { Prompt, RevokeUpdates, Preferences(bool, i32) }
+enum LocalIntent { Prompt, RevokeUpdates, Preferences(bool, i32, bool) }
 
 #[derive(Clone, PartialEq)]
 struct ProfileStamp {
@@ -41,6 +42,25 @@ struct ProfileStamp {
     session: bool,
     persisted: bool,
     state: String,
+}
+
+// OpenAI-Codex_ConsentLanguageAI: Bind an explicit consent-screen choice to its local generation.
+struct ConsentLanguage {
+    lang: i32,
+    state: String,
+    directory: PathBuf,
+    identity: (u64, u64),
+}
+
+fn consent_language_allowed(ready: bool, accepted: bool, reset: bool, remember: bool,
+                            read_only: bool, active: bool, needs_check: bool, busy: bool) -> bool {
+    ready && !accepted && !reset && remember && !read_only && active && !needs_check && !busy
+}
+
+impl ConsentLanguage {
+    fn matches(&self, lang: i32, state: &str) -> bool {
+        self.lang == lang && self.state == state
+    }
 }
 
 struct Recheck {
@@ -107,6 +127,11 @@ pub struct Profile {
     auto_checked: bool,
     session_accepted: bool,
     language_chosen: bool,
+    consent_language: Option<ConsentLanguage>,
+    accepting_language: Option<ConsentLanguage>,
+    language_save: Option<i32>,
+    pending_language: Option<i32>,
+    language_failure: bool,
     needs_check: bool,
     read_only: bool,
     deferred_accept: Option<(bool, i32)>,
@@ -519,7 +544,13 @@ impl Profile {
         // Reuse the rendered profile message until its revision or language changes.
         let status = old.filter(|p| p.status_revision == self.status_revision && p.lang == self.lang)
             .map(|p| p.status.clone())
-            .unwrap_or_else(|| self.status_message.map(|message| messages::profile_status(self.lang, message)).unwrap_or_default());
+            .unwrap_or_else(|| if self.language_failure {
+                tr(self.lang, "Language preference could not be saved or verified. Review local preferences before retrying.",
+                    "Language preference could not be saved or verified. Review local preferences before retrying.",
+                    "無法儲存或核實語言偏好。重試前請檢查本機偏好設定。",
+                    "無法儲存或核實語言偏好。重試前請檢查本機偏好設定。",
+                    "无法保存或核实语言偏好。重试前请检查本地偏好设置。")
+            } else { self.status_message.map(|message| messages::profile_status(self.lang, message)).unwrap_or_default() });
         let mut state = Published {
             ready: self.ready, accepted: self.ready && self.accepted && !self.reset,
             reset: self.reset, updates: self.updates && self.accepted && !self.read_only,
@@ -554,8 +585,61 @@ impl Profile {
     }
 
     fn set_message(&mut self, message: Option<messages::ProfileMessage>) {
+        self.language_failure = false;
         self.status_message = message;
         self.status_revision = self.status_revision.wrapping_add(1);
+    }
+
+    // OpenAI-Codex_ConsentLanguageAI: Report an uncertain save without changing notice consent.
+    fn language_save_failed(&mut self) {
+        self.set_message(Some(messages::ProfileMessage::Unverified));
+        self.language_failure = true;
+    }
+
+    // Reacquire only local facts after an uncertain language save. Never restore consent here.
+    fn recheck_language_failure(&mut self, ui: &DeskWindow) {
+        self.clear_own_prompt(ui);
+        self.clear_offer();
+        self.consent_language = None;
+        self.accepting_language = None;
+        self.language_save = None;
+        self.pending_language = None;
+        self.ready = false;
+        self.accepted = false;
+        self.updates = false;
+        self.remember = false;
+        self.needs_check = true;
+        self.checking_fresh = false;
+        self.submit(Pending::LanguageRecheck, "profile_check", json!({}));
+        self.language_save_failed();
+    }
+
+    fn consent_language_location(&self, choice: &ConsentLanguage) -> bool {
+        profile_writable() == Ok(true)
+            && profile_directory().ok().as_ref() == Some(&choice.directory)
+            && directory_identity(&choice.directory).ok().flatten() == Some(choice.identity)
+    }
+
+    fn consent_language_choice(&self, lang: i32) -> Option<ConsentLanguage> {
+        if !consent_language_allowed(self.ready, self.accepted, self.reset, self.remember,
+            self.read_only, self.active, self.needs_check, self.busy())
+            || self.profile_state.is_empty() || profile_writable() != Ok(true) { return None; }
+        let directory = profile_directory().ok()?;
+        let identity = directory_identity(&directory).ok().flatten()?;
+        Some(ConsentLanguage { lang, state: self.profile_state.clone(), directory, identity })
+    }
+
+    fn submit_language_preferences(&mut self, lang: i32) {
+        if !self.ready || !self.accepted || !self.remember || self.reset || self.read_only {
+            self.language_save_failed();
+            return;
+        }
+        if self.submit(Pending::LanguagePreferences, "profile_preferences",
+            json!({"remember": true, "lang": lang, "language_only": true})) {
+            self.pending_language = Some(lang);
+        } else {
+            self.language_save_failed();
+        }
     }
 
     fn manual_notice(&mut self) {
@@ -734,12 +818,16 @@ impl Profile {
                     self.submit(Pending::Updates, "profile_updates", json!({"enabled": false}));
                 }
             }
-            LocalIntent::Preferences(remember, lang) => {
+            LocalIntent::Preferences(remember, lang, language_only) => {
                 self.lang = lang;
                 self.language_chosen = true;
                 self.pending_remember = remember;
-                self.submit(Pending::Preferences, "profile_preferences",
-                    json!({"remember": remember, "lang": lang}));
+                if language_only {
+                    self.submit_language_preferences(lang);
+                } else {
+                    self.submit(Pending::Preferences, "profile_preferences",
+                        json!({"remember": remember, "lang": lang}));
+                }
             }
         }
     }
@@ -764,6 +852,9 @@ impl Profile {
         }
         // Language is a local UI choice, even while an IPC request is pending.
         if op == "language" {
+            self.consent_language = None;
+            self.accepting_language = None;
+            self.language_save = None;
             if self.recheck.is_some() || self.prompt_guard.is_some() {
                 self.clear_own_prompt(ui);
                 self.retire_worker();
@@ -772,6 +863,15 @@ impl Profile {
             if !confirmed {
                 if let Ok(lang) = value.parse::<i32>() {
                     if (0..=4).contains(&lang) {
+                        if lang != self.lang {
+                            if !ui.global::<Desk>().get_consented() {
+                                self.consent_language = self.consent_language_choice(lang);
+                            } else if self.ready && self.accepted && self.remember && !self.reset
+                                && !self.read_only && !self.busy() {
+                                // Settings sends its preference action immediately after this choice.
+                                self.language_save = Some(lang);
+                            }
+                        }
                         self.lang = lang;
                         self.language_chosen = true;
                         self.refresh(ui);
@@ -780,7 +880,14 @@ impl Profile {
             }
             return true;
         }
+        let language_save = self.language_save.take();
+        if op != "accept" {
+            self.consent_language = None;
+            self.accepting_language = None;
+        }
         if self.busy() {
+            self.consent_language = None;
+            self.accepting_language = None;
             if confirmed && self.recheck.is_some() {
                 self.clear_own_prompt(ui);
                 self.retire_worker();
@@ -815,8 +922,9 @@ impl Profile {
                     ("updates", "false") => Some(LocalIntent::RevokeUpdates),
                     ("preferences", _) => serde_json::from_str::<Value>(value).ok().and_then(|v| {
                         if !fields(&v, 2) { return None; }
-                        Some(LocalIntent::Preferences(exact_bool(&v, "remember")?,
-                            v.get("lang").and_then(language)?))
+                        let remember = exact_bool(&v, "remember")?;
+                        let lang = v.get("lang").and_then(language)?;
+                        Some(LocalIntent::Preferences(remember, lang, remember && language_save == Some(lang)))
                     }),
                     _ => None,
                 };
@@ -835,6 +943,7 @@ impl Profile {
                     return true;
                 }
             }
+            self.consent_language = None;
             // The initial explicit notice choice has not been sent yet. Check the
             // new engine first; never queue update, reset, or preference actions.
             if op == "accept" && !confirmed && self.ready && !self.reset {
@@ -899,12 +1008,22 @@ impl Profile {
             if self.read_only && (op != "accept" || remember) {
                 self.fail(); return true;
             }
+            let choice = self.consent_language.take().filter(|choice|
+                op == "accept" && !confirmed && !self.accepted && self.remember
+                    && choice.matches(lang, &self.profile_state)
+                    && self.consent_language_location(choice));
             self.lang = lang;
             self.language_chosen = true;
             self.pending_remember = remember;
-            let kind = if op == "accept" { Pending::Accept } else { Pending::Preferences };
-            let request = if op == "accept" { "profile_accept" } else { "profile_preferences" };
-            self.submit(kind, request, json!({"remember": remember, "lang": lang}));
+            if op == "preferences" && remember && language_save == Some(lang) {
+                self.submit_language_preferences(lang);
+            } else {
+                let kind = if op == "accept" { Pending::Accept } else { Pending::Preferences };
+                let request = if op == "accept" { "profile_accept" } else { "profile_preferences" };
+                if self.submit(kind, request, json!({"remember": remember, "lang": lang})) {
+                    self.accepting_language = choice;
+                }
+            }
             return true;
         }
         if !self.accepted {
@@ -1053,6 +1172,7 @@ impl Profile {
             self.last = Some(Instant::now());
             if reply.id != id {
                 if kind == Pending::AutoCheck { self.retire_worker(); }
+                else if kind == Pending::LanguagePreferences { self.invalidate(ui); self.language_save_failed(); }
                 else { self.invalidate(ui); self.fail(); }
                 return;
             }
@@ -1060,6 +1180,15 @@ impl Profile {
                 if matches!(kind, Pending::Check | Pending::AutoCheck | Pending::Download | Pending::Install) {
                     self.retire_worker();
                     if kind != Pending::AutoCheck { self.fail(); }
+                    return;
+                }
+                if kind == Pending::LanguagePreferences {
+                    self.recheck_language_failure(ui);
+                    return;
+                }
+                if kind == Pending::LanguageRecheck {
+                    self.invalidate(ui);
+                    self.language_save_failed();
                     return;
                 }
                 if matches!(kind, Pending::Profile | Pending::Restore | Pending::Reset
@@ -1071,16 +1200,42 @@ impl Profile {
                 self.fail();
                 return;
             };
+            if kind == Pending::LanguagePreferences {
+                let lang = self.pending_language.take();
+                if lang.is_none() || value.get("lang").and_then(language) != lang
+                    || exact_bool(&value, "remember") != Some(true)
+                    || exact_bool(&value, "accepted") != Some(true)
+                    || exact_bool(&value, "reset") != Some(false) {
+                    self.recheck_language_failure(ui);
+                    return;
+                }
+            }
+            if kind == Pending::LanguageRecheck {
+                if !self.apply_profile(&value) {
+                    self.invalidate(ui);
+                    self.language_save_failed();
+                    return;
+                }
+                self.session_accepted = self.session_accepted && self.accepted;
+                self.notice_persisted = self.accepted && !self.session_accepted;
+                self.refresh(ui);
+                return;
+            }
             match kind {
                 Pending::Profile | Pending::Restore | Pending::Reset | Pending::Accept
-                | Pending::Forget | Pending::Updates | Pending::Preferences => {
+                | Pending::Forget | Pending::Updates | Pending::Preferences | Pending::LanguagePreferences => {
                     // The new engine must see the same remembered notice decision.
                     if kind == Pending::Profile && self.recheck.as_ref().is_some_and(|check|
                         exact_bool(&value, "accepted") != Some(check.stamp.persisted)) {
                         self.invalidate(ui); self.fail(); return;
                     }
                     if !self.apply_profile(&value) {
-                        self.invalidate(ui); self.fail(); return;
+                        if kind == Pending::LanguagePreferences {
+                            self.recheck_language_failure(ui);
+                        } else {
+                            self.invalidate(ui); self.fail();
+                        }
+                        return;
                     }
                     match kind {
                         Pending::Profile => {
@@ -1120,12 +1275,21 @@ impl Profile {
                             self.session_accepted = !self.pending_remember && self.accepted;
                             self.deferred_accept = None;
                             self.set_message(None);
+                            if let Some(choice) = self.accepting_language.take() {
+                                if self.accepted && self.remember && !self.reset && !self.read_only
+                                    && self.lang == choice.lang && self.consent_language_location(&choice) {
+                                    self.submit_language_preferences(choice.lang);
+                                } else {
+                                    self.language_save_failed();
+                                }
+                            }
                         }
                         Pending::Restore => {
                             if !self.accepted {
                                 self.invalidate(ui); self.fail(); return;
                             }
                         }
+                        Pending::LanguagePreferences => { self.set_message(None); }
                         Pending::Forget | Pending::Reset => {
                             self.session_accepted = false;
                             self.notice_persisted = false;
@@ -1183,6 +1347,7 @@ impl Profile {
                         DownloadResult::Invalid => { self.clear_offer(); self.fail(); }
                     }
                 }
+                Pending::LanguageRecheck => {}
                 Pending::Install => {
                     let current = self.offer_current();
                     self.finish_install(&value, current);
@@ -1231,6 +1396,10 @@ impl Profile {
         }
         self.pending = None;
         self.prompted = None;
+        self.consent_language = None;
+        self.accepting_language = None;
+        self.language_save = None;
+        self.pending_language = None;
         self.deferred_accept = None;
         self.recheck = None;
         self.prompt_guard = None;
@@ -1254,6 +1423,9 @@ impl Profile {
 
     /// Called by the shell before changing pages, including rapid page round trips.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        self.consent_language = None;
+        self.accepting_language = None;
+        self.language_save = None;
         let auto_pending = matches!(self.pending, Some((_, Pending::AutoCheck)));
         let untouched = self.recheck.is_none() && self.prompt_guard.is_none() && self.prompted.is_none()
             && self.update_binding.is_none() && !self.downloaded;
@@ -1414,6 +1586,30 @@ mod tests {
         let cleared = Published { status_revision: 3, ..Default::default() };
         assert_eq!(status_write(Some(&displaced), &cleared, &other, true), (false, false));
         assert_eq!(status_write(Some(&old), &cleared, &old.status, true), (true, false));
+    }
+
+    // OpenAI-Codex_ConsentLanguageAI: Only an existing preference grant permits this path.
+    #[test]
+    fn consent_language_requires_the_same_explicit_choice_and_generation() {
+        assert!(consent_language_allowed(true, false, false, true, false, true, false, false));
+        for flags in [
+            (false, false, false, true, false, true, false, false),
+            (true, true, false, true, false, true, false, false),
+            (true, false, true, true, false, true, false, false),
+            (true, false, false, false, false, true, false, false),
+            (true, false, false, true, true, true, false, false),
+            (true, false, false, true, false, false, false, false),
+            (true, false, false, true, false, true, true, false),
+            (true, false, false, true, false, true, false, true),
+        ] {
+            assert!(!consent_language_allowed(flags.0, flags.1, flags.2, flags.3,
+                flags.4, flags.5, flags.6, flags.7));
+        }
+        let choice = ConsentLanguage { lang: 3, state: "generation".into(),
+            directory: PathBuf::from("synthetic"), identity: (1, 2) };
+        assert!(choice.matches(3, "generation"));
+        assert!(!choice.matches(2, "generation"));
+        assert!(!choice.matches(3, "changed"));
     }
 
     #[test]

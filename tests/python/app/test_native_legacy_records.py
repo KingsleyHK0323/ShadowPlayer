@@ -2,6 +2,7 @@
 
 OpenAI-Codex_LegacyRecords56
 OpenAI-Codex_AssessmentServiceAD
+OpenAI-Codex_InventoryDataAI
 """
 
 import hashlib
@@ -18,7 +19,7 @@ if not sys.path or sys.path[0] != _SOURCE:
     sys.path.insert(0, _SOURCE)
 
 from shadowplayer_worker.app.native_legacy_records import (
-    NativeLegacyRecords, _assessment_id, _display_score, _display_version, _summary,
+    NativeLegacyRecords, _assessment_id, _display_score, _display_version, _inventory, _summary,
 )
 from shadowplayer_worker.workspace import learning_store_v2 as store
 from shadowplayer_worker.workspace import learning_workspace as workspace
@@ -61,6 +62,93 @@ class LegacyRecordsTests(unittest.TestCase):
         options = dict(confirmed=True, check_root=lambda: self.root, context=self.context)
         options.update(overrides)
         return self.helper.save(self.root, ticket, **options)
+
+    def test_inventory_counts_validated_items_without_exporting_them(self):
+        game_id = "0123456789abcdef0123456789abcdef"
+        expected = {"session": 1, "observation": 1, "action": 1, "outcome": 1,
+                    "annotation": 1, "model_version": 1, "evaluation": 1,
+                    "samples": 1, "changes": 9}
+        for version in (2, 3):
+            with self.subTest(version=version):
+                opened = store.LearningStore.from_bytes(self.make_source(version), game_id)
+                try:
+                    session = opened.add("session", {"private": "session secret"})
+                    observation = opened.add("observation", {"private": "observation secret"},
+                                             session_id=session, origin="observed")
+                    opened.add("action", {"private": "action secret"}, session_id=session,
+                               parent_id=observation, ordinal=0)
+                    opened.add("outcome", {"private": "outcome secret"}, session_id=session)
+                    opened.add("annotation", {"private": "annotation secret"}, session_id=session,
+                               parent_id=observation)
+                    model = opened.add("model_version", {"version": "1.0", "private": "model secret"})
+                    opened.add("evaluation", {"score": 0.5, "private": "evaluation secret"}, parent_id=model)
+                    source = opened.sample_source(observation)
+                    opened.confirm_sample(observation, expected_revision=1, source_sha256=source["sha256"],
+                                          reviewer="private reviewer", confirmed=True)
+                    output = opened.export_records(format="jsonl")
+                    original = opened.to_bytes()
+                finally:
+                    opened.close()
+                self.source.write_bytes(original)
+                read_only = self.preview()
+                self.assertEqual(read_only["inventory"], expected)
+                self.assertEqual(read_only["game_id"], game_id)
+                self.assertEqual(read_only["ticket"], "")
+                self.assertEqual(read_only["records"], 1)
+                self.assertEqual(read_only["inventory"]["model_version"],
+                                 read_only["assessments"]["models_total"])
+                self.assertEqual(read_only["inventory"]["evaluation"],
+                                 read_only["assessments"]["evaluations_total"])
+                self.assertNotIn("secret", json.dumps(read_only["inventory"]))
+                self.assertNotIn("reviewer", json.dumps(read_only["inventory"]))
+                self.assertEqual(self.source.read_bytes(), original)
+                target = self.root / f"inventory-{version}.jsonl"
+                plan = self.preview(target)
+                self.assertEqual(plan["inventory"], expected)
+                self.save(plan["ticket"])
+                self.assertEqual(target.read_bytes(), output)
+                self.assertEqual(set(json.loads(output)), {"$schema", "label", "kind", "payload"})
+                self.assertNotIn(b"secret", output)
+                self.assertEqual(self.source.read_bytes(), original)
+
+    def test_inventory_zero_and_nonlegacy_only_never_issues_export_ticket(self):
+        game_id = "0123456789abcdef0123456789abcdef"
+        keys = {"session", "observation", "action", "outcome", "annotation",
+                "model_version", "evaluation", "samples", "changes"}
+        for version in (2, 3):
+            with self.subTest(version=version):
+                empty = self.make_source(version, b"")
+                self.source.write_bytes(empty)
+                plan = self.preview(self.destination)
+                self.assertEqual(plan["inventory"], dict.fromkeys(keys, 0))
+                self.assertEqual(plan["ticket"], "")
+                self.assertEqual(self.source.read_bytes(), empty)
+                opened = store.LearningStore.from_bytes(empty, game_id)
+                try:
+                    opened.add("session", {"private": "not a legacy record"})
+                    changed = opened.to_bytes()
+                finally:
+                    opened.close()
+                self.source.write_bytes(changed)
+                plan = self.preview(self.destination)
+                self.assertEqual(plan["inventory"]["session"], 1)
+                self.assertEqual(plan["inventory"]["changes"], 1)
+                self.assertEqual((plan["records"], plan["bytes"], plan["ticket"]), (0, 0, ""))
+                self.assertFalse(self.destination.exists())
+                self.assertEqual(self.source.read_bytes(), changed)
+
+    def test_inventory_must_agree_with_assessments(self):
+        game_id = "0123456789abcdef0123456789abcdef"
+        opened = store.LearningStore.from_bytes(self.make_source(3), game_id)
+        try:
+            opened.add("model_version", {"version": "1.0"})
+            with self.assertRaises(ValueError):
+                _inventory(opened._db, {"models_total": 0, "evaluations_total": 0})
+            with self.assertRaises(ValueError):
+                _inventory(opened._db, {"models_total": 1, "evaluations_total": 1})
+            self.assertEqual(_inventory(opened._db, {"models_total": 1, "evaluations_total": 0})["model_version"], 1)
+        finally:
+            opened.close()
 
     def test_assessments_are_bounded_read_only_and_do_not_change_jsonl(self):
         versions = ["v1.2", "V12345678.1.2.3", "1.2.3.4.5", "v1.0\n",

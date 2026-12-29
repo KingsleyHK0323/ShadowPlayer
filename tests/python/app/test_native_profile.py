@@ -36,9 +36,11 @@ class NativeProfileTests(unittest.TestCase):
         ))
 
         @contextmanager
-        def transaction(_plan, preferences, decision, *, create=False, grant_updates=False):
+        def transaction(_plan, preferences, decision, *, create=False, grant_updates=False, expected_stamp=None):
             if create:
                 native._writable_snapshot()
+            if expected_stamp is not None and native._state_stamp(_plan, preferences, decision) != expected_stamp:
+                raise native.ProfileError("consent_changed")
             yield preferences, decision
 
         self.enterContext(mock.patch.object(native, "_profile_transaction", transaction))
@@ -56,6 +58,25 @@ class NativeProfileTests(unittest.TestCase):
         self.writable.assert_not_called()
         save.assert_not_called()
         accept.assert_not_called()
+
+    # OpenAI-Codex_ConsentLanguageAI: Notice success does not bless a replaced preference file.
+    def test_accept_does_not_authorize_language_save_after_preference_replacement(self):
+        before = native._Preferences({"storage_consent": True, "display_language": "en-US"})
+        after = native._Preferences({"storage_consent": True, "display_language": "en-US"})
+        before.preference_item, after.preference_item = "old", "replacement"
+        before.notice_item = after.notice_item = None
+        self.state = (plan(), before, None)
+        self.profile.handle("profile_check", {})
+        with mock.patch.object(native, "_snapshot", side_effect=[self.state, (plan(), after, None)]):
+            accepted = self.profile.handle("profile_accept", {"remember": False, "lang": 3})
+        self.assertTrue(accepted["accepted"])
+        self.assertTrue(accepted["remember"])
+        self.state = (plan(), after, None)
+        with mock.patch.object(native, "_save_preferences") as save:
+            with self.assertRaises(native.ProfileError) as error:
+                self.profile.handle("profile_preferences", {"remember": True, "lang": 3, "language_only": True})
+            self.assertEqual(error.exception.code, "consent_changed")
+            save.assert_not_called()
 
     def test_reset_requires_the_same_pending_plan_and_explicit_confirmation(self):
         pending = plan(items=("preferences",), completed=False)
@@ -429,6 +450,85 @@ class ProfileTransactionTests(unittest.TestCase):
 
     def saved(self):
         return json.loads((self.directory / "app-preferences.json").read_text(encoding="utf-8"))
+
+    def test_language_only_requires_existing_current_preference_consent(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.first.handle("profile_updates", {"enabled": False})
+        result = self.first.handle("profile_preferences", {"remember": True, "lang": 3, "language_only": True})
+        self.assertTrue(result["remember"])
+        self.assertEqual(self.saved()["display_language"], "zh-TW")
+        self.assertIs(self.saved()["update_check_permission"], False)
+        self.second.handle("profile_check", {})
+        self.second.handle("profile_preferences", {"remember": False, "lang": 0})
+        before = self.saved()
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError):
+                self.first.handle("profile_preferences", {"remember": True, "lang": 4, "language_only": True})
+            self.first.handle("profile_check", {})
+            self.first.handle("profile_accept", {"remember": False, "lang": 0})
+            with self.assertRaises(native.ProfileError):
+                self.first.handle("profile_preferences", {"remember": True, "lang": 4, "language_only": True})
+            save.assert_not_called()
+        self.assertEqual(self.saved(), before)
+        # Explicitly enabling preferences remains a separate, ordinary action.
+        self.first.handle("profile_preferences", {"remember": True, "lang": 4})
+        self.assertIs(self.saved()["storage_consent"], True)
+
+    def test_language_only_rechecks_exact_authority_inside_transaction(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.second.handle("profile_check", {})
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError):
+                self.interleave(
+                    lambda: self.first.handle("profile_preferences",
+                        {"remember": True, "lang": 3, "language_only": True}),
+                    lambda: self.second.handle("profile_preferences", {"remember": False, "lang": 0}),
+                )
+            self.assertEqual(save.call_count, 1)
+        self.assertIs(self.saved()["storage_consent"], False)
+        self.assertNotEqual(self.saved().get("display_language"), "zh-TW")
+
+    def test_consent_accept_and_language_save_are_separate(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.first.handle("profile_forget", {"confirmed": True})
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            accepted = self.first.handle("profile_accept", {"remember": True, "lang": 3})
+            self.assertTrue(accepted["accepted"])
+            save.assert_not_called()
+        with mock.patch.object(native, "_save_preferences", side_effect=native.ProfileError("storage_unavailable")):
+            with self.assertRaises(native.ProfileError):
+                self.first.handle("profile_preferences", {"remember": True, "lang": 3, "language_only": True})
+        refreshed = self.first.handle("profile_check", {})
+        self.assertTrue(refreshed["accepted"])  # The successful remembered notice remains valid.
+        self.assertTrue(refreshed["remember"])
+        self.assertEqual(self.saved()["display_language"], "en-US")
+
+    def test_session_notice_can_save_only_an_existing_language_preference(self):
+        self.first.handle("profile_preferences", {"remember": True, "lang": 0})
+        self.first.handle("profile_forget", {"confirmed": True})
+        result = self.first.handle("profile_accept", {"remember": False, "lang": 2})
+        self.assertTrue(result["accepted"])
+        self.assertFalse((self.directory / "notice-acceptance.json").exists())
+        self.first.handle("profile_preferences", {"remember": True, "lang": 2, "language_only": True})
+        self.assertEqual(self.saved()["display_language"], "zh-HK")
+        self.assertFalse((self.directory / "notice-acceptance.json").exists())
+        self.assertIsNot(self.saved().get("update_check_permission"), True)
+
+    def test_language_only_rejects_malformed_and_session_without_preferences(self):
+        for params in (
+            {"remember": True, "lang": 2, "language_only": False},
+            {"remember": False, "lang": 2, "language_only": True},
+            {"remember": True, "lang": 2, "language_only": 1},
+            {"remember": True, "lang": 2, "language_only": True, "extra": True},
+        ):
+            with self.subTest(params=params), self.assertRaises(native.ProfileError) as error:
+                self.first.handle("profile_preferences", params)
+            self.assertEqual(error.exception.code, "invalid_params")
+        with mock.patch.object(native, "_save_preferences", wraps=native._save_preferences) as save:
+            with self.assertRaises(native.ProfileError):
+                self.first.handle("profile_preferences", {"remember": True, "lang": 2, "language_only": True})
+            save.assert_not_called()
+        self.assertFalse((self.directory / "app-preferences.json").exists())
 
     def test_language_merges_a_later_update_withdrawal(self):
         self.first.handle("profile_preferences", {"remember": True, "lang": 0})

@@ -1,7 +1,8 @@
 //! Bounded, conservative local motion estimates from masked cell averages.
 //! OpenAI-Codex_SceneCueZ
+//! OpenAI-Codex_AreaCueAI
 
-use super::{Rect, RegionCue, RegionScope};
+use super::{PatchCue, PatchCues, Rect, RegionCue, RegionScope};
 
 const SIDE: usize = 16;
 const CELLS: usize = SIDE * SIDE;
@@ -162,6 +163,103 @@ fn estimate(a: &Grid, b: &Grid, elapsed_ms: u64) -> Option<RegionCue> {
         change_milli, elapsed_ms })
 }
 
+// Require a distributed, textured stationary background. Select the same support
+// for every displacement; missing or masked cells cannot vote for stability.
+fn stable_background(a: &Grid, b: &Grid) -> bool {
+    let mut stable = Vec::with_capacity(144);
+    let mut eligible = 0usize;
+    let mut quadrants = [0usize; 4];
+    for y in SEARCH..SIDE as i32 - SEARCH {
+        for x in SEARCH..SIDE as i32 - SEARCH {
+            let safe = (-SEARCH..=SEARCH).all(|dy| (-SEARCH..=SEARCH).all(|dx|
+                a.get(x + dx, y + dy).is_some() && b.get(x + dx, y + dy).is_some()));
+            if !safe { continue; }
+            eligible += 1;
+            if a.get(x, y).unwrap().abs_diff(b.get(x, y).unwrap()) <= 2 {
+                stable.push((x, y));
+                quadrants[(x >= 8) as usize + 2 * (y >= 8) as usize] += 1;
+            }
+        }
+    }
+    if eligible < 96 || stable.len() * 3 < eligible * 2 || quadrants.iter().any(|n| *n < 12) {
+        return false;
+    }
+    let stationary = |found: Option<Match>| found.is_some_and(|(delta, score, light)|
+        delta == (0, 0) && score <= 1000 && light.unsigned_abs() <= 500);
+    stationary(best_match(a, b, &stable)) && stationary(best_match(b, a, &stable))
+}
+
+// Reject isolated large residuals that an average could hide as a good match.
+fn patch_consistent(a: &Grid, b: &Grid, points: &[Point], delta: Point) -> bool {
+    points.iter().all(|&(x, y)| match (a.get(x, y), b.get(x + delta.0, y + delta.1)) {
+        (Some(left), Some(right)) => left.abs_diff(right) <= 16,
+        _ => false,
+    })
+}
+
+// Search only geometrically possible offsets. An in-bounds masked candidate
+// invalidates uniqueness, even when another candidate has a good score.
+fn patch_match(a: &Grid, b: &Grid, x: i32, y: i32) -> Option<Match> {
+    let points: [Point; 16] = std::array::from_fn(|i| (x + (i % 4) as i32, y + (i / 4) as i32));
+    if !texture(a, &points) { return None; }
+    let mut best: Option<Match> = None;
+    let mut second = u32::MAX;
+    let mut candidates = 0;
+    for dy in -SEARCH..=SEARCH {
+        for dx in -SEARCH..=SEARCH {
+            if !(0..=12).contains(&(x + dx)) || !(0..=12).contains(&(y + dy)) { continue; }
+            candidates += 1;
+            let (score, light) = distance(a, b, &points, (dx, dy))?;
+            if best.is_none_or(|(_, old, _)| score < old) {
+                if let Some((_, old, _)) = best { second = old; }
+                best = Some(((dx, dy), score, light));
+            } else if score < second { second = score; }
+        }
+    }
+    let found = best?;
+    (candidates >= 9 && second.saturating_sub(found.1) >= 2500
+        && patch_consistent(a, b, &points, found.0)).then_some(found)
+}
+
+fn estimate_patches(a: &Grid, b: &Grid, rect: Rect, elapsed_ms: u64) -> PatchCues {
+    if !(1..=MAX_GAP_MS).contains(&elapsed_ms) || !stable_background(a, b) {
+        return PatchCues::default();
+    }
+    // At most 49 overlapping proposals and 25 offsets per match. Rank only
+    // verified estimates; never retain pixels or an unbounded candidate list.
+    let mut candidates = Vec::with_capacity(49);
+    for y in (0..=12).step_by(2) {
+        for x in (0..=12).step_by(2) {
+            let Some(((dx, dy), score, light)) = patch_match(a, b, x, y) else { continue; };
+            if (dx, dy) == (0, 0) || score > 8000 || light.unsigned_abs() > 1000 { continue; }
+            let Some(((rx, ry), reverse_score, reverse_light)) = patch_match(b, a, x + dx, y + dy)
+                else { continue; };
+            if (rx, ry) != (-dx, -dy) || reverse_score > 8000 || reverse_light.unsigned_abs() > 1000 {
+                continue;
+            }
+            let points: [Point; 16] = std::array::from_fn(|i| (x + (i % 4) as i32, y + (i / 4) as i32));
+            let Some((change, _)) = distance(a, b, &points, (0, 0)) else { continue; };
+            if change < 2000 { continue; }
+            let cue = PatchCue { grid_x: x as u8, grid_y: y as u8, motion: RegionCue {
+                dx_px: dx * a.cell_w as i32, dy_px: dy * a.cell_h as i32,
+                change_milli: (change / 255).min(1000) as u16, elapsed_ms } };
+            if cue.valid_for(rect) { candidates.push((cue, score)); }
+        }
+    }
+    candidates.sort_by_key(|(cue, score)| (std::cmp::Reverse(cue.motion.change_milli),
+        *score, cue.grid_y, cue.grid_x));
+    let mut result = PatchCues::default();
+    for (cue, _) in candidates {
+        let slot = result.0[0].is_some() as usize;
+        let mut next = result;
+        next.0[slot] = Some(cue);
+        if next.valid_for(rect) {
+            result = next;
+            if slot == 1 { break; }
+        }
+    }
+    result
+}
 struct Sample {
     at_ms: u64,
     source: (u32, u32),
@@ -180,27 +278,29 @@ impl RegionState {
     pub(super) fn clear(&mut self) { self.previous = None; }
 
     pub(super) fn push(&mut self, builder: GridBuilder, at_ms: u64, source: (u32, u32),
-        rect: Rect, masks: &[Rect], scope: RegionScope) -> Option<RegionCue>
+        rect: Rect, masks: &[Rect], scope: RegionScope) -> (Option<RegionCue>, PatchCues)
     {
         let grid = builder.finish(rect, masks);
         let mut cue = None;
+        let mut patches = PatchCues::default();
         if let Some(old) = &self.previous {
             if old.scope == scope && old.source == source && old.rect == rect && old.masks.as_slice() == masks {
                 let Some(elapsed) = at_ms.checked_sub(old.at_ms) else {
                     self.clear();
-                    return None;
+                    return (None, PatchCues::default());
                 };
                 if elapsed == 0 {
                     self.clear();
-                    return None;
+                    return (None, PatchCues::default());
                 }
                 if elapsed <= MAX_GAP_MS {
                     cue = estimate(&old.grid, &grid, elapsed).filter(|cue| cue.valid_for(rect));
+                    patches = estimate_patches(&old.grid, &grid, rect, elapsed);
                 }
             }
         }
         self.previous = Some(Sample { at_ms, source, rect, masks: masks.to_vec(), scope, grid });
-        cue
+        (cue, patches)
     }
 }
 
@@ -416,5 +516,104 @@ mod tests {
             assert!(old.region_cue.is_none());
             assert_eq!(serde_json::to_value(&frame.feature).unwrap().as_object().unwrap().len(), 5);
         }
+    }
+
+    // Independent sprites on a textured background, outside the central patch.
+    fn patch_scene(first_dx: i32, second_dx: i32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(160 * 160 * 3);
+        for py in 0..160 {
+            for px in 0..160 {
+                let x = px / 10;
+                let y = py / 10;
+                let v = if (2 + first_dx..6 + first_dx).contains(&x) && (2..6).contains(&y) {
+                    shade(x - 2 - first_dx, y - 2, 501)
+                } else if (10 + second_dx..14 + second_dx).contains(&x) && (8..12).contains(&y) {
+                    shade(x - 10 - second_dx, y - 8, 913)
+                } else { shade(x, y, 17) };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        rgb
+    }
+
+    #[test]
+    fn multiple_noncentral_patches_are_local_and_time_scoped() {
+        let mut e = FeatureExtractor::default();
+        assert_eq!(push(&mut e, 10, patch_scene(0, 0), &[], SCOPE).patches, Default::default());
+        let frame = push(&mut e, 110, patch_scene(1, -1), &[], SCOPE);
+        assert!(frame.patches.valid_for(RECT));
+        let patches: Vec<_> = frame.patches.0.into_iter().flatten().collect();
+        assert_eq!(patches.len(), 2);
+        assert!(patches.iter().any(|p| p.grid_x < 6 && p.grid_y < 6
+            && p.motion.dx_px == 10 && p.motion.dy_px == 0 && p.motion.elapsed_ms == 100));
+        assert!(patches.iter().any(|p| p.grid_x >= 8 && p.grid_y >= 6
+            && p.motion.dx_px == -10 && p.motion.dy_px == 0 && p.motion.elapsed_ms == 100));
+        let other = RegionScope { authorization: 3, ..SCOPE };
+        assert_eq!(push(&mut e, 120, patch_scene(0, 0), &[], other).patches, Default::default());
+        assert_eq!(push(&mut e, 371, patch_scene(1, -1), &[], other).patches, Default::default());
+        assert_eq!(push(&mut e, 371, patch_scene(0, 0), &[], other).patches, Default::default());
+        e.reset_region_cue();
+        assert_eq!(push(&mut e, 400, patch_scene(0, 0), &[], other).patches, Default::default());
+    }
+
+    #[test]
+    fn patches_reject_masks_camera_lighting_and_repeated_texture() {
+        let masks = [Rect { x: 20, y: 20, w: 50, h: 40 },
+            Rect { x: 90, y: 80, w: 60, h: 40 }];
+        let mut e = FeatureExtractor::default();
+        push(&mut e, 1, patch_scene(0, 0), &masks, SCOPE);
+        assert_eq!(push(&mut e, 50, patch_scene(1, -1), &masks, SCOPE).patches, Default::default());
+        let base = patch_scene(0, 0);
+        let mut pan = vec![0; base.len()];
+        for y in 0..160 { for x in 0..160 {
+            let dst = (y * 160 + x) * 3;
+            let src = (y * 160 + (x + 150) % 160) * 3;
+            pan[dst..dst + 3].copy_from_slice(&base[src..src + 3]);
+        }}
+        let light: Vec<_> = base.iter().map(|v| v.saturating_add(20)).collect();
+        let repeat: Vec<u8> = (0..160 * 160).flat_map(|i| {
+            let v = if (i / 1600 + i / 10 % 16) % 2 == 0 { 40 } else { 180 };
+            [v, v, v]
+        }).collect();
+        for (a, b) in [(base.clone(), pan), (base, light), (repeat.clone(), repeat),
+            (vec![0; 160 * 160 * 3], vec![0; 160 * 160 * 3])] {
+            let mut e = FeatureExtractor::default();
+            push(&mut e, 1, a, &[], SCOPE);
+            assert_eq!(push(&mut e, 50, b, &[], SCOPE).patches, Default::default());
+        }
+    }
+
+    #[test]
+    fn patch_contract_rejects_overlap_gaps_and_invalid_endpoints() {
+        use super::super::{PatchCue, PatchCues, RegionCue};
+        let motion = RegionCue { dx_px: 10, dy_px: 0, change_milli: 10, elapsed_ms: 50 };
+        let a = PatchCue { grid_x: 0, grid_y: 0, motion };
+        let b = PatchCue { grid_x: 4, grid_y: 0, motion };
+        assert!(PatchCues::default().valid_for(RECT));
+        assert!(PatchCues([Some(a), Some(b)]).valid_for(RECT));
+        assert!(!PatchCues([None, Some(b)]).valid_for(RECT));
+        assert!(!PatchCues([Some(a), Some(PatchCue { grid_x: 3, ..b })]).valid_for(RECT));
+        assert!(!PatchCues([Some(a), Some(PatchCue {
+            motion: RegionCue { dx_px: -10, ..motion }, ..b
+        })]).valid_for(RECT));
+        assert!(!PatchCues([Some(a), Some(PatchCue {
+            motion: RegionCue { elapsed_ms: 51, ..motion }, ..b
+        })]).valid_for(RECT));
+        assert!(!PatchCue { grid_x: 12, ..a }.valid_for(RECT));
+        assert!(!PatchCue { motion: RegionCue { dx_px: 1, ..motion }, ..a }.valid_for(RECT));
+        assert!(!PatchCue { motion: RegionCue { elapsed_ms: 251, ..motion }, ..a }.valid_for(RECT));
+    }
+
+    #[test]
+    fn isolated_occlusion_cannot_hide_in_the_average() {
+        use super::{patch_match, Grid};
+        let values = std::array::from_fn(|i| shade((i % 16) as i32, (i / 16) as i32, 17));
+        let a = Grid { values, visible: [true; 256], cell_w: 10, cell_h: 10 };
+        let mut b = Grid { values, visible: [true; 256], cell_w: 10, cell_h: 10 };
+        for y in 0..16 { for x in 0..15 { b.values[y * 16 + x + 1] = a.values[y * 16 + x]; }}
+        assert_eq!(patch_match(&a, &b, 4, 4).unwrap().0, (1, 0));
+        let cell = &mut b.values[4 * 16 + 5];
+        *cell = if *cell < 128 { cell.saturating_add(80) } else { cell.saturating_sub(80) };
+        assert!(patch_match(&a, &b, 4, 4).is_none());
     }
 }

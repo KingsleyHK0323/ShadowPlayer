@@ -6,6 +6,7 @@ object for each authorization. No registry or training state is changed.
 
 OpenAI-Codex_LegacyRecords56
 OpenAI-Codex_AssessmentServiceAD
+OpenAI-Codex_InventoryDataAI
 """
 
 from __future__ import annotations
@@ -167,6 +168,24 @@ def _assessments(db):
             "recent_models": models, "recent_evaluations": evaluations}
 
 
+def _inventory(db, assessments):
+    # Count only validated table metadata. These are not training or access grants.
+    counts = dict.fromkeys(("session", "observation", "action", "outcome", "annotation",
+                            "model_version", "evaluation"), 0)
+    for kind, count in db.execute("SELECT kind, count(*) FROM items GROUP BY kind"):
+        _require(kind in counts and type(count) is int and 0 < count <= store.MAX_RECORDS)
+        counts[kind] = count
+    _require(sum(counts.values()) <= store.MAX_RECORDS
+             and counts["model_version"] == assessments["models_total"]
+             and counts["evaluation"] == assessments["evaluations_total"])
+    for table, limit in (("samples", store.MAX_RECORDS), ("changes", store.MAX_CHANGES)):
+        # Table names are fixed here and never supplied by a request.
+        count = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        _require(type(count) is int and 0 <= count <= limit)
+        counts[table] = count
+    return counts
+
+
 def _inspect(root, source, destination, check_root):
     location = _location(root, source, destination, check_root)
     raw = store._file_bytes(source)
@@ -180,6 +199,7 @@ def _inspect(root, source, destination, check_root):
         first = opened._db.execute("SELECT label,kind FROM records ORDER BY id LIMIT 1").fetchone()
         preview = _summary(*first) if first else ""
         assessments = _assessments(opened._db)
+        inventory = _inventory(opened._db, assessments)
         output = opened.export_records(format="jsonl")
     finally:
         opened.close()
@@ -187,7 +207,7 @@ def _inspect(root, source, destination, check_root):
     _require(_location(root, source, destination, check_root) == location)
     evidence = (location, hashlib.sha256(raw).digest(), hashlib.sha256(output).hexdigest(),
                 game_id, version, count, len(output))
-    return evidence, preview, output, assessments
+    return evidence, preview, output, assessments, inventory
 
 
 def _editable(output, count):
@@ -221,7 +241,7 @@ class NativeLegacyRecords:
         try:
             _require(confirmed is False and context is not None and check_root() == root)
             source, destination = _request(root, value)
-            evidence, summary, output, assessments = _inspect(root, source, destination, check_root)
+            evidence, summary, output, assessments, inventory = _inspect(root, source, destination, check_root)
             _, _, digest, game_id, version, count, size = evidence
             ticket = ""
             if destination is not None and _editable(output, count):
@@ -229,7 +249,7 @@ class NativeLegacyRecords:
                 self._plan = _Plan(ticket, context, root, source, destination, evidence)
             return {"source": str(source), "destination": str(destination) if destination else "",
                     "source_version": version, "game_id": game_id, "records": count,
-                    "assessments": assessments,
+                    "assessments": assessments, "inventory": inventory,
                     "bytes": size, "sha256": digest, "preview": summary, "ticket": ticket}
         except Exception:
             self.revoke()
@@ -249,7 +269,7 @@ class NativeLegacyRecords:
             _require(confirmed is True and plan is not None and context is plan.context
                      and root == plan.root and type(ticket) is str
                      and _TICKET.fullmatch(ticket) and ticket == plan.ticket)
-            evidence, _, output, _ = _inspect(root, plan.source, plan.destination, check_root)
+            evidence, _, output, _, _ = _inspect(root, plan.source, plan.destination, check_root)
             _require(evidence == plan.evidence and _editable(output, evidence[5]))
             _require(_location(root, plan.source, plan.destination, check_root) == evidence[0])
         except Exception:

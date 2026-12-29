@@ -14,6 +14,7 @@ OpenAI-Codex_KnowledgeFixW
 
 # OpenAI-Codex_BindingServiceAF
 # OpenAI-Codex_BindingTextAF
+# OpenAI-Codex_KnowledgeLocaleAI
 import copy
 import json
 from pathlib import Path
@@ -144,6 +145,155 @@ class NativeKnowledgeTests(unittest.TestCase):
         edits = {"name": name, **values}
         review = self.call("save", edits=edits)
         return self.confirm(review)["rows"]
+
+    def test_display_schema_is_opt_in_and_does_not_translate_user_text(self):
+        self.create_game("Game")
+        for key, label, kind in (("custom", "Name", "text"), ("flag", "Yes", "boolean")):
+            self.call("new-field")
+            self.confirm(self.call("save", edits={"field-key": key, "field-label": label,
+                                                  "field-kind": kind, "required": "false"}))
+        self.call("section", "0")
+        snapshot = self.call("new")
+        self.assertNotIn("display", snapshot)
+        reads, writes = list(self.repo.reads), list(self.repo.writes)
+        for language in LANGUAGES:
+            self.service._language = language
+            display = self.service._display_schema(snapshot)
+            self.assertEqual(display["fields"]["name"]["label"], "name")
+            self.assertEqual(display["fields"]["custom"]["label"], "")
+            self.assertEqual(display["fields"]["flag"]["label"], "")
+            self.assertEqual(display["fields"]["flag"]["choices"], ["", "yes", "no"])
+            self.assertEqual(display["texts"]["name"], list(knowledge._TEXT["name"]))
+        self.assertEqual(self.repo.reads, reads)
+        self.assertEqual(self.repo.writes, writes)
+        params = {"action": "edit", "value": "", "edits": {"custom": "Name", "flag": "true"},
+                  "query": "", "filter": 0, "language": "zh-TW"}
+        result = self.service.handle("workspace_knowledge", dict(params, display_schema=1),
+                                     repository=self.repo)
+        self.assertEqual(result["display"]["fields"]["custom"]["label"], "")
+        self.assertEqual(result["display"]["fields"]["flag"]["selected"], "true")
+        self.assertEqual(result["display"]["fields"]["flag"]["type_label"], "boolean")
+        self.assertEqual(next(f["type_label"] for f in result["fields"] if f["id"] == "flag"),
+                         knowledge._t("zh-TW", "boolean"))
+        self.assertEqual(next(f["type_label"] for f in snapshot["fields"] if f["id"] == "flag"), "")
+        self.assertEqual(next(f["value"] for f in result["fields"] if f["id"] == "custom"), "Name")
+        self.assertEqual(self.repo.writes, writes)
+        for invalid in (True, 0, "1", None):
+            with self.assertRaises(KnowledgeServiceError):
+                self.service.handle("workspace_knowledge", dict(params, display_schema=invalid),
+                                    repository=self.repo)
+        self.assertIsNone(self.service._display_schema(dict(result, game_id="")))
+        self.assertIsNone(self.service._display_schema(dict(result, reviewing=True)))
+
+    def test_knowledge_transfer_paths_and_scope(self):
+        game = self.create_game("Source")
+        self.create_record("Name", cost="0", value="0", effect="Cost · Name", trigger="Yes")
+        self.call("section", "3")
+        before = copy.deepcopy(self.repo.values[game])
+        writes = list(self.repo.writes)
+        for language in LANGUAGES:
+            self.language = language
+            for suffix in (".json", ".spknowledge"):
+                path = "/synthetic/knowledge" + suffix
+                review = self.call("review-export", path)
+                self.assertTrue(review["can_confirm"])
+                lines = "\n".join(review["review_lines"])
+                self.assertIn(knowledge._t(language, "scope-note"), lines)
+                self.assertIn(knowledge._t(language, "manual-records"), lines)
+                self.assertIn(knowledge._t(language, "binding-count"), lines)
+                self.call("cancel-review")
+                self.assertNotIn(path, self.repo.files)
+        self.language = "en-US"
+        for suffix in (".json", ".spknowledge"):
+            path = "/synthetic/knowledge" + suffix
+            self.confirm(self.call("review-export", path))
+            original = self.repo.files[path]
+            self.assertEqual(knowledge._domain(game, knowledge._parse(original.decode("utf-8"))).data(),
+                             before[1])
+            self.call("restore-game")
+            review = self.call("save", edits={"game-name": "Copy " + suffix, "restore-path": path})
+            self.assertTrue(review["can_confirm"])
+            self.assertIn(knowledge._t(self.language, "scope-note"), "\n".join(review["review_lines"]))
+            new_game = self.confirm(review)["game_id"]
+            self.assertNotEqual(new_game, game)
+            restored = knowledge._domain(new_game, self.repo.values[new_game][1])
+            self.assertEqual(restored.manual.search()[0].values["cost"], 0)
+            self.assertEqual(self.repo.files[path], original)
+            self.call("game", game)
+            self.call("section", "3")
+        self.assertEqual(self.repo.values[game], before)
+        self.assertEqual(self.repo.writes[:len(writes)], writes)
+
+    def test_knowledge_export_never_replaces_existing_file(self):
+        game = self.create_game("Source")
+        self.create_record("Card", value="0")
+        self.call("section", "3")
+        path = "/synthetic/knowledge.spknowledge"
+        self.repo.files[path] = b"existing synthetic file"
+        before = copy.deepcopy(self.repo.values[game])
+        writes = list(self.repo.writes)
+        review = self.call("review-export", path)
+        self.assertTrue(review["can_confirm"])
+        self.call("confirm", review["review_id"])
+        self.assertEqual(self.repo.files[path], b"existing synthetic file")
+        self.assertEqual(self.repo.values[game], before)
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_knowledge_transfer_rejects_other_types_without_reading(self):
+        game = self.create_game("Source")
+        self.call("section", "3")
+        writes = list(self.repo.writes)
+        from unittest.mock import patch
+        with patch.object(self.repo, "read_import", side_effect=AssertionError("unexpected read")) as read:
+            for language in LANGUAGES:
+                self.language = language
+                for path in ("/synthetic/data.spvideo", "/synthetic/data.jsonl",
+                             "/synthetic/data.json.exe", "/synthetic/data.json:stream"):
+                    for action in ("review-export", "preview-import", "preview-restore-file"):
+                        result = self.call(action, path)
+                        self.assertFalse(result["can_confirm"])
+                    self.call("restore-game")
+                    result = self.call("save", edits={"game-name": "Copy", "restore-path": path})
+                    self.assertFalse(result["can_confirm"])
+                    self.call("discard")
+                    self.call("game", game)
+                    self.call("section", "3")
+            read.assert_not_called()
+        self.repo.files["/synthetic/wrong.spknowledge"] = b'{"format":"shadowplayer-video/1"}'
+        self.call("restore-game")
+        result = self.call("save", edits={"game-name": "Copy", "restore-path": "/synthetic/wrong.spknowledge"})
+        self.assertFalse(result["can_confirm"])
+        self.assertEqual(self.repo.writes, writes)
+        self.assertEqual(len(self.repo.names), 1)
+
+    def test_catalogue_display_keys_preserve_user_text_and_zero(self):
+        self.create_game("Source")
+        self.call("section", "2")
+        row = self.create_record("Name", cost="0", value="0", effect="Cost · Name", trigger="Yes")[0]
+        snapshot = self.call("select", row["id"])
+        reads, writes = list(self.repo.reads), list(self.repo.writes)
+        for language in LANGUAGES:
+            self.service._language = language
+            display = self.service._display_schema(snapshot)
+            projected = display["rows"][row["id"]]
+            self.assertEqual(projected, {"origin": "manual", "detail_key": "record", "value": "0"})
+            self.assertEqual(display["texts"]["value"], list(knowledge._TEXT["value"]))
+            visible = self.service._rows()[0]
+            self.assertEqual((visible["title"], visible["effect"], visible["trigger"]),
+                             ("Name", "Cost · Name", "Yes"))
+            self.assertIn(knowledge._t(language, "cost") + ": 0", visible["detail"])
+            self.assertIn(knowledge._t(language, "value") + ": 0", visible["detail"])
+            self.assertIn(knowledge._t(language, "effect") + ": Cost · Name", visible["detail"])
+        self.assertEqual(self.repo.reads, reads)
+        self.assertEqual(self.repo.writes, writes)
+        self.call("fields")
+        self.call("new-field")
+        self.confirm(self.call("save", edits={"field-key": "custom", "field-label": "Name",
+                                               "field-kind": "integer", "required": "false"}))
+        snapshot = self.call("fields")
+        display = self.service._display_schema(snapshot)
+        self.assertEqual(display["rows"]["custom"]["detail_key"], "integer")
+        self.assertEqual(next(r["title"] for r in snapshot["rows"] if r["id"] == "custom"), "Name")
 
     def test_creation_navigation_and_game_isolation(self):
         initial = self.call("refresh")

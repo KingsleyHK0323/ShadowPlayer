@@ -266,6 +266,21 @@ The proposed hosted Studio exchange checks synthetic data in both directions bet
 
 These data-layer components do not themselves capture or decode video, dispatch input, establish authorization, or remove original recordings. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_q2_docs -->
 
+### Additional unpublished 1.1.1 controls
+
+The following changes describe isolated source candidates. Integration and hosted acceptance remain pending. The published Snapshot remains 1.1.0.
+
+- Local video review can show up to two bounded motion cues within the authorized area. They are short-term estimates from adjacent decoded frames, subject to masks and evidence checks. They do not identify a character or establish which input occurred. An ambiguous or stale pair may show no cue.
+- In Files, the legacy database preview can show counts for sessions, observations, actions, outcomes, annotations, model versions, evaluations, samples and changes. If the inventory is unavailable, it is marked as such. The independently saved JSONL contains the old records only. It does not contain the full inventory or history and grants no training permission.
+- A ZIP must be reviewed before adopting an available base model. Review the file metadata and make a separate choice to use the model. Previewing does not enable a strategy or grant capture or input access. Additional ZIP contents are not automatically enabled.
+- The consent-screen language choice can be remembered only when preference storage is explicitly enabled and still valid. A language change cannot grant or restore storage consent. In Game data, fixed Knowledge labels follow the selected display language. In short Practice windows, the layout reserves space for the device controls and status.
+- On X11, a pen hold requires fresh matching input evidence. If the hold cannot be verified, stop and use fresh input before continuing. Physical pen behavior remains unverified.
+- Video storage can show each clip's recorded size and shared reference count when the inventory is verified. Unknown or shared references can block original deletion. A shared result requires a new verified export before separately reviewing another original. If an operation's outcome is uncertain, preserve the original, staging file and workspace for manual inspection. Do not retry or delete files through recovery.
+- File identity and receipt checks do not eliminate every same-user concurrent replacement race on all POSIX filesystems. Keep independent backups and inspect uncertain results before further operations. No hardware or real-game acceptance is established.
+
+<!-- OpenAI-Codex_studio_docs_ai -->
+
+
 ## Unpublished native desktop candidate
 
 The following steps describe the 1.1.1 development candidate. Hosted acceptance and real-device or game verification are still pending. The public Snapshot instructions remain applicable to the published build.
@@ -290,6 +305,8 @@ The unpublished 1.1.1 candidate adds **Create game from backup** in **Game data*
 
 The restored game has a new, unique ID and includes the manual fields, catalogue cards and input bindings from the backup. It does not copy source videos, training samples, permissions or workspace change history. The original game and backup remain in place. Use the existing game directly when a separate copy is unnecessary.
 
+Export knowledge to a new .json or .spknowledge file in the authorized workspace. The export and restore review lists counts for manual records and fields, catalogue cards and fields, profiles, bindings and nested history. Creating a separate game does not copy the source file's private path into its workspace history. <!-- OpenAI-Codex_studio_docs_finish_ai -->
+
 ### Review references before removing an original video
 
 When another registered original makes a reference uncertain, enter one already registered local path for reference checking. The check does not grant permission to read a new original, access another game or delete a file. Unknown or shared references block original deletion.
@@ -297,6 +314,10 @@ When another registered original makes a reference uncertain, enter one already 
 Original deletion requires a separately verified export and two explicit confirmations. Both confirmation steps default to Cancel. If the reference or export cannot be verified, keep the original. An uncertain result requires inspection before another attempt.
 
 If several videos share a verified result, deleting the first original retires that shared result for deletion review. Before deleting the next original, export the game results under a new filename, reload and verify the new copy, then complete both confirmations for that original separately. <!-- OpenAI-Codex_studio_docs_af -->
+
+After a successful independent JSONL save or SQLite migration, the workspace records one step for the operation. In **Learning data**, choose **Files → Refresh files**, then open **Steps** to see the refreshed history. Drafts, cancellations and unchanged operations add no step. <!-- OpenAI-Codex_studio_docs_finish_ai -->
+
+Video shared-reference counts cover only registered sources whose identities can be verified. On POSIX, file identity checks cannot eliminate every concurrent replacement race with a non-cooperating process running under the same user ID. Keep independent backups and inspect uncertain outcomes before taking further action. <!-- OpenAI-Codex_studio_docs_finish_ai -->
 
 ### Custom analysis targets
 

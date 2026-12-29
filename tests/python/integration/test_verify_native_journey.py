@@ -480,6 +480,97 @@ class NativeJourneyVerifierTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 journey.owned_directory(target, "linux")
 
+    # OpenAI-Codex_JourneyOrderAI: Use genuine project bytes while replacing only the probe.
+    def test_studio_order_preserves_the_replayed_archive(self):
+        source = str(Path(journey.__file__).resolve().parents[3] / "src" / "python")
+        with patch.object(sys, "path", [source, *sys.path]):
+            from shadowplayer_worker.learning.learning_package import (
+                aggregate_source_categories, prepare_package_preview,
+            )
+            from shadowplayer_worker.learning.play_style import PlayStyle
+
+        def project(shift):
+            policy = PlayStyle()
+            for index in range(12):
+                policy.record(index / 10, float(index - 6 + shift), float(index + 10),
+                              (-1, 1)[index % 2])
+            self.assertTrue(policy.train())
+            sources = ["manual_keyboard"] * 12
+            return prepare_package_preview(
+                policy, source_category=aggregate_source_categories(sources),
+                consent_scope="this_local_export_only", sample_sources=sources,
+            ).data
+
+        original, changed = project(0), project(1)
+        self.assertNotEqual(original, changed)
+        journey.validate_project(original)
+        journey.validate_project(changed)
+        child_env = {"HOME": "synthetic"}
+        probe = Path("synthetic-probe")
+        check_archive = journey.require_archive_unchanged
+
+        for case in ("success", "missing_before", "changed_before", "studio_exists",
+                     "missing_after", "changed_after", "probe_failed", "verify_failed"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                archive = home / "journey.zip"
+                archive.write_bytes(original)
+                digest = journey.archive_digest(archive)
+                if case == "missing_before":
+                    archive.rename(home / "moved.zip")
+                elif case == "changed_before":
+                    archive.write_bytes(changed)
+                elif case == "studio_exists":
+                    (home / "studio").mkdir()
+                events = []
+                deadline = time.monotonic() + 30
+
+                def check(path, expected):
+                    events.append("archive")
+                    self.assertEqual((path, expected), (archive, digest))
+                    return check_archive(path, expected)
+
+                def phase(actual_probe, name, env, system, limit):
+                    events.append("probe")
+                    self.assertEqual((actual_probe, name, env, system, limit),
+                                     (probe, "studio", journey.studio_environment(child_env, "linux"),
+                                      "linux", deadline))
+                    self.assertFalse(os.path.lexists(home / "studio"))
+                    if case == "probe_failed":
+                        raise journey.qa.Failure("process_exit")
+                    if case == "missing_after":
+                        archive.rename(home / "moved.zip")
+                    elif case == "changed_after":
+                        archive.write_bytes(changed)
+                    (home / "studio").mkdir()
+
+                def verify(actual_home, limit):
+                    events.append("studio")
+                    self.assertEqual((actual_home, limit), (home, deadline))
+                    self.assertTrue((home / "studio").is_dir())
+                    if case == "verify_failed":
+                        raise journey.qa.Failure("studio_authority")
+
+                with patch.object(journey, "require_archive_unchanged", side_effect=check), \
+                        patch.object(journey, "run_phase", side_effect=phase) as run, \
+                        patch.object(journey, "verify_studio", side_effect=verify) as verify_studio:
+                    if case == "success":
+                        journey.verify_hosted_studio(home, child_env, "linux", deadline, probe, digest)
+                        self.assertEqual(events, ["archive", "probe", "archive", "studio"])
+                    else:
+                        with self.assertRaises((journey.qa.Failure, OSError)):
+                            journey.verify_hosted_studio(home, child_env, "linux", deadline, probe, digest)
+                        expected = {
+                            "missing_before": ["archive"], "changed_before": ["archive"],
+                            "studio_exists": ["archive"], "missing_after": ["archive", "probe", "archive"],
+                            "changed_after": ["archive", "probe", "archive"],
+                            "probe_failed": ["archive", "probe"],
+                            "verify_failed": ["archive", "probe", "archive", "studio"],
+                        }
+                        self.assertEqual(events, expected[case])
+                    self.assertLessEqual(run.call_count, 1)
+                    self.assertLessEqual(verify_studio.call_count, 1)
+
     def test_studio_phase_requires_exact_evidence_and_exit_without_retry(self):
         expected = b"SHADOWPLAYER_JOURNEY_STUDIO_OK"
         self.assertEqual(journey.EVIDENCE["studio"], expected)

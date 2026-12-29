@@ -7,6 +7,8 @@
 //! OpenAI-Codex_DraftLanguageZ
 //! OpenAI-Codex_KnowledgeLanguageAA
 //! OpenAI-Codex_AssessmentViewAD
+//! OpenAI-Codex_InventoryViewAI
+//! OpenAI-Codex_InventoryIdentityFollowup
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -28,6 +30,8 @@ fn text(lang: i32, key: &str) -> slint::SharedString {
         "failed" => ["The studio request could not be verified. Check the current state before continuing.", "The studio request could not be verified. Check the current state before continuing.", "無法核實工作室請求。繼續前請核對目前狀態。", "無法核實工作室請求。繼續前請核對目前狀態。", "无法核实工作室请求。继续前请核对当前状态。"],
         "scope" => ["Select the authorized game folder in Files first.", "Select the authorised game folder in Files first.", "請先在檔案頁選取已授權的遊戲資料夾。", "請先在檔案頁選取已授權的遊戲資料夾。", "请先在文件页选择已授权的游戏文件夹。"],
         "records-saved" => ["Independent JSONL created. The source remains unchanged. No history or training authorization was copied.", "Independent JSONL created. The source remains unchanged. No history or training authorisation was copied.", "已建立獨立 JSONL。來源維持不變，未複製歷史或訓練授權。", "已建立獨立 JSONL。來源維持不變，未複製歷史或訓練授權。", "已创建独立 JSONL。来源保持不变，未复制历史或训练授权。"],
+        "migration-records-ready" => ["Independent file created. Choose Preview records to inspect it. The Records preview is not open.", "Independent file created. Choose Preview records to inspect it. The Records preview is not open.", "已建立獨立檔案。可按「預覽記錄」檢視，目前尚未開啟記錄預覽。", "已建立獨立檔案。可按「預覽記錄」檢視，目前尚未開啟記錄預覽。", "已创建独立文件。可按“预览记录”查看，当前尚未打开记录预览。"],
+        "migration-records-manual" => ["Independent file created. Keep existing inputs and enter its path in Records preview when ready.", "Independent file created. Keep existing inputs and enter its path in Records preview when ready.", "已建立獨立檔案。現有輸入已保留；準備好後請在記錄預覽手動輸入新檔路徑。", "已建立獨立檔案。現有輸入已保留；準備好後請在記錄預覽手動輸入新檔路徑。", "已创建独立文件。现有输入已保留，准备好后请在记录预览手动输入新文件路径。"],
         "migration" => ["Independent v3 file created. The original remains unchanged. No game was registered or media or control access granted.", "Independent v3 file created. The original remains unchanged. No game was registered or media or control access granted.", "已建立獨立 v3 檔案。原件維持不變，未登記遊戲或授予媒體及控制權限。", "已建立獨立 v3 檔案。原件維持不變，未登記遊戲或授予媒體及控制權限。", "已创建独立 v3 文件。原件保持不变，未登记游戏或授予媒体及控制权限。"],
         "write-unknown" => ["The write result is unknown. Check the workspace before continuing.", "The write result is unknown. Check the workspace before continuing.", "寫入結果不明。繼續前請核對工作區。", "寫入結果不明。繼續前請核對工作區。", "写入结果不明。继续前请核对工作区。"],
         "uncertain" => ["Migration outcome is unknown. Check the files before continuing. Do not retry this ticket.", "Migration outcome is unknown. Check the files before continuing. Do not retry this ticket.", "遷移結果不明。繼續前請核對檔案，勿重用此票據。", "遷移結果不明。繼續前請核對檔案，勿重用此票據。", "迁移结果不明。继续前请核对文件，勿重用此票据。"],
@@ -183,6 +187,20 @@ fn valid_control(job: Job, reply: &StudioReply) -> bool {
     reply.status == expected && valid_games(&reply.games, &reply.game_id)
 }
 
+// A successful migration never authorizes opening the output.
+#[derive(Clone, Copy)]
+struct MigrationPrefill {
+    verified: bool, same_scope: bool, on_files: bool, clean: bool,
+    idle: bool, current_paths: bool, empty_records: bool,
+}
+
+impl MigrationPrefill {
+    fn allowed(self) -> bool {
+        self.verified && self.same_scope && self.on_files && self.clean
+            && self.idle && self.current_paths && self.empty_records
+    }
+}
+
 fn valid_migrated(result: Value, expected: Option<&Migration>) -> bool {
     let Ok(reply) = serde_json::from_value::<Migrated>(result) else { return false };
     reply.status == "migrated" && valid_games(&reply.games, &reply.game_id)
@@ -238,12 +256,36 @@ struct Records {
     records: u64, bytes: u64, sha256: String, preview: String, ticket: String,
     #[serde(default, deserialize_with = "present_assessments")]
     assessments: Option<Assessments>,
+    #[serde(default, deserialize_with = "present_inventory")]
+    inventory: Option<Inventory>,
 }
 
 
 // OpenAI-Codex_AssessmentViewAD: Missing legacy summaries are distinct from explicit null.
 fn present_assessments<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Assessments>, D::Error> {
     Assessments::deserialize(d).map(Some)
+}
+
+fn present_inventory<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Inventory>, D::Error> {
+    Inventory::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    session: u64, observation: u64, action: u64, outcome: u64, annotation: u64,
+    model_version: u64, evaluation: u64, samples: u64, changes: u64,
+}
+
+impl Inventory {
+    fn valid(&self, assessments: Option<&Assessments>) -> bool {
+        let items = [self.session, self.observation, self.action, self.outcome,
+            self.annotation, self.model_version, self.evaluation];
+        items.iter().map(|n| u128::from(*n)).sum::<u128>() <= 50_000
+            && self.samples <= 50_000 && self.changes <= 200_000
+            && assessments.is_none_or(|a| self.model_version == a.models_total
+                && self.evaluation == a.evaluations_total)
+    }
 }
 
 fn required_nullable<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -354,7 +396,8 @@ fn assessment_detail(lang: i32, game: &str, a: &Assessments) -> String {
 
 impl Records {
     fn valid_for(&self, paths: &RecordsPaths) -> bool {
-        self.assessments.as_ref().is_none_or(Assessments::valid)
+        self.inventory.as_ref().is_none_or(|i| i.valid(self.assessments.as_ref()))
+            && self.assessments.as_ref().is_none_or(Assessments::valid)
             && paths.valid() && self.source == paths.source && self.destination == paths.destination
             && matches!(self.source_version, 2 | 3) && valid_game(&self.game_id)
             && self.records <= 50_000 && self.bytes <= 32 * 1024 * 1024
@@ -391,11 +434,11 @@ fn records_saved(reply: &RecordsSaved, preview: &RecordsPreview) -> bool {
 // Explain why a preview cannot create a copy without granting a new ticket.
 fn records_readonly_reason(lang: i32, r: &Records) -> slint::SharedString {
     let words = if r.records == 0 {
-        ["The source has no records. Select a source with records and preview again.",
-         "The source has no records. Select a source with records and preview again.",
-         "來源沒有記錄。請選取含記錄的來源並重新預覽。",
-         "來源沒有記錄。請選取含記錄的來源並重新預覽。",
-         "来源没有记录。请选择含记录的来源并重新预览。"]
+        ["No legacy records can be exported. Other data types are not included in JSONL.",
+         "No legacy records can be exported. Other data types are not included in JSONL.",
+         "沒有可匯出的舊式記錄。JSONL 不包含其他資料類型。",
+         "沒有可匯出的舊式記錄。JSONL 不包含其他資料類型。",
+         "没有可导出的旧式记录。JSONL 不包含其他数据类型。"]
     } else if r.bytes > 4 * 1024 * 1024 {
         ["The JSONL exceeds the 4 MiB editing limit. Select a smaller source and preview again.",
          "The JSONL exceeds the 4 MiB editing limit. Select a smaller source and preview again.",
@@ -420,7 +463,33 @@ fn records_readonly_reason(lang: i32, r: &Records) -> slint::SharedString {
 
 // Record labels are shown verbatim after validation. No payload, history or
 // training authorization is included in this independent JSONL copy.
-fn records_detail(lang: i32, r: &Records) -> slint::SharedString {
+fn inventory_detail(lang: i32, game: &str, inventory: Option<&Inventory>) -> String {
+    let label = |us, gb, hk, tw, cn| tr(lang, us, gb, hk, tw, cn);
+    let mut lines = vec![format!("{}: {}", label("Source database game ID", "Source database game ID",
+        "來源資料庫遊戲 ID", "來源資料庫遊戲 ID", "来源数据库游戏 ID"), game)];
+    let Some(i) = inventory else {
+        lines.push(label("Inventory not provided", "Inventory not provided", "未提供資料清單",
+            "未提供資料清單", "未提供数据清单").to_string());
+        return lines.join("\n");
+    };
+    lines.push(label("Source database counts", "Source database counts", "來源資料庫數量",
+        "來源資料庫數量", "来源数据库数量").to_string());
+    let counts = [
+        (label("Sessions", "Sessions", "場次", "場次", "场次"), i.session),
+        (label("Observations", "Observations", "觀察", "觀察", "观察"), i.observation),
+        (label("Actions", "Actions", "動作", "動作", "动作"), i.action),
+        (label("Outcomes", "Outcomes", "結果", "結果", "结果"), i.outcome),
+        (label("Annotations", "Annotations", "人工標註", "人工標註", "人工标注"), i.annotation),
+        (label("Model versions", "Model versions", "模型版本", "模型版本", "模型版本"), i.model_version),
+        (label("Evaluations", "Evaluations", "評估", "評估", "评估"), i.evaluation),
+        (label("Samples", "Samples", "樣本", "樣本", "样本"), i.samples),
+        (label("Changes", "Changes", "變更", "變更", "变更"), i.changes),
+    ];
+    for (name, count) in counts { lines.push(format!("{name}: {count}")); }
+    lines.join("\n")
+}
+
+fn records_detail(lang: i32, r: &Records, selected_game: &str) -> slint::SharedString {
     let (version, count, bytes, dest, preview) =
         (r.source_version, r.records, r.bytes, &r.destination, &r.preview);
     let target = if dest.is_empty() { "—" } else { dest.as_str() };
@@ -436,9 +505,22 @@ fn records_detail(lang: i32, r: &Records) -> slint::SharedString {
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
         &format!("{mode} · v{version} · {count} 条记录 · {bytes} 字节\n目标：{target}\n{preview}\n仅复制记录，不含完整历史或训练授权。"));
+    // The source database and the selected Studio game are independent identities.
+    let selected_label = tr(lang, "Selected Studio game ID", "Selected Studio game ID",
+        "工作室選取的遊戲 ID", "工作室選取的遊戲 ID", "工作室所选游戏 ID");
+    let none = tr(lang, "None selected", "None selected", "未選取", "未選取", "未选择");
+    let selected = if selected_game.is_empty() { none.as_str() } else { selected_game };
+    let independence = tr(lang,
+        "Only an independent JSONL copy is created on confirmation. No Studio game is changed or imported into.",
+        "Only an independent JSONL copy is created on confirmation. No Studio game is changed or imported into.",
+        "確認後僅建立獨立 JSONL 副本，不會變更任何工作室遊戲或將資料匯入其中。",
+        "確認後僅建立獨立 JSONL 副本，不會變更任何工作室遊戲或將資料匯入其中。",
+        "确认后仅创建独立 JSONL 副本，不会更改任何工作室游戏或将数据导入其中。");
+    let detail = format!("{detail}\n{selected_label}: {selected}\n{independence}\n{}",
+        inventory_detail(lang, &r.game_id, r.inventory.as_ref()));
     let detail = if let Some(a) = &r.assessments {
         format!("{detail}\n{}", assessment_detail(lang, &r.game_id, a))
-    } else { detail.to_string() };
+    } else { detail };
     if r.ticket.is_empty() {
         let no_write = tr(lang, "This preview writes no files.", "This preview writes no files.",
             "此預覽不會寫入任何檔案。", "此預覽不會寫入任何檔案。", "此预览不会写入任何文件。");
@@ -628,7 +710,7 @@ impl Studio {
         }
         if self.migration.is_some() { self.publish_migration_detail(ui); }
         if let Some(r) = &self.records {
-            ui.global::<StudioState>().set_r_detail(records_detail(ui.global::<Desk>().get_lang(), &r.records));
+            ui.global::<StudioState>().set_r_detail(records_detail(ui.global::<Desk>().get_lang(), &r.records, &self.game));
         }
     }
 
@@ -957,7 +1039,7 @@ impl Studio {
         }
     }
 
-    fn result(&mut self, ui: &DeskWindow, worker: &mut Worker, job: Job, result: Value) {
+    fn result(&mut self, ui: &DeskWindow, worker: &mut Worker, job: Job, result: Value, scope: Option<(&str, &str)>) {
         match job {
             Job::Games | Job::Select | Job::Revoke => {
                 let decoded = serde_json::from_value::<StudioReply>(result).ok()
@@ -1013,7 +1095,7 @@ impl Studio {
                 st.set_r_token(reply.records.ticket.as_str().into());
                 st.set_r_reviewing(!reply.records.ticket.is_empty());
                 st.set_r_busy(false);
-                st.set_r_detail(records_detail(ui.global::<Desk>().get_lang(), &reply.records));
+                st.set_r_detail(records_detail(ui.global::<Desk>().get_lang(), &reply.records, &self.game));
                 self.records = Some(reply);
             }
             Job::RecordsSave => {
@@ -1051,9 +1133,29 @@ impl Studio {
             }
             Job::Apply => {
                 let valid = valid_migrated(result, self.migration.as_ref());
+                let st = ui.global::<StudioState>();
+                let desk = ui.global::<Desk>();
+                let same_scope = scope.is_some() && scope == self.scope.as_ref()
+                    .map(|(p, t)| (p.as_str(), t.as_str()));
+                let can_prefill = MigrationPrefill {
+                    verified: valid, same_scope, on_files: self.tab == 0 && desk.get_page() == 5,
+                    clean: !self.has_draft() && !desk.get_dirty() && !desk.get_record_dirty(),
+                    idle: !self.closing && self.records_paths.is_none() && self.queue.is_empty()
+                        && self.target.is_none() && !st.get_r_reviewing() && !st.get_r_busy(),
+                    current_paths: self.migration_paths.as_ref().is_some_and(|p| p.current(ui)),
+                    empty_records: st.get_r_source().is_empty() && st.get_r_destination().is_empty()
+                        && st.get_r_token().is_empty(),
+                }.allowed();
+                let destination = if can_prefill { self.migration.as_ref().map(|m| m.destination.clone()) } else { None };
                 self.clear_migration(ui);
-                if valid { super::set_status(ui, false, |lang| text(lang, "migration")); }
-                else { notice(ui, "uncertain"); }
+                if valid {
+                    if let Some(path) = destination {
+                        st.set_r_source(path.as_str().into());
+                        super::set_status(ui, false, |lang| text(lang, "migration-records-ready"));
+                    } else {
+                        super::set_status(ui, false, |lang| text(lang, "migration-records-manual"));
+                    }
+                } else { notice(ui, "uncertain"); }
             }
             Job::Cancel => {
                 let valid = serde_json::from_value::<StudioReply>(result).ok()
@@ -1265,7 +1367,7 @@ impl Studio {
                     return true;
                 }
                 match reply.result {
-                    Ok(value) => self.result(ui, worker, job, value),
+                    Ok(value) => self.result(ui, worker, job, value, scope),
                     Err(_) => {
                         if job == Job::Apply { self.clear_migration(ui); notice(ui, "uncertain"); }
                         else if job == Job::RecordsSave {
@@ -1386,6 +1488,77 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_is_optional_but_present_values_are_strict_and_consistent() {
+        let source = if cfg!(windows) { r"C:\game\old.sqlite3" } else { "/game/old.sqlite3" };
+        let paths = RecordsPaths { source: source.into(), destination: String::new(),
+            scope: ("root".into(), "token".into()), selected_game: "c".repeat(32) };
+        let base = json!({"source": source, "destination": "", "source_version": 2,
+            "game_id": "a".repeat(32), "records": 7, "bytes": 80, "sha256": "b".repeat(64),
+            "preview": "", "ticket": ""});
+        let counts = json!({"session": 1, "observation": 2, "action": 3, "outcome": 4,
+            "annotation": 5, "model_version": 1, "evaluation": 1, "samples": 0, "changes": 12});
+        let assessments = json!({"models_total": 1, "evaluations_total": 1,
+            "recent_models": [{"id": 1, "revision": 1, "version": null}],
+            "recent_evaluations": [{"id": 2, "revision": 1, "model_id": 1, "score": null}]});
+        let legacy: Records = serde_json::from_value(base.clone()).unwrap();
+        assert!(legacy.valid_for(&paths));
+        assert!(inventory_detail(0, &legacy.game_id, None).contains("Inventory not provided"));
+        let mut full = base.clone();
+        full["inventory"] = counts.clone();
+        full["assessments"] = assessments;
+        let parsed: Records = serde_json::from_value(full.clone()).unwrap();
+        assert!(parsed.valid_for(&paths));
+        for (lang, label) in [(0, "Samples: 0"), (1, "Samples: 0"), (2, "樣本: 0"),
+            (3, "樣本: 0"), (4, "样本: 0")] {
+            let detail = records_detail(lang, &parsed, &paths.selected_game).to_string();
+            assert!(detail.contains(label) && detail.contains(&parsed.game_id));
+            assert!(detail.contains(&paths.selected_game));
+        }
+        let keys = ["session", "observation", "action", "outcome", "annotation",
+            "model_version", "evaluation", "samples", "changes"];
+        for key in keys {
+            let mut missing = full.clone();
+            missing["inventory"].as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Records>(missing).is_err());
+            for value in [Value::Null, json!(true), json!(1.0), json!(-1), json!("1")] {
+                let mut bad = full.clone(); bad["inventory"][key] = value;
+                assert!(serde_json::from_value::<Records>(bad).is_err());
+            }
+        }
+        for (key, value) in [("session", json!(u64::MAX)), ("samples", json!(50_001)),
+            ("changes", json!(200_001)), ("model_version", json!(2)), ("evaluation", json!(2)),
+            ("extra", json!(0))] {
+            let mut bad = full.clone(); bad["inventory"][key] = value;
+            assert!(serde_json::from_value::<Records>(bad).ok().is_none_or(|r| !r.valid_for(&paths)));
+        }
+        full["inventory"] = Value::Null;
+        assert!(serde_json::from_value::<Records>(full).is_err());
+        let mut boundary = counts;
+        boundary["session"] = json!(49_984);
+        boundary["samples"] = json!(50_000);
+        boundary["changes"] = json!(200_000);
+        assert!(serde_json::from_value::<Inventory>(boundary.clone()).unwrap().valid(None));
+        boundary["session"] = json!(49_985);
+        assert!(!serde_json::from_value::<Inventory>(boundary).unwrap().valid(None));
+    }
+
+    #[test]
+    fn migration_prefill_requires_every_guard() {
+        let ready = MigrationPrefill { verified: true, same_scope: true, on_files: true,
+            clean: true, idle: true, current_paths: true, empty_records: true };
+        assert!(ready.allowed());
+        for blocked in [
+            MigrationPrefill { verified: false, ..ready },
+            MigrationPrefill { same_scope: false, ..ready },
+            MigrationPrefill { on_files: false, ..ready },
+            MigrationPrefill { clean: false, ..ready },
+            MigrationPrefill { idle: false, ..ready },
+            MigrationPrefill { current_paths: false, ..ready },
+            MigrationPrefill { empty_records: false, ..ready },
+        ] { assert!(!blocked.allowed()); }
+    }
 
     fn migration_fixture() -> (Paths, Value) {
         let paths = if cfg!(windows) {
@@ -1538,7 +1711,7 @@ mod tests {
         let parsed: Records = serde_json::from_value(full.clone()).unwrap();
         assert!(parsed.valid_for(&paths));
         for lang in 0..5 {
-            let detail = records_detail(lang, &parsed).to_string();
+            let detail = records_detail(lang, &parsed, &paths.selected_game).to_string();
             assert!(detail.contains(&game) && detail.contains("自訂 label") && detail.contains("v1.2.3"));
             assert!(detail.contains("ID 4") && detail.contains("ID 3") && detail.contains("ID 1"));
             let missing = ["Not recorded", "Not recorded", "未記載", "未記載", "未记录"][lang as usize];
@@ -1617,10 +1790,43 @@ mod tests {
             assert!(!records_saved(&reply, &preview));
         }
         for lang in 0..5 {
-            let detail = records_detail(lang, &preview.records).to_string();
+            let detail = records_detail(lang, &preview.records, "").to_string();
             assert!(detail.contains(destination) && detail.contains("card: Example"));
         }
         assert!(!jsonl_path("../copy.jsonl"));
+    }
+
+    #[test]
+    fn records_preview_distinguishes_source_and_studio_game() {
+        let source_game = "a".repeat(32);
+        let selected_game = "c".repeat(32);
+        let record: Records = serde_json::from_value(json!({
+            "source": "source.sqlite3", "destination": "", "source_version": 3,
+            "game_id": source_game, "records": 0, "bytes": 0, "sha256": "b".repeat(64),
+            "preview": "", "ticket": "",
+            "inventory": {"session": 1, "observation": 0, "action": 0, "outcome": 0,
+                "annotation": 0, "model_version": 0, "evaluation": 0, "samples": 0, "changes": 1}
+        })).unwrap();
+        let labels = [
+            ("Source database game ID", "Selected Studio game ID", "No Studio game is changed",
+                "No legacy records can be exported", "None selected"),
+            ("Source database game ID", "Selected Studio game ID", "No Studio game is changed",
+                "No legacy records can be exported", "None selected"),
+            ("來源資料庫遊戲 ID", "工作室選取的遊戲 ID", "不會變更任何工作室遊戲",
+                "沒有可匯出的舊式記錄", "未選取"),
+            ("來源資料庫遊戲 ID", "工作室選取的遊戲 ID", "不會變更任何工作室遊戲",
+                "沒有可匯出的舊式記錄", "未選取"),
+            ("来源数据库游戏 ID", "工作室所选游戏 ID", "不会更改任何工作室游戏",
+                "没有可导出的旧式记录", "未选择"),
+        ];
+        for (lang, (source, selected, independent, empty, none)) in labels.into_iter().enumerate() {
+            let detail = records_detail(lang as i32, &record, &selected_game).to_string();
+            assert!(detail.contains(source) && detail.contains(&source_game));
+            assert!(detail.contains(selected) && detail.contains(&selected_game));
+            assert!(detail.contains(independent) && detail.contains(empty));
+            let unselected = records_detail(lang as i32, &record, "").to_string();
+            assert!(unselected.contains(none) && !unselected.contains(&selected_game));
+        }
     }
 
     #[test]
@@ -1630,27 +1836,28 @@ mod tests {
             source_version: 3, game_id: "a".repeat(32), records: 2, bytes: 12,
             sha256: "b".repeat(64), preview: "自訂 label · kind".into(), ticket: String::new(),
             assessments: None,
+            inventory: None,
         };
         let empty = Records { records: 0, bytes: 0, ..record.clone() };
         let large = Records { bytes: 4 * 1024 * 1024 + 1, ..record.clone() };
         let no_dest = Records { destination: String::new(), ..record.clone() };
         let writable = Records { ticket: "c".repeat(32), ..record.clone() };
         let expected = [
-            ["no records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
-            ["no records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
-            ["沒有記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
-            ["沒有記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
-            ["没有记录", "4 MiB", "尚未指定目标", "未通过编辑检查", "不会写入", "确认后创建新文件"],
+            ["No legacy records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
+            ["No legacy records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
+            ["沒有可匯出的舊式記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
+            ["沒有可匯出的舊式記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
+            ["没有可导出的旧式记录", "4 MiB", "尚未指定目标", "未通过编辑检查", "不会写入", "确认后创建新文件"],
         ];
         for lang in 0..5 {
             for (index, r) in [&empty, &large, &no_dest, &record].iter().enumerate() {
-                let detail = records_detail(lang, r).to_string();
+                let detail = records_detail(lang, r, "").to_string();
                 assert!(detail.contains(expected[lang as usize][index]));
                 assert!(detail.contains(expected[lang as usize][4]));
                 assert!(detail.contains(r.preview.as_str()));
                 if !r.destination.is_empty() { assert!(detail.contains(r.destination.as_str())); }
             }
-            let success = records_detail(lang, &writable).to_string();
+            let success = records_detail(lang, &writable, "").to_string();
             assert!(success.contains(expected[lang as usize][5]) && success.contains(record.preview.as_str()));
             assert!(!success.contains(expected[lang as usize][4]));
         }

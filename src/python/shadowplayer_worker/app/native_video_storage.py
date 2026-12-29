@@ -7,6 +7,7 @@
 # OpenAI-Codex_InventoryRegistryY
 # OpenAI-Codex_InventoryCountZ
 # OpenAI-Codex_VideoGroupAF
+# OpenAI-Codex_StorageInfoAI
 
 import json
 import os
@@ -24,6 +25,35 @@ from pathlib import Path
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 
+
+def _clip_inventory(tx, rows, repository, game, revision, clip):
+    """Project verified transaction metadata for this game without opening media."""
+    if (tx.repos[game]._root_id != repository._root_id
+            or tx.docs[game][0] != revision or clip not in tx.docs[game][1]["clips"]):
+        raise StorageError("registry_changed")
+    counts, identities, selected, seen = {}, {}, {}, set()
+    for ref, row, source in rows:
+        row_game, clip_id = _split(ref)
+        if (ref in seen or row["id"] != clip_id or source is None
+                or source.path != row["path"] or source.digest != row["sha256"]
+                or source.links != 1):
+            raise StorageError("registry_changed")
+        seen.add(ref)
+        identity = _identity(source)
+        metadata = (source.path, source.digest, source.size, source.links)
+        if identity in identities and identities[identity] != metadata:
+            raise StorageError("registry_changed")
+        identities[identity] = metadata
+        counts[identity] = counts.get(identity, 0) + 1
+        if row_game == game:
+            if tx.repos[row_game]._root_id != repository._root_id or clip_id in selected:
+                raise StorageError("registry_changed")
+            selected[clip_id] = (source, identity)
+    if len(selected) > 256:
+        raise StorageError("registry_changed")
+    return {clip_id: {"path": source.path, "sha256": source.digest, "bytes": source.size,
+                      "shared_references": counts[identity]}
+            for clip_id, (source, identity) in selected.items()}
 
 def _batch_json(value):
     # Compare typed JSON values, including bool/int and int/float differences.
@@ -619,6 +649,7 @@ class NativeVideoStorage:
                     except (StorageError, OSError, ValueError):
                         recoveries, manual = [], True
                     shared, pending, suggestion = None, -1, ""
+                    inventory = None
                     if not recoveries and not manual:
                         try:
                             # Metadata only. Inventory is never a source capability.
@@ -638,6 +669,12 @@ class NativeVideoStorage:
                                         break
                                 # Inventory can establish a reference count without
                                 # granting a source capability for the selected clip.
+                                if pending == 0:
+                                    try:
+                                        inventory = _clip_inventory(tx, rows, repository, game_id, revision, clip)
+                                    except (StorageError, ValueError, TypeError, KeyError, AttributeError):
+                                        # An incomplete projection must not alter the existing info response.
+                                        inventory = None
                                 verified = next((item for row_ref, row, item in rows if row_ref == ref
                                                  and row["path"] == clip["path"]
                                                  and row["sha256"] == clip["sha256"]), None)
@@ -646,6 +683,7 @@ class NativeVideoStorage:
                                     shared = sum(_identity(item) == _identity(verified) for _, _, item in rows)
                         except (StorageError, OSError, ValueError, TypeError, AttributeError):
                             shared, pending, suggestion = None, -1, ""
+                            inventory = None
                     return _reply("ok", info={"path": clip["path"], "bytes": source.size if source else None,
                                                "shared_references": shared, "reference_pending": pending,
                                                "reference_suggestion": suggestion,
@@ -653,7 +691,8 @@ class NativeVideoStorage:
                                                "result_ready": ref in registry.results and
                                                registry.results[ref].source_revision == revision,
                                                "persistent_cache": False, "recoveries": recoveries,
-                                               "manual_recovery_required": manual})
+                                               "manual_recovery_required": manual,
+                                               **({"clip_inventory": inventory} if inventory is not None else {})})
                 if action == "cancel-review":
                     item = self._pending.get(token)
                     if item is None or item[:3] != (key, game_id, clip_id) or item[7] != self._generation:

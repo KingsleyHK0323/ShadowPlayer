@@ -229,7 +229,8 @@ export component HomePage inherits Rectangle {
             wrap: word-wrap;
         }
         if !Desk.trained : Text {
-            text: Desk.tx("To load an existing ZIP, open Learning data → Files → Load ZIP. Review and confirm the full path.", "To load an existing ZIP, open Learning data → Files → Load ZIP. Review and confirm the full path.", "如要載入現有 ZIP，請到「學習資料 → 檔案 → 載入 ZIP」，檢視完整路徑後確認。", "如要載入現有 ZIP，請到「學習資料 → 檔案 → 載入 ZIP」，檢視完整路徑後確認。", "如要加载现有 ZIP，请到“学习数据 → 文件 → 加载 ZIP”，查看完整路径后确认。");
+            // OpenAI-Codex_ZipSurfaceAI: Adoption follows the file summary.
+            text: Desk.tx("Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "打开“学习数据 → 文件 → 加载 ZIP”。查看文件摘要后，再选择是否采用可用的基础模型。");
             color: #a8bbc5;
             font-size: 14px;
             wrap: word-wrap;

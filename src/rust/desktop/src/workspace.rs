@@ -8,6 +8,7 @@
 //! OpenAI-Codex_BatchShell52
 //! OpenAI-Codex_EditorSaveGuard
 //! OpenAI-Codex_EditorWire36
+//! OpenAI-Codex_ZipGateAI
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -124,6 +125,9 @@ pub struct Workspace {
     organization_proof: Option<OrganizationProof>,
     trained: Option<Value>,
     trained_sources: Option<Value>,
+    // OpenAI-Codex_ZipGateAI: A review is valid only for this exact local request.
+    zip_path: Option<String>,
+    zip_review: Option<ZipReview>,
     loaded: Option<Value>,
     loaded_origin: Option<ZipOrigin>,
     handoff_origin: Option<ZipOrigin>,
@@ -343,6 +347,44 @@ fn record_draft_blocked(ui: &DeskWindow) {
 
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// OpenAI-Codex_ZipGateAI: The preview contains metadata only and never installs a model.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZipPreview {
+    version: u64,
+    sha256: String,
+    bytes: u64,
+    extra: bool,
+    base_rows: u64,
+    temporal: bool,
+    temporal_rows: u64,
+    visual_projects: u64,
+    visual_examples: u64,
+    review: bool,
+    quality: bool,
+}
+
+struct ZipReview {
+    path: String,
+    preview: ZipPreview,
+}
+
+fn decode_preview(value: &Value) -> Option<ZipPreview> {
+    let p: ZipPreview = serde_json::from_value(value.clone()).ok()?;
+    if !(1..=8).contains(&p.version) || !valid_digest(&p.sha256) || p.bytes == 0
+        || p.base_rows > MAX_ROWS as u64 || p.temporal_rows > MAX_ROWS as u64
+    {
+        return None;
+    }
+    Some(p)
+}
+
+fn matches_preview(p: &ZipPreview, loaded: &LoadedZip) -> bool {
+    p.base_rows > 0 && loaded.rows.as_array().is_some_and(|r| r.len() as u64 == p.base_rows)
+        && p.version == loaded.version && p.sha256 == loaded.sha256
+        && p.bytes == loaded.bytes && p.extra == loaded.extra
 }
 
 struct LoadedZip {
@@ -594,8 +636,8 @@ fn needs_confirmation(op: &str, dirty: bool) -> bool {
 // OpenAI-Codex_WorkspaceStatus
 fn zip_status(lang: i32, has_base: bool, has_extra: bool, version: u64, bytes: u64, sha256: &str) -> slint::SharedString {
     let label = if has_base {
-        tr(lang, "ZIP validated. Base model ready to adopt.", "ZIP validated. Base model ready to adopt.",
-            "ZIP 已驗證。基礎模型可供採用。", "ZIP 已驗證。基礎模型可供採用。", "ZIP 已验证。基础模型可供采用。")
+        tr(lang, "ZIP validated. Base model adopted.", "ZIP validated. Base model adopted.",
+            "ZIP 已驗證。基礎模型已採用。", "ZIP 已驗證。基礎模型已採用。", "ZIP 已验证。基础模型已采用。")
     } else {
         tr(lang, "ZIP inspected. No base model was adopted.", "ZIP inspected. No base model was adopted.",
             "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已檢視。沒有採用基礎模型。", "ZIP 已检查。未采用基础模型。")
@@ -605,6 +647,67 @@ fn zip_status(lang: i32, has_base: bool, has_extra: bool, version: u64, bytes: u
             "額外資料保留於原始 ZIP。", "額外資料保留於原始 ZIP。", "额外数据保留在原始 ZIP。")
     } else { slint::SharedString::default() };
     format!("{label} {extra} · v{version} · {bytes} B · SHA-256 {sha256}").into()
+}
+
+// OpenAI-Codex_ZipGateAI: Display only verified metadata, with a separate adoption decision.
+fn zip_review_prompt(ui: &DeskWindow, review: &ZipReview) {
+    let desk = ui.global::<Desk>();
+    let lang = desk.get_lang();
+    let p = &review.preview;
+    let yes_no = |v: bool| if v {
+        tr(lang, "Yes", "Yes", "有", "有", "有")
+    } else {
+        tr(lang, "No", "No", "無", "無", "无")
+    };
+    let title = if p.base_rows > 0 {
+        tr(lang, "Adopt the base model?", "Adopt the base model?", "要採用基礎模型嗎？", "要採用基礎模型嗎？", "要采用基础模型吗？")
+    } else {
+        tr(lang, "ZIP review", "ZIP review", "ZIP 審查摘要", "ZIP 審查摘要", "ZIP 审查摘要")
+    };
+    let scope = if p.base_rows > 0 {
+        tr(lang, "Only the base imitation model will be adopted. Other data, capture and AI will not be enabled.",
+            "Only the base imitation model will be adopted. Other data, capture and AI will not be enabled.",
+            "僅採用基礎模仿模型，不會啟用其他資料、擷取或 AI。",
+            "僅採用基礎模仿模型，不會啟用其他資料、擷取或 AI。",
+            "仅采用基础模仿模型，不会启用其他数据、采集或 AI。")
+    } else {
+        tr(lang, "No base model is available to adopt. The current model remains unchanged.",
+            "No base model is available to adopt. The current model remains unchanged.",
+            "沒有可採用的基礎模型。目前模型保持不變。",
+            "沒有可採用的基礎模型。目前模型保持不變。",
+            "没有可采用的基础模型。当前模型保持不变。")
+    };
+    let labels = tr(lang,
+        "Version|Bytes|Base rows|Temporal model|Temporal rows|Visual projects|Visual examples|Review|Quality|Additional data",
+        "Version|Bytes|Base rows|Temporal model|Temporal rows|Visual projects|Visual examples|Review|Quality|Additional data",
+        "版本|位元組|基礎列|時序模型|時序列|視覺專案|視覺示範|審查|品質|額外資料",
+        "版本|位元組|基礎列|時序模型|時序列|視覺專案|視覺示範|審查|質素|額外資料",
+        "版本|字节|基础行|时序模型|时序行|视觉项目|视觉示例|审查|质量|额外数据");
+    let labels: Vec<_> = labels.split('|').collect();
+    if labels.len() != 10 { return; }
+    let detail = format!(
+        "{}\n{}\n{}: {} · {}: {}\nSHA-256 {}\n{}: {}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} · {}: {} · {}: {}",
+        review.path, scope, labels[0], p.version, labels[1], p.bytes, p.sha256,
+        labels[2], p.base_rows, labels[3], yes_no(p.temporal), labels[4], p.temporal_rows,
+        labels[5], p.visual_projects, labels[6], p.visual_examples,
+        labels[7], yes_no(p.review), labels[8], yes_no(p.quality), labels[9], yes_no(p.extra));
+    desk.set_prompt(title);
+    desk.set_prompt_detail(detail.into());
+    desk.set_confirm_label(if p.base_rows > 0 {
+        tr(lang, "Adopt", "Adopt", "採用", "採用", "采用")
+    } else {
+        tr(lang, "Close", "Close", "關閉", "關閉", "关闭")
+    });
+    desk.set_confirming(true);
+}
+
+fn zip_gate_failed(ui: &DeskWindow) {
+    set_status(ui, true, |lang| tr(lang,
+        "ZIP review or adoption failed. The current model is unchanged. Review the file again before adopting.",
+        "ZIP review or adoption failed. The current model is unchanged. Review the file again before adopting.",
+        "ZIP 審查或採用失敗。目前模型未變更。採用前請重新審查檔案。",
+        "ZIP 審查或採用失敗。目前模型未更改。採用前請重新審查檔案。",
+        "ZIP 审查或采用失败。当前模型未更改。采用前请重新审查文件。"));
 }
 
 fn workspace_status(lang: i32, changed: bool, warning: Option<&str>) -> slint::SharedString {
@@ -660,7 +763,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "save" | "record-save" => tr(lang, "Confirm overwrite", "Confirm overwrite", "確認覆寫", "確認覆寫", "确认覆盖"),
         "trash" | "record-delete" => tr(lang, "Confirm removal", "Confirm removal", "確認移除", "確認移除", "确认移除"),
         "restore" => tr(lang, "Confirm restoration", "Confirm restoration", "確認還原", "確認還原", "确认还原"),
-        "load" => tr(lang, "Load the validated base model?", "Load the validated base model?", "要載入已驗證的基礎模型嗎？", "要載入已驗證的基礎模型嗎？", "要载入已验证的基础模型吗？"),
+        "load" => tr(lang, "Read the local ZIP for review?", "Read the local ZIP for review?", "要讀取本機 ZIP 以供審查嗎？", "要讀取本機 ZIP 以供審查嗎？", "要读取本地 ZIP 以供审查吗？"),
         "export" => tr(lang, "Confirm local ZIP export", "Confirm local ZIP export", "確認匯出本機 ZIP", "確認匯出本機 ZIP", "确认导出本地 ZIP"),
         "reload-file" => tr(lang, "Reload the selected file?", "Reload the selected file?", "要重新載入所選檔案嗎？", "要重新載入所選檔案嗎？", "要重新加载所选文件吗？"),
         "record-discard" => tr(lang, "Discard record draft?", "Discard record draft?", "要捨棄記錄草稿嗎？", "要捨棄記錄草稿嗎？", "要放弃记录草稿吗？"),
@@ -687,7 +790,7 @@ fn prompt_for(ui: &DeskWindow, op: &str, value: &str, dirty: bool) {
         "trash" => tr(lang, "Move the selected file to workspace trash.", "Move the selected file to workspace bin.", "將所選檔案移至工作區回收筒。", "將所選檔案移至工作區垃圾桶。", "将所选文件移至工作区回收站。"),
         "record-delete" => tr(lang, "Remove the selected database record; a recovery copy is retained.", "Remove the selected database record; a recovery copy is retained.", "將移除所選資料庫記錄，並保留復原副本。", "將移除所選資料庫記錄，並保留復原副本。", "将移除所选数据库记录，并保留恢复副本。"),
         "restore" => tr(lang, "Restore the most recent eligible item from workspace trash.", "Restore the most recent eligible item from the workspace bin.", "從工作區回收筒還原最近可還原的項目。", "從工作區垃圾桶還原最近可還原的項目。", "从工作区回收站恢复最近可恢复的项目。"),
-        "load" => tr(lang, "Validate the local ZIP and adopt only its base imitation model if present. Other data remains in the original file. Visual, temporal and AI data are never adopted automatically.", "Validate the local ZIP and adopt only its base imitation model if present. Other data remains in the original file. Visual, temporal and AI data are never adopted automatically.", "驗證本機 ZIP；若有基礎模仿模型，僅採用該模型。其他資料保留於原件，視覺、時序及 AI 資料不會自動採用。", "驗證本機 ZIP；若有基礎模仿模型，僅採用該模型。其他資料保留於原件，視覺、時序及 AI 資料不會自動採用。", "验证本地 ZIP；若有基础模仿模型，仅采用该模型。其他数据保留于原件，视觉、时序及 AI 数据不会自动采用。"),
+        "load" => tr(lang, "Read and validate the local ZIP to show its contents for review. No model will be adopted at this stage.", "Read and validate the local ZIP to show its contents for review. No model will be adopted at this stage.", "讀取並驗證本機 ZIP 以顯示審查摘要。此階段不會採用模型。", "讀取並驗證本機 ZIP 以顯示審查摘要。此階段不會採用模型。", "读取并验证本地 ZIP 以显示审查摘要。此阶段不会采用模型。"),
         "export" => tr(lang, "Write the current trained examples to a new local ZIP. Existing files will not be overwritten.", "Write the current trained examples to a new local ZIP. Existing files will not be overwritten.", "將目前訓練樣本寫入新的本機 ZIP，不會覆寫現有檔案。", "將目前訓練樣本寫入新的本機 ZIP，不會覆寫現有檔案。", "将当前训练样本写入新的本地 ZIP，不会覆盖现有文件。"),
         _ => tr(lang, "The current editor draft will be discarded if this action succeeds.", "The current editor draft will be discarded if this action succeeds.", "操作成功後將捨棄目前的編輯草稿。", "操作成功後將捨棄目前的編輯草稿。", "操作成功后将放弃当前的编辑草稿。"),
     };
@@ -943,6 +1046,9 @@ impl Workspace {
 
     /// Refresh localized workspace and studio presentation after a language change.
     pub fn refresh_language(&mut self, ui: &DeskWindow) {
+        if self.zip_prompt().is_some() && ui.global::<Desk>().get_confirming() {
+            if let Some(review) = self.zip_review.as_ref() { zip_review_prompt(ui, review); }
+        }
         self.publish_language(ui);
         self.studio.language_changed(ui);
     }
@@ -1043,9 +1149,41 @@ impl Workspace {
         self.studio.append_video_drop(ui, scope, path)
     }
 
+    /// The shell may attach only this exact second confirmation.
+    pub fn zip_prompt(&self) -> Option<&str> {
+        let review = self.zip_review.as_ref()?;
+        (self.zip_path.as_deref() == Some(review.path.as_str())
+            && prompt_matches(self.prompt.as_ref(), "load", &review.path))
+            .then_some(review.path.as_str())
+    }
+
+    /// Cancel an unsubmitted ZIP prompt without touching other confirmations.
+    pub fn cancel_zip_prompt(&mut self, path: &str) {
+        if prompt_matches(self.prompt.as_ref(), "load", path) {
+            self.prompt = None;
+        }
+        if self.zip_path.as_deref() == Some(path) {
+            self.zip_path = None;
+            self.zip_review = None;
+        }
+    }
+
+    fn clear_zip_review(&mut self, ui: &DeskWindow) {
+        if let Some((op, path)) = self.prompt.as_ref() {
+            if op == "load" {
+                let path = path.clone();
+                self.cancel_zip_prompt(&path);
+                ui.global::<Desk>().set_confirming(false);
+            }
+        }
+        self.zip_path = None;
+        self.zip_review = None;
+    }
+
     /// Shell calls this before leaving a page. An already submitted copy still
     /// belongs to the worker and must be polled through its final reply.
     pub fn page_changed(&mut self, ui: &DeskWindow) {
+        self.clear_zip_review(ui);
         self.studio.stop(ui, &mut self.worker);
         self.sync_studio_state(ui);
         if self.prompt.as_ref().is_some_and(|(op, _)| organization_op(op)) {
@@ -1059,6 +1197,7 @@ impl Workspace {
     /// OpenAI-Codex_SourceCode03
     /// Invalidate Studio reviews without stopping other workspace activity.
     pub fn focus_lost(&mut self, ui: &DeskWindow) {
+        self.clear_zip_review(ui);
         self.studio.focus_lost(ui, &mut self.worker);
         self.sync_studio_state(ui);
     }
@@ -1206,6 +1345,16 @@ impl Workspace {
 
     /// Handle a workspace action. The caller repeats the exact action after confirmation.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if op != "load" && self.zip_path.is_some() { self.clear_zip_review(ui); }
+        if op == "load" && !confirmed && self.zip_path.is_some() {
+            refused(ui);
+            return true;
+        }
+        if op == "load" && ui.global::<Desk>().get_page() != 5 {
+            self.clear_zip_review(ui);
+            refused(ui);
+            return true;
+        }
         if studio::Studio::accepts(op) {
             if self.pending.is_some() || (self.worker.busy() && !self.studio.busy())
                 || self.dirty() || self.record_draft_active || self.recovery_active
@@ -1436,10 +1585,11 @@ impl Workspace {
                     return true;
                 }
             }
-            if !prompt_matches(self.prompt.take().as_ref(), op, value) {
+            if !prompt_matches(self.prompt.as_ref(), op, value) {
                 refused(ui);
                 return true;
             }
+            self.prompt = None;
             ui.global::<Desk>().set_confirming(false);
         } else if must_confirm {
             self.prompt = Some((op.to_owned(), value.to_owned()));
@@ -1495,8 +1645,30 @@ impl Workspace {
             self.prompt = None;
         }
 
+        // The first confirmation permits a read. Only a matching second confirmation
+        // permits adoption, using the digest returned by that read.
+        let zip_digest = if op == "load" {
+            if let Some(review) = self.zip_review.as_ref() {
+                if self.zip_path.as_deref() != Some(value) || review.path != value {
+                    self.clear_zip_review(ui);
+                    refused(ui);
+                    return true;
+                }
+                if review.preview.base_rows == 0 {
+                    self.clear_zip_review(ui);
+                    return true;
+                }
+                Some(review.preview.sha256.clone())
+            } else if self.zip_path.is_some() {
+                self.clear_zip_review(ui);
+                refused(ui);
+                return true;
+            } else { None }
+        } else { None };
         let (remote_op, params) = match op {
-            "load" => ("load_zip".to_owned(), json!({ "path": value })),
+            "load" => ("load_zip".to_owned(), if let Some(sha) = zip_digest.as_ref() {
+                json!({ "path": value, "expected_sha256": sha })
+            } else { json!({ "path": value, "preview": true }) }),
             "export" => ("export_zip".to_owned(), self.export_params(value)),
             _ => (format!("workspace_{}", op.replace('-', "_")),
                 json!({ "value": value, "confirmed": confirmed })),
@@ -1507,27 +1679,35 @@ impl Workspace {
         }
         match self.worker.submit(&remote_op, params) {
             Ok(_) => {
-                if op == "load" {
-                    self.loaded = None;
-                    self.loaded_origin = None;
-                    self.handoff_origin = None;
-                }
+                if op == "load" { self.zip_path = Some(value.to_owned()); }
                 let recover_file = if op == "root-open" && !self.session_valid && self.text_editable()
                     && self.dirty() && self.snapshot.as_ref().is_some_and(|s| s.workspace_path == value)
                 {
                     self.snapshot.as_ref().map(|s| s.file_name.clone())
                 } else { None };
                 self.pending = Some(Pending {
-                    op: op.to_owned(), value: value.to_owned(), draft: self.current_draft().to_owned(),
+                    op: if op == "load" {
+                        (if zip_digest.is_some() { "zip-adopt" } else { "zip-preview" }).to_owned()
+                    } else { op.to_owned() },
+                    value: value.to_owned(), draft: self.current_draft().to_owned(),
                     draft_revision: self.draft_revision, recover_file,
                 });
             }
             Err("request_too_large") => {
+                if op == "load" {
+                    self.clear_zip_review(ui);
+                    zip_gate_failed(ui);
+                    return true;
+                }
                 set_status(ui, true, |lang| tr(lang,
                     "The draft exceeds the transfer limit. Your draft is retained.",
                     "The draft exceeds the transfer limit. Your draft is retained.",
                     "草稿超出傳輸上限。草稿已保留。", "草稿超出傳輸上限。草稿已保留。",
                     "草稿超出传输上限。草稿已保留。"));
+            }
+            Err(_) if op == "load" => {
+                self.clear_zip_review(ui);
+                zip_gate_failed(ui);
             }
             Err(_) => refused(ui),
         }
@@ -1542,7 +1722,7 @@ impl Workspace {
             self.sync_studio_state(ui);
             return;
         }
-        let zip = self.pending.as_ref().is_some_and(|p| matches!(p.op.as_str(), "load" | "export"));
+        let zip = self.pending.as_ref().is_some_and(|p| p.op == "export");
         let reply = self.worker.poll();
         let Some(reply) = reply else { return };
         let Some(pending) = self.pending.take() else {
@@ -1551,6 +1731,44 @@ impl Workspace {
             self.failed(ui);
             return;
         };
+        // Ignore late replies after focus, page or prompt ownership changed.
+        if matches!(pending.op.as_str(), "zip-preview" | "zip-adopt") {
+            let desk = ui.global::<Desk>();
+            let current = self.zip_path.as_deref() == Some(pending.value.as_str())
+                && desk.get_page() == 5 && !desk.get_confirming() && self.prompt.is_none();
+            if !current {
+                self.clear_zip_review(ui);
+                return;
+            }
+            if pending.op == "zip-preview" {
+                let preview = reply.result.ok().as_ref().and_then(decode_preview);
+                if let Some(preview) = preview {
+                    let review = ZipReview { path: pending.value.clone(), preview };
+                    self.prompt = Some(("load".to_owned(), pending.value));
+                    zip_review_prompt(ui, &review);
+                    self.zip_review = Some(review);
+                } else {
+                    self.clear_zip_review(ui);
+                    zip_gate_failed(ui);
+                }
+                return;
+            }
+            let loaded = reply.result.ok().as_ref().and_then(decode_zip);
+            let verified = loaded.as_ref().is_some_and(|loaded|
+                self.zip_review.as_ref().is_some_and(|r| r.path == pending.value
+                    && matches_preview(&r.preview, loaded)));
+            self.clear_zip_review(ui);
+            if let Some(loaded) = loaded.filter(|_| verified) {
+                self.loaded_origin = Some(ZipOrigin {
+                    path: pending.value, sha256: loaded.sha256.clone(), rows: loaded.rows.clone(),
+                });
+                self.loaded = Some(loaded.rows);
+                set_status(ui, false, |lang| zip_status(lang, true, loaded.extra, loaded.version, loaded.bytes, &loaded.sha256));
+            } else {
+                zip_gate_failed(ui);
+            }
+            return;
+        }
         if matches!(pending.op.as_str(), "import-plan" | "export-plan") {
             let request = self.transfer.request.take();
             let current = request.as_ref().is_some_and(|r| self.snapshot.as_ref().is_some_and(|s|
@@ -1594,25 +1812,6 @@ impl Workspace {
                 return;
             }
         };
-        if pending.op == "load" {
-            if let Some(loaded) = decode_zip(&result) {
-                self.loaded = None;
-                self.loaded_origin = None;
-                if !loaded.rows.as_array().is_some_and(|rows| rows.is_empty()) {
-                    self.loaded = Some(loaded.rows.clone());
-                    self.loaded_origin = Some(ZipOrigin {
-                        rows: loaded.rows, sha256: loaded.sha256.clone(), path: pending.value,
-                    });
-                }
-                let has_base = self.loaded.is_some();
-                set_status(ui, false, |lang| zip_status(lang, has_base, loaded.extra, loaded.version, loaded.bytes, &loaded.sha256));
-            } else {
-                self.worker.cancel();
-                self.invalidate(ui);
-                self.zip_failed(ui);
-            }
-            return;
-        }
         if pending.op == "export" {
             let valid = result.as_object().is_some_and(|m| m.len() == 2)
                 && result.get("bytes").and_then(Value::as_u64).is_some_and(|n| n > 0)
@@ -1896,8 +2095,13 @@ impl Workspace {
         if self.write_pending() { return; }
         self.transfer.request = None;
         self.transfer.active = None;
+        self.clear_zip_review(ui);
         let pending = self.pending.take();
         let had_pending = pending.is_some();
+        if pending.as_ref().is_some_and(|p| matches!(p.op.as_str(), "zip-preview" | "zip-adopt")) {
+            self.worker.cancel();
+            return;
+        }
         self.prompt = None;
         self.review_proof = None;
         let retained_draft = self.dirty() || self.record_draft_active
@@ -2279,6 +2483,68 @@ mod tests {
         next.warning = Some("confirmation_required".into());
         assert_eq!(record_result("record-delete", Some(&old), &next), None);
         assert_eq!(record_result("record", Some(&old), &next), None);
+    }
+
+    #[test]
+    fn zip_preview_requires_exact_metadata_and_binds_the_adoption() {
+        let preview = json!({
+            "version": 8, "sha256": "a".repeat(64), "bytes": 123, "extra": true,
+            "base_rows": 12, "temporal": true, "temporal_rows": 2,
+            "visual_projects": 1, "visual_examples": 3, "review": true, "quality": false
+        });
+        let p = decode_preview(&preview).unwrap();
+        let result = json!({"rows": rows(), "version": 8, "sha256": "a".repeat(64),
+            "bytes": 123, "extra": true});
+        assert!(matches_preview(&p, &decode_zip(&result).unwrap()));
+        for (key, value) in [
+            ("version", json!(7)), ("sha256", json!("b".repeat(64))),
+            ("bytes", json!(124)), ("extra", json!(false)), ("rows", json!([])),
+        ] {
+            let mut changed = result.clone();
+            changed[key] = value;
+            assert!(!matches_preview(&p, &decode_zip(&changed).unwrap()), "{key}");
+        }
+        let mut no_base = p.clone();
+        no_base.base_rows = 0;
+        assert!(!matches_preview(&no_base, &decode_zip(&result).unwrap()));
+        for (key, value) in [
+            ("version", json!(9)), ("sha256", json!("A".repeat(64))),
+            ("bytes", json!(0)), ("base_rows", json!(2049)), ("base_rows", json!(true)),
+            ("temporal_rows", json!(2049)), ("temporal", json!(0)),
+            ("visual_projects", json!(-1)), ("quality", Value::Null), ("unexpected", json!(1)),
+        ] {
+            let mut bad = preview.clone();
+            bad[key] = value;
+            assert!(decode_preview(&bad).is_none(), "{key}");
+        }
+        // Legacy indices may exist without a trained temporal model.
+        let mut indices_only = preview.clone();
+        indices_only["temporal"] = json!(false);
+        assert!(decode_preview(&indices_only).is_some());
+        let mut missing = preview;
+        missing.as_object_mut().unwrap().remove("review");
+        assert!(decode_preview(&missing).is_none());
+    }
+
+    #[test]
+    fn zip_review_cancellation_cannot_attach_to_another_prompt() {
+        let preview = decode_preview(&json!({
+            "version": 1, "sha256": "a".repeat(64), "bytes": 1, "extra": false,
+            "base_rows": 0, "temporal": false, "temporal_rows": 0,
+            "visual_projects": 0, "visual_examples": 0, "review": false, "quality": false
+        })).unwrap();
+        let mut workspace = Workspace::default();
+        workspace.zip_path = Some("/a.zip".into());
+        workspace.zip_review = Some(ZipReview { path: "/a.zip".into(), preview });
+        workspace.prompt = Some(("load".into(), "/a.zip".into()));
+        assert_eq!(workspace.zip_prompt(), Some("/a.zip"));
+        workspace.cancel_zip_prompt("/b.zip");
+        assert_eq!(workspace.zip_prompt(), Some("/a.zip"));
+        workspace.prompt = Some(("export".into(), "/a.zip".into()));
+        assert!(workspace.zip_prompt().is_none());
+        workspace.cancel_zip_prompt("/a.zip");
+        assert!(workspace.zip_review.is_none());
+        assert!(prompt_matches(workspace.prompt.as_ref(), "export", "/a.zip"));
     }
 
     #[test]
