@@ -6,8 +6,9 @@ publishes verified snapshots and retains originals as exclusive backups.
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_StepsStoreV
+# OpenAI-Codex_RestoreAtomicY
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import hashlib
 import json
@@ -20,13 +21,13 @@ import threading
 import uuid
 
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
-from .learning_store_v2 import LearningStore, MAX_BYTES, _load_bytes, _same_json
+from .learning_store_v2 import LearningStore, MAX_BYTES, _encode, _load_bytes, _same_json
 from .learning_workspace import (
     WorkspaceConflict, WorkspaceError, _reject_internal, _reject_sensitive_relative,
     resolve_in_root,
 )
 from .learning_workspace_drop import ensure_local_drop_path
-from .learning_workspace_store import _canonical_root, _exclusive_database_write
+from .learning_workspace_store import _canonical_root, _exclusive_database_write, _registered_roots
 
 _GAME_ID = re.compile(r"[0-9a-f]{32}")
 _PENDING_ID = re.compile(r"\.pending-[0-9a-f]{32}")
@@ -168,6 +169,45 @@ def _metadata(store, game_id: str) -> str:
     return _name(payload["name"])
 
 
+
+
+def _new_knowledge(game_id: str, value: dict) -> dict:
+    # The caller validates knowledge semantics. Check the storage envelope and
+    # detach a bounded, type-preserving snapshot before creating any directories.
+    _game_id(game_id)
+    if uuid.UUID(hex=game_id).version != 4:
+        raise WorkspaceError("A new game UUID is required")
+    try:
+        value = json.loads(_encode(value))
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        raise WorkspaceError("Invalid knowledge document") from None
+    if (type(value) is not dict
+            or set(value) != {"schema", "game_id", "manual", "catalogue", "bindings", "steps"}
+            or value["schema"] != "shadowplayer-knowledge-domain/1"
+            or value["game_id"] != game_id):
+        raise WorkspaceError("Invalid knowledge document")
+    for key in ("manual", "catalogue"):
+        document = value[key]
+        if (type(document) is not dict
+                or set(document) != {"schema", "game_id", "fields", "records", "steps"}
+                or document["schema"] != "shadowplayer-game-knowledge/1"
+                or document["game_id"] != game_id
+                or any(type(document[field]) is not list for field in ("fields", "records", "steps"))):
+            raise WorkspaceError("Invalid knowledge identity or structure")
+    bindings = value["bindings"]
+    if (type(bindings) is not dict or set(bindings) != {"version", "games"}
+            or type(bindings["version"]) is not int or bindings["version"] != 1
+            or type(bindings["games"]) is not list or len(bindings["games"]) != 1):
+        raise WorkspaceError("Invalid binding structure")
+    game = bindings["games"][0]
+    if (type(game) is not dict or set(game) != {"game_id", "active_profile_id", "profiles"}
+            or game["game_id"] != game_id or type(game["profiles"]) is not list):
+        raise WorkspaceError("Invalid binding identity or structure")
+    steps = value["steps"]
+    if (type(steps) is not list or len(steps) != 1 or type(steps[0]) is not dict
+            or not _same_json(steps[0], {"number": 1, "action": "restore", "section": 0, "subject": ""})):
+        raise WorkspaceError("A single restore step is required")
+    return value
 
 # Recovery receipts cover only the new protocol. Legacy backup names are never
 # discovered or adopted. An interrupted publication leaves its receipt and files.
@@ -623,6 +663,69 @@ class StudioRepository:
                     store.close()
             return result
 
+    @contextmanager
+    def _peer_guard(self):
+        # The caller holds _WRITER and the destination guard. Match the existing
+        # namespace lock on each explicitly registered peer without creating it.
+        identity = self._namespace_id()
+        if identity is None:
+            yield False
+            return
+        try:
+            if os.name == "nt":
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+                kernel.CreateMutexW.restype = wintypes.HANDLE
+                kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+                kernel.WaitForSingleObject.restype = wintypes.DWORD
+                kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
+                kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+                key = hashlib.sha256(_key(self._namespace / "learning.spdb").encode("utf-8")).hexdigest()
+                handle = kernel.CreateMutexW(None, False, "Local\\ShadowPlayer.WorkspaceDatabase." + key)
+                if not handle:
+                    raise WorkspaceError("The studio lock could not be created")
+                acquired = False
+                try:
+                    result = kernel.WaitForSingleObject(handle, 0)
+                    if result == 0x102:
+                        raise WorkspaceConflict("Another studio operation is in progress")
+                    if result not in (0, 0x80):
+                        raise WorkspaceError("The studio lock is unavailable")
+                    acquired = True
+                    if self._namespace_id() != identity:
+                        raise WorkspaceConflict("The studio namespace changed")
+                    self._namespace_identity = identity
+                    yield True
+                finally:
+                    if acquired:
+                        kernel.ReleaseMutex(handle)
+                    kernel.CloseHandle(handle)
+            elif sys.platform.startswith("linux"):
+                import fcntl
+                fd = os.open(self._namespace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if (info.st_dev, info.st_ino) != identity:
+                        raise WorkspaceConflict("The studio namespace changed")
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        raise WorkspaceConflict("Another studio operation is in progress") from None
+                    try:
+                        if self._namespace_id() != identity:
+                            raise WorkspaceConflict("The studio namespace changed")
+                        self._namespace_identity = identity
+                        yield True
+                    finally:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+            else:
+                raise WorkspaceError("Studio locking is unavailable")
+        finally:
+            self._namespace_identity = None
+
     def create_game(self, name: str) -> str:
         name = _name(name)
         with self._guard(create=True):
@@ -633,37 +736,117 @@ class StudioRepository:
             for existing in ids:
                 store, _, _ = self._load(existing)
                 store.close()
-            game_id = uuid.uuid4().hex
-            directory = self._namespace / (".pending-" + game_id)
-            self._check_namespace()
-            directory.mkdir(mode=0o700)
-            directory_id = _directory_id(directory)
-            store = LearningStore.create(game_id)
-            try:
-                if store.add("session", {"role": "studio-game", "name": name}) != 1:
-                    raise WorkspaceError("Invalid initial game metadata")
-                if _metadata(store, game_id) != name:
-                    raise WorkspaceError("Invalid initial game metadata")
-                data = store.to_bytes()
-            finally:
-                store.close()
-            self._check_namespace()
-            target = directory / "learning.spdb"
-            if _directory_id(directory) != directory_id:
-                raise WorkspaceConflict("The studio game directory changed")
-            write_verified_exclusive(target, data)
-            actual, stamp = _read_file(target)
-            check = LearningStore.from_bytes(actual, game_id)
-            try:
-                if actual != data or _metadata(check, game_id) != name:
-                    raise WorkspaceConflict("The new game could not be verified")
-            finally:
-                check.close()
-            if _directory_id(directory) != directory_id or _read_file(target) != (actual, stamp):
-                raise WorkspaceConflict("The pending game changed")
-            # Failed creation retains only the private pending directory.
-            self._publish_game(directory, self._namespace / game_id, directory_id)
-            return game_id
+            return self._stage_game(name, uuid.uuid4().hex)
+
+    def create_game_from_knowledge(self, name: str, game_id: str, value: dict) -> str:
+        """Publish a new game and its restored knowledge as one exclusive directory."""
+        name = _name(name)
+        value = _new_knowledge(game_id, value)
+        if any(not root.is_absolute() or ".." in root.parts for root in self._other_roots):
+            raise WorkspaceError("Invalid registered roots")
+        roots = _registered_roots((self._root, *self._other_roots))
+        identities = [_directory_id(root) for root in roots]
+        if len(set(identities)) != len(identities):
+            raise WorkspaceConflict("Registered game roots cannot overlap")
+        peers = [StudioRepository(root, registered_roots=roots) for root in roots
+                 if _key(root) != _key(self._root)]
+        with self._guard(create=True), ExitStack() as stack:
+            for peer in peers:
+                stack.enter_context(peer._peer_guard())
+            seen = set()
+            current_ids = self._game_ids()
+            if len(current_ids) >= _MAX_GAMES:
+                raise WorkspaceError("The studio game limit was reached")
+            peer_ids = [peer._game_ids() if peer._namespace_identity is not None else []
+                        for peer in peers]
+            verified = []
+            for owner, ids in [(self, current_ids), *zip(peers, peer_ids)]:
+                for existing in ids:
+                    if existing in seen or existing == game_id:
+                        raise WorkspaceConflict("The game identifier already exists")
+                    seen.add(existing)
+                    store, _, stamp = owner._load(existing)
+                    verified.append((owner, existing, stamp))
+                    try:
+                        if owner is self and _metadata(store, existing).casefold() == name.casefold():
+                            raise WorkspaceConflict("The game name already exists")
+                    finally:
+                        store.close()
+
+            def verify_roots():
+                # Reject changed roots, newly created peer namespaces and changed
+                # inventories before the single exclusive publication.
+                if [_directory_id(root) for root in roots] != identities:
+                    raise WorkspaceConflict("A registered root changed")
+                self._check_namespace()
+                if set(self._game_ids()) != set(current_ids):
+                    raise WorkspaceConflict("The studio games changed")
+                for peer, ids in zip(peers, peer_ids):
+                    if peer._namespace_identity is None:
+                        if peer._namespace_id() is not None:
+                            raise WorkspaceConflict("A studio namespace changed")
+                    else:
+                        peer._check_namespace()
+                        if set(peer._game_ids()) != set(ids):
+                            raise WorkspaceConflict("The studio games changed")
+                for owner, existing, stamp in verified:
+                    path = owner._path(existing)
+                    _components(path)
+                    info = path.lstat()
+                    if (_reparse(info) or not stat.S_ISREG(info.st_mode) or _stamp(info) != stamp
+                            or any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+                        raise WorkspaceConflict("A studio game changed")
+
+            return self._stage_game(name, game_id, value=value, before_publish=verify_roots)
+
+    def _stage_game(self, name, game_id, *, value=None, before_publish=None):
+        directory = self._namespace / (".pending-" + game_id)
+        self._check_namespace()
+        directory.mkdir(mode=0o700)
+        directory_id = _directory_id(directory)
+        store = LearningStore.create(game_id)
+        try:
+            if store.add("session", {"role": "studio-game", "name": name}) != 1:
+                raise WorkspaceError("Invalid initial game metadata")
+            if _metadata(store, game_id) != name:
+                raise WorkspaceError("Invalid initial game metadata")
+            if value is not None:
+                if store.write_document("knowledge", 0, value, "knowledge:restore") != 1:
+                    raise WorkspaceError("Invalid initial knowledge revision")
+            data = store.to_bytes()
+        finally:
+            store.close()
+        self._check_namespace()
+        target = directory / "learning.spdb"
+        if _directory_id(directory) != directory_id:
+            raise WorkspaceConflict("The studio game directory changed")
+        write_verified_exclusive(target, data)
+        actual, stamp = _read_file(target)
+        check = LearningStore.from_bytes(actual, game_id)
+        try:
+            if actual != data or _metadata(check, game_id) != name:
+                raise WorkspaceConflict("The new game could not be verified")
+            if value is not None:
+                revision, restored = check.read_document("knowledge")
+                history = check.document_history("knowledge")
+                if (revision != 1 or not _same_json(restored, value) or len(history) != 1
+                        or history[0]["revision"] != 1 or history[0]["summary"] != "knowledge:restore"
+                        or not _same_json(history[0]["value"], value)):
+                    raise WorkspaceConflict("The restored knowledge could not be verified")
+        finally:
+            check.close()
+        if _directory_id(directory) != directory_id or _read_file(target) != (actual, stamp):
+            raise WorkspaceConflict("The pending game changed")
+        if before_publish is not None:
+            before_publish()
+        if _directory_id(directory) != directory_id or _read_file(target) != (actual, stamp):
+            raise WorkspaceConflict("The pending game changed")
+        with os.scandir(directory) as entries:
+            if [entry.name for entry in entries] != ["learning.spdb"]:
+                raise WorkspaceConflict("The pending game contains unexpected files")
+        # Failed creation retains only the private pending directory.
+        self._publish_game(directory, self._namespace / game_id, directory_id)
+        return game_id
 
     def read(self, game_id: str, domain: str) -> tuple[int, dict | None]:
         domain = _domain(domain)

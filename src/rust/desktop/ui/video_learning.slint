@@ -27,6 +27,7 @@ export struct VideoStorageItem {
     clip-sha256: string,
 }
 
+component VideoButton inherits FocusScope {
     in property <string> caption;
     in property <string> section-description: "";
     in property <bool> available: true;
@@ -504,7 +505,22 @@ export component VideoLearning inherits Rectangle {
     in property <string> prediction-status: "";
     in property <string> prediction-label: "";
     in property <string> prediction-support: "";
+    // OpenAI-Codex_VS_Designer01: Inventory metadata is not a media grant.
+    in property <int> reference-pending: -1;
+    in property <string> reference-suggestion: "";
+    in property <bool> reference-idle: false;
     // Recovery is bound to the selected owned intent, even if the original is absent.
+    // A known size is reported only for a bound source. The host revalidates it.
+    property <bool> reference-selected: root.storage-index >= 0 && root.storage-index < root.storage-items.length
+        ? (root.storage-items[root.storage-index].path != "" && root.storage-items[root.storage-index].clip-sha256 != "" &&
+            (root.storage-items[root.storage-index].size == "0" || root.storage-items[root.storage-index].size.to-float() > 0)) : false;
+    property <bool> reference-shared: root.reference-selected && root.reference-pending == 0
+        ? root.storage-items[root.storage-index].references.to-float() > 1 : false;
+    property <bool> can-check-reference: root.panel-active && root.verified && root.draft-current && root.game-selected &&
+        root.reference-idle && root.reference-selected && root.reference-pending > 0 && !root.busy && !Desk.busy && !Desk.confirming &&
+        !root.review-pending && root.review-stage == 0 && !root.can-discard-draft && !root.recovery-requested &&
+        !root.evidence-pending && !root.evidence-submitted && !root.correction-open && !root.batch-checking && !root.preview-active && root.size-state != 1 &&
+        !Desk.authorized && !Desk.running && !Desk.paused;
     property <bool> recovery-blocked: root.recovery-manual || root.recovery-id != "" || root.recovery-state != "";
     property <bool> recovery-ready: root.panel-active && root.verified && root.draft-current &&
         !root.can-discard-draft && !root.recovery-manual && root.recovery-id != "" &&
@@ -1326,6 +1342,62 @@ export component VideoLearning inherits Rectangle {
                         caption: Desk.tx("Local file path", "Local file path", "本機檔案路徑", "本機檔案路徑", "本地文件路径");
                         value <=> root.transfer-path; edited-value => { root.send("draft-changed", ""); }
                         available: root.verified && root.game-selected && root.can-transfer && !root.busy && !root.review-pending;
+                    }
+                    if root.panel-active && root.verified && root.draft-current && root.game-selected : VerticalLayout {
+                        spacing: 6px;
+                        VideoHeading { text: Desk.tx("Check shared references", "Check shared references", "核對共享引用", "核對共享參照", "核对共享引用"); }
+                        if root.reference-pending < 0 : VideoCopy {
+                            text: Desk.tx("Reference coverage is unknown. Select a bound clip and enter one registered local file to check.",
+                                "Reference coverage is unknown. Select a bound clip and enter one registered local file to check.",
+                                "引用是否齊備尚未確定。請選取已綁定片段，並輸入一個已登記的本機檔案以核對。",
+                                "參照是否齊備尚未確定。請選取已綁定片段，並輸入一個已登記的本機檔案以核對。",
+                                "引用是否齐备尚未确定。请选择已绑定片段，并输入一个已登记的本地文件以核对。");
+                        }
+                        if root.reference-pending > 0 : VideoCopy {
+                            text: Desk.tx("Files still to check", "Files still to check", "尚待核對的檔案", "尚待核對的檔案", "尚待核对的文件")
+                                + ": \{root.reference-pending}";
+                        }
+                        if root.reference-pending == 0 : VideoCopy {
+                            text: Desk.tx("Reference checks are complete. Other safety checks still apply.",
+                                "Reference checks are complete. Other safety checks still apply.",
+                                "引用核對已齊備，其他安全檢查仍適用。", "參照核對已齊備，其他安全檢查仍適用。", "引用核对已齐备，其他安全检查仍适用。");
+                        }
+                        if root.reference-pending > 0 && root.reference-suggestion != "" : VideoCopy {
+                            text: Desk.tx("Filename to locate", "Filename to locate", "待尋找的檔名", "待尋找的檔名", "待查找的文件名")
+                                + ": " + root.reference-suggestion;
+                            wrap: char-wrap;
+                        }
+                        if root.reference-shared : VideoCopy {
+                            text: Desk.tx("This original is shared. It cannot be deleted here.", "This original is shared. It cannot be deleted here.",
+                                "此原片由多項引用共用，無法在此刪除。", "此原片由多項參照共用，無法在此刪除。", "此原片由多项引用共享，无法在此删除。");
+                            color: #ffce8d;
+                        }
+                        if root.reference-pending == 0 && !root.reference-shared : VideoCopy {
+                            text: Desk.tx("No independent result yet? Export under a new name, reload and review it before considering deletion.",
+                                "No independent result yet? Export under a new name, reload and review it before considering deletion.",
+                                "尚無獨立成果？請以新名稱匯出、重新載入並檢視後，再考慮刪除。",
+                                "尚無獨立成果？請以新名稱匯出、重新載入並檢視後，再考慮刪除。",
+                                "尚无独立成果？请以新名称导出、重新加载并查看后，再考虑删除。");
+                        }
+                        VideoCopy {
+                            text: Desk.tx("Enter one registered original's full local path above. The selected original's path is allowed if it still needs checking. Checking does not authorize, play, relink or delete it.",
+                                "Enter one registered original's full local path above. The selected original's path is allowed if it still needs checking. Checking does not authorise, play, relink or delete it.",
+                                "請在上方輸入一個已登記原片的本機完整路徑。若仍待核對，可輸入所選原片的相同路徑。核對不會授權、播放、重連或刪除。",
+                                "請在上方輸入一個已登記原片的本機完整路徑。若仍待核對，可輸入所選原片的相同路徑。核對不會授權、播放、重新連結或刪除。",
+                                "请在上方输入一个已登记原片的本地完整路径。若仍待核对，可输入所选原片的相同路径。核对不会授权、播放、重连或删除。");
+                        }
+                        if root.can-check-reference : VideoButton {
+                            caption: Desk.tx("Check file references only", "Check file references only", "只核對檔案引用", "只核對檔案參照", "仅核对文件引用");
+                            available: root.transfer-path != "" && root.transfer-path.replace-all("*", "") == root.transfer-path &&
+                                root.transfer-path.replace-all("?", "") == root.transfer-path;
+                            invoke => {
+                                if (root.can-check-reference && root.transfer-path != "" &&
+                                    root.transfer-path.replace-all("*", "") == root.transfer-path &&
+                                    root.transfer-path.replace-all("?", "") == root.transfer-path) {
+                                    root.send("check-reference", "");
+                                }
+                            }
+                        }
                     }
                     VideoCopy {
                         text: Desk.tx("Export includes clip identifiers, features, annotations, mappings, synchronization and model checks for this game. It excludes original videos, media paths, permissions and other games.", "Export includes clip identifiers, features, annotations, mappings, synchronization and model checks for this game. It excludes original videos, media paths, permissions and other games.", "匯出包含此遊戲的片段識別、特徵、標註、對映、同步及模型校驗。內容不含原片、媒體路徑、權限或其他遊戲。", "匯出包含此遊戲的片段識別、特徵、標註、對映、同步及模型驗證。內容不含原片、媒體路徑、權限或其他遊戲。", "导出包含此游戏的片段标识、特征、标注、映射、同步和模型校验。内容不含原片、媒体路径、权限或其他游戏。");

@@ -120,28 +120,54 @@ export component LanguageChoices inherits VerticalLayout {
 
 component RatePreset inherits SettingsAction {
     in property <int> value;
+    in property <string> key-target: "";
+    in property <string> full-target: "";
     selected: Desk.mode == root.value;
     available: !Desk.busy && !Desk.confirming;
-    activated => { Desk.action("mode", "\{root.value}"); }
+    activated => {
+        if (Desk.mode != root.value) {
+            Desk.rate-request-mode = root.value;
+            Desk.rate-request-key = root.value == 7 ? "\{Desk.key-rate}" : root.key-target;
+            Desk.rate-request-full = root.value == 7 ? "\{Desk.full-rate}" : root.full-target;
+        } else {
+            Desk.rate-request-mode = -1;
+        }
+        Desk.action("mode", "\{root.value}");
+    }
 }
 
 export component SettingsPage inherits Rectangle {
     background: #0c1014;
-    property <string> key-draft: "\{Desk.key-rate}";
-    property <string> full-draft: "\{Desk.full-rate}";
-    property <int> saved-key: Desk.key-rate;
-    property <int> saved-full: Desk.full-rate;
-    changed saved-key => { root.key-draft = "\{root.saved-key}"; }
-    changed saved-full => { root.full-draft = "\{root.saved-full}"; }
-    property <float> key-value: root.key-draft.to-float();
-    property <float> full-value: root.full-draft.to-float();
+    property <string> applied-rate-state: "\{Desk.mode}:\{Desk.key-rate}:\{Desk.full-rate}";
+    property <bool> rates-pending: Desk.rate-key-draft != "\{Desk.key-rate}" || Desk.rate-full-draft != "\{Desk.full-rate}";
+    property <float> key-value: Desk.rate-key-draft.to-float();
+    property <float> full-value: Desk.rate-full-draft.to-float();
+
+    // A redraw or a rejected request must not replace an unfinished draft.
+    function restore-rate-draft() {
+        Desk.rate-request-mode = -1;
+        Desk.rate-key-draft = "\{Desk.key-rate}";
+        Desk.rate-full-draft = "\{Desk.full-rate}";
+        Desk.rate-draft-initialized = true;
+    }
+    function settle-rate-request() {
+        if (Desk.rate-request-mode >= 0 && Desk.mode == Desk.rate-request-mode &&
+            "\{Desk.key-rate}" == Desk.rate-request-key && "\{Desk.full-rate}" == Desk.rate-request-full) {
+            root.restore-rate-draft();
+        }
+    }
+    init => {
+        if (!Desk.rate-draft-initialized) { root.restore-rate-draft(); }
+        else { root.settle-rate-request(); }
+    }
+    changed applied-rate-state => { root.settle-rate-request(); }
     // OpenAI-Codex_native111_focus: Require canonical whole-number input.
     property <bool> valid-rates: root.key-value >= 30 && root.key-value <= 360
         && root.full-value >= 30 && root.full-value <= root.key-value
         && root.key-value == floor(root.key-value)
         && root.full-value == floor(root.full-value)
-        && root.key-draft == "\{floor(root.key-value)}"
-        && root.full-draft == "\{floor(root.full-value)}";
+        && Desk.rate-key-draft == "\{floor(root.key-value)}"
+        && Desk.rate-full-draft == "\{floor(root.full-value)}";
 
     scroll := ScrollView {
         width: parent.width;
@@ -198,26 +224,37 @@ export component SettingsPage inherits Rectangle {
             if Desk.rate-fresh : SettingsText { text: Desk.tx("Measured full-frame analysis", "Measured full-frame analysis", "實測完整影格分析", "實測完整影格分析", "实测完整帧分析"); }
             if Desk.rate-fresh : Text { text: "\{Desk.actual-full} Hz"; color: #8eeaf1; }
             SettingsText { text: Desk.tx("Preset target rates: key analysis / full frame (Hz)", "Preset target rates: key analysis / full frame (Hz)", "預設目標速率：關鍵分析／完整影格（Hz）", "預設目標速率：關鍵分析／完整影格（Hz）", "预设目标速率：关键分析／完整帧（Hz）"); }
-            RatePreset { value: 0; caption: Desk.tx("30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz"); }
-            RatePreset { value: 1; caption: Desk.tx("60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz"); }
-            RatePreset { value: 2; caption: Desk.tx("90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz"); }
-            RatePreset { value: 3; caption: Desk.tx("120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz"); }
-            RatePreset { value: 4; caption: Desk.tx("144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz"); }
-            RatePreset { value: 5; caption: Desk.tx("240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz"); }
-            RatePreset { value: 6; caption: Desk.tx("360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz"); }
+            RatePreset { value: 0; key-target: "30"; full-target: "30"; caption: Desk.tx("30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz"); }
+            RatePreset { value: 1; key-target: "60"; full-target: "30"; caption: Desk.tx("60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz"); }
+            RatePreset { value: 2; key-target: "90"; full-target: "45"; caption: Desk.tx("90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz", "90 / 45 Hz"); }
+            RatePreset { value: 3; key-target: "120"; full-target: "60"; caption: Desk.tx("120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz", "120 / 60 Hz"); }
+            RatePreset { value: 4; key-target: "144"; full-target: "72"; caption: Desk.tx("144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz", "144 / 72 Hz"); }
+            RatePreset { value: 5; key-target: "240"; full-target: "120"; caption: Desk.tx("240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz", "240 / 120 Hz"); }
+            RatePreset { value: 6; key-target: "360"; full-target: "180"; caption: Desk.tx("360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz", "360 / 180 Hz"); }
             RatePreset { value: 7; caption: Desk.tx("Custom rates", "Custom rates", "自訂速率", "自訂速率", "自定义速率"); }
             if Desk.mode == 7: VerticalLayout {
                 spacing: 8px;
                 SettingsText { text: Desk.tx("Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key analysis.", "Enter whole numbers from 30 to 360. Full-frame analysis must not exceed key analysis.", "請輸入 30 至 360 的整數。完整影格分析速率不得高於關鍵分析。", "請輸入 30 至 360 的整數。完整影格分析速率不得高於關鍵分析。", "请输入 30 至 360 的整数。完整帧分析速率不得高于关键分析。"); }
                 SettingsText { text: Desk.tx("Key analysis (Hz)", "Key analysis (Hz)", "關鍵分析（Hz）", "關鍵分析（Hz）", "关键分析（Hz）"); }
                 LineEdit {
-                    text <=> root.key-draft;
+                    text <=> Desk.rate-key-draft;
+                    edited => { Desk.rate-request-mode = -1; }
                     accessible-label: Desk.tx("Key analysis in Hz", "Key analysis in Hz", "關鍵分析頻率（Hz）", "關鍵分析頻率（Hz）", "关键分析频率（Hz）");
                 }
                 SettingsText { text: Desk.tx("Full-frame analysis (Hz)", "Full-frame analysis (Hz)", "完整影格分析（Hz）", "完整影格分析（Hz）", "完整帧分析（Hz）"); }
                 LineEdit {
-                    text <=> root.full-draft;
+                    text <=> Desk.rate-full-draft;
+                    edited => { Desk.rate-request-mode = -1; }
                     accessible-label: Desk.tx("Full-frame analysis in Hz", "Full-frame analysis in Hz", "完整影格分析頻率（Hz）", "完整影格分析頻率（Hz）", "完整帧分析频率（Hz）");
+                }
+                if root.rates-pending: SettingsText {
+                    text: Desk.tx("Not applied", "Not applied", "尚未套用", "尚未套用", "尚未应用");
+                    color: #ffca72;
+                }
+                if root.rates-pending: SettingsAction {
+                    caption: Desk.tx("Restore current values", "Restore current values", "還原目前值", "還原目前值", "还原当前值");
+                    available: !Desk.busy && !Desk.confirming;
+                    activated => { root.restore-rate-draft(); }
                 }
                 if !root.valid-rates: Text {
                     text: Desk.tx("Check both rates before applying.", "Check both rates before applying.", "套用前請檢查兩項速率。", "套用前請檢查兩項速率。", "应用前请检查两项速率。");
@@ -227,7 +264,13 @@ export component SettingsPage inherits Rectangle {
                 SettingsAction {
                     caption: Desk.tx("Apply custom rates", "Apply custom rates", "套用自訂速率", "套用自訂速率", "应用自定义速率");
                     available: root.valid-rates && !Desk.busy && !Desk.confirming;
-                    activated => { Desk.action("rates", "\{root.key-draft},\{root.full-draft}"); }
+                    activated => {
+                        Desk.rate-request-mode = 7;
+                        Desk.rate-request-key = Desk.rate-key-draft;
+                        Desk.rate-request-full = Desk.rate-full-draft;
+                        Desk.action("rates", "\{Desk.rate-key-draft},\{Desk.rate-full-draft}");
+                        root.settle-rate-request();
+                    }
                 }
             }
             Rectangle { height: 1px; background: #26323b; }

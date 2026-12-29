@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased — Studio backup restoration, reference checks and rate drafts
+
+- Describe creating a separate game from a knowledge backup, including manual fields, catalogue cards and bindings under a new unique ID. The original remains available. Cancellation creates no game, including in an empty workspace.
+- Describe explicit reference checking of an already registered local original when references are uncertain. The check grants no new read, game or deletion permission. Unknown or shared references block deletion. Require a verified independent export and two confirmations that default to Cancel.
+- Retain unapplied custom 30–360 Hz analysis target drafts across page changes. Full-frame targets cannot exceed key targets. Targets are not measured performance.
+- These are source candidates awaiting integration and hosted acceptance. No AI, physical-device or game verification is claimed. <!-- Signature: OpenAI-Codex_studio_docs_y -->
 ## Unreleased — Native evidence review and input guidance
 
 - Describe the candidate's explicit selection and review of local video evidence, correction versus a new annotation, and unavailable confirmation without trusted evidence. Mark saved sync anchors as unverified.

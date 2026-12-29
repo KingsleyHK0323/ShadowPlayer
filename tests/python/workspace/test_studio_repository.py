@@ -3,6 +3,7 @@
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_StepsStoreV
 # OpenAI-Codex_SequenceFixW
+# OpenAI-Codex_RestoreAtomicY
 
 from copy import deepcopy
 import json
@@ -74,6 +75,21 @@ class FakeStore:
 
     def close(self):
         pass
+
+
+
+def _restored_knowledge(game_id):
+    from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
+    from shadowplayer_worker.workspace.game_bindings import BindingLibrary, GameBindings
+
+    manual = GameKnowledge(game_id)
+    manual.create_record("card-1", {"name": "Personal " + "a" * 32, "cost": 1.0}, confirmed=True)
+    manual.edit_record("card-1", {"name": "Personal " + "a" * 32, "cost": 2.0},
+                       expected_version=1, confirmed=True)
+    return {"schema": "shadowplayer-knowledge-domain/1", "game_id": game_id,
+            "manual": manual.to_dict(), "catalogue": GameKnowledge(game_id).to_dict(),
+            "bindings": json.loads(BindingLibrary((GameBindings(game_id),)).to_json()),
+            "steps": [{"number": 1, "action": "restore", "section": 0, "subject": ""}]}
 
 
 class StudioInputTests(unittest.TestCase):
@@ -458,7 +474,149 @@ class StudioRepositoryTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_HOSTED, "Store56 integration requires the hosted test environment")
+    def test_restore_publishes_one_verified_game_without_source_history(self):
+        game = "123e4567e89b42d3a456426614174000"
+        value = _restored_knowledge(game)
+        original = deepcopy(value)
+        self.assertEqual(self.repo.create_game_from_knowledge("Restored", game, value), game)
+        self.assertEqual(value, original)
+        self.assertEqual(self.repo.games(), [{"id": game, "name": "Restored"}])
+        self.assertEqual(self.repo.read(game, "knowledge"), (1, original))
+        self.assertEqual(self.repo.read(game, "video"), (0, None))
+        self.assertEqual(self.repo.history(game, "knowledge"),
+                         [dict(revision=1, summary="knowledge:restore", value=original)])
+
+    def test_restore_rejects_duplicate_names_ids_and_unregistered_roots(self):
+        first = self.repo.create_game("Existing")
+        fresh = "123e4567e89b42d3a456426614174000"
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.create_game_from_knowledge("eXISTING", fresh, _restored_knowledge(fresh))
+        with self.assertRaises(repo.WorkspaceConflict):
+            self.repo.create_game_from_knowledge("Other", first, _restored_knowledge(first))
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        other = repo.StudioRepository(peer, registered_roots=(peer,))
+        peer_game = other.create_game("Peer")
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        with self.assertRaises(repo.WorkspaceConflict):
+            registered.create_game_from_knowledge("Other", peer_game, _restored_knowledge(peer_game))
+        with self.assertRaises(repo.WorkspaceError):
+            repo.StudioRepository(self.root, registered_roots=(self.root, self.root / "child")).create_game_from_knowledge(
+                "Other", fresh, _restored_knowledge(fresh))
+        self.assertEqual(self.repo.games(), [{"id": first, "name": "Existing"}])
+        self.assertEqual(other.games(), [{"id": peer_game, "name": "Peer"}])
+
+    def test_restore_rejects_existing_duplicate_ids_across_registered_roots(self):
+        import shutil
+
+        existing = self.repo.create_game("Existing")
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        (peer / repo._NAMESPACE).mkdir()
+        shutil.copytree(self.root / repo._NAMESPACE / existing, peer / repo._NAMESPACE / existing)
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        game = "123e4567e89b42d3a456426614174000"
+        with self.assertRaises(repo.WorkspaceConflict):
+            registered.create_game_from_knowledge("New", game, _restored_knowledge(game))
+        self.assertFalse((self.root / repo._NAMESPACE / game).exists())
+
+    def test_restore_rejects_invalid_envelopes_before_publication(self):
+        game = "123e4567e89b42d3a456426614174000"
+        valid = _restored_knowledge(game)
+        variants = []
+        for section in ("manual", "catalogue"):
+            bad = deepcopy(valid)
+            bad[section]["game_id"] = "a" * 32
+            variants.append(bad)
+        bad = deepcopy(valid)
+        bad["bindings"]["games"][0]["game_id"] = "a" * 32
+        variants.append(bad)
+        for step in ({"number": True, "action": "restore", "section": 0, "subject": ""},
+                     {"number": 1, "action": "restore", "section": 0.0, "subject": ""},
+                     {"number": 1, "action": "import", "section": 0, "subject": ""}):
+            bad = deepcopy(valid)
+            bad["steps"] = [step]
+            variants.append(bad)
+        bad = deepcopy(valid)
+        bad["steps"].append(deepcopy(bad["steps"][0]))
+        variants.append(bad)
+        bad = deepcopy(valid)
+        bad["manual"]["records"][0]["values"]["cost"] = float("nan")
+        variants.append(bad)
+        for bad in variants:
+            with self.subTest(bad=bad["steps"]), self.assertRaises(repo.WorkspaceError):
+                self.repo.create_game_from_knowledge("Invalid", game, bad)
+        with self.assertRaises(repo.WorkspaceError):
+            self.repo.create_game_from_knowledge("Invalid", "a" * 32, valid)
+        self.assertEqual(self.repo.games(), [])
+
+    def test_restore_failure_and_typed_readback_never_publish_partial_game(self):
+        existing = self.repo.create_game("Existing")
+        game = "123e4567e89b42d3a456426614174000"
+        value = _restored_knowledge(game)
+        decode = FakeStore.from_bytes
+
+        def altered(data, ident):
+            result = decode(data, ident)
+            if ident == game:
+                result.documents["knowledge"][1]["manual"]["records"][0]["values"]["cost"] = 2
+            return result
+
+        with patch.object(FakeStore, "from_bytes", side_effect=altered):
+            with self.assertRaises(repo.WorkspaceConflict):
+                self.repo.create_game_from_knowledge("Bad readback", game, value)
+        self.assertEqual(self.repo.games(), [{"id": existing, "name": "Existing"}])
+        self.assertFalse((self.root / repo._NAMESPACE / game).exists())
+        second = "223e4567e89b42d3a456426614174000"
+        with patch.object(self.repo, "_publish_game", side_effect=repo.WorkspaceConflict("synthetic")):
+            with self.assertRaises(repo.WorkspaceConflict):
+                self.repo.create_game_from_knowledge("Failed", second, _restored_knowledge(second))
+        self.assertEqual(self.repo.games(), [{"id": existing, "name": "Existing"}])
+        self.assertFalse((self.root / repo._NAMESPACE / second).exists())
+
+    def test_restore_rechecks_registered_peer_before_publication(self):
+        peer_temp = TemporaryDirectory()
+        self.addCleanup(peer_temp.cleanup)
+        peer = Path(peer_temp.name).resolve(strict=True)
+        registered = repo.StudioRepository(self.root, registered_roots=(self.root, peer))
+        game = "123e4567e89b42d3a456426614174000"
+        write = repo.write_verified_exclusive
+
+        def change_peer(path, data):
+            write(path, data)
+            (peer / repo._NAMESPACE).mkdir()
+
+        with patch.object(repo, "write_verified_exclusive", side_effect=change_peer):
+            with self.assertRaises(repo.WorkspaceConflict):
+                registered.create_game_from_knowledge("Changed", game, _restored_knowledge(game))
+        self.assertEqual(self.repo.games(), [])
+        self.assertFalse((self.root / repo._NAMESPACE / game).exists())
+
+
 class StoreIntegrationTests(unittest.TestCase):
+    def test_restored_game_has_only_session_and_knowledge_audit(self):
+        import sqlite3
+
+        with TemporaryDirectory() as raw:
+            root = Path(raw).resolve(strict=True)
+            repository = repo.StudioRepository(root, registered_roots=(root,))
+            game = "123e4567e89b42d3a456426614174000"
+            value = _restored_knowledge(game)
+            self.assertEqual(repository.create_game_from_knowledge("Restored", game, value), game)
+            self.assertEqual(repository.read(game, "knowledge"), (1, value))
+            db = sqlite3.connect(":memory:")
+            try:
+                db.deserialize((root / repo._NAMESPACE / game / "learning.spdb").read_bytes())
+                self.assertEqual(db.execute(
+                    "SELECT seq,entity,entity_id,revision FROM changes ORDER BY seq").fetchall(),
+                    [(1, "item", 1, 1), (2, "document", 1, 1)])
+                self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT kind FROM items ORDER BY id").fetchall(), [("session",)])
+            finally:
+                db.close()
+
     def test_real_store_document_roundtrip(self):
         with TemporaryDirectory() as raw:
             root = Path(raw).resolve(strict=True)

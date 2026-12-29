@@ -7,8 +7,12 @@ OpenAI-Codex_RecoveryServiceV
 # OpenAI-Codex_SourceCode02_StorageRelink58
 # OpenAI-Codex_BatchLockU
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_InventoryRegistryY
 
 from contextlib import nullcontext
+from hashlib import sha256
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 import os
 from pathlib import Path
 import sys
@@ -526,6 +530,166 @@ class VideoBatchBindingTests(unittest.TestCase):
                     self.fail("Revoked proof")
         self.assertEqual((self.repo.writes, self.registry.sources), (0, {}))
 
+
+
+_HOSTED_INVENTORY = (os.environ.get("GITHUB_ACTIONS") == "true"
+                     and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                     and os.environ.get("RUNNER_OS") in ("Windows", "Linux"))
+
+
+@unittest.skipUnless(_HOSTED_INVENTORY, "synthetic file checks require hosted CI")
+class ReferenceInventoryTests(unittest.TestCase):
+    def setUp(self):
+        from shadowplayer_worker.app import native_video
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve(strict=True)
+        self.repo = StudioRepository(self.root, registered_roots=(self.root,))
+        self.storage = api.NativeVideoStorage(use_leases=VideoUseLeases())
+        self.addCleanup(self.storage.close)
+        self.games, self.clips, self.paths, self.digests = [], [], [], []
+        for index in range(3):
+            game = self.repo.create_game("Synthetic " + str(index))
+            clip = uuid4().hex
+            path = self.root / ("clip" + str(index) + ".mp4")
+            data = b"\x00\x00\x00\x18ftypisom" + (b"same" if index != 1 else b"other")
+            path.write_bytes(data)
+            digest = sha256(data).hexdigest()
+            state = native_video._empty()
+            state["clips"] = [{"id": clip, "sha256": digest, "path": str(path),
+                               "start": 0, "end": 1000, "masks": [], "area": None}]
+            self.repo.write(game, "video", 0, state, "Synthetic")
+            self.assertEqual(self.storage.bind_source(self.repo, game, clip, str(path), digest)["status"], "ok")
+            self.games.append(game)
+            self.clips.append(clip)
+            self.paths.append(path)
+            self.digests.append(digest)
+        self.storage.revoke()
+        self.assertEqual(self.storage.bind_source(self.repo, self.games[1], self.clips[1],
+                         str(self.paths[1]), self.digests[1])["status"], "ok")
+
+    def info(self):
+        return self.storage.handle("info", repository=self.repo, game_id=self.games[1],
+                                   clip_id=self.clips[1])["info"]
+
+    def check(self, index, *, path=None, revision=1):
+        return self.storage.check_reference(self.repo, self.games[1], self.clips[1],
+                    str(self.paths[index]) if path is None else path, expected_revision=revision)
+
+    def test_only_selected_file_is_opened_and_never_becomes_a_capability(self):
+        from shadowplayer_worker.workspace import video_registry as registry_api
+
+        self.assertEqual((self.info()["reference_pending"], self.info()["shared_references"]), (2, None))
+        before = [self.repo.read(game, "video") for game in self.games]
+        with patch.object(registry_api, "_open_verified", wraps=registry_api._open_verified) as opened:
+            self.check(0)
+            self.assertTrue(opened.call_args_list)
+            self.assertTrue(all(call.args[0].path == str(self.paths[0]) for call in opened.call_args_list))
+        self.assertEqual((self.info()["reference_pending"], self.info()["shared_references"]), (1, None))
+        self.check(2)
+        self.assertEqual((self.info()["reference_pending"], self.info()["shared_references"]), (0, 1))
+        registry, _ = self.storage._registry(self.repo)
+        self.assertEqual(set(registry.sources), {self.games[1] + "/" + self.clips[1]})
+        with patch.object(registry_api, "_open_verified", side_effect=AssertionError("unselected file")):
+            with registry.transaction() as tx:
+                self.assertEqual(len(tx.snapshot().entries), 3)
+        self.assertEqual([self.repo.read(game, "video") for game in self.games], before)
+        with self.assertRaisesRegex(StorageError, "source_not_bound"):
+            with self.storage.use(self.repo, self.games[0], self.clips[0]):
+                self.fail("Inventory must not grant decoding")
+        self.assertEqual(registry.inventory, {})
+        self.assertEqual(self.info()["reference_pending"], 2)
+        self.check(0)
+        self.storage.revoke()
+        self.assertEqual(registry.inventory, {})
+
+    def test_invalid_busy_replaced_and_hardlinked_files_fail_closed(self):
+        with patch.object(api, "inspect_source", side_effect=AssertionError("unselected file")):
+            for args in ({"path": str(self.root / "unregistered.mp4")}, {"path": str(self.paths[1])},
+                         {"revision": True}, {"revision": 2}, {"path": str(self.root / "*.mp4")}):
+                with self.subTest(args=args), self.assertRaises(StorageError):
+                    self.check(0, **args)
+            with self.storage.use(self.repo, self.games[1], self.clips[1]):
+                with self.assertRaisesRegex(StorageError, "source_in_use"):
+                    self.check(0)
+        alias = self.root / "alias.mp4"
+        os.link(self.paths[0], alias)
+        with self.assertRaises(StorageError):
+            self.check(0)
+        self.assertEqual(self.info()["reference_pending"], 2)
+        self.assertIsNone(self.info()["shared_references"])
+
+    def test_duplicate_check_never_opens_an_already_verified_path(self):
+        self.check(0)
+        self.assertEqual(self.info()["reference_pending"], 1)
+        with patch.object(api, "inspect_source", side_effect=AssertionError("no pending file")):
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                self.check(0)
+            with self.assertRaisesRegex(StorageError, "invalid_binding"):
+                self.check(1)
+        self.assertEqual(self.info()["reference_pending"], 1)
+        with self.assertRaises(TypeError):
+            self.storage.check_reference(self.repo, self.games[1], self.clips[1],
+                                         str(self.paths[0]), self.digests[0], expected_revision=1)
+
+    def test_failed_recheck_discards_stale_inventory_without_writing(self):
+        self.check(0)
+        self.assertEqual(self.info()["reference_pending"], 1)
+        revision, state = self.repo.read(self.games[0], "video")
+        state["clips"][0]["end"] = 999
+        self.repo.write(self.games[0], "video", revision, state, "Synthetic change")
+        before = self.repo.read(self.games[0], "video")
+        self.paths[0].write_bytes(b"\x00\x00\x00\x18ftypisom" + b"replacement")
+        with self.assertRaises(StorageError):
+            self.check(0)
+        self.assertEqual(self.info()["reference_pending"], 2)
+        self.assertEqual(self.repo.read(self.games[0], "video"), before)
+
+    def test_clear_inventory_preserves_genuine_sources_and_active_lease(self):
+        self.check(0)
+        registry, _ = self.storage._registry(self.repo)
+        sources = dict(registry.sources)
+        with self.storage.use(self.repo, self.games[1], self.clips[1]):
+            self.assertEqual(self.storage._active_uses, 1)
+            self.storage.clear_reference_checks()
+            self.assertEqual(registry.inventory, {})
+            self.assertEqual(registry.sources, sources)
+            self.assertEqual(self.storage._active_uses, 1)
+            with self.assertRaisesRegex(StorageError, "source_in_use"):
+                self.check(2)
+        self.assertEqual(self.storage._active_uses, 0)
+        self.assertEqual(self.info()["reference_pending"], 2)
+        self.storage.clear_reference_checks()
+        self.assertEqual(registry.sources, sources)
+
+    def test_conflicting_registered_digest_never_opens_a_file(self):
+        from shadowplayer_worker.app import native_video
+
+        game, clip = self.repo.create_game("Conflict"), uuid4().hex
+        state = native_video._empty()
+        state["clips"] = [{"id": clip, "sha256": "0" * 64, "path": str(self.paths[0]),
+                           "start": 0, "end": 1000, "masks": [], "area": None}]
+        self.repo.write(game, "video", 0, state, "Synthetic")
+        with patch.object(api, "inspect_source", side_effect=AssertionError("conflicting metadata")):
+            with self.assertRaises(StorageError):
+                self.check(0)
+        self.assertEqual(self.info()["reference_pending"], -1)
+
+    def test_shared_path_remains_shared_and_is_not_bound_by_inventory(self):
+        from shadowplayer_worker.app import native_video
+
+        game, clip = self.repo.create_game("Shared"), uuid4().hex
+        state = native_video._empty()
+        state["clips"] = [{"id": clip, "sha256": self.digests[1], "path": str(self.paths[1]),
+                           "start": 0, "end": 1000, "masks": [], "area": None}]
+        self.repo.write(game, "video", 0, state, "Synthetic")
+        self.check(0)
+        self.check(2)
+        self.assertEqual(self.info()["shared_references"], 2)
+        registry, _ = self.storage._registry(self.repo)
+        self.assertNotIn(game + "/" + clip, registry.sources)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@
 # OpenAI-Codex_SourceCode02_StorageRelink58
 # OpenAI-Codex_VideoBatchBinding
 # OpenAI-Codex_RecoveryServiceV
+# OpenAI-Codex_InventoryRegistryY
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -58,6 +60,8 @@ class NativeVideoStorage:
         self._registries = {}
         self._pending = {}
         self._checked_batches = {}
+        self._active_uses = 0
+        self._inventory_context = None
         self._generation = 0
         self._lock = threading.RLock()
 
@@ -67,6 +71,16 @@ class NativeVideoStorage:
         if type(self._use_leases) is not VideoUseLeases:
             raise StorageError("usage_unverified")
         return self._use_leases
+
+    def _inventory_scope(self, repository, key, game):
+        # A previous page, game or primary root must never revive inventory.
+        context = (key, getattr(repository, "_root_id", None), game)
+        if self._inventory_context != context:
+            if any(registry.inventory for registry in self._registries.values()):
+                for registry in self._registries.values():
+                    registry.inventory.clear()
+                self._invalidate()
+            self._inventory_context = context
 
     @staticmethod
     def _batch_state(repository, game):
@@ -82,6 +96,21 @@ class NativeVideoStorage:
     @contextmanager
     def checked_batch(self, payload, *, repository, game, expected_revision, start_ms, end_ms,
                       existing, single=False):
+        # Count the entire lease lifetime, including acquisition and release.
+        with self._lock:
+            self._active_uses += 1
+        try:
+            with self._checked_batch(payload, repository=repository, game=game,
+                                     expected_revision=expected_revision, start_ms=start_ms,
+                                     end_ms=end_ms, existing=existing, single=single) as checked:
+                yield checked
+        finally:
+            with self._lock:
+                self._active_uses -= 1
+
+    @contextmanager
+    def _checked_batch(self, payload, *, repository, game, expected_revision, start_ms, end_ms,
+                       existing, single=False):
         """Issue a session-bound proof while the selected sources remain leased.
 
         The host must use this wrapper for binding. A tuple constructed by a
@@ -98,6 +127,7 @@ class NativeVideoStorage:
                     raise StorageError("invalid_binding")
                 original = _batch_json(existing)
                 registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game)
                 revision, state = self._batch_state(repository, game)
                 if revision != expected_revision or _batch_json(state["clips"]) != original:
                     raise StorageError("registry_changed")
@@ -250,7 +280,8 @@ class NativeVideoStorage:
         """
         with self._lock:
             self._invalidate()
-            registry, _ = self._registry(repository)
+            registry, key = self._registry(repository)
+            self._inventory_scope(repository, key, game_id)
             ref = _ref(game_id, clip_id)
             revision, clip = self._clip(repository, game_id, clip_id)
             old = registry.sources.pop(ref, None)
@@ -292,7 +323,8 @@ class NativeVideoStorage:
         with self._lock:
             if self._use_leases is None:
                 raise StorageError("usage_unverified")
-            registry, _ = self._registry(repository)
+            registry, key = self._registry(repository)
+            self._inventory_scope(repository, key, game_id)
             ref = _ref(game_id, clip_id)
             _, clip = self._clip(repository, game_id, clip_id)
             source = registry.sources.get(ref)
@@ -300,16 +332,96 @@ class NativeVideoStorage:
                 raise StorageError("source_not_bound")
             lease = self._use_leases.hold(source)
             lease.__enter__()
+            self._active_uses += 1
         try:
             yield
         finally:
-            lease.__exit__(None, None, None)
+            try:
+                lease.__exit__(None, None, None)
+            finally:
+                with self._lock:
+                    self._active_uses -= 1
+
+    def clear_reference_checks(self) -> None:
+        """Discard inventory evidence without revoking genuine sources or leases."""
+        with self._lock:
+            if any(registry.inventory for registry in self._registries.values()):
+                self._invalidate()
+                for registry in self._registries.values():
+                    registry.inventory.clear()
+
+    def check_reference(self, repository, game_id, clip_id, path, *, expected_revision):
+        """Verify one explicitly selected pending registered path for inventory only.
+
+        The database supplies the digest. This never binds a source or grants
+        preview, review or removal rights.
+        """
+        with self._lock:
+            try:
+                self.expire()
+                if (self._use_leases is None or self._active_uses or self._checked_batches or self._pending):
+                    raise StorageError("source_in_use")
+                if (type(expected_revision) is not int or expected_revision < 0
+                        or type(path) is not str or not path or len(path.encode("utf-8")) > 4096
+                        or not os.path.isabs(path) or str(Path(path)) != path
+                        or path.startswith(("//", "\\\\")) or any(c in path for c in "*?[]")
+                        or any(ord(c) < 32 or ord(c) == 127 for c in path)):
+                    raise StorageError("invalid_binding")
+                registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
+                ref = _ref(game_id, clip_id)
+                generation = self._generation
+                with registry.transaction() as tx:
+                    if (game_id not in tx.repos or tx.repos[game_id]._root_id != repository._root_id
+                            or tx.docs[game_id][0] != expected_revision or tx.pending_intents()):
+                        raise StorageError("registry_changed")
+                    rows = tx.reference_rows()
+                    target = next((row for key, row, _ in rows if key == ref), None)
+                    bound = registry.sources.get(ref)
+                    if (target is None or bound is None or bound.path != target["path"]
+                            or bound.digest != target["sha256"]):
+                        raise StorageError("source_not_bound")
+                    matches = [(key, row, source) for key, row, source in rows if row["path"] == path]
+                    if not matches or not any(source is None for _, _, source in matches):
+                        raise StorageError("invalid_binding")
+                    digest = matches[0][1]["sha256"]
+                    if (type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                            or any(row["sha256"] != digest for _, row, _ in matches)):
+                        raise StorageError("registry_changed")
+                    # A stale receipt must not survive a failed recheck.
+                    removed = False
+                    for key, _, _ in matches:
+                        removed = registry.inventory.pop(key, None) is not None or removed
+                    if removed:
+                        self._invalidate()
+                        generation = self._generation
+                        rows = tx.reference_rows()
+                    selected = inspect_source(path, digest)
+                    if any(source is not None and source != selected for _, _, source in matches):
+                        raise StorageError("registry_changed")
+                    with self._use_leases.hold(selected):
+                        self._registry(repository)
+                        if self._generation != generation or self._active_uses or self._pending:
+                            raise StorageError("registry_changed")
+                        if tx.reference_rows() != rows:
+                            raise StorageError("registry_changed")
+                    # Publish only after the selected lease was released successfully.
+                    if self._generation != generation:
+                        raise StorageError("registry_changed")
+                    updates = {key: (tx.docs[_split(key)[0]][0], _digest(row), selected)
+                               for key, row, _ in matches if key not in registry.sources}
+                    registry.inventory.update(updates)
+            except StorageError:
+                raise
+            except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+                raise StorageError("verification_failed") from None
 
     def bind_source(self, repository, game_id, clip_id, path, sha256):
         """Bind only the exact path just accepted by add-clip or relink."""
         with self._lock:
             try:
-                registry, _ = self._registry(repository)
+                registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
                 ref = _ref(game_id, clip_id)
                 revision, clip = self._clip(repository, game_id, clip_id)
                 if (type(path) is not str or clip["path"] != path or clip["sha256"] != sha256
@@ -336,7 +448,8 @@ class NativeVideoStorage:
     def review_guard(self, repository, game_id, clip_id, revision, state, proposal_id, sequence, *, rejected=False):
         """Verify local evidence before a review write and hold the source through it."""
         with self._lock:
-            registry, _ = self._registry(repository)
+            registry, key = self._registry(repository)
+            self._inventory_scope(repository, key, game_id)
             ref = _ref(game_id, clip_id)
             current_revision, clip = self._clip(repository, game_id, clip_id)
             source = registry.sources.get(ref)
@@ -403,7 +516,8 @@ class NativeVideoStorage:
         """
         with self._lock:
             try:
-                registry, _ = self._registry(repository)
+                registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
                 ref = _ref(game_id, clip_id)
                 source = registry.sources.get(ref)
                 _, state = repository.read(game_id, "video")
@@ -424,7 +538,8 @@ class NativeVideoStorage:
         """Bind only after the host's explicit successful independent export."""
         with self._lock:
             try:
-                registry, _ = self._registry(repository)
+                registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
                 if type(game_id) is not str or re.fullmatch(r"[0-9a-f]{32}", game_id) is None:
                     raise StorageError("invalid_reference")
                 refs = bind_independent_result(registry, repository, game_id, path)
@@ -454,6 +569,7 @@ class NativeVideoStorage:
             self._invalidate()
             for registry in self._registries.values():
                 registry.close()
+            self._inventory_context = None
 
     def _ticket(self, key, game, clip, kind, stage, payload):
         self.expire()
@@ -486,6 +602,7 @@ class NativeVideoStorage:
             try:
                 self.expire()
                 registry, key = self._registry(repository)
+                self._inventory_scope(repository, key, game_id)
                 ref = _ref(game_id, clip_id)
                 revision, clip = self._clip(repository, game_id, clip_id)
                 if action == "info":
@@ -499,28 +616,32 @@ class NativeVideoStorage:
                         manual = False
                     except (StorageError, OSError, ValueError):
                         recoveries, manual = [], True
-                    shared = None
-                    if (not recoveries and not manual and source is not None
-                            and source.path == clip["path"] and source.digest == clip["sha256"]):
+                    shared, pending, suggestion = None, -1, ""
+                    if not recoveries and not manual:
                         try:
-                            # Selection only reads registry metadata. Physical checks
-                            # belong to the explicitly confirmed storage operation.
+                            # Metadata only. Inventory is never a source capability.
                             with registry.transaction() as tx:
-                                references = []
-                                for game, (_, document) in tx.docs.items():
-                                    for row in (document or {}).get("clips", ()):
-                                        if not row["path"]:
-                                            continue
-                                        bound = registry.sources.get(_ref(game, row["id"]))
-                                        if (bound is None or bound.path != row["path"]
-                                                or bound.digest != row["sha256"]):
-                                            raise StorageError("incomplete_registry")
-                                        references.append(bound)
-                            shared = sum(_identity(item) == _identity(source) for item in references)
-                        except (StorageError, OSError, ValueError, AttributeError):
-                            pass
+                                if tx.pending_intents():
+                                    raise StorageError("recovery_required")
+                                rows = tx.reference_rows()
+                                missing = {row["path"] for _, row, evidence in rows if evidence is None}
+                                if len(missing) > 2147483647:
+                                    raise StorageError("incomplete_registry")
+                                pending = len(missing)
+                                for path in sorted(missing):
+                                    name = Path(path).name
+                                    if (name and name not in (".", "..") and len(name) <= 255
+                                            and name.isprintable() and not any(c in name for c in "/\\\\:")):
+                                        suggestion = name
+                                        break
+                                if (pending == 0 and source is not None and source.path == clip["path"]
+                                        and source.digest == clip["sha256"]):
+                                    shared = sum(_identity(item) == _identity(source) for _, _, item in rows)
+                        except (StorageError, OSError, ValueError, TypeError, AttributeError):
+                            shared, pending, suggestion = None, -1, ""
                     return _reply("ok", info={"path": clip["path"], "bytes": source.size if source else None,
-                                               "shared_references": shared,
+                                               "shared_references": shared, "reference_pending": pending,
+                                               "reference_suggestion": suggestion,
                                                "bound": source is not None,
                                                "result_ready": ref in registry.results and
                                                registry.results[ref].source_revision == revision,

@@ -233,6 +233,23 @@ The following steps describe the 1.1.1 development candidate. Hosted acceptance 
 - **Game Monitor** shows no recent measurement until a completed sample is available and clears stale measurements. Targets apply to the current session. Follow the input guidance to select devices and apply required bindings before starting Teach or Practice.
 - In build information, a source checkout can report **Build source not verified**. Use the displayed source identity only when verified. Hosted video decode checks report a fixed failure stage for diagnosis. Inspect the corresponding hosted build record for acceptance results.
 
+### Create a game from a knowledge backup
+
+The unpublished 1.1.1 candidate adds **Create game from backup** in **Game data**. Open it even when the selected workspace has no games. Choose the local knowledge backup and enter a new game name. Review the source, new ID and record counts before confirming. Cancel leaves the workspace unchanged.
+
+The restored game has a new, unique ID and includes the manual fields, catalogue cards and input bindings from the backup. It does not copy source videos, training samples, permissions or workspace change history. The original game and backup remain in place. Use the existing game directly when a separate copy is unnecessary.
+
+### Review references before removing an original video
+
+When another registered original makes a reference uncertain, enter one already registered local path for reference checking. The check does not grant permission to read a new original, access another game or delete a file. Unknown or shared references block original deletion.
+
+Original deletion requires a separately verified export and two explicit confirmations. Both confirmation steps default to Cancel. If the reference or export cannot be verified, keep the original. An uncertain result requires inspection before another attempt.
+
+### Custom analysis targets
+
+In **Settings**, custom key and full-frame analysis targets accept whole numbers from 30 to 360 Hz. The full-frame target must not exceed the key target. An unapplied draft is retained when you change pages. Apply or discard it explicitly. These values are targets. Only a recent completed measurement indicates observed analysis speed, and it does not establish game performance.
+
+These additions describe isolated source candidates. Integration, hosted acceptance and real-device verification remain pending. <!-- Signature: OpenAI-Codex_studio_docs_y -->
 <!-- Signature: OpenAI-Codex_studio_docs_w -->
 
 

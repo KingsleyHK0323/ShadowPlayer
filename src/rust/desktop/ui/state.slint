@@ -9,6 +9,14 @@ export global Desk {
     in-out property <int> mode: 1;
     in-out property <int> key-rate: 60;
     in-out property <int> full-rate: 30;
+    // OpenAI-Codex_VS_Designer01: Session-only text preserves incomplete edits across pages.
+    in-out property <string> rate-key-draft: "";
+    in-out property <string> rate-full-draft: "";
+    in-out property <bool> rate-draft-initialized: false;
+    // A request is settled only when the applied mode and both rates match.
+    in-out property <int> rate-request-mode: -1;
+    in-out property <string> rate-request-key: "";
+    in-out property <string> rate-request-full: "";
     in-out property <int> samples: 0;
     // OpenAI-Codex_WorkspaceFormsN: Shared training readiness.
     in-out property <bool> training-ready: false;

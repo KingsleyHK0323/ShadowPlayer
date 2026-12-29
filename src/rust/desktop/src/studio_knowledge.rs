@@ -1,6 +1,8 @@
 //! Local game knowledge presentation and request coordination.
 //! OpenAI-Codex_StudioRust56
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_RestoreHostY
+//! OpenAI-Codex_SourceCode01
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -140,7 +142,7 @@ fn change_request(s: &Snapshot, action: &str, value: &str) -> bool {
     }
     if s.section != 5 { return false; }
     match action {
-        "refresh" | "new-game" => value.is_empty(),
+        "refresh" | "new-game" | "restore-game" => value.is_empty(),
         "game" => game_id(value) && s.games.iter().any(|g| g.id == value),
         "section" => matches!(value, "0" | "1" | "2" | "3" | "4"),
         "page" => {
@@ -162,7 +164,7 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
     match action {
         "section" if value != "5" => next.section.to_string() == value && next.game_id == old.game_id,
         "game" => next.section == 0 && next.game_id == value,
-        "new-game" => next.section == 0 && next.game_id == old.game_id,
+        "new-game" | "restore-game" => game_start_reply(old, action, next),
         "section" | "refresh" => next.section == 5 && next.game_id == old.game_id && next.page == 0,
         "page" if next.section == 5 && next.game_id == old.game_id => {
             let Ok(target) = value.parse::<i32>() else { return false };
@@ -185,7 +187,7 @@ fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next:
 fn valid(s: &Snapshot) -> bool {
     (s.game_id.is_empty() || game_id(&s.game_id))
         && (0..=5).contains(&s.section) && (0..=2).contains(&s.view)
-        && (0..=2).contains(&s.filter) && s.page >= 0 && !s.busy
+        && (0..=1).contains(&s.filter) && s.page >= 0 && !s.busy
         && s.games.len() <= 256 && s.games.iter().all(|g| game_id(&g.id))
         && s.rows.len() <= 100 && s.steps.len() <= 100 && s.fields.len() <= 100
         && s.rows.iter().all(|r| item_id(&r.id))
@@ -193,6 +195,125 @@ fn valid(s: &Snapshot) -> bool {
             && matches!(f.kind.as_str(), "text" | "number" | "multiline" | "choice"))
         && (s.section != 5 || valid_changes(s))
         && (!s.reviewing || (!s.review_id.is_empty() && s.review_id.len() <= 128))
+}
+
+// Restore uses the ordinary game editor and its two explicit fields.
+fn restore_fields(s: &Snapshot) -> Option<(&str, &str)> {
+    if !s.game_id.is_empty() || s.section != 0 || s.view != 0 || !s.editing || !s.selected_id.is_empty()
+        || s.fields.len() != 2 || s.can_delete { return None; }
+    let name = s.fields.iter().find(|f| f.id == "game-name" && f.kind == "text" && !f.readonly)?;
+    let path = s.fields.iter().find(|f| f.id == "restore-path" && f.kind == "text" && !f.readonly)?;
+    Some((name.value.as_str(), path.value.as_str()))
+}
+
+fn same_games(a: &Snapshot, b: &Snapshot) -> bool {
+    a.games.len() == b.games.len()
+        && a.games.iter().zip(&b.games).all(|(x, y)| x.id == y.id && x.title == y.title)
+}
+
+fn new_game_name(s: &Snapshot) -> Option<&str> {
+    if !s.game_id.is_empty() || s.section != 0 || s.view != 0 || !s.editing
+        || !s.selected_id.is_empty() || s.fields.len() != 1 || s.can_delete { return None; }
+    let f = &s.fields[0];
+    (f.id == "game-name" && f.kind == "text" && !f.readonly).then_some(f.value.as_str())
+}
+
+fn game_start_reply(old: &Snapshot, action: &str, next: &Snapshot) -> bool {
+    let editor = match action {
+        "new-game" => new_game_name(next) == Some(""),
+        "restore-game" => restore_fields(next) == Some(("", "")),
+        _ => false,
+    };
+    editor && (old.game_id.is_empty() || old.games.iter().any(|g| g.id == old.game_id))
+        && same_games(old, next) && !next.dirty && !next.can_save && !next.reviewing
+        && !next.can_confirm && next.review_id.is_empty() && next.review_lines.is_empty()
+}
+
+// The Python review has nine ordered, localized lines. Values are never searched
+// for in other lines, including the user-supplied source path and game name.
+fn restore_preview_id(s: &Snapshot) -> Option<&str> {
+    let (name, path) = restore_fields(s)?;
+    if !s.reviewing || !s.can_confirm || !game_id(&s.review_id) || name.trim().is_empty()
+        || path.is_empty() || s.review_lines.len() != 9 { return None; }
+    let labels = [
+        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256", "Manual records", "Catalogue records", "Binding profiles"],
+        ["Original game ID", "Backup source", "Game name", "New game ID", "Backup SHA-256", "Manual records", "Catalogue records", "Binding profiles"],
+        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256", "手動資料", "圖鑑項目", "按鍵配置"],
+        ["原遊戲識別碼", "備份來源", "遊戲名稱", "新遊戲識別碼", "備份 SHA-256", "手動資料", "圖鑑項目", "按鍵配置"],
+        ["原游戏标识", "备份来源", "游戏名称", "新游戏标识", "备份 SHA-256", "手动数据", "图鉴条目", "按键配置"],
+    ];
+    let notes = [
+        "Create a separate game. Workspace changes, training, permissions and video are not copied.",
+        "Create a separate game. Workspace changes, training, permissions and video are not copied.",
+        "建立獨立遊戲。不複製工作區變更、訓練、權限及影片。",
+        "建立獨立遊戲。不複製工作區變更、訓練、權限及影片。",
+        "创建独立游戏。不复制工作区更改、训练、权限和视频。",
+    ];
+    for (language, words) in labels.into_iter().enumerate() {
+        if s.review_lines[0] != notes[language] { continue; }
+        let value = |index: usize| s.review_lines[index + 1]
+            .strip_prefix(words[index])?.strip_prefix(" · ");
+        let (Some(source), Some(source_path), Some(game_name), Some(new_id), Some(digest)) =
+            (value(0), value(1), value(2), value(3), value(4)) else { continue };
+        let counts = (5..8).all(|i| value(i).is_some_and(|n|
+            !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))));
+        if game_id(source) && game_id(new_id) && source != new_id && source_path == path
+            && game_name == name && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && counts && !s.games.iter().any(|g| g.id == new_id) {
+            return Some(new_id);
+        }
+    }
+    None
+}
+
+fn restore_preview(s: &Snapshot) -> bool { restore_preview_id(s).is_some() }
+
+fn restore_request(s: &Snapshot, action: &str, value: &str, local_edits: bool) -> bool {
+    if matches!(action, "new-game" | "restore-game") {
+        return value.is_empty() && !s.dirty && !s.reviewing && !local_edits && s.games.len() < 256;
+    }
+    if restore_fields(s).is_none() { return true; }
+    match action {
+        "save" => value.is_empty() && s.can_save && !s.reviewing && !local_edits,
+        "confirm" => !local_edits && restore_preview(s) && value == s.review_id,
+        "cancel-review" => value.is_empty() && s.reviewing && !local_edits,
+        "discard" => value.is_empty() && !s.reviewing,
+        "refresh" => value.is_empty(),
+        _ => !s.dirty && !s.reviewing && !local_edits,
+    }
+}
+
+// Confirmed creation must add exactly the previewed identity and preserve existing games.
+fn restore_reply_allowed(old: Option<&Snapshot>, action: &str, next: &Snapshot) -> bool {
+    let Some(old) = old else { return !matches!(action, "new-game" | "restore-game") };
+    if matches!(action, "new-game" | "restore-game") {
+        return game_start_reply(old, action, next);
+    }
+    let Some((name, path)) = restore_fields(old) else { return true };
+    let same = next.game_id == old.game_id && same_games(old, next);
+    match action {
+        "confirm" => {
+            restore_preview(old) && next.section == 0 && next.view == 0
+                && !next.editing && !next.dirty && !next.reviewing && !next.can_confirm
+                && game_id(&next.game_id) && next.game_id != old.game_id
+                && !old.games.iter().any(|g| g.id == next.game_id)
+                && restore_preview_id(old) == Some(next.game_id.as_str())
+                && next.games.len() == old.games.len() + 1
+                && old.games.iter().all(|g| next.games.iter().any(|n| n.id == g.id && n.title == g.title))
+                && next.games.iter().filter(|g| g.id == next.game_id && g.title == name).count() == 1
+        }
+        "save" => same && restore_fields(next) == Some((name, path))
+            && (!next.reviewing || restore_preview(next)),
+        "cancel-review" => same && restore_fields(next) == Some((name, path))
+            && !next.reviewing && !next.can_confirm,
+        "discard" => same && !next.editing && !next.reviewing && !next.dirty,
+        "edit" => same && restore_fields(next).is_some() && !next.reviewing,
+        "refresh" => same && restore_fields(next) == Some((name, path))
+            && next.reviewing == old.reviewing && next.review_id == old.review_id,
+        _ => !old.dirty && !old.reviewing,
+    }
 }
 
 fn language(ui: &DeskWindow) -> &'static str {
@@ -362,6 +483,8 @@ impl KnowledgeHost {
     pub(super) fn handle(&mut self, ui: &DeskWindow, worker: &mut Worker, op: &str, value: &str) -> bool {
         if let Some(id) = op.strip_prefix("field-") {
             let valid_field = self.snapshot.as_ref().is_some_and(|s| s.editing
+                && (restore_fields(s).is_none() || (!s.reviewing
+                    && self.pending.as_ref().is_none_or(|p| p.action == "edit")))
                 && s.fields.iter().any(|f| f.id == id && !f.readonly));
             if !self.suspended && valid_field && valid_edit(id, value) {
                 self.edits.insert(id.into(), value.into());
@@ -374,7 +497,7 @@ impl KnowledgeHost {
             return true;
         }
         let Some(action) = op.strip_prefix("knowledge-") else { return false };
-        if !matches!(action, "refresh" | "game" | "new-game" | "section" | "search" | "filter"
+        if !matches!(action, "refresh" | "game" | "new-game" | "restore-game" | "section" | "search" | "filter"
             | "page" | "select" | "new" | "save" | "discard" | "review-delete" | "locate"
             | "preview-import" | "review-export" | "select-step" | "review-restore" | "confirm"
             | "cancel-review" | "fields" | "new-field" | "review-delete-field" | "profiles"
@@ -397,6 +520,13 @@ impl KnowledgeHost {
             super::notice(ui, if self.suspended { "draft" } else { "busy" });
             return true;
         }
+        if (action == "filter" && !matches!(value, "0" | "1"))
+            || (matches!(action, "new-game" | "restore-game") && self.snapshot.is_none())
+            || self.snapshot.as_ref().is_some_and(|s| !restore_request(s, action, value, !self.edits.is_empty()))
+        {
+            super::notice(ui, "failed");
+            return true;
+        }
         let in_changes = self.snapshot.as_ref().is_some_and(|s| s.section == 5);
         if in_changes || (action == "section" && value == "5") {
             if self.dirty() || !self.snapshot.as_ref().is_some_and(|s| change_request(s, action, value)) {
@@ -417,7 +547,12 @@ impl KnowledgeHost {
                 reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok()).filter(valid)
             } else { None };
             let decoded = decoded.filter(|next| {
-                if !change_reply_allowed(self.snapshot.as_ref(), &request.action, &request.value, next) { return false; }
+                if !change_reply_allowed(self.snapshot.as_ref(), &request.action, &request.value, next)
+                    || !restore_reply_allowed(self.snapshot.as_ref(), &request.action, next) { return false; }
+                if matches!(request.action.as_str(), "new-game" | "restore-game") {
+                    return request.value.is_empty() && self.snapshot.as_ref()
+                        .is_some_and(|old| game_start_reply(old, &request.action, next));
+                }
                 let previous = self.game_id();
                 if request.action == "game" {
                     next.game_id == request.value
@@ -573,6 +708,169 @@ mod tests {
         editing.section = 4;
         assert!(change_reply_allowed(Some(&latest), "section", "4", &editing));
     }
+    fn restore_snapshot(name: &str, path: &str) -> Snapshot {
+        let mut s = audit_snapshot(0, &[], false);
+        s.section = 0;
+        s.game_id.clear();
+        s.editing = true;
+        let field = |id: &str, value: &str| Field {
+            id: id.into(), label: id.into(), kind: "text".into(), value: value.into(),
+            mandatory: true, readonly: false, type_label: String::new(), help: String::new(),
+            error: String::new(), choices: Vec::new(),
+        };
+        s.fields = vec![field("game-name", name), field("restore-path", path)];
+        s.dirty = !name.is_empty() || !path.is_empty();
+        s.can_save = !name.is_empty() && !path.is_empty();
+        s
+    }
+
+    #[test]
+    fn restore_game_can_start_without_a_selected_game_and_never_uses_audit_rows() {
+        let mut empty = audit_snapshot(0, &[], false);
+        empty.section = 0;
+        empty.games.clear();
+        empty.game_id.clear();
+        let mut editor = restore_snapshot("", "");
+        editor.games.clear();
+        editor.game_id.clear();
+        assert!(restore_request(&empty, "restore-game", "", false));
+        assert!(!restore_request(&empty, "restore-game", "42", false));
+        assert!(!restore_request(&empty, "restore-game", "", true));
+        assert!(restore_reply_allowed(Some(&empty), "restore-game", &editor));
+        assert!(!restore_reply_allowed(None, "restore-game", &editor));
+        let mut changes = audit_snapshot(0, &[42], false);
+        assert!(change_request(&changes, "restore-game", ""));
+        assert!(!change_request(&changes, "restore-game", "42"));
+        changes.dirty = true;
+        assert!(!change_request(&changes, "restore-game", ""));
+        editor.game_id = "b".repeat(32);
+        assert!(!restore_reply_allowed(Some(&empty), "restore-game", &editor));
+    }
+
+    #[test]
+    fn restore_confirmation_binds_preview_and_preserves_existing_games() {
+        let name = "New game";
+        let path = "/local/knowledge.json";
+        let mut preview = restore_snapshot(name, path);
+        preview.reviewing = true;
+        preview.can_confirm = true;
+        preview.review_id = "c".repeat(32);
+        let new_id = "d".repeat(32);
+        preview.review_lines = vec![
+            "Create a separate game. Workspace changes, training, permissions and video are not copied.".into(),
+            format!("Original game ID · {}", "a".repeat(32)), format!("Backup source · {path}"),
+            format!("Game name · {name}"), format!("New game ID · {new_id}"),
+            format!("Backup SHA-256 · {}", "b".repeat(64)), "Manual records · 2".into(),
+            "Catalogue records · 1".into(), "Binding profiles · 0".into()];
+        assert!(restore_request(&preview, "confirm", &preview.review_id, false));
+        assert!(!restore_request(&preview, "confirm", "wrong", false));
+        assert!(!restore_request(&preview, "confirm", &preview.review_id, true));
+        assert!(!restore_request(&preview, "restore-game", "", false));
+        let mut next = preview.clone();
+        next.section = 0;
+        next.game_id = new_id.clone();
+        next.games.push(Game { id: new_id.clone(), title: name.into() });
+        next.editing = false;
+        next.dirty = false;
+        next.can_save = false;
+        next.reviewing = false;
+        next.can_confirm = false;
+        next.review_id.clear();
+        next.review_lines.clear();
+        next.fields.clear();
+        assert!(restore_reply_allowed(Some(&preview), "confirm", &next));
+        let mut bad = next.clone();
+        bad.games[0].title = "Changed".into();
+        assert!(!restore_reply_allowed(Some(&preview), "confirm", &bad));
+        bad = next.clone();
+        bad.game_id = preview.game_id.clone();
+        assert!(!restore_reply_allowed(Some(&preview), "confirm", &bad));
+        bad = next.clone();
+        bad.game_id = "e".repeat(32);
+        bad.games[1].id = bad.game_id.clone();
+        assert!(!restore_reply_allowed(Some(&preview), "confirm", &bad));
+        let mut stale = preview.clone();
+        stale.review_lines.retain(|line| !line.contains(path));
+        assert!(!restore_request(&stale, "confirm", &stale.review_id, false));
+        let mut cancelled = preview.clone();
+        cancelled.reviewing = false;
+        cancelled.can_confirm = false;
+        cancelled.review_id.clear();
+        cancelled.review_lines.clear();
+        assert!(restore_reply_allowed(Some(&preview), "cancel-review", &cancelled));
+        assert!(!restore_reply_allowed(Some(&preview), "cancel-review", &next));
+        assert!(!restore_request(&cancelled, "section", "5", false));
+        assert!(restore_request(&cancelled, "discard", "", false));
+        assert!(!restore_request(&cancelled, "save", "", true));
+    }
+
+    #[test]
+    fn game_start_clears_only_the_selection_and_keeps_the_registry() {
+        let mut selected = audit_snapshot(0, &[], false);
+        selected.section = 0;
+        let mut changes = selected.clone();
+        changes.section = 5;
+        let restore = restore_snapshot("", "");
+        let mut new_game = restore.clone();
+        new_game.fields.pop();
+        for (action, editor) in [("new-game", &new_game), ("restore-game", &restore)] {
+            assert!(restore_request(&selected, action, "", false));
+            assert!(change_reply_allowed(Some(&changes), action, "", editor));
+            assert!(restore_reply_allowed(Some(&selected), action, editor));
+            assert!(!restore_reply_allowed(None, action, editor));
+            let mut bad = editor.clone();
+            bad.game_id = selected.game_id.clone();
+            assert!(!restore_reply_allowed(Some(&selected), action, &bad));
+            bad.game_id = "b".repeat(32);
+            assert!(!change_reply_allowed(Some(&changes), action, "", &bad));
+            bad = editor.clone();
+            bad.games[0].title = "Replaced".into();
+            assert!(!restore_reply_allowed(Some(&selected), action, &bad));
+            bad = editor.clone();
+            bad.games[0].id = "b".repeat(32);
+            assert!(!change_reply_allowed(Some(&changes), action, "", &bad));
+        }
+        selected.game_id = "b".repeat(32);
+        assert!(!restore_reply_allowed(Some(&selected), "restore-game", &restore));
+        assert!(!restore_reply_allowed(Some(&selected), "new-game", &new_game));
+    }
+
+    #[test]
+    fn restore_preview_uses_exact_ordered_localized_fields() {
+        let mut s = restore_snapshot("New game", "/local/knowledge.json");
+        s.reviewing = true;
+        s.can_confirm = true;
+        s.review_id = "c".repeat(32);
+        let source = "a".repeat(32);
+        let target = "d".repeat(32);
+        s.review_lines = vec![
+            "Create a separate game. Workspace changes, training, permissions and video are not copied.".into(),
+            format!("Original game ID · {source}"), "Backup source · /local/knowledge.json".into(),
+            "Game name · New game".into(), format!("New game ID · {target}"),
+            format!("Backup SHA-256 · {}", "b".repeat(64)), "Manual records · 2".into(),
+            "Catalogue records · 1".into(), "Binding profiles · 0".into(),
+        ];
+        assert_eq!(restore_preview_id(&s), Some(target.as_str()));
+        for wrong in [format!("New game ID · {source}"), format!("New game ID · {target}0"),
+            format!("New game ID · /local/{target}"), format!("Original game ID · {target}")] {
+            let mut bad = s.clone();
+            bad.review_lines[4] = wrong;
+            assert!(restore_preview_id(&bad).is_none());
+        }
+        let mut bad = s.clone();
+        bad.review_lines.swap(1, 4);
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s.clone();
+        bad.review_lines[2] = format!("Backup source · /local/{target}.json");
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s.clone();
+        bad.review_lines[3] = "Game name · Other".into();
+        assert!(restore_preview_id(&bad).is_none());
+        bad = s;
+        bad.review_lines[4] = format!("New game ID · {}", "a".repeat(32));
+        assert!(restore_preview_id(&bad).is_none());
+    }
+
     #[test]
     fn ids_preserve_portable_record_names_without_widening_game_ids() {
         assert!(item_id("card.v1-2"));

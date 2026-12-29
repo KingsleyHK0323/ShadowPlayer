@@ -1,3 +1,4 @@
+// OpenAI-Codex_RestorePanelY
 // OpenAI-Codex_KnowledgeUI53
 // Game knowledge is a view of caller-owned data. The caller validates all requests,
 // preserves drafts on navigation, and supplies localized field labels and values.
@@ -51,6 +52,7 @@ component FieldInput inherits Rectangle {
     in property <string> value;
     in property <bool> enabled: true;
     in property <bool> multiline: false;
+    in property <bool> initial-focus: false;
     callback edited(string);
     min-height: root.multiline ? 100px : 44px;
     background: #101a21;
@@ -68,6 +70,7 @@ component FieldInput inherits Rectangle {
         wrap: word-wrap;
         read-only: !root.enabled;
         accessible-label: root.label;
+        init => { if (root.initial-focus && root.enabled) { input.focus(); } }
         edited => { if (root.enabled) { root.edited(self.text); } }
     }
 }
@@ -89,6 +92,7 @@ component FieldInput inherits Rectangle {
      in property <string> caption;
      in property <bool> available: true;
      in property <bool> primary: false;
+     in property <bool> selected: false;
      in property <bool> initial-focus: false;
      in property <bool> can-dismiss: false;
      callback invoke();
@@ -98,6 +102,7 @@ component FieldInput inherits Rectangle {
      enabled: root.available;
      accessible-role: button;
      accessible-label: root.caption;
+     accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
      min-height: max(44px, action-text.preferred-height + 16px);
      preferred-height: self.min-height;
      function take-focus() {
@@ -134,9 +139,9 @@ component FieldInput inherits Rectangle {
      }
      Rectangle {
          background: !root.available ? #182027 : hit.pressed || root.down-key != "" ? #31515a :
-             hit.has-hover ? #24343d : root.primary ? #8eeaf1 : #141c22;
+             hit.has-hover ? #24343d : root.primary ? #8eeaf1 : root.selected ? #1a3038 : #141c22;
          border-width: root.has-focus ? 2px : 1px;
-         border-color: root.has-focus ? #eef5fa : #354650;
+         border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
          border-radius: 5px;
      }
      action-text := Text {
@@ -156,6 +161,67 @@ component FieldInput inherits Rectangle {
          clicked => { root.down-key = ""; root.focus(); root.invoke(); }
      }
  }
+// Responsive section links retain their focus scopes when the available width changes.
+// OpenAI-Codex_RestorePanelY
+component KnowledgeSections inherits Rectangle {
+    in property <int> section;
+    in property <bool> available;
+    callback choose(int);
+    property <bool> stacked: self.width < 520px;
+    min-height: steps-link.y + steps-link.height;
+    preferred-height: self.min-height;
+    background: transparent;
+    data-link := KnowledgeAction {
+        x: 0px; y: 0px;
+        width: root.stacked ? root.width : max(1px, (root.width - 8px) / 3);
+        height: self.preferred-height;
+        caption: Desk.tx("Data", "Data", "資料", "資料", "数据");
+        available: root.available;
+        selected: root.section == 0;
+        invoke => { root.choose(0); }
+    }
+    bindings-link := KnowledgeAction {
+        x: root.stacked ? 0px : data-link.width + 4px;
+        y: root.stacked ? data-link.height + 4px : 0px;
+        width: data-link.width;
+        height: self.preferred-height;
+        caption: Desk.tx("Bindings", "Bindings", "按鍵配置", "按鍵配置", "按键配置");
+        available: root.available;
+        selected: root.section == 1;
+        invoke => { root.choose(1); }
+    }
+    catalogue-link := KnowledgeAction {
+        x: root.stacked ? 0px : bindings-link.x + bindings-link.width + 4px;
+        y: root.stacked ? bindings-link.y + bindings-link.height + 4px : 0px;
+        width: data-link.width;
+        height: self.preferred-height;
+        caption: Desk.tx("Catalogue", "Catalogue", "圖鑑", "圖鑑", "图鉴");
+        available: root.available;
+        selected: root.section == 2;
+        invoke => { root.choose(2); }
+    }
+    transfer-link := KnowledgeAction {
+        x: 0px;
+        y: root.stacked ? catalogue-link.y + catalogue-link.height + 4px :
+            max(data-link.height, max(bindings-link.height, catalogue-link.height)) + 4px;
+        width: root.stacked ? root.width : max(1px, (root.width - 4px) / 2);
+        height: self.preferred-height;
+        caption: Desk.tx("Import / export", "Import / export", "匯入／匯出", "匯入／匯出", "导入／导出");
+        available: root.available;
+        selected: root.section == 3;
+        invoke => { root.choose(3); }
+    }
+    steps-link := KnowledgeAction {
+        x: root.stacked ? 0px : transfer-link.width + 4px;
+        y: root.stacked ? transfer-link.y + transfer-link.height + 4px : transfer-link.y;
+        width: transfer-link.width;
+        height: self.preferred-height;
+        caption: Desk.tx("Game data steps", "Game data steps", "遊戲資料步驟", "遊戲資料步驟", "游戏数据步骤");
+        available: root.available;
+        selected: root.section == 4;
+        invoke => { root.choose(4); }
+    }
+}
 export component GameKnowledge inherits Rectangle {
     in property <[KnowledgeGame]> games;
     in property <string> game-id;
@@ -209,7 +275,7 @@ export component GameKnowledge inherits Rectangle {
             if !root.reviewing : VerticalLayout {
                 spacing: 10px;
                 KnowledgeAction {
-                    caption: Desk.tx("Choose a game", "Choose a game", "選擇遊戲", "選擇遊戲", "选择游戏") + " · " + root.game-id;
+                    caption: Desk.tx("Choose a game", "Choose a game", "選擇遊戲", "選擇遊戲", "选择游戏") + (root.game-id == "" ? "" : " · " + root.game-id);
                     available: !root.locked;
                     initial-focus: root.return-pending;
                     focus-requested => { root.return-pending = false; }
@@ -220,25 +286,24 @@ export component GameKnowledge inherits Rectangle {
                     DeskButton {
                         caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
                         enabled: !root.locked;
-                        activated => { root.request("new-game", ""); root.games-open = false; }
+                        activated => { root.games-open = false; root.request("new-game", ""); }
                     }
-                    for game in root.games : DeskButton {
+                    DeskButton {
+                         caption: Desk.tx("Create game from backup", "Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏");
+                         enabled: !root.locked && !root.dirty && !root.editing;
+                         activated => { root.games-open = false; root.request("restore-game", ""); }
+                     }
+                     for game in root.games : KnowledgeAction {
                         caption: game.title + " · " + game.id;
                         selected: game.id == root.game-id;
-                        enabled: !root.locked;
-                        activated => { root.request("game", game.id); root.games-open = false; }
+                        available: !root.locked;
+                        invoke => { root.games-open = false; root.return-pending = true; root.request("game", game.id); }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 4px;
-                    DeskButton { caption: Desk.tx("Data", "Data", "資料", "資料", "数据"); enabled: !root.locked; selected: root.section == 0; activated => { root.request("section", "0"); } }
-                    DeskButton { caption: Desk.tx("Bindings", "Bindings", "按鍵配置", "按鍵配置", "按键配置"); enabled: !root.locked; selected: root.section == 1; activated => { root.request("section", "1"); } }
-                    DeskButton { caption: Desk.tx("Catalogue", "Catalogue", "圖鑑", "圖鑑", "图鉴"); enabled: !root.locked; selected: root.section == 2; activated => { root.request("section", "2"); } }
-                }
-                HorizontalLayout {
-                    spacing: 4px;
-                    DeskButton { caption: Desk.tx("Import / export", "Import / export", "匯入／匯出", "匯入／匯出", "导入／导出"); enabled: !root.locked; selected: root.section == 3; activated => { root.request("section", "3"); } }
-                    DeskButton { caption: Desk.tx("Game data steps", "Game data steps", "遊戲資料步驟", "遊戲資料步驟", "游戏数据步骤"); enabled: !root.locked; selected: root.section == 4; activated => { root.request("section", "4"); } }
+                KnowledgeSections {
+                    section: root.section;
+                    available: !root.locked;
+                    choose(index) => { root.request("section", "\{index}"); }
                 }
                 // The audit history is separate from restorable game-data steps.
                 DeskButton {
@@ -279,18 +344,18 @@ export component GameKnowledge inherits Rectangle {
                         spacing: 4px;
                         DeskButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: root.filter == 0; enabled: !root.locked; activated => { root.filter = 0; root.request("filter", "0"); } }
                         DeskButton { caption: Desk.tx("Manual", "Manual", "手動", "手動", "手动"); selected: root.filter == 1; enabled: !root.locked; activated => { root.filter = 1; root.request("filter", "1"); } }
-                        DeskButton { caption: Desk.tx("Samples", "Samples", "樣本", "樣本", "样本"); selected: root.filter == 2; enabled: !root.locked; activated => { root.filter = 2; root.request("filter", "2"); } }
+
                     }
                     if root.section == 1 : BodyText { value: Desk.tx("Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "Choose a profile, combination, short or long press, and input device. Open a conflict to locate the other binding.", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "選擇配置、組合、短按或長按及輸入裝置。開啟衝突可定位另一項配置。", "选择配置、组合、短按或长按及输入设备。打开冲突可定位另一项配置。"); }
                     if root.section == 2 : BodyText { value: Desk.tx("ID · version · cost · effect · trigger", "ID · version · cost · effect · trigger", "識別碼 · 版本 · 費用 · 效果 · 觸發", "識別碼 · 版本 · 費用 · 效果 · 觸發", "标识 · 版本 · 费用 · 效果 · 触发"); }
                     if root.rows.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
                     for row in root.rows : VerticalLayout {
                         spacing: 3px;
-                        DeskButton {
+                        KnowledgeAction {
                             caption: row.title + " · " + row.id;
                             selected: row.id == root.selected-id;
-                            enabled: !root.locked;
-                            activated => { root.request("select", row.id); }
+                            available: !root.locked;
+                            invoke => { root.request("select", row.id); }
                         }
                         if row.id == root.selected-id : BodyText { value: row.origin + " · " + row.detail; }
                         if row.id == root.selected-id && root.section == 1 && root.view == 0 : BodyText {
@@ -345,6 +410,9 @@ export component GameKnowledge inherits Rectangle {
                             BodyText { value: field.label + (field.mandatory ? " · " + Desk.tx("Required", "Required", "必填", "必填", "必填") : ""); }
                             if field.type-label != "" : BodyText { value: field.type-label; }
                             if field.help != "" : BodyText { value: field.help; }
+                             if field.id == "restore-path" : BodyText {
+                                 value: Desk.tx("Choose a JSON backup in the current workspace. Save changes opens a review. Confirm to create a separate game with a new ID. Training, permissions, videos and workspace steps are not copied.", "Choose a JSON backup in the current workspace. Save changes opens a review. Confirm to create a separate game with a new ID. Training, permissions, videos and workspace steps are not copied.", "請選擇目前工作區內的 JSON 備份。儲存變更後會先預覽，確認後才以新識別碼建立獨立遊戲。訓練、權限、影片及工作區步驟不會複製。", "請選擇目前工作區內的 JSON 備份。儲存變更後會先預覽，確認後才以新識別碼建立獨立遊戲。訓練、權限、影片及工作區步驟不會複製。", "请选择当前工作区内的 JSON 备份。保存更改后会先预览，确认后才用新标识创建独立游戏。训练、权限、视频和工作区步骤不会复制。");
+                             }
                             if field.kind == "choice" : VerticalLayout {
                                 spacing: 3px;
                                 for choice in field.choices : DeskButton {
@@ -359,6 +427,7 @@ export component GameKnowledge inherits Rectangle {
                                 value: field.value;
                                 multiline: field.kind == "multiline";
                                 enabled: !root.locked && !field.readonly;
+                                 initial-focus: field.id == "game-name";
                                 edited(value) => { root.field-edited(field.id, value); }
                             }
                             if field.error != "" : BodyText { value: field.error; warning: true; }
@@ -399,11 +468,11 @@ export component GameKnowledge inherits Rectangle {
                         value: Desk.tx("Select a game-data step to preview a restore.", "Select a game-data step to preview a restore.", "選取遊戲資料步驟以預覽還原。", "選取遊戲資料步驟以預覽還原。", "选择游戏数据步骤以预览恢复。");
                     }
                     if root.steps.length == 0 : BodyText { value: Desk.tx("No game-data steps", "No game-data steps", "沒有遊戲資料步驟", "沒有遊戲資料步驟", "没有游戏数据步骤"); }
-                    for step in root.steps : DeskButton {
+                    for step in root.steps : KnowledgeAction {
                         caption: step.title + " · " + step.detail;
                         selected: root.selected-step == step.id;
-                        enabled: !root.locked;
-                        activated => { root.request("select-step", step.id); }
+                        available: !root.locked;
+                        invoke => { root.request("select-step", step.id); }
                     }
                     HorizontalLayout {
                         spacing: 6px;

@@ -1,4 +1,5 @@
 //! OpenAI-Codex_MomentHostX
+//! OpenAI-Codex_InventoryHostY
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
 //! OpenAI-Codex_BatchHost52
@@ -242,6 +243,7 @@ pub(super) struct StopJob { pub job_id: String, pub kind: StopKind }
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct View {
     pub clips: Vec<Clip>, pub masks: Vec<Entry>, pub observations: Vec<Entry>, pub moments: Vec<Moment>, pub configurations: Vec<Entry>,
+    pub reference_pending: i32, pub reference_suggestion: String,
     pub catalog: Vec<Entry>, pub sync_maps: Vec<Entry>, pub storage_items: Vec<Storage>,
     #[serde(deserialize_with = "required_evidence")]
     pub selected_evidence: Option<SelectedEvidence>,
@@ -254,6 +256,16 @@ pub(super) struct View {
     pub can_cancel: bool, pub can_review: bool, pub can_configure: bool, pub can_transfer: bool,
     pub can_relink: bool, pub can_unlink: bool, pub can_clear_cache: bool, pub can_delete_original: bool,
     #[serde(flatten)] pub extra: BTreeMap<String, Value>,
+}
+
+// A suggestion is a filename for manual entry, never a path or a capability.
+fn reference_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', ':']) { return false; }
+    #[cfg(windows)]
+    let path = format!("C:\\{name}");
+    #[cfg(not(windows))]
+    let path = format!("/{name}");
+    crate::worker::batch_video_path_key(&path).is_some()
 }
 
 fn index_ok(index: i32, len: usize) -> bool { index == -1 || (index >= 0 && (index as usize) < len) }
@@ -281,7 +293,12 @@ pub(super) fn hex(value: &str, size: usize) -> bool {
 impl View {
     pub fn parse(value: Value) -> Option<Self> {
         let v: Self = serde_json::from_value(value).ok()?;
-        if !v.verified || !v.position.is_finite() || !(0.0..=1.0).contains(&v.position)
+        if v.reference_pending < -1
+            || (!v.reference_suggestion.is_empty()
+                && (v.reference_pending <= 0 || !reference_name(&v.reference_suggestion)))
+            || (v.reference_pending != 0 && (v.can_delete_original
+                || v.storage_items.iter().any(|r| r.references.parse::<u64>().is_ok())))
+            || !v.verified || !v.position.is_finite() || !(0.0..=1.0).contains(&v.position)
             || !v.progress.is_finite() || !(0.0..=1.0).contains(&v.progress)
             || [v.clips.len(), v.masks.len(), v.observations.len(), v.configurations.len(),
                 v.catalog.len(), v.sync_maps.len(), v.storage_items.len()].iter().any(|n| *n > 4096)
@@ -358,7 +375,12 @@ impl View {
     }
 
     pub(super) fn cleanup_allowed(&self) -> bool {
-        !self.recovery_manual() && self.storage_recoveries.is_empty()
+        self.reference_pending == 0 && !self.recovery_manual() && self.storage_recoveries.is_empty()
+    }
+
+    pub(super) fn clear_reference(ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        s.set_v_reference_pending(-1); s.set_v_reference_suggestion("".into());
     }
 
     pub(super) fn paint_recovery(&self, ui: &DeskWindow) {
@@ -393,6 +415,7 @@ impl View {
             || self.clip_index != fresh.clip_index || self.storage_index != fresh.storage_index
             || self.observation_index != fresh.observation_index || self.observations != fresh.observations
             || self.selected_evidence != fresh.selected_evidence || self.moments != fresh.moments
+            || self.reference_pending != fresh.reference_pending || self.reference_suggestion != fresh.reference_suggestion
             || selection(self) != selection(fresh)
             || self.region_authorized != fresh.region_authorized
             || self.extra.get("area_revision") != fresh.extra.get("area_revision")
@@ -449,6 +472,8 @@ impl View {
         s.set_v_can_configure(self.can_configure); s.set_v_can_transfer(self.can_transfer); s.set_v_can_relink(self.can_relink);
         let known = usize::try_from(self.storage_index).ok().and_then(|i| self.storage_items.get(i)).is_some_and(storage_known);
         self.paint_recovery(ui);
+        s.set_v_reference_pending(self.reference_pending);
+        s.set_v_reference_suggestion(self.reference_suggestion.as_str().into());
         s.set_v_can_unlink(known && self.cleanup_allowed() && self.can_unlink);
         s.set_v_can_clear_cache(known && self.cleanup_allowed() && self.can_clear_cache);
         s.set_v_can_delete_original(known && self.cleanup_allowed() && self.can_delete_original);

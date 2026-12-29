@@ -1,3 +1,4 @@
+// OpenAI-Codex_InventoryHostY
 //! OpenAI-Codex_MomentHostX
 //! Local video host. The shared engine owns evidence and persistence.
 //! OpenAI-Codex_VideoHost52
@@ -460,9 +461,64 @@ struct BatchWork {
 struct BatchCommit {
     draft: String, output: batch::BatchOutput, prior: Vec<(String, String, String)>,
 }
+// The selected registered clip is a context anchor, not the file being checked.
+#[derive(Clone, PartialEq, Eq)]
+struct ReferenceTarget {
+    index: i32, clip: String, path: String, digest: String, pending: i32, revision: Option<i64>,
+}
+
+fn reference_target(v: &View) -> Option<ReferenceTarget> {
+    if v.status_code != view::StatusCode::Ready || v.busy || v.paused || !v.stop_jobs.is_empty()
+        || v.extra.contains_key("confirmation") || v.extra.get("review_stage").and_then(Value::as_i64) != Some(0)
+        || v.manual_recovery_required || !v.storage_recoveries.is_empty() || v.reference_pending <= 0
+    { return None; }
+    let i = usize::try_from(v.storage_index).ok()?;
+    let row = v.storage_items.get(i)?;
+    if !view::storage_identity(row) || v.clips.get(i)?.path != row.path { return None; }
+    Some(ReferenceTarget { index:v.storage_index, clip:row.title.clone(), path:row.path.clone(),
+        digest:row.clip_sha256.clone(), pending:v.reference_pending, revision:scope_revision(v) })
+}
+
+fn reference_payload(edits: &Edits) -> Option<Value> {
+    local_video_path(&edits.transfer_path)?;
+    Some(json!({"path":edits.transfer_path}))
+}
+
+// A check can only reduce the outstanding count. It cannot replace a source,
+// change selection, or introduce a confirmation or a write capability.
+fn reference_reply(old: &View, fresh: &View, target: &ReferenceTarget) -> bool {
+    reference_target(old).as_ref() == Some(target)
+        && fresh.status_code == view::StatusCode::Ready && fresh.verified && !fresh.busy && !fresh.paused
+        && fresh.stop_jobs.is_empty() && fresh.storage_recoveries.is_empty() && !fresh.manual_recovery_required
+        && !fresh.extra.contains_key("confirmation")
+        && fresh.extra.get("review_stage").and_then(Value::as_i64) == Some(0)
+        && fresh.reference_pending == target.pending - 1
+        && !fresh.can_pause && !fresh.can_resume && !fresh.can_cancel
+        && !["job", "job_control", "preview_job", "size_job"].iter().any(|k| fresh.extra.contains_key(*k))
+        && (!fresh.can_edit || old.can_edit) && (!fresh.can_analyze || old.can_analyze)
+        && (!fresh.can_review || old.can_review) && (!fresh.can_configure || old.can_configure)
+        && (!fresh.can_transfer || old.can_transfer) && (!fresh.can_relink || old.can_relink)
+        && (!fresh.region_authorized || old.region_authorized)
+        && (!fresh.can_delete_original || (fresh.reference_pending == 0
+            && usize::try_from(fresh.storage_index).ok().and_then(|i| fresh.storage_items.get(i))
+                .is_some_and(|r| view::storage_known(r) && r.references == "1")))
+        && fresh.storage_index == target.index && fresh.clip_index == old.clip_index
+        && fresh.mask_index == old.mask_index && fresh.observation_index == old.observation_index
+        && fresh.configuration_index == old.configuration_index && fresh.catalog_index == old.catalog_index
+        && fresh.sync_index == old.sync_index && fresh.selected_evidence == old.selected_evidence
+        && fresh.moments == old.moments && fresh.region_authorized == old.region_authorized
+        && scope_revision(fresh) == target.revision
+        && fresh.storage_items.len() == old.storage_items.len()
+        && old.storage_items.iter().zip(&fresh.storage_items).all(|(a,b)|
+            a.title == b.title && a.path == b.path && a.clip_sha256 == b.clip_sha256)
+        && old.clips.iter().zip(&fresh.clips).all(|(a,b)|
+            a.path == b.path && a.start == b.start && a.end == b.end)
+}
+
 struct Pending {
     id: u64, context: Context, epoch: u64, action: String, value: String, edits: Edits,
     write: bool, fingerprint: Option<(Purpose, String, String, String)>, job: Option<Job>,
+    reference: Option<ReferenceTarget>,
     confirmation: Option<String>, storage_review: Option<StorageReview>, release: bool,
     batch: Option<BatchCommit>, observation: Option<ObservationTarget>, lang: i32, ingest_times: Vec<u64>, ingest_metrics: Vec<(u16, Option<i32>, Option<i32>)>,
 }
@@ -670,7 +726,7 @@ impl VideoHost {
     pub(super) fn engine_revoked(&mut self, ui: &DeskWindow) -> bool {
         if !self.revoke_required() { return false; }
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
-        View::paint_moments(ui, &[]);
+        View::paint_moments(ui, &[]); View::clear_reference(ui);
         self.pending = None; self.invalid_review_id = None; self.releases.clear(); self.revoke_needed = false;
         self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
         self.observation_clear_needed = false; self.observation_lang = None;
@@ -1038,7 +1094,7 @@ impl VideoHost {
         self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
         self.preview_result = None; self.seek = None; self.needs_enter = false;
         self.faulted = true; self.revoke_needed = true; self.refresh_after_release = None;
-        View::clear_recovery(ui);
+        View::clear_recovery(ui); View::clear_reference(ui);
         if let Some(base) = &self.baseline { self.dirty = !same_draft(base, &Edits::read(ui)); }
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
@@ -1168,6 +1224,7 @@ impl VideoHost {
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
         self.retire();
+        View::clear_reference(ui);
         self.view = None; self.grant = None; self.bound.clear(); self.last_frame = None;
         self.review_evidence.clear(); self.decoded_evidence.clear(); self.observation_scope = None;
         self.observation_clear_needed = false; self.observation_lang = None; View::clear_evidence(ui);
@@ -1388,6 +1445,7 @@ impl VideoHost {
         self.clear_moment(ui);
         self.invalidate_observation(ui);
         self.cancel_batch();
+        if self.pending.as_ref().is_some_and(|p| p.reference.is_some()) { self.revoke_needed = true; }
         if self.size_state == 1 { self.stop_size(); }
         if matches!(self.play_state, 1..=3) { self.stop_playback(ui, 0); }
         self.invalidate_pending_review();
@@ -1415,8 +1473,9 @@ impl VideoHost {
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
         self.clear_moment(ui); self.published_moments.clear(); self.moment_lang = None;
         View::paint_moments(ui, &[]);
-        View::clear_recovery(ui);
+        View::clear_recovery(ui); View::clear_reference(ui);
         self.epoch = self.epoch.wrapping_add(1);
+        if self.pending.as_ref().is_some_and(|p| p.reference.is_some()) { self.revoke_needed = true; }
         self.refresh_after_release = None;
         self.stop_size(); self.stop_playback(ui, 0);
         if let Some(r) = self.review.take() { self.release(r.context, r.epoch, r.edits, "cancel-review", r.token); }
@@ -1481,7 +1540,7 @@ impl VideoHost {
             "language":view::language(ui), "game_id":context.game, "payload":payload});
         let Ok(id) = worker.submit("workspace_video", params) else { Self::error(ui); return false; };
         self.pending = Some(Pending { id, context, epoch:self.epoch, action:action.into(),
-            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![] });
+            value:value.into(), edits, write, fingerprint, job, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None });
         true
     }
 
@@ -1542,6 +1601,26 @@ impl VideoHost {
         }
         self.links = links;
         self.render_links(ui);
+    }
+    fn reference_current(&self, ui: &DeskWindow, target: &ReferenceTarget) -> bool {
+        !self.faulted && !self.revoke_needed && self.review.is_none()
+            && self.context.as_ref() == Context::read(ui).as_ref()
+            && ui.global::<Studio>().get_v_storage_index() == target.index
+            && self.view.as_ref().and_then(reference_target).as_ref() == Some(target)
+            && self.bound.iter().any(|g| Some(&g.context) == self.context.as_ref()
+                && g.clip == target.clip && g.path == target.path && g.digest == target.digest)
+    }
+
+    fn begin_reference(&mut self, ui: &DeskWindow, worker: &mut Worker) -> bool {
+        let Some(target) = self.view.as_ref().and_then(reference_target)
+            .filter(|t| self.reference_current(ui, t)) else { Self::error(ui); return false; };
+        let edits = Edits::read(ui);
+        // This is lexical validation only. The service resolves the registered
+        // digest and verifies the file after checking the live metadata.
+        let Some(payload) = reference_payload(&edits) else { Self::error(ui); return false; };
+        if !self.submit(ui, worker, "check-reference", "", payload, false, None, None) { return false; }
+        if let Some(p) = self.pending.as_mut() { p.reference = Some(target); }
+        true
     }
     fn begin_fingerprint(&mut self, ui: &DeskWindow, purpose: Purpose) -> bool {
         let Some(context) = self.context.clone() else { return false; };
@@ -1621,7 +1700,7 @@ impl VideoHost {
                 let r = self.releases.pop_front().unwrap();
                 self.pending = Some(Pending { id, context:r.context, epoch:r.epoch, action:r.action.into(),
                     value:r.value, edits:r.edits, write:false, fingerprint:None, job:None,
-                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![] });
+                    confirmation:None, storage_review:None, release:true, batch:None, observation:None, lang:ui.global::<Desk>().get_lang(), ingest_times:vec![], ingest_metrics:vec![], reference:None });
             }
             Err(_) => { self.revoke_needed = true; }
         }
@@ -1720,6 +1799,9 @@ impl VideoHost {
         }
         if action == "draft-changed" {
             let edits = Edits::read(ui);
+            if self.pending.as_ref().is_some_and(|p| p.reference.is_some() && p.edits != edits) {
+                self.revoke_needed = true;
+            }
             if let (Some(grant), Some(v)) = (self.grant.as_ref(), self.view.as_ref()) {
                 let epoch = self.epoch;
                 self.decoded_evidence.retain(|d| d.matches(&grant.context, epoch, grant, &edits, v, d.at_ms));
@@ -1866,6 +1948,9 @@ impl VideoHost {
             "batch-clear" if value.is_empty() => { ui.global::<Studio>().set_v_batch_paths("".into()); }
             "add-clip" => { self.begin_fingerprint(ui, Purpose::Add); }
             "relink" => { self.begin_fingerprint(ui, Purpose::Relink); }
+            "check-reference" if value.is_empty() && !worker.busy() => {
+                self.begin_reference(ui, worker);
+            }
             "export" => {
                 if self.export_uncertain {
                     ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
@@ -2252,6 +2337,10 @@ impl VideoHost {
         let active = Context::read(ui);
         if self.context.is_some() && self.context != active { self.reset(ui); }
         let edits = Edits::read(ui);
+        if self.pending.as_ref().is_some_and(|p| p.reference.as_ref().is_some_and(|t|
+            p.edits != edits || !self.reference_current(ui, t))) {
+            self.revoke_needed = true;
+        }
         if self.observation_scope.as_ref().is_some_and(|old| !same_observation_scope(old, &edits))
             || self.pending.as_ref().is_some_and(|p| p.action == "select-observation"
                 && !same_observation_scope(&p.edits, &edits)) {
@@ -2391,7 +2480,11 @@ impl VideoHost {
                     }
                 } else if let Some(v) = v {
                     let edits_match = p.edits == Edits::read(ui);
-                    if matches!(p.action.as_str(), "select-observation" | "clear-observation")
+                    if p.action == "check-reference" && (!edits_match
+                        || !p.reference.as_ref().is_some_and(|t| self.reference_current(ui, t)
+                            && self.view.as_ref().is_some_and(|old| reference_reply(old, &v, t)))) {
+                        self.revoke_needed = true; Self::error(ui);
+                    } else if matches!(p.action.as_str(), "select-observation" | "clear-observation")
                         && !observation_reply(&p, &v) {
                         self.invalidate_observation(ui); self.revoke_needed = true; Self::error(ui);
                     } else if p.write && (!Self::write_ack(&p, &v) || (!edits_match && p.action != "add-clips")) {
@@ -2407,6 +2500,22 @@ impl VideoHost {
                         if p.action == "ingest" { self.remember_ingest(&p, &v); }
                         if p.action == "save-annotation" { self.remember_annotation(&p, &v); }
                         self.accept_view(ui, &v, &p);
+                        if p.action == "check-reference" {
+                            let lang = ui.global::<Desk>().get_lang();
+                            let message = if v.reference_pending == 0 {
+                                crate::messages::tr(lang,
+                                    "References checked. Export under a new name before reviewing deletion if no independent result exists.",
+                                    "References checked. Export under a new name before reviewing deletion if no independent result exists.",
+                                    "引用已核對。如未有獨立成果，請先以新名稱匯出，再審查刪除。",
+                                    "參照已核對。如尚無獨立成果，請先以新名稱匯出，再審查刪除。",
+                                    "引用已核对。如尚无独立成果，请先以新名称导出，再审查删除。")
+                            } else {
+                                crate::messages::tr(lang, "File reference checked. More references remain.",
+                                    "File reference checked. More references remain.", "檔案引用已核對，仍有其他引用。",
+                                    "檔案參照已核對，仍有其他參照。", "文件引用已核对，仍有其他引用。")
+                            };
+                            ui.global::<Studio>().set_v_status(message);
+                        }
                         if matches!(p.action.as_str(), "save-annotation" | "correct-observation") {
                             self.clear_moment(ui);
                             let s = ui.global::<Studio>();
@@ -2643,10 +2752,9 @@ impl VideoHost {
                 s.set_v_can_transfer(v.can_transfer && !busy); s.set_v_can_relink(v.can_relink && !busy);
                 let known = usize::try_from(v.storage_index).ok().and_then(|i| v.storage_items.get(i))
                     .is_some_and(view::storage_known);
-                s.set_v_can_unlink(known && v.can_unlink && !busy);
-                s.set_v_can_clear_cache(known && v.can_clear_cache && !busy);
-                s.set_v_can_delete_original(known && v.can_delete_original && !busy
-                    && !v.manual_recovery_required && v.storage_recoveries.is_empty());
+                s.set_v_can_unlink(known && v.cleanup_allowed() && v.can_unlink && !busy);
+                s.set_v_can_clear_cache(known && v.cleanup_allowed() && v.can_clear_cache && !busy);
+                s.set_v_can_delete_original(known && v.cleanup_allowed() && v.can_delete_original && !busy);
             }
             let current = Edits::read(ui);
             if self.review.as_ref().is_some_and(|r| r.edits != current) {
@@ -2708,6 +2816,7 @@ mod tests {
             "catalog_index":-1,"sync_index":-1,"storage_index":0,"position":0.0,"time_label":"",
             "region_summary":"","region_authorized":false,"status":"","status_code":"confirm","selected_evidence":null,
             "storage_recoveries":[],"manual_recovery_required":false,"stop_jobs":[],
+            "reference_pending":0,"reference_suggestion":"",
             "progress_label":"","progress":0.0
         }).as_object().unwrap().clone());
         value.as_object_mut().unwrap().extend(json!({
@@ -2724,6 +2833,90 @@ mod tests {
         }).as_object().unwrap().clone());
         value
     }
+    fn reference_fixture() -> Value {
+        let mut value = storage_value(1, &"c".repeat(32));
+        value.as_object_mut().unwrap().remove("confirmation");
+        value["status_code"] = json!("ready");
+        value["review_stage"] = json!(0);
+        value["area_revision"] = json!(7);
+        value["reference_pending"] = json!(2);
+        value["reference_suggestion"] = json!("other.mp4");
+        value["storage_items"][0]["references"] = json!("Unknown");
+        value["can_delete_original"] = json!(false);
+        value
+    }
+
+    #[test]
+    fn reference_view_requires_typed_count_and_safe_basename() {
+        let base = reference_fixture();
+        let view = View::parse(base.clone()).unwrap();
+        assert_eq!(view.reference_pending, 2);
+        assert!(!view.cleanup_allowed());
+        assert!(reference_target(&view).is_some());
+        for count in [json!(-2), json!(true), json!("2"), json!(2147483648u64)] {
+            let mut value = base.clone(); value["reference_pending"] = count;
+            assert!(View::parse(value).is_none());
+        }
+        for name in ["../other.mp4", "/other.mp4", r"C:\other.mp4", "secret.mp4",
+            "other\u{202e}.mp4", "*.mp4", ""] {
+            let mut value = base.clone(); value["reference_suggestion"] = json!(name);
+            if name.is_empty() { assert!(View::parse(value).is_some()); }
+            else { assert!(View::parse(value).is_none()); }
+        }
+        let mut unknown = base.clone(); unknown["reference_pending"] = json!(-1);
+        unknown["reference_suggestion"] = json!("");
+        let unknown = View::parse(unknown).unwrap();
+        assert!(!unknown.cleanup_allowed() && reference_target(&unknown).is_none());
+        let mut unsafe_counts = base; unsafe_counts["storage_items"][0]["references"] = json!("1");
+        assert!(View::parse(unsafe_counts).is_none());
+    }
+
+    #[test]
+    fn reference_payload_is_lexical_and_contains_only_the_explicit_path() {
+        let mut edits = Edits::default();
+        let path = if cfg!(windows) { r"C:\clips\other.mp4" } else { "/clips/other.mp4" };
+        edits.transfer_path = path.into();
+        assert_eq!(reference_payload(&edits), Some(json!({"path":path})));
+        for bad in ["relative.mp4", "https://example.invalid/video.mp4", "/clips/secret.mp4", ""] {
+            edits.transfer_path = bad.into();
+            assert!(reference_payload(&edits).is_none());
+        }
+    }
+
+    #[test]
+    fn reference_reply_is_bound_to_the_selected_unchanged_inventory() {
+        let old = View::parse(reference_fixture()).unwrap();
+        let target = reference_target(&old).unwrap();
+        let mut fresh = old.clone();
+        fresh.reference_pending = 1;
+        fresh.reference_suggestion = "next.mp4".into();
+        assert!(reference_reply(&old, &fresh, &target));
+        let mut wrong = fresh.clone(); wrong.storage_index = -1;
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.storage_items[0].clip_sha256 = "d".repeat(64);
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.storage_items[0].path.push('x');
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.clips[0].end = "2000".into();
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.extra.insert("area_revision".into(), json!(8));
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.reference_pending = 0;
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.can_analyze = true;
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh.clone(); wrong.extra.insert("job".into(), json!({}));
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut wrong = fresh; wrong.extra.insert("confirmation".into(), json!({}));
+        assert!(!reference_reply(&old, &wrong, &target));
+        let mut shared = old.clone(); shared.reference_pending = 1;
+        let target = reference_target(&shared).unwrap();
+        let mut checked = shared.clone(); checked.reference_pending = 0;
+        checked.reference_suggestion.clear(); checked.storage_items[0].references = "2".into();
+        checked.storage_items[0].size = "42".into(); checked.can_delete_original = true;
+        assert!(!reference_reply(&shared, &checked, &target));
+    }
+
     fn storage_fixture(stage: u8, token: &str) -> View {
         View::parse(storage_value(stage, token)).unwrap()
     }
@@ -3113,7 +3306,7 @@ mod tests {
         Pending {
             id:7, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:action.into(), value:String::new(), edits:Edits::default(),
-            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![],
+            write, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None,
         }
     }
 
@@ -3171,7 +3364,7 @@ mod tests {
         host.pending = Some(Pending {
             id:1, context:Context { root:"/local".into(), index:0, game:"b".repeat(32) },
             epoch:0, action:"export".into(), value:String::new(), edits:Edits::default(),
-            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![],
+            write:true, fingerprint:None, job:None, confirmation:None, storage_review:None, release:false, batch:None, observation:None, lang:0, ingest_times:vec![], ingest_metrics:vec![], reference:None,
         });
         assert!(!host.revoke_required());
         host.pending = None;

@@ -38,6 +38,13 @@ class FakeRepository:
         self.names[key] = name
         return key
 
+    def create_game_from_knowledge(self, name, game_id, value):
+        if game_id in self.names or any(n.casefold() == name.casefold() for n in self.names.values()):
+            raise ValueError("conflict")
+        self.names[game_id] = name
+        self.write(game_id, "knowledge", 0, value, "knowledge:restore")
+        return game_id
+
     def read(self, game_id, domain):
         assert domain == "knowledge" and game_id in self.names
         self.reads.append(game_id)
@@ -253,7 +260,7 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertTrue(all(row["conflict_id"] for row in result["rows"]))
         writes = list(self.repo.writes)
         target = result["rows"][0]["conflict_id"]
-        located = self.call("locate", target, query="not found", filter_index=2)
+        located = self.call("locate", target, query="not found", filter_index=1)
         self.assertEqual((located["selected_id"], located["query"], located["filter"]),
                          (target, "", 0))
         self.assertTrue(located["editing"])
@@ -721,7 +728,7 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertFalse(last["more"])
         before = copy.deepcopy(self.repo.values)
         target = f"item{knowledge.MAX_ROWS + 1:03}"
-        found = self.call("locate", target, query="not found", filter_index=2)
+        found = self.call("locate", target, query="not found", filter_index=1)
         self.assertEqual((found["page"], found["query"], found["filter"]), (1, "", 0))
         self.assertEqual(found["selected_id"], target)
         self.assertTrue(found["editing"])
@@ -730,8 +737,8 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertTrue(blocked["dirty"])
         self.assertEqual(blocked["selected_id"], target)
         self.call("discard")
-        rejected = self.call("locate", "missing", query="not found", filter_index=2)
-        self.assertEqual((rejected["query"], rejected["filter"]), ("not found", 2))
+        rejected = self.call("locate", "missing", query="not found", filter_index=1)
+        self.assertEqual((rejected["query"], rejected["filter"]), ("not found", 1))
         self.assertEqual(self.repo.values, before)
         other = self.create_game("Other")
         self.assertNotEqual(other, game)
@@ -754,5 +761,159 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertFalse(hidden["editing"])
         self.assertFalse(hidden["can_save"])
 
+    def backup_fixture(self):
+        source_id = "a" * 32
+        domain = knowledge._empty(source_id)
+        domain.add_step("create-game", 0, source_id)
+        field = knowledge.FieldSpec("custom", "text", False, "Custom")
+        domain.manual.set_fields([field], confirmed=True)
+        values = {"name": source_id, "custom": source_id, "cost": 2}
+        domain.manual.create_record(source_id, values, confirmed=True)
+        domain.manual.edit_record(source_id, dict(values, cost=3), expected_version=1, confirmed=True)
+        domain.catalogue.create_record("card.with.dot", {"name": "Card", "value": 4}, confirmed=True)
+        bindings, _ = knowledge._game_bindings(domain).create_profile(source_id)
+        binding = knowledge.Binding("b" * 32, source_id,
+                                    (knowledge.Stroke((knowledge.Control("keyboard", "A"),), 100),))
+        bindings = bindings.edit_profile(bindings.active_profile_id, bindings=(binding,))
+        knowledge._set_bindings(domain, bindings)
+        domain.add_step("save", 0, source_id)
+        return source_id, knowledge._json(domain.data()).encode("utf-8")
+
+    def test_restore_game_copy_preserves_schema_owned_and_user_values(self):
+        source_id, raw = self.backup_fixture()
+        self.repo.files["/synthetic/backup.json"] = raw
+        self.call("restore-game")
+        review = self.call("save", edits={"game-name": "Independent", "restore-path": "/synthetic/backup.json"})
+        self.assertTrue(review["can_confirm"])
+        self.assertTrue(any(source_id in line for line in review["review_lines"]))
+        self.assertEqual(self.repo.writes, [])
+        result = self.confirm(review)
+        new_id = result["game_id"]
+        self.assertNotEqual(new_id, source_id)
+        revision, data = self.repo.values[new_id]
+        self.assertEqual(revision, 1)
+        self.assertEqual(data["steps"], [{"number": 1, "action": "restore", "section": 0, "subject": ""}])
+        restored = knowledge._domain(new_id, data)
+        record = restored.manual.get(source_id)
+        self.assertEqual((record.id, record.version, record.values["name"], record.values["custom"]),
+                         (source_id, 2, source_id, source_id))
+        self.assertEqual(restored.catalogue.get("card.with.dot").values["value"], 4)
+        profile = knowledge._game_bindings(restored).profiles[0]
+        self.assertEqual(profile.name, source_id)
+        self.assertEqual((profile.bindings[0].id, profile.bindings[0].action), ("b" * 32, source_id))
+        self.assertEqual(profile.bindings[0].strokes[0].duration_ms, 100)
+        self.assertEqual(profile.bindings[0].strokes[0].controls[0].code, "A")
+        self.assertEqual(len(restored.manual.steps), 4)
+        self.assertEqual(self.repo.files["/synthetic/backup.json"], raw)
+        self.call("confirm", review["review_id"])
+        self.assertEqual(len(self.repo.writes), 1)
+
+    def test_restore_game_cancel_stale_duplicate_and_root_change(self):
+        _, raw = self.backup_fixture()
+        path = "/synthetic/backup.json"
+        self.repo.files[path] = raw
+        self.call("restore-game")
+        review = self.call("save", edits={"game-name": "Copy", "restore-path": path})
+        self.assertTrue(review["can_confirm"])
+        self.call("cancel-review")
+        self.call("confirm", review["review_id"])
+        self.assertFalse(self.repo.names)
+        review = self.call("save")
+        self.repo.files[path] = raw + b" "
+        self.call("confirm", review["review_id"])
+        self.assertFalse(self.repo.names)
+        self.repo.files[path] = raw
+        review = self.call("save")
+        self.repo.create_game("COPY")
+        self.call("confirm", review["review_id"])
+        self.assertEqual(len(self.repo.names), 1)
+        self.assertFalse(self.repo.writes)
+        self.call("edit", edits={"game-name": "Other"})
+        review = self.call("save")
+        self.call("refresh", repo=FakeRepository())
+        self.call("confirm", review["review_id"])
+        self.assertFalse(self.repo.writes)
+        self.assertEqual(self.repo.files[path], raw)
+        with self.assertRaises(KnowledgeServiceError):
+            self.call("refresh", filter_index=2)
+        self.assertFalse(self.call("filter", "2")["reviewing"])
+
+    def test_restore_game_real_repository_empty_root_and_bad_source(self):
+        from tempfile import TemporaryDirectory
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        source_id, raw = self.backup_fixture()
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            repo = StudioRepository(root, registered_roots=(root,))
+            path = str(root / "backup.json")
+            repo.write_export(path, raw)
+            service = NativeKnowledge()
+            self.assertEqual(repo.games(), [])
+            self.call("restore-game", repo=repo, service=service)
+            review = self.call("save", edits={"game-name": "Restored", "restore-path": path},
+                               repo=repo, service=service)
+            self.assertTrue(review["can_confirm"])
+            result = self.call("confirm", review["review_id"], repo=repo, service=service)
+            self.assertNotEqual(result["game_id"], source_id)
+            revision, data = repo.read(result["game_id"], "knowledge")
+            self.assertEqual((revision, len(data["steps"])), (1, 1))
+            self.assertEqual(repo.read_import(path), raw)
+            self.assertEqual(len(repo.games()), 1)
+            self.call("restore-game", repo=repo, service=service)
+            bad = self.call("save", edits={"game-name": "Invalid", "restore-path": str(root / "missing.json")},
+                            repo=repo, service=service)
+            self.assertFalse(bad["reviewing"])
+            self.assertEqual(len(repo.games()), 1)
+            self.assertEqual(repo.read_import(path), raw)
+
+    def test_restore_game_is_independent_of_previous_selection_and_rejects_mixed_data(self):
+        old = self.create_game("Existing")
+        self.create_record("Unchanged")
+        old_data = copy.deepcopy(self.repo.values[old])
+        source_id, raw = self.backup_fixture()
+        path = "/synthetic/backup.json"
+        self.repo.files[path] = raw
+        self.call("restore-game")
+        self.repo.reads.clear()
+        review = self.call("save", edits={"game-name": "Separate", "restore-path": path})
+        self.assertTrue(review["can_confirm"])
+        self.assertEqual(self.repo.reads, [])
+        result = self.confirm(review)
+        self.assertNotIn(old, self.repo.reads)
+        self.assertNotEqual(result["game_id"], old)
+        self.assertNotEqual(result["game_id"], source_id)
+        self.assertEqual(self.repo.values[old], old_data)
+        self.call("restore-game")
+        mixed = json.loads(raw)
+        mixed["training"] = []
+        self.repo.files[path] = json.dumps(mixed).encode()
+        writes = list(self.repo.writes)
+        rejected = self.call("save", edits={"game-name": "Invalid", "restore-path": path})
+        self.assertFalse(rejected["reviewing"])
+        self.assertEqual(self.repo.writes, writes)
+        mixed = json.loads(raw)
+        mixed["manual"]["game_id"] = "c" * 32
+        self.repo.files[path] = json.dumps(mixed).encode()
+        self.assertFalse(self.call("save")["reviewing"])
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_restore_game_uncertain_write_is_not_retried(self):
+        _, raw = self.backup_fixture()
+        path = "/synthetic/backup.json"
+        self.repo.files[path] = raw
+        self.call("restore-game")
+        review = self.call("save", edits={"game-name": "Copy", "restore-path": path})
+        self.assertTrue(review["can_confirm"])
+        self.repo.fail_after_write = True
+        result = self.call("confirm", review["review_id"])
+        self.assertFalse(result["can_confirm"])
+        self.assertTrue(self.service._uncertain)
+        self.call("confirm", review["review_id"])
+        self.assertEqual(len(self.repo.writes), 1)
+        self.assertEqual(self.repo.files[path], raw)
+
 if __name__ == "__main__":
     unittest.main()
+
+# OpenAI-Codex_RestoreKnowledgeY

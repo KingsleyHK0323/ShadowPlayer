@@ -4,6 +4,7 @@
 # OpenAI-Codex_VideoResultBounded58
 # OpenAI-Codex_SourceCode03
 # OpenAI-Codex_WindowProofX
+# OpenAI-Codex_InventoryRegistryY
 
 from dataclasses import replace
 from hashlib import sha256
@@ -18,6 +19,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
 from shadowplayer_worker.app import native_video
+from shadowplayer_worker.app.native_video_moments import annotation_window
 from shadowplayer_worker.app.native_video_storage import NativeVideoStorage
 from shadowplayer_worker.learning.video_learning import FeatureEvidence, Frame
 from shadowplayer_worker.workspace.studio_repository import StudioRepository
@@ -32,14 +34,15 @@ _HOSTED = (os.environ.get("GITHUB_ACTIONS") == "true"
            and os.environ.get("RUNNER_OS") in ("Windows", "Linux"))
 
 
-def _state(clip_id, digest, path):
+def _state(clip_id, digest, path, *, windowed=False):
     state = native_video._empty()
     scope = AuthorizedScope("scope", clip_id, "authorization", 0, 1000, (0, 0, 20, 20))
     book = EvidenceBook()
     book.add_scope(scope)
     for index, at in enumerate((100, 200)):
         evidence_id = "e" + str(index)
-        book.add_evidence(Evidence(evidence_id, scope.id, at, at + 1))
+        start, end = annotation_window(at, 0, 1000) if windowed else (at, at + 1)
+        book.add_evidence(Evidence(evidence_id, scope.id, start, end))
         proposal = Proposal("p" + str(index), evidence_id, "manual", InputLink("jump", None, at))
         book.add_proposal(proposal)
         book.review(proposal.id, "local_user", "confirm", at)
@@ -123,28 +126,42 @@ class VideoRegistryTests(unittest.TestCase):
     def test_review_proof_binds_the_exact_authorized_window(self):
         from shadowplayer_worker.workspace.video_registry import _review_proof
 
-        state = _state(self.clip, self.digest, self.source)
-        first = _review_proof(state, self.clip, self.digest, "p0", 1)[0]
-        second = _review_proof(state, self.clip, self.digest, "p1", 2)[0]
-        self.assertGreaterEqual(_prediction(state, self.clip, self.digest, (first, second))[1], 2)
-        wide = native_video._json(native_video._canonical(state))
-        wide["book"]["evidence"][0].update(start_ms=0, end_ms=1000)
-        native_video._state(wide)
-        changed = _review_proof(wide, self.clip, self.digest, "p0", 1)[0]
-        self.assertNotEqual(first, changed)
-        with self.assertRaises(StorageError):
-            _prediction(wide, self.clip, self.digest, (first, second))
-        self.assertGreaterEqual(_prediction(wide, self.clip, self.digest, (changed, second))[1], 2)
-        malformed = native_video._json(native_video._canonical(wide))
+        # Construct the same bounded evidence that ingest produces. Legacy
+        # evidence remains valid, but its receipt cannot authorize a wider window.
+        legacy = _state(self.clip, self.digest, self.source)
+        state = _state(self.clip, self.digest, self.source, windowed=True)
+        old = tuple(_review_proof(legacy, self.clip, self.digest, "p" + str(i), i + 1)[0]
+                    for i in range(2))
+        current = tuple(_review_proof(state, self.clip, self.digest, "p" + str(i), i + 1)[0]
+                        for i in range(2))
+        self.assertNotEqual(old[0], current[0])
+        self.assertGreaterEqual(_prediction(legacy, self.clip, self.digest, old)[1], 2)
+        self.assertGreaterEqual(_prediction(state, self.clip, self.digest, current)[1], 2)
+        with self.assertRaisesRegex(StorageError, "independent_result_unverified"):
+            _prediction(state, self.clip, self.digest, (old[0], current[1]))
+
+        # This interval contains the frame and input but is not an approved window.
+        malformed = native_video._json(native_video._canonical(state))
         malformed["book"]["evidence"][0]["end_ms"] = 999
         native_video._state(malformed)
-        with self.assertRaises(StorageError):
+        with self.assertRaisesRegex(StorageError, "unverified_review"):
             _review_proof(malformed, self.clip, self.digest, "p0", 1)
+
+        # A scope mismatch is rejected by the model before a receipt can be made.
+        malformed = native_video._json(native_video._canonical(legacy))
         malformed["book"]["scopes"].append({
             **malformed["book"]["scopes"][0], "id": "other_scope"})
-        malformed["book"]["evidence"][0].update(scope_id="other_scope", start_ms=100, end_ms=101)
-        native_video._state(malformed)
-        with self.assertRaises(StorageError):
+        malformed["book"]["evidence"][0]["scope_id"] = "other_scope"
+        with self.assertRaisesRegex(ValueError, "evidence_mismatch"):
+            native_video._state(malformed)
+        with self.assertRaisesRegex(ValueError, "evidence_mismatch"):
+            _review_proof(malformed, self.clip, self.digest, "p0", 1)
+
+        # A coherent model with a different authorized interval also cannot
+        # produce a receipt for the clip's actual interval.
+        malformed = native_video._json(native_video._canonical(legacy))
+        malformed["book"]["scopes"][0]["end_ms"] = 999
+        with self.assertRaisesRegex(StorageError, "unverified_review"):
             _review_proof(malformed, self.clip, self.digest, "p0", 1)
 
     def test_intent_sqlite_round_trip_preserves_approvals(self):
@@ -206,7 +223,7 @@ class VideoRegistryTests(unittest.TestCase):
                         self.assertEqual(len(tx.snapshot().entries), 1)
                 self.assertIsNone(tx._held_target)
 
-    def test_snapshot_rechecks_other_staged_files(self):
+    def test_snapshot_requires_a_held_and_revalidated_staged_target(self):
         from shadowplayer_worker.workspace import video_storage_io as io
 
         self.bind()
@@ -217,16 +234,37 @@ class VideoRegistryTests(unittest.TestCase):
         staged = Path(io._stage_path(target, intent_id))
         intent = io.RemovalIntent(intent_id, "revision", ref, "delete_source", "2" * 64,
                                   (), target, None, str(staged))
-        # Only a hosted test's own synthetic file is moved.
         self.source.rename(staged)
         registry.owned_intents.add(intent_id)
+        physical = replace(target, path=str(staged))
         with registry.transaction() as tx:
             with patch.object(tx, "_records", return_value={intent_id: (intent, "staged")}):
-                self.assertEqual(len(tx.snapshot().entries), 1)
-                data = staged.read_bytes()
-                staged.write_bytes(bytes(len(data)))
-                with self.assertRaises(StorageError):
+                with self.assertRaisesRegex(StorageError, "recovery_required"):
                     tx.snapshot()
+                with io._open_verified(physical, deleting=True) as (fd, parent):
+                    def check():
+                        io._check_open_path(fd, parent, physical)
+
+                    with tx.hold_target(target, check):
+                        self.assertEqual(len(tx.snapshot().entries), 1)
+                staged.write_bytes(bytes(staged.stat().st_size))
+                with self.assertRaises(StorageError):
+                    with io._open_verified(physical, deleting=True):
+                        self.fail("A changed staged file cannot be verified")
+
+    def test_inventory_never_replaces_a_mismatched_genuine_binding(self):
+        self.bind()
+        registry, _ = self.storage._registry(self.repo)
+        ref = self.game + "/" + self.clip
+        source = registry.sources[ref]
+        revision, state = self.repo.read(self.game, "video")
+        registry.inventory[ref] = (revision, native_video._digest(state["clips"][0]), source)
+        registry.sources[ref] = replace(source, digest="0" * 64)
+        with registry.transaction() as tx:
+            with self.assertRaisesRegex(StorageError, "registry_changed"):
+                tx.reference_rows()
+            with self.assertRaisesRegex(StorageError, "registry_changed"):
+                tx.snapshot()
 
     def test_two_confirmations_preserve_result_and_allow_explicit_relink(self):
         self.bind()

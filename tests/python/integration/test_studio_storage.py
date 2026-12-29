@@ -228,5 +228,379 @@ class StudioStorageWireTests(unittest.TestCase):
                 workspace.close()
 
 
+# OpenAI-Codex_InventoryJourneyY
+@unittest.skipUnless(_HOSTED, "requires GitHub-hosted Windows or Linux")
+class SharedReferenceJourneyTests(unittest.TestCase):
+    def test_two_games_inventory_and_independent_review(self):
+        # The only media paths used here are synthetic files inside the hosted fixture.
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-reference-wire-",
+                                         dir=os.environ["RUNNER_TEMP"]) as temporary:
+            root = Path(temporary).resolve(strict=True)
+            source_a, source_b = root / "a.mp4", root / "b.mp4"
+            source_a.write_bytes(_SYNTHETIC + b"A")
+            source_b.write_bytes(_SYNTHETIC + b"B")
+            digest_a = sha256(source_a.read_bytes()).hexdigest()
+            digest_b = sha256(source_b.read_bytes()).hexdigest()
+            archive = root / "b-reviewed.spvideo"
+            workspace = NativeWorkspace()
+            game = ""
+
+            def studio(action, value=""):
+                return workspace.handle("workspace_studio", {
+                    "action": action, "value": value, "confirmed": False})
+
+            def knowledge(action, value="", edits=None):
+                return workspace.handle("workspace_knowledge", {
+                    "action": action, "value": value, "edits": edits or {},
+                    "query": "", "filter": 0, "language": "en-US"})
+
+            def confirm_knowledge(review):
+                self.assertTrue(review["reviewing"] and review["can_confirm"], review)
+                result = knowledge("confirm", review["review_id"])
+                self.assertFalse(result["reviewing"], result)
+                return result
+
+            def video(action, value="", edits=None, payload=None, target=None):
+                return workspace.handle("workspace_video", {
+                    "action": action, "value": value, "edits": edits or {},
+                    "payload": payload or {}, "language": "en-US",
+                    "game_id": game if target is None else target})
+
+            def add(source, digest):
+                view = video("add-clip", edits={"video_path": str(source),
+                             "clip_start": "0", "clip_end": "1000"},
+                             payload={"clip_sha256": digest})
+                self.assertEqual(view["status_code"], "saved", view)
+                self.assertFalse(view["region_authorized"])
+
+            # OpenAI-Codex_InventoryJourneyY: The registered digest stays in storage.
+            def reference(path):
+                return video("check-reference", edits={"transfer_path": str(path)},
+                             payload={"path": str(path)})
+
+            def record(name):
+                knowledge("new")
+                result = confirm_knowledge(knowledge("save", edits={"name": name}))
+                return next(row["id"] for row in result["rows"] if row["title"] == name)
+
+            try:
+                workspace.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                knowledge("new-game")
+                game_a = confirm_knowledge(knowledge("save", edits={"game-name": "Game A"}))["game_id"]
+                game = game_a
+                add(source_a, digest_a)
+                video("select-clip", "0")
+                review = video("review-area", edits=_AREA)["confirmation"]
+                self.assertTrue(video("confirm-review", review["token"], edits=_AREA)["region_authorized"])
+
+                knowledge("new-game")
+                game_b = confirm_knowledge(knowledge("save", edits={"game-name": "Game B"}))["game_id"]
+                self.assertNotEqual(game_a, game_b)
+                game = game_b
+                with self.assertRaisesRegex(ValueError, "^workspace_studio$"):
+                    video("refresh", target=game_a)
+                obj = record("B object")
+                knowledge("section", "2")
+                card = record("B card")
+                knowledge("section", "1")
+                knowledge("new-profile")
+                confirm_knowledge(knowledge("save", edits={"profile-name": "B profile"}))
+                knowledge("new")
+                strokes = [{"duration_ms": 100, "controls": [
+                    {"source": "keyboard", "code": "A", "slot": None}]}]
+                result = confirm_knowledge(knowledge("save", edits={
+                    "binding-action": "Move", "strokes": json.dumps(strokes)}))
+                binding = next(row["id"] for row in result["rows"] if row["title"] == "Move")
+                link = {"binding_id": binding, "object_id": obj, "card_id": card}
+
+                add(source_b, digest_b)
+                video("select-storage", "0")
+                before = video("refresh")
+                self.assertFalse(before["region_authorized"])
+                self.assertEqual(before["reference_pending"], 1)
+                self.assertEqual(before["reference_suggestion"], source_a.name)
+                checked = reference(source_a)
+                self.assertEqual(checked["status_code"], "ready")
+                self.assertEqual(before["reference_pending"] - checked["reference_pending"], 1)
+                self.assertEqual(checked["reference_suggestion"], "")
+                self.assertEqual(checked["storage_items"][0]["references"], "1")
+                for key in ("confirmation", "job", "preview_job", "size_job"):
+                    self.assertNotIn(key, checked)
+                self.assertFalse(checked["region_authorized"])
+                self.assertFalse(checked["can_delete_original"])
+
+                # Explicitly adding A to B creates a shared reference, not a second file.
+                add(source_a, digest_a)
+                video("select-storage", "1")
+                before = video("refresh")
+                self.assertEqual(before["reference_pending"], 1)
+                shared = reference(source_a)
+                self.assertEqual(shared["status_code"], "ready")
+                self.assertEqual(before["reference_pending"] - shared["reference_pending"], 1)
+                self.assertEqual(shared["storage_items"][1]["references"], "2")
+                self.assertFalse(shared["can_delete_original"])
+                self.assertTrue(source_a.is_file())
+
+                video("select-storage", "0")
+                video("select-clip", "0")
+                review = video("review-area", edits=_AREA)["confirmation"]
+                self.assertTrue(video("confirm-review", review["token"], edits=_AREA)["region_authorized"])
+                job = video("analyze", edits=_AREA)["job"]
+                frames = [{"at_ms": at, "luma": [30] * 64, "change_milli": 10,
+                           "dx": None, "dy": None} for at in (100, 200)]
+                ingested = video("ingest", payload={**job, "complete": True,
+                                 "processed_frames": 2, "frames": frames})
+                self.assertEqual(ingested["ingested"], 2)
+                for at in ("100", "200"):
+                    view = video("save-annotation", edits={
+                        "annotation_time": at, "annotation_value": json.dumps(link)})
+                    self.assertEqual(view["review_stage"], 0)
+                video("select-storage", "0")
+                before = video("refresh")
+                self.assertEqual(before["reference_pending"], 1)
+                checked = reference(source_a)
+                self.assertEqual(checked["status_code"], "ready")
+                self.assertEqual(before["reference_pending"] - checked["reference_pending"], 1)
+                self.assertEqual(checked["reference_pending"], 0)
+                exported = video("export", edits={"transfer_path": str(archive)})
+                self.assertEqual(exported["status_code"], "saved", exported)
+                data = archive.read_bytes()
+                outer = json.loads(data)
+                body = outer["body"]
+                self.assertEqual((body["format"], body["game_id"]), ("shadowplayer-video-v1", game_b))
+                canonical = json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                       ensure_ascii=True, allow_nan=False).encode("utf-8")
+                self.assertEqual(outer["sha256"], sha256(canonical).hexdigest())
+                self.assertTrue(all(not clip["path"] and clip["area"] is None
+                                    for clip in body["state"]["clips"]))
+                checked = video("refresh")
+                self.assertEqual(checked["reference_pending"], 0)
+                self.assertTrue(checked["can_delete_original"], checked)
+                first = video("review-delete", "0")["confirmation"]
+                self.assertEqual(first["details"]["stage"], 1)
+                video("cancel-review", first["token"])
+                self.assertEqual(source_b.read_bytes(), _SYNTHETIC + b"B")
+                first = video("review-delete", "0")["confirmation"]
+                second = video("confirm-review", first["token"])["confirmation"]
+                self.assertEqual(second["details"]["stage"], 2)
+                self.assertNotEqual(first["token"], second["token"])
+                video("cancel-review", second["token"])
+                self.assertEqual(source_b.read_bytes(), _SYNTHETIC + b"B")
+                first = video("review-delete", "0")["confirmation"]
+                second = video("confirm-review", first["token"])["confirmation"]
+                self.assertTrue(source_b.is_file())
+                done = video("confirm-review", second["token"])
+                self.assertEqual(done["status_code"], "saved", done)
+                self.assertFalse(source_b.exists())
+                self.assertEqual(source_a.read_bytes(), _SYNTHETIC + b"A")
+                self.assertEqual(archive.read_bytes(), data)
+
+                # Read the independent export through the public reload review.
+                review = video("reload", edits={"transfer_path": str(archive)})["confirmation"]
+                self.assertEqual(review["trusted_sha256"], sha256(data).hexdigest())
+                reloaded = video("confirm-review", review["token"],
+                                 edits={"transfer_path": str(archive)},
+                                 payload={"trusted_sha256": review["trusted_sha256"]})
+                self.assertNotIn("confirmation", reloaded)
+                self.assertEqual(reloaded["status_code"], "saved", reloaded)
+                self.assertFalse(reloaded["region_authorized"])
+                self.assertEqual(archive.read_bytes(), data)
+
+                self.assertEqual(studio("select", game_a)["game_id"], game_a)
+                game = game_a
+                video("select-storage", "0")
+                view = video("refresh")
+                self.assertFalse(view["region_authorized"])
+                denied = video("review-area", edits=_AREA)
+                self.assertNotIn("confirmation", denied)
+                self.assertFalse(denied["region_authorized"])
+            finally:
+                workspace.close()
+
+    def test_reference_replacement_and_revocation_do_not_bind(self):
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-reference-stale-",
+                                         dir=os.environ["RUNNER_TEMP"]) as temporary:
+            root = Path(temporary).resolve(strict=True)
+            a, b = root / "a.mp4", root / "b.mp4"
+            a.write_bytes(_SYNTHETIC + b"A")
+            b.write_bytes(_SYNTHETIC + b"B")
+            digest_a = sha256(a.read_bytes()).hexdigest()
+            digest_b = sha256(b.read_bytes()).hexdigest()
+            workspace = NativeWorkspace()
+
+            def studio(action, value=""):
+                return workspace.handle("workspace_studio", {
+                    "action": action, "value": value, "confirmed": False})
+
+            def new_game(name):
+                def request(action, edits=None, value=""):
+                    return workspace.handle("workspace_knowledge", {
+                        "action": action, "value": value, "edits": edits or {},
+                        "query": "", "filter": 0, "language": "en-US"})
+                request("new-game")
+                review = request("save", {"game-name": name})
+                self.assertTrue(review["reviewing"] and review["can_confirm"])
+                return request("confirm", value=review["review_id"])["game_id"]
+
+            def video(game, action, value="", edits=None, payload=None):
+                return workspace.handle("workspace_video", {
+                    "action": action, "value": value, "edits": edits or {},
+                    "payload": payload or {}, "language": "en-US", "game_id": game})
+
+            def add(game, path, digest):
+                view = video(game, "add-clip", edits={"video_path": str(path),
+                             "clip_start": "0", "clip_end": "1000"},
+                             payload={"clip_sha256": digest})
+                self.assertEqual(view["status_code"], "saved", view)
+
+            # OpenAI-Codex_InventoryJourneyY: The request cannot supply a digest.
+            def check(game, path):
+                return video(game, "check-reference", edits={"transfer_path": str(path)},
+                             payload={"path": str(path)})
+
+            def rebind_b(game):
+                self.assertEqual(studio("revoke")["status"], "revoked")
+                self.assertEqual(studio("select", game)["game_id"], game)
+                video(game, "select-storage", "0")
+                relinked = video(game, "relink", payload={"path": str(b), "clip_sha256": digest_b})
+                self.assertEqual(relinked["status_code"], "saved", relinked)
+
+            try:
+                workspace.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                game_a = new_game("Source A")
+                add(game_a, a, digest_a)
+                game_b = new_game("Source B")
+                add(game_b, b, digest_b)
+                video(game_b, "select-storage", "0")
+                # An unregistered copy must not be inspected, even with identical bytes.
+                from unittest.mock import patch
+                unregistered = root / "unregistered.mp4"
+                unregistered.write_bytes(_SYNTHETIC + b"A")
+                for path, payload in (
+                        (unregistered, {"path": str(unregistered)}),
+                        (a, {"path": str(a), "clip_sha256": digest_a})):
+                    with patch("shadowplayer_worker.app.native_video_storage.inspect_source") as inspect:
+                        denied = video(game_b, "check-reference", edits={"transfer_path": str(path)},
+                                       payload=payload)
+                        inspect.assert_not_called()
+                    self.assertNotEqual(denied["status_code"], "ready")
+                    self.assertNotIn("confirmation", denied)
+                    self.assertFalse(denied["region_authorized"])
+                    rebind_b(game_b)
+                # A second explicit binding makes the original shared across games.
+                add(game_b, a, digest_a)
+                video(game_b, "select-storage", "0")
+                before = video(game_b, "refresh")
+                checked = check(game_b, a)
+                self.assertEqual(checked["status_code"], "ready")
+                self.assertEqual(before["reference_pending"] - checked["reference_pending"], 1)
+                video(game_b, "select-storage", "1")
+                shared = video(game_b, "refresh")
+                self.assertEqual(shared["storage_items"][1]["references"], "2")
+                self.assertFalse(shared["can_delete_original"])
+                denied_shared = video(game_b, "review-delete", "1")
+                self.assertNotIn("confirmation", denied_shared)
+                self.assertEqual(a.read_bytes(), _SYNTHETIC + b"A")
+                self.assertEqual(studio("revoke")["status"], "revoked")
+                self.assertEqual(studio("select", game_b)["game_id"], game_b)
+                video(game_b, "select-storage", "0")
+                unbound = video(game_b, "refresh")
+                self.assertFalse(unbound["region_authorized"])
+                self.assertFalse(unbound["can_delete_original"])
+                self.assertNotEqual(unbound["reference_pending"], 0)
+                denied = check(game_b, a)
+                self.assertNotEqual(denied["reference_pending"], 0)
+                self.assertNotIn("confirmation", denied)
+
+                studio("select", game_b)
+                video(game_b, "select-storage", "0")
+                relinked = video(game_b, "relink", payload={"path": str(b), "clip_sha256": digest_b})
+                self.assertEqual(relinked["status_code"], "saved", relinked)
+                self.assertEqual(check(game_b, a)["reference_pending"], 0)
+                replacement = root / "replacement.mp4"
+                replacement.write_bytes(_SYNTHETIC + b"replacement")
+                os.replace(replacement, a)
+                denied = check(game_b, a)
+                self.assertNotEqual(denied["reference_pending"], 0)
+                self.assertNotIn("confirmation", denied)
+                self.assertFalse(denied["region_authorized"])
+                self.assertFalse(denied["can_delete_original"])
+                self.assertEqual(a.read_bytes(), _SYNTHETIC + b"replacement")
+                self.assertEqual(b.read_bytes(), _SYNTHETIC + b"B")
+            finally:
+                workspace.close()
+
+
+    # OpenAI-Codex_InventoryJourneyY: One physical original remains shared after rebinding.
+    def test_one_original_shared_across_games_never_allows_removal(self):
+        with tempfile.TemporaryDirectory(prefix="shadowplayer-reference-shared-",
+                                         dir=os.environ["RUNNER_TEMP"]) as temporary:
+            root = Path(temporary).resolve(strict=True)
+            source = root / "shared.mp4"
+            source.write_bytes(_SYNTHETIC)
+            digest = sha256(source.read_bytes()).hexdigest()
+            workspace = NativeWorkspace()
+
+            def studio(action, value=""):
+                return workspace.handle("workspace_studio", {
+                    "action": action, "value": value, "confirmed": False})
+
+            def game(name):
+                def request(action, value="", edits=None):
+                    return workspace.handle("workspace_knowledge", {
+                        "action": action, "value": value, "edits": edits or {},
+                        "query": "", "filter": 0, "language": "en-US"})
+                request("new-game")
+                review = request("save", edits={"game-name": name})
+                self.assertTrue(review["reviewing"] and review["can_confirm"])
+                return request("confirm", review["review_id"])["game_id"]
+
+            def video(game_id, action, value="", edits=None, payload=None):
+                return workspace.handle("workspace_video", {
+                    "action": action, "value": value, "edits": edits or {},
+                    "payload": payload or {}, "language": "en-US", "game_id": game_id})
+
+            def check(game_id):
+                return video(game_id, "check-reference", edits={"transfer_path": str(source)},
+                             payload={"path": str(source)})
+
+            def add(game_id):
+                result = video(game_id, "add-clip", edits={
+                    "video_path": str(source), "clip_start": "0", "clip_end": "1000"},
+                    payload={"clip_sha256": digest})
+                self.assertEqual(result["status_code"], "saved", result)
+
+            def assert_shared(game_id):
+                video(game_id, "select-storage", "0")
+                before = video(game_id, "refresh")
+                self.assertEqual(before["reference_pending"], 1)
+                checked = check(game_id)
+                self.assertEqual(checked["status_code"], "ready")
+                self.assertEqual(checked["reference_pending"], 0)
+                self.assertEqual(checked["storage_items"][0]["references"], "2")
+                self.assertFalse(checked["can_delete_original"])
+                self.assertFalse(checked["region_authorized"])
+                denied = video(game_id, "review-delete", "0")
+                self.assertNotIn("confirmation", denied)
+                self.assertEqual(source.read_bytes(), _SYNTHETIC)
+
+            try:
+                workspace.handle("workspace_root_open", {"value": str(root), "confirmed": False})
+                game_a = game("Shared A")
+                add(game_a)
+                game_b = game("Shared B")
+                self.assertNotEqual(game_a, game_b)
+                add(game_b)
+                assert_shared(game_b)
+                self.assertEqual(studio("revoke")["status"], "revoked")
+                self.assertEqual(studio("select", game_a)["game_id"], game_a)
+                video(game_a, "select-storage", "0")
+                rebound = video(game_a, "relink", payload={"path": str(source), "clip_sha256": digest})
+                self.assertEqual(rebound["status_code"], "saved", rebound)
+                assert_shared(game_a)
+            finally:
+                workspace.close()
+
+
 if __name__ == "__main__":
     unittest.main()

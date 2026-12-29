@@ -36,7 +36,7 @@ _REQUESTS = frozenset(("refresh", "edit", "field-edited", "game", "new-game", "s
                        "preview-import", "review-export", "select-step", "review-restore",
                        "confirm", "cancel-review", "fields", "new-field", "review-delete-field",
                        "profiles", "new-profile", "copy-profile", "edit-profile", "use-profile",
-                       "preview-restore-file"))
+                       "preview-restore-file", "restore-game"))
 
 
 class KnowledgeServiceError(ValueError):
@@ -187,6 +187,19 @@ _TEXT = {
     "delete": _words("Delete", "刪除", "刪除", "删除"),
     "save": _words("Save", "儲存", "儲存", "保存"),
     "create-game": _words("Create game", "建立遊戲", "建立遊戲", "创建游戏"),
+    "restore-game": _words("Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏"),
+    "restore-path": _words("Knowledge backup JSON path", "知識備份 JSON 路徑", "知識備份 JSON 路徑", "知识备份 JSON 路径"),
+    "source-id": _words("Original game ID", "原遊戲識別碼", "原遊戲識別碼", "原游戏标识"),
+    "source-path": _words("Backup source", "備份來源", "備份來源", "备份来源"),
+    "new-id": _words("New game ID", "新遊戲識別碼", "新遊戲識別碼", "新游戏标识"),
+    "source-digest": _words("Backup SHA-256", "備份 SHA-256", "備份 SHA-256", "备份 SHA-256"),
+    "catalogue": _words("Catalogue records", "圖鑑項目", "圖鑑項目", "图鉴条目"),
+    "profiles": _words("Binding profiles", "按鍵配置", "按鍵配置", "按键配置"),
+    "manual-records": _words("Manual records", "手動資料", "手動資料", "手动数据"),
+    "restore-copy-note": _words("Create a separate game. Workspace changes, training, permissions and video are not copied.",
+                                "建立獨立遊戲。不複製工作區變更、訓練、權限及影片。",
+                                "建立獨立遊戲。不複製工作區變更、訓練、權限及影片。",
+                                "创建独立游戏。不复制工作区更改、训练、权限和视频。"),
     "create-field": _words("Create field", "建立欄位", "建立欄位", "创建字段"),
     "edit-field": _words("Edit field", "編輯欄位", "編輯欄位", "编辑字段"),
     "delete-field": _words("Delete field", "刪除欄位", "刪除欄位", "删除字段"),
@@ -417,6 +430,19 @@ def _path(value):
     return value
 
 
+def _game_name(value):
+    _string(value, 80, nonempty=True)
+    _require(value == value.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in value))
+    return value
+
+
+def _backup_path(value):
+    _path(value)
+    tail = value[2:] if re.match(r"^[A-Za-z]:[\\/]", value) else value
+    _require(":" not in tail and value.casefold().endswith(".json"))
+    return value
+
+
 def _transfer_bytes(repository, path):
     data = repository.read_import(_path(path))
     _require(type(data) is bytes and 0 < len(data) <= MAX_BYTES)
@@ -424,6 +450,33 @@ def _transfer_bytes(repository, path):
         return data.decode("utf-8", "strict")
     except UnicodeError:
         raise KnowledgeServiceError("invalid") from None
+
+
+def _copy_for_game(source_id, data, game_id):
+    # Validate the source before changing only schema-owned game identifiers.
+    _domain(source_id, data)
+    _game_id(game_id)
+    _require(source_id != game_id)
+    copied = _parse(_json(data))
+    copied["game_id"] = game_id
+    for key in ("manual", "catalogue"):
+        archive = copied[key]
+        _require(archive["game_id"] == source_id)
+        archive["game_id"] = game_id
+        for step in archive["steps"]:
+            if step["action"] in ("create_game", "set_fields", "restore_archive", "import_records"):
+                _require(step["subject"] == source_id)
+                step["subject"] = game_id
+                if step["action"] == "create_game":
+                    _require(step["after"] == source_id and step["before"] is None)
+                    step["after"] = game_id
+    _require(copied["bindings"]["games"][0]["game_id"] == source_id)
+    copied["bindings"]["games"][0]["game_id"] = game_id
+    # The new workspace has its own audit sequence; nested domain history remains intact.
+    copied["steps"] = []
+    result = _domain(game_id, copied)
+    result.add_step("restore", 0, "")
+    return _domain(game_id, result.data())
 
 
 def _game_bindings(domain):
@@ -651,7 +704,7 @@ class NativeKnowledge:
     def _editor_start(self, mode, subject, values, **extra):
         self._editor = {"mode": mode, "id": subject, "base": dict(values),
                         "values": dict(values), **extra}
-        self._selected = subject if mode not in ("game", "new-field", "new-profile", "copy-profile") else ""
+        self._selected = subject if mode not in ("game", "restore-game", "new-field", "new-profile", "copy-profile") else ""
 
     def _sync_edits(self, edits):
         _require(type(edits) is dict and len(edits) <= 100)
@@ -779,8 +832,10 @@ class NativeKnowledge:
         try:
             e = self._editor
             mode, values = e["mode"], e["values"]
-            if mode == "game":
-                _string(values["game-name"], 80, nonempty=True)
+            if mode in ("game", "restore-game"):
+                _game_name(values["game-name"])
+                if mode == "restore-game":
+                    _backup_path(values["restore-path"])
             elif mode in ("record", "new-record"):
                 game = self._domain.manual if self._section == 0 else self._domain.catalogue
                 for field in game.all_fields:
@@ -823,11 +878,31 @@ class NativeKnowledge:
         _domain(self._game, data)
         self._queue(action, data, subject=subject, **kwargs)
 
-    def _save_review(self):
+    def _save_review(self, repository, games):
         _require(self._valid_editor())
-        if self._editor["mode"] == "game":
-            _, name, _ = self._prepare_save(None)
-            self._queue("create-game", {"name": name}, lines=(("game-name", name),))
+        mode = self._editor["mode"]
+        if mode in ("game", "restore-game"):
+            name = _game_name(self._editor["values"]["game-name"])
+            _require(not any(n.casefold() == name.casefold() for n in games.values()))
+            if mode == "game":
+                self._queue("create-game", {"name": name}, lines=(("game-name", name),))
+                return
+            path = _backup_path(self._editor["values"]["restore-path"])
+            raw = _transfer_bytes(repository, path)
+            data = _parse(raw)
+            _require(type(data) is dict and "game_id" in data)
+            source_id = _game_id(data["game_id"])
+            new_id = _new_id()
+            _require(new_id != source_id and new_id not in games, "stale")
+            candidate = _copy_for_game(source_id, data, new_id)
+            digest = _hash(raw)
+            lines = (("restore-copy-note", ""), ("source-id", source_id), ("source-path", path),
+                     ("game-name", name), ("new-id", new_id), ("source-digest", digest),
+                     ("manual-records", str(len(candidate.manual.search(include_deleted=True)))),
+                     ("catalogue", str(len(candidate.catalogue.search(include_deleted=True)))),
+                     ("profiles", str(len(_game_bindings(candidate).profiles))))
+            self._queue("restore-game", {"name": name, "game_id": new_id, "domain": candidate.data()},
+                        source_path=path, source_hash=digest, lines=lines)
             return
         candidate = self._domain.clone()
         action, subject, changed = self._prepare_save(candidate)
@@ -930,13 +1005,37 @@ class NativeKnowledge:
             _require(self._game in games, "stale")
             revision, current = _read_domain(repository, self._game)
             _require(revision == self._revision and _hash(_json(current.data())) == review.base_hash, "stale")
+        raw_source = None
         if review.source_path:
-            _require(_hash(_transfer_bytes(repository, review.source_path)) == review.source_hash, "stale")
+            raw_source = _transfer_bytes(repository, review.source_path)
+            _require(_hash(raw_source) == review.source_hash, "stale")
         if review.history_revision:
             historical = self._history_domain(repository, review.history_revision)
             _require(_hash(_json(historical.data())) == review.history_hash, "stale")
-        if review.kind == "create-game":
-            name = _string(_parse(review.candidate_json)["name"], 80, nonempty=True)
+        if review.kind == "restore-game":
+            payload = _parse(review.candidate_json)
+            _keys(payload, ("name", "game_id", "domain"))
+            name = _game_name(payload["name"])
+            new_id = _game_id(payload["game_id"])
+            _require(new_id not in games and raw_source is not None
+                     and not any(n.casefold() == name.casefold() for n in games.values()), "stale")
+            source = _parse(raw_source)
+            _require(type(source) is dict and "game_id" in source, "stale")
+            candidate = _copy_for_game(_game_id(source["game_id"]), source, new_id)
+            _require(_json(candidate.data()) == _json(payload["domain"]), "stale")
+            try:
+                created = repository.create_game_from_knowledge(name, new_id, candidate.data())
+                _require(type(created) is str and created == new_id)
+                revision, actual = _read_domain(repository, new_id)
+                _require(revision == 1 and _json(actual.data()) == _json(candidate.data()))
+            except Exception:
+                self._uncertain = True
+                self._notice = "uncertain"
+                return
+            self._game, self._revision, self._domain = new_id, revision, actual
+            self._reset_view()
+        elif review.kind == "create-game":
+            name = _game_name(_parse(review.candidate_json)["name"])
             _require(not any(n.casefold() == name.casefold() for n in games.values()))
             try:
                 game_id = _game_id(repository.create_game(name))
@@ -1004,7 +1103,7 @@ class NativeKnowledge:
     def _dispatch(self, action, value, repository, games):
         if self._section == 5:
             # Audit identifiers are never restoration targets or editable selections.
-            _require(action in ("refresh", "page", "section", "game", "new-game"))
+            _require(action in ("refresh", "page", "section", "game", "new-game", "restore-game"))
             if action == "refresh":
                 self._change_start(repository, games)
                 return
@@ -1041,20 +1140,24 @@ class NativeKnowledge:
             if was_changes:
                 self._section = 0
             return
-        if action == "new-game":
+        if action in ("new-game", "restore-game"):
             self._guard_navigation()
             _require(value == "")
+            # Creation has no dependency on the previously selected game.
+            self._game, self._revision, self._domain = "", 0, None
             self._section = 0
-            self._clear_changes()
-            self._view = "entries"
-            self._editor_start("game", "", {"game-name": ""})
+            self._reset_view()
+            if action == "restore-game":
+                self._editor_start("restore-game", "", {"game-name": "", "restore-path": ""})
+            else:
+                self._editor_start("game", "", {"game-name": ""})
             return
         if action in ("search", "filter", "page"):
             if action == "search":
                 self._query = _string(value, 200)
                 self._page = 0
             elif action == "filter":
-                _require(value in ("0", "1", "2"))
+                _require(value in ("0", "1"))
                 self._filter, self._page = int(value), 0
             else:
                 _require(re.fullmatch(r"0|[1-9][0-9]{0,4}", value))
@@ -1074,7 +1177,7 @@ class NativeKnowledge:
             return
         if action == "save":
             _require(value == "" and self._editor is not None)
-            self._save_review()
+            self._save_review(repository, games)
             return
         _require(self._domain is not None, "choose")
         if action in ("fields", "profiles"):
@@ -1184,7 +1287,8 @@ class NativeKnowledge:
                 result.append(_field_row(field.key, label, kind, shown,
                                          field.required, choices=choices))
             return result
-        labels = {"game-name": "game-name", "field-key": "field-key", "field-label": "field-label",
+        labels = {"game-name": "game-name", "restore-path": "restore-path",
+                  "field-key": "field-key", "field-label": "field-label",
                   "field-kind": "field-kind", "required": "required", "profile-name": "profile-name",
                   "binding-action": "binding-action", "strokes": "strokes"}
         result = []
@@ -1206,7 +1310,7 @@ class NativeKnowledge:
         return result
 
     def _rows(self):
-        if self._domain is None or self._filter == 2:
+        if self._domain is None:
             return []
         t = lambda key: _t(self._language, key)
         rows = []
@@ -1288,8 +1392,6 @@ class NativeKnowledge:
                           and (mode in ("record", "binding", "field")
                                or self._view == "fields"))
         notice = "dirty" if hide else self._notice
-        if not hide and self._filter == 2 and notice == "ready":
-            notice = "samples"
         return {
             "games": [{"id": key, "title": name} for key, name in sorted(games.items())],
             "game_id": "" if hide else self._game, "section": 0 if hide else self._section,
@@ -1318,7 +1420,7 @@ class NativeKnowledge:
         value = _string(params["value"], 4096)
         query = _string(params["query"], 200)
         filter_index = params["filter"]
-        _require(type(filter_index) is int and 0 <= filter_index <= 2)
+        _require(type(filter_index) is int and 0 <= filter_index <= 1)
         language = params["language"]
         _require(type(language) is str and language in LANGUAGES)
         edits = params["edits"]
@@ -1328,6 +1430,7 @@ class NativeKnowledge:
         self._language = language
         if self._repository is not repository:
             if self._dirty() or self._review is not None:
+                self._review = None  # A different root invalidates every pending ticket.
                 return self._snapshot({}, hide=True)
             self.__init__()
             self._language = language
@@ -1338,6 +1441,7 @@ class NativeKnowledge:
             games = (dict(self._change_games) if self._section == 5 and action == "page"
                      and not edits else _games(repository))
         except Exception:
+            self._review = None  # An unavailable root cannot retain a usable ticket.
             if self._section == 5:
                 self._clear_changes()
                 self._page = 0
@@ -1387,3 +1491,5 @@ class NativeKnowledge:
 # OpenAI-Codex_SourceCode03
 # OpenAI-Codex_StepsServiceV
 # OpenAI-Codex_KnowledgeFixW
+
+# OpenAI-Codex_RestoreKnowledgeY

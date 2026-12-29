@@ -2,6 +2,7 @@
 
 OpenAI-Codex_studio_exchange_qa
 OpenAI-Codex_RoundtripFixR
+OpenAI-Codex_RestoreJourneyY
 """
 
 from __future__ import annotations
@@ -329,6 +330,134 @@ class StudioServiceRoundtripTests(unittest.TestCase):
             "clip_sha256": "0" * 64, "path": str(self.clip)}, allow_rejected=True)
         self.assert_inactive(wrong_hash)
         self.assert_originals_unchanged()
+
+    def restore_game_session(self):
+        source = self.root / "origin"
+        destination = self.root / "destination"
+        source.mkdir()
+        destination.mkdir()
+        yield from self.call("workspace_root_open", {"value": str(source), "confirmed": False})
+        self.game = yield from self.create_game("Source game")
+        yield from self.knowledge("new-field")
+        review = yield from self.knowledge("save", edits={
+            "field-key": "rarity", "field-label": "Rarity", "field-kind": "text", "required": "false"})
+        yield from self.confirm_knowledge(review)
+        personal = "Personal " + self.game
+        yield from self.knowledge("new")
+        review = yield from self.knowledge("save", edits={"name": personal, "rarity": self.game})
+        result = yield from self.confirm_knowledge(review)
+        object_id = next(row["id"] for row in result["rows"] if row["title"] == personal)
+        yield from self.knowledge("select", object_id)
+        review = yield from self.knowledge("save", edits={"cost": "2"})
+        yield from self.confirm_knowledge(review)
+        yield from self.knowledge("section", "2")
+        card_id = yield from self.create_record("Catalogue card")
+        yield from self.knowledge("section", "1")
+        yield from self.knowledge("new-profile")
+        review = yield from self.knowledge("save", edits={"profile-name": "Personal controls"})
+        yield from self.confirm_knowledge(review)
+        yield from self.knowledge("new")
+        review = yield from self.knowledge("save", edits={
+            "binding-action": "Move", "strokes": json.dumps(STROKES)})
+        result = yield from self.confirm_knowledge(review)
+        binding_id = next(row["id"] for row in result["rows"] if row["title"] == "Move")
+        yield from self.knowledge("section", "0")
+        backup = source / "knowledge.json"
+        review = yield from self.knowledge("review-export", str(backup))
+        self.assertTrue(review["can_confirm"])
+        self.assertFalse(backup.exists())
+        yield from self.confirm_knowledge(review)
+        backup_bytes = backup.read_bytes()
+        original = json.loads(backup_bytes)
+        self.assertEqual(original["game_id"], self.game)
+        self.assertEqual(original["manual"]["records"][0]["id"], object_id)
+        self.assertEqual(original["manual"]["records"][0]["version"], 2)
+        self.assertEqual(original["catalogue"]["records"][0]["id"], card_id)
+        self.assertEqual(original["bindings"]["games"][0]["profiles"][0]["bindings"][0]["id"], binding_id)
+
+        # A live source authorization must not become authority for the new game.
+        added = yield from self.video("add-clip", edits={
+            "video_path": str(self.clip), "clip_start": "0", "clip_end": "1000"},
+            payload={"clip_sha256": self.clip_hash})
+        self.assertEqual(added["clip_index"], 0)
+        yield from self.authorize()
+        source_db = source / ".shadowplayer-studio" / self.game / "learning.spdb"
+        source_bytes = source_db.read_bytes()
+        copied = destination / "knowledge.json"
+        with copied.open("xb") as stream:
+            self.assertEqual(stream.write(backup_bytes), len(backup_bytes))
+        yield from self.call("workspace_root_open", {"value": str(destination), "confirmed": False})
+        self.assertEqual((yield from self.studio("games"))["games"], [])
+        yield from self.knowledge("restore-game")
+        review = yield from self.knowledge("save", edits={
+            "game-name": "Restored game", "restore-path": str(copied)})
+        self.assertTrue(review["reviewing"] and review["can_confirm"], review)
+        self.assertTrue(any(str(copied) in line for line in review["review_lines"]))
+        cancelled = yield from self.knowledge("cancel-review")
+        self.assertFalse(cancelled["reviewing"])
+        self.assertEqual((yield from self.studio("games"))["games"], [])
+        yield from self.knowledge("discard")
+        yield from self.knowledge("restore-game")
+        review = yield from self.knowledge("save", edits={
+            "game-name": "Restored game", "restore-path": str(copied)})
+        restored = yield from self.confirm_knowledge(review)
+        new_id = restored["game_id"]
+        self.assertRegex(new_id, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(new_id, self.game)
+        self.assertTrue(any(line.endswith(" · " + new_id) for line in review["review_lines"]))
+        self.assertEqual((yield from self.studio("games"))["games"],
+                         [{"id": new_id, "name": "Restored game"}])
+        history = yield from self.knowledge("section", "4")
+        self.assertEqual([row["id"] for row in history["steps"]], ["1"])
+        yield from self.knowledge("section", "0")
+        exported = destination / "restored.json"
+        review = yield from self.knowledge("review-export", str(exported))
+        yield from self.confirm_knowledge(review)
+        actual = json.loads(exported.read_bytes())
+
+        # Rebind only schema-owned identifiers; retain personal text and nested history.
+        from copy import deepcopy
+        expected = deepcopy(original)
+        expected["game_id"] = new_id
+        for key in ("manual", "catalogue"):
+            archive = expected[key]
+            archive["game_id"] = new_id
+            for step in archive["steps"]:
+                if step["action"] in ("create_game", "set_fields", "restore_archive", "import_records"):
+                    self.assertEqual(step["subject"], self.game)
+                    step["subject"] = new_id
+                    if step["action"] == "create_game":
+                        self.assertEqual(step["after"], self.game)
+                        step["after"] = new_id
+        expected["bindings"]["games"][0]["game_id"] = new_id
+        expected["steps"] = [{"number": 1, "action": "restore", "section": 0, "subject": ""}]
+        self.assertEqual(json.dumps(actual, sort_keys=True, ensure_ascii=False, allow_nan=False),
+                         json.dumps(expected, sort_keys=True, ensure_ascii=False, allow_nan=False))
+        self.assertEqual(actual["manual"]["records"][0]["values"]["rarity"], self.game)
+        self.assertEqual(actual["manual"]["records"][0]["values"]["name"], personal)
+        self.assertEqual(source_db.read_bytes(), source_bytes)
+        self.assertEqual(backup.read_bytes(), backup_bytes)
+        self.assertEqual(copied.read_bytes(), backup_bytes)
+
+        video = yield from self.video("refresh", game=new_id)
+        self.assertEqual(video["clips"], [])
+        self.assertEqual(video["observations"], [])
+        self.assert_inactive(video)
+        self.assert_inactive((yield from self.video("analyze", edits=AREA, game=new_id, allow_rejected=True)))
+        yield from self.call("workspace_root_switch", {"value": "0", "confirmed": False})
+        yield from self.studio("select", self.game)
+        source_video = yield from self.video("refresh", game=self.game)
+        self.assertFalse(source_video["region_authorized"])
+        self.assertNotIn("job", source_video)
+        yield from self.call("workspace_root_switch", {"value": "1", "confirmed": False})
+        yield from self.studio("select", new_id)
+        self.assert_inactive((yield from self.video("refresh", game=new_id)))
+        self.assertEqual(source_db.read_bytes(), source_bytes)
+        self.assert_originals_unchanged()
+
+    def test_restore_game_from_manual_backup(self):
+        wire = _Wire(self.restore_game_session())
+        self.assertEqual(run_engine(wire, wire), 0)
 
     def test_native_jsonl_studio_roundtrip(self):
         for scenario in (self.initial_session(), self.reopened_session()):

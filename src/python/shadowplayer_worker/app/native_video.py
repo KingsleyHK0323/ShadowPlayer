@@ -7,6 +7,7 @@ OpenAI-Codex_RecoveryServiceV
 OpenAI-Codex_EvidenceServiceW
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
+OpenAI-Codex_InventoryServiceY
 """
 from __future__ import annotations
 
@@ -142,6 +143,19 @@ _MESSAGES["source_required"] = (
     "審閱本機證據前，請重新連結並核實來源，或重新分析。",
     "檢視本機證據前，請重新連結並核實來源，或重新分析。",
     "审阅本地证据前，请重新关联并核实来源，或重新分析。",
+)
+
+_MESSAGES["reference_checked"] = (
+    "File reference checked. No source permission was granted.",
+    "File reference checked. No source permission was granted.",
+    "已核對檔案參照，未授予來源權限。", "已核對檔案參照，未授予來源權限。", "已核对文件引用，未授予来源权限。",
+)
+_MESSAGES["inventory_export"] = (
+    "References are checked. Export under a new name, then review the independent result.",
+    "References are checked. Export under a new name, then review the independent result.",
+    "參照已核對。請以新名稱匯出，再審閱獨立成果。",
+    "參照已核對。請以新名稱匯出，再檢視獨立成果。",
+    "引用已核对。请以新名称导出，再审阅独立成果。",
 )
 
 _MESSAGES["stopping"] = ("Waiting for the decoder to stop.", "Waiting for the decoder to stop.",
@@ -361,6 +375,7 @@ class NativeVideo:
     def __init__(self, *, clock=monotonic, storage=None):
         # Production storage issues the proof required by bind_checked_batch.
         self._storage = storage if storage is not None else NativeVideoStorage(use_leases=VideoUseLeases())
+        self._inventory_context = None
         self._storage_pending = None
         self._uses = {}
         # OpenAI-Codex_SizeServiceU: A size read uses the same joined preview lease.
@@ -412,6 +427,12 @@ class NativeVideo:
     def _moment_verified(self, game, book, clip, feature):
         return self._valid_window(book, clip, feature) and self._local_feature(game, book, feature)
 
+    def _clear_reference_checks(self):
+        if self._inventory_context is not None:
+            self._inventory_context = None
+            self._cancel_storage()
+            self._storage.clear_reference_checks()
+
     def _cancel_storage(self):
         pending, self._storage_pending = self._storage_pending, None
         if pending:
@@ -422,6 +443,7 @@ class NativeVideo:
     def _acquire(self, repository, game, clip, job_id, kind):
         # Only a host acknowledgement after decoder join may release this lease.
         _need(not self._uses, "changed")
+        self._clear_reference_checks()
         lease = self._storage.use(repository, game, clip)
         lease.__enter__()
         self._uses[job_id] = {"lease": lease, "game": game, "kind": kind, "cancelled": False}
@@ -506,6 +528,7 @@ class NativeVideo:
     @staticmethod
     def _delete_ready(info, clip):
         return (type(info) is dict and info.get("bound") is True and info.get("result_ready") is True
+                and type(info.get("reference_pending")) is int and info["reference_pending"] == 0
                 and info.get("path") == clip["path"] and type(info.get("bytes")) is int
                 and info["bytes"] > 0 and type(info.get("shared_references")) is int
                 and info["shared_references"] == 1)
@@ -596,6 +619,11 @@ class NativeVideo:
                 info = reply["info"]
             else:
                 info = {"manual_recovery_required": True}
+        if self._inventory_context is not None and (
+                type(info.get("reference_pending")) is not int or info["reference_pending"] < 0
+                or info.get("manual_recovery_required") or info.get("recoveries")):
+            self._clear_reference_checks()
+            info = {**info, "shared_references": None, "reference_pending": -1, "reference_suggestion": ""}
         rows = []
         for index, clip in enumerate(state["clips"]):
             current = info if index == selected else {}
@@ -605,6 +633,20 @@ class NativeVideo:
                          "references": str(refs) if type(refs) is int else unknown,
                          "delete_token": "", "clip_sha256": clip["sha256"]})
         view["storage_items"] = rows
+        pending = info.get("reference_pending", -1)
+        suggestion = info.get("reference_suggestion", "")
+        if type(pending) is not int or not 0 <= pending <= 2147483647:
+            pending, suggestion = -1, ""
+        if (type(suggestion) is not str or len(suggestion) > 255 or not suggestion.isprintable()
+                or suggestion in (".", "..") or any(c in suggestion for c in "/\\:")):
+            suggestion = ""
+        view["reference_pending"] = pending
+        view["reference_suggestion"] = suggestion if pending > 0 else ""
+        if (pending == 0 and info.get("bound") is True and info.get("result_ready") is False
+                and not info.get("recoveries") and not info.get("manual_recovery_required")
+                and view["status_code"] == "ready" and not view["busy"]
+                and not self._pending and not self._storage_pending):
+            view["status"] = _MESSAGES["inventory_export"][_LANG.index(language)]
         view["storage_recoveries"] = info.get("recoveries", [])
         view["manual_recovery_required"] = info.get("manual_recovery_required", False)
         enabled = (bool(info) and not self._uses and self._job is None
@@ -624,6 +666,7 @@ class NativeVideo:
         return view
 
     def _revoke(self):
+        self._clear_reference_checks()
         self._cancel_storage()
         self._clear_observation()
         for use in self._uses.values():
@@ -936,6 +979,14 @@ class NativeVideo:
         return view
 
     def handle(self, op: str, params: dict, *, repository) -> dict:
+        try:
+            return self._handle(op, params, repository=repository)
+        except Exception:
+            # Malformed requests may fail before the normal view/error path.
+            self._clear_reference_checks()
+            raise
+
+    def _handle(self, op: str, params: dict, *, repository) -> dict:
         """Return a snake_case view. Extra job/confirmation fields are host intents.
 
         The host routes job descriptors to its authorized decoder, returns a
@@ -978,6 +1029,11 @@ class NativeVideo:
                 self._job = None
             # A join acknowledgement never returns a view or changes the active game.
             return {"released": True}
+        reference_blocked = bool(self._pending or self._storage_pending or self._job
+                                 or self._uses or self._size_job or self._evidence_selection)
+        if action == "check-reference" and (game != self._game_id or self._revision is None):
+            self._clear_reference_checks()
+            raise ValueError("changed")
         self._switch(game)
         self._expire()
         if self._evidence_selection and self._evidence_selection["repository"] is not repository:
@@ -1028,6 +1084,15 @@ class NativeVideo:
         self._revision = revision
         state = _state(json.loads(_canonical(raw)) if raw is not None else _empty())
         clip = self._current(state)
+        if self._inventory_context is not None:
+            owner, owner_game, owner_revision, owner_index, owner_clip, owner_path, owner_sha, epoch = self._inventory_context
+            index = self._selected["storage"]
+            selected = state["clips"][index] if 0 <= index < len(state["clips"]) else None
+            if (owner is not repository or owner_game != game or owner_revision != revision
+                    or owner_index != index or selected is None or selected["id"] != owner_clip
+                    or selected["path"] != owner_path or selected["sha256"] != owner_sha
+                    or self._area_revision != epoch):
+                self._clear_reference_checks()
         if self._size_job is not None:
             valid = action == "refresh" and self._size_matches(edits, clip)
             if valid:
@@ -1128,6 +1193,23 @@ class NativeVideo:
                 no_payload()
                 if action == "leave":
                     self._storage.revoke()
+            elif action == "check-reference":
+                _need(not reference_blocked and self._pending is None and self._storage_pending is None
+                      and self._job is None and not self._uses and value == "", "busy")
+                p = _fields(payload, "path")
+                # This is a string comparison only. Storage verifies registered metadata
+                # before opening the single explicitly requested file.
+                path = _display_path(p["path"])
+                _need(path and edits.get("transfer_path") == path, "changed")
+                i = self._selected["storage"]
+                _need(0 <= i < len(state["clips"]), "changed")
+                target = state["clips"][i]
+                _need(target["path"], "changed")
+                self._inventory_context = (repository, game, revision, i, target["id"],
+                                           target["path"], target["sha256"], self._area_revision)
+                self._storage.check_reference(repository, game, target["id"], path, expected_revision=revision)
+                self._status = "ready"
+                extra["status"] = _MESSAGES["reference_checked"][_LANG.index(language)]
             elif action in ("review-delete", "review-unlink", "review-clear-cache", "review-recovery") or (
                     self._storage_pending and action in ("confirm-review", "cancel-review")):
                 if self._uses or self._job is not None:
@@ -1253,7 +1335,10 @@ class NativeVideo:
                              "catalog": catalog_size, "sync": len(state["sync"]),
                              "storage": len(state["clips"]), "mask": len(current()["masks"]) if group == "mask" else 0}
                     _need(group in sizes)
-                    self._selected[group] = index(value, sizes[group])
+                    selected_index = index(value, sizes[group])
+                    if group == "storage" and selected_index != self._selected[group]:
+                        self._clear_reference_checks()
+                    self._selected[group] = selected_index
                     if group == "clip":
                         self._selected["mask"] = -1
                         self._selected["observation"] = -1
@@ -1590,6 +1675,7 @@ class NativeVideo:
                 else:
                     raise ValueError("invalid")
         except Exception as exc:
+            self._clear_reference_checks()
             if write_started:
                 # Never retry a write or present an unverified result as saved.
                 self._status = "unbound" if write_verified else "save_uncertain"

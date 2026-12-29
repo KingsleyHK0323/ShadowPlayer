@@ -7,6 +7,7 @@ OpenAI-Codex_RecoveryServiceV
 OpenAI-Codex_EvidenceServiceW
 OpenAI-Codex_MomentServiceX
 OpenAI-Codex_WindowProofX
+OpenAI-Codex_InventoryServiceY
 """
 import copy
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
+from shadowplayer_worker.app import native_video
 from shadowplayer_worker.app.native_video import NativeVideo
 from shadowplayer_worker.workspace.game_bindings import Binding, BindingLibrary, Control, GameBindings, Stroke
 from shadowplayer_worker.workspace.game_knowledge import GameKnowledge
@@ -144,12 +146,35 @@ class FakeStorage:
         self.recoveries = []
         self.manual = False
         self.recovery_uncertain = False
+        self.inventory_mode = False
+        self.inventory = set()
+        self.check_calls = []
+
+    def clear_reference_checks(self):
+        self.inventory.clear()
+
+    def check_reference(self, repository, game, clip, path, *, expected_revision):
+        # Model only the storage boundary here; filesystem checks have separate tests.
+        self.check_calls.append((game, clip, path, expected_revision))
+        revision, state = repository.read(game, "video")
+        target = next((c for c in (state or {}).get("clips", []) if c["id"] == clip), None)
+        rows = [(g, c) for (g, domain), (_, doc) in repository.rows.items()
+                if domain == "video" and doc for c in doc["clips"] if c["path"] == path]
+        hashes = {c["sha256"] for _, c in rows}
+        missing = any((g, c["id"]) not in self.bound and (path, c["sha256"]) not in self.inventory
+                      for g, c in rows)
+        if (self.leases or revision != expected_revision or target is None
+                or self.bound.get((game, clip)) != (target["path"], target["sha256"])
+                or len(hashes) != 1 or not missing):
+            raise ValueError("changed")
+        self.inventory.add((path, next(iter(hashes))))
 
     def revoke(self):
         self.bound.clear()
         self.attested.clear()
         self.results.clear()
         self.tickets.clear()
+        self.inventory.clear()
 
     @contextmanager
     def relink_guard(self, repository, game, clip, path, sha256):
@@ -228,11 +253,26 @@ class FakeStorage:
         key = (game_id, clip_id)
         bound = self.bound.get(key)
         if action == "info":
-            return {"status": "ok", "info": {"path": bound[0] if bound else "",
+            info = {"path": bound[0] if bound else "",
                     "bytes": 42 if bound else None, "shared_references": None if self.unknown else
                     (self.references if bound else None), "bound": bound is not None,
                     "result_ready": game_id in self.results, "recoveries": list(self.recoveries),
-                    "manual_recovery_required": self.manual}}
+                    "manual_recovery_required": self.manual, "reference_pending": -1 if self.unknown else 0,
+                    "reference_suggestion": ""}
+            if self.inventory_mode:
+                missing = sorted({c["path"] for (g, domain), (_, doc) in repository.rows.items()
+                                  if domain == "video" and doc for c in doc["clips"]
+                                  if (g, c["id"]) not in self.bound
+                                  and (c["path"], c["sha256"]) not in self.inventory})
+                info.update(reference_pending=len(missing),
+                            reference_suggestion=Path(missing[0]).name if missing else "")
+                if not missing and bound:
+                    info["shared_references"] = sum(
+                        c["path"] == bound[0] for (_, domain), (_, doc) in repository.rows.items()
+                        if domain == "video" and doc for c in doc["clips"])
+                if missing:
+                    info["shared_references"] = None
+            return {"status": "ok", "info": info}
         if action == "cancel-review":
             self.tickets.pop(token, None)
             return {"status": "cancelled"}
@@ -655,8 +695,20 @@ class NativeVideoTests(unittest.TestCase):
         self.call("select-storage", "0")
         self.call("relink", payload={"path": "/private/clip.mp4", "clip_sha256": SHA})
         self.assertFalse(self.call("refresh")["region_authorized"])
-        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before + 1)
+        # Relinking clears the region and local evidence. It cannot authorize capture.
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "source_required")
+        self.assertEqual(self.repo.writes, before + 1)
+        token = self.call("review-area", edits=AREA)["confirmation"]["token"]
+        self.assertTrue(self.call("confirm-review", token, edits=AREA)["region_authorized"])
         self.assertEqual(self.repo.writes, before + 2)
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "source_required")
+        self.assertEqual(self.repo.writes, before + 2)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.assertEqual(self.call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
+        self.assertEqual(self.repo.writes, before + 3)
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before + 4)
         selected = self.select_evidence()
         self.call("leave")
         before = self.repo.writes
@@ -977,6 +1029,72 @@ class NativeVideoTests(unittest.TestCase):
             call("finish-preview", value=preview["job_id"])
             self.video.close()
 
+    def test_real_inventory_export_readback_and_two_cancelled_delete_stages(self):
+        with TemporaryDirectory() as root:
+            directory = Path(root).resolve(strict=True)
+            repository = StudioRepository(directory, registered_roots=(directory,))
+            other = repository.create_game("Synthetic other")
+            game = repository.create_game("Synthetic target")
+            repository.write(game, "knowledge", 0, knowledge_document(game), "knowledge:save")
+            original, other_file = directory / "target.avi", directory / "other.avi"
+            original.write_bytes(synthetic_avi(48))
+            other_file.write_bytes(synthetic_avi(64))
+            hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (original, other_file)}
+            self.video = NativeVideo(clock=lambda: self.now)
+
+            def call(action, edits=None, payload=None, value="", owner=game):
+                return self.video.handle("workspace_video", {"action": action, "value": value,
+                    "edits": edits or {}, "language": "en-US", "game_id": owner,
+                    "payload": payload or {}}, repository=repository)
+
+            def add(path, owner):
+                return call("add-clip", {"video_path": str(path), "clip_start": "0", "clip_end": "1000"},
+                            {"clip_sha256": hashes[path]}, owner=owner)
+
+            self.assertEqual(add(other_file, other)["status_code"], "saved")
+            self.assertEqual(add(original, game)["status_code"], "saved")
+            first = call("review-area", AREA)
+            self.assertTrue(call("confirm-review", AREA, value=first["confirmation"]["token"])["region_authorized"])
+            job = call("analyze", AREA)["job"]
+            self.assertEqual(call("ingest", payload=batch(job, [frame(100), frame(200)]))["ingested"], 2)
+            for at in ("100", "200"):
+                self.assertEqual(call("save-annotation", {"annotation_time": at,
+                    "annotation_value": json.dumps(LINK)})["status_code"], "saved")
+            selected = call("select-storage", value="0")
+            self.assertEqual(selected["reference_pending"], 1)
+            before = repository.read(game, "video")
+            checked = call("check-reference", {"transfer_path": str(other_file)}, {"path": str(other_file)})
+            self.assertEqual((checked["status_code"], checked["reference_pending"]), ("ready", 0))
+            self.assertEqual(repository.read(game, "video"), before)
+            archive = directory / "reviewed.spvideo"
+            self.assertEqual(call("export", {"transfer_path": str(archive)})["status_code"], "saved")
+            data = repository.read_import(str(archive))
+            self.assertEqual(data, archive.read_bytes())
+            self.assertTrue(call("refresh")["can_delete_original"])
+            first = call("review-delete", value="0")["confirmation"]
+            self.assertEqual(first["details"]["stage"], 1)
+            call("cancel-review", value=first["token"])
+            self.assertTrue(original.exists())
+            self.assertNotIn("confirmation", call("confirm-review", value=first["token"]))
+            first = call("review-delete", value="0")["confirmation"]
+            second = call("confirm-review", value=first["token"])["confirmation"]
+            self.assertEqual(second["details"]["stage"], 2)
+            self.assertNotEqual(first["token"], second["token"])
+            call("cancel-review", value=second["token"])
+            self.assertTrue(original.exists())
+            self.assertTrue(other_file.exists())
+            # Importing a verified archive revokes session bindings and inventory.
+            reload = call("reload", {"transfer_path": str(archive)})["confirmation"]
+            reloaded = call("confirm-review", {"transfer_path": str(archive)},
+                            {"trusted_sha256": reload["trusted_sha256"]}, value=reload["token"])
+            self.assertEqual(reloaded["status_code"], "saved")
+            view = call("select-storage", value="0")
+            self.assertFalse(view["can_delete_original"])
+            self.assertNotIn("confirmation", call("review-delete", value="0"))
+            self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), hashes[original])
+            self.assertEqual(hashlib.sha256(other_file.read_bytes()).hexdigest(), hashes[other_file])
+            self.video.close()
+
     def test_review_preview_preserves_unicode_and_every_mask_in_all_languages(self):
         path = "/私人/遊戲 畫面.mp4"
         self.call("add-clip", edits={"video_path": path, "clip_start": "100", "clip_end": "900"},
@@ -1061,6 +1179,84 @@ class NativeVideoTests(unittest.TestCase):
                 self.call("relink", payload={"clip_sha256": SHA, "path": path})
                 self.assertEqual(self.repo.writes, before)
                 self.assertEqual(self.repo.read(GAME, "video")[1]["clips"][0]["path"], "/private/clip.mp4")
+
+    def test_inventory_checks_only_explicit_registered_file_without_binding_or_writing(self):
+        self.storage.inventory_mode = True
+        self.call("add-clip", edits={"video_path": "/other/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA}, game=OTHER)
+        self.call("add-clip", edits={"video_path": "/private/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA})
+        view = self.call("select-storage", "0")
+        self.assertEqual((view["reference_pending"], view["reference_suggestion"]), (1, "clip.mp4"))
+        self.assertFalse(view["can_delete_original"])
+        before = self.repo.writes
+        checked = self.call("check-reference", edits={"transfer_path": "/other/clip.mp4"},
+                            payload={"path": "/other/clip.mp4"})
+        self.assertEqual(checked["status_code"], "ready")
+        self.assertEqual((checked["reference_pending"], checked["reference_suggestion"]), (0, ""))
+        self.assertFalse(checked["can_delete_original"])
+        self.assertEqual(len(self.storage.bound), 1)
+        self.assertEqual(self.repo.writes, before)
+        self.assertIn("new name", checked["status"])
+        # A matching digest at a different path is not a registered reference.
+        bad = self.call("check-reference", edits={"transfer_path": "/elsewhere/clip.mp4"},
+                        payload={"path": "/elsewhere/clip.mp4"})
+        self.assertNotEqual(bad["status_code"], "ready")
+        self.assertFalse(self.storage.inventory)
+        self.assertEqual(len(self.storage.bound), 1)
+        self.assertEqual(self.repo.writes, before)
+        self.assertEqual(self.call("refresh")["reference_pending"], 1)
+
+    def test_inventory_same_path_shared_reference_never_allows_deletion(self):
+        self.storage.inventory_mode = True
+        for game in (OTHER, GAME):
+            self.call("add-clip", edits={"video_path": "/shared/clip.mp4", "clip_start": "0",
+                                         "clip_end": "1000"}, payload={"clip_sha256": SHA}, game=game)
+        self.storage.results.add(GAME)
+        self.call("select-storage", "0")
+        before = self.repo.writes
+        view = self.call("check-reference", edits={"transfer_path": "/shared/clip.mp4"},
+                         payload={"path": "/shared/clip.mp4"})
+        self.assertEqual(view["status_code"], "ready")
+        self.assertEqual(view["reference_pending"], 0)
+        self.assertEqual(view["storage_items"][0]["references"], "2")
+        self.assertFalse(view["can_delete_original"])
+        self.assertNotIn("confirmation", self.call("review-delete", "0"))
+        self.assertEqual(self.repo.writes, before)
+        self.assertEqual(len(self.storage.bound), 1)
+
+    def test_inventory_rejects_drafts_busy_and_navigation_without_retaining_proof(self):
+        self.storage.inventory_mode = True
+        self.call("add-clip", edits={"video_path": "/other/clip.mp4", "clip_start": "0",
+                                     "clip_end": "1000"}, payload={"clip_sha256": SHA}, game=OTHER)
+        self.authorize()
+        self.call("select-storage", "0")
+        args = {"edits": {"transfer_path": "/other/clip.mp4"},
+                "payload": {"path": "/other/clip.mp4"}}
+        before = self.repo.writes
+        self.assertEqual(self.call("check-reference", **args)["reference_pending"], 0)
+        calls = len(self.storage.check_calls)
+        self.call("check-reference", edits={"transfer_path": "/other/clip.mp4"},
+                  payload={"path": "/other/clip.mp4", "clip_sha256": SHA})
+        self.assertEqual(len(self.storage.check_calls), calls)
+        self.assertFalse(self.storage.inventory)
+        self.call("check-reference", **args)
+        preview = self.call("seek", "0.5", edits=AREA)["preview_job"]
+        calls = len(self.storage.check_calls)
+        self.assertEqual(self.call("check-reference", **args)["status_code"], "busy")
+        self.assertEqual(len(self.storage.check_calls), calls)
+        self.assertTrue(self.storage.leases)
+        self.assertFalse(self.storage.inventory)
+        self.call("finish-preview", preview["job_id"])
+        self.call("check-reference", **args)
+        self.call("leave")
+        self.assertFalse(self.storage.inventory)
+        self.assertEqual(self.repo.writes, before)
+        writes = self.repo.writes
+        with self.assertRaisesRegex(ValueError, "changed"):
+            self.call("check-reference", **args, game=OTHER)
+        self.assertEqual(self.repo.writes, writes)
+        self.assertFalse(self.storage.inventory)
 
     def test_storage_requests_are_separate_and_confirmation_is_revision_bound(self):
         self.authorize()

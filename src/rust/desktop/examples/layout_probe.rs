@@ -1,5 +1,6 @@
 //! Hosted synthetic layout probe. This example is never part of the product bundle.
 //! OpenAI-Codex_LayoutCoverage
+//! OpenAI-Codex_DraftJourneyY
 //! OpenAI-Codex_native111_view_probe, OpenAI-Codex_native111_layout_evidence
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
@@ -254,11 +255,83 @@ fn keyboard_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(S
     fail(probe, code, case);
 }
 
+// OpenAI-Codex_DraftJourneyY: Exercise the real SettingsPage draft lifecycle.
+#[derive(Clone)]
+struct RateDraftState {
+    mode: i32,
+    key: i32,
+    full: i32,
+    key_draft: String,
+    full_draft: String,
+    initialized: bool,
+    request_mode: i32,
+    request_key: String,
+    request_full: String,
+}
+
+impl RateDraftState {
+    fn read(ui: &DeskWindow) -> Self {
+        let desk = ui.global::<Desk>();
+        Self {
+            mode: desk.get_mode(), key: desk.get_key_rate(), full: desk.get_full_rate(),
+            key_draft: desk.get_rate_key_draft().to_string(),
+            full_draft: desk.get_rate_full_draft().to_string(),
+            initialized: desk.get_rate_draft_initialized(),
+            request_mode: desk.get_rate_request_mode(),
+            request_key: desk.get_rate_request_key().to_string(),
+            request_full: desk.get_rate_request_full().to_string(),
+        }
+    }
+
+    fn restore(&self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        desk.set_rate_request_mode(-1);
+        desk.set_mode(self.mode);
+        desk.set_key_rate(self.key);
+        desk.set_full_rate(self.full);
+        desk.set_rate_key_draft(self.key_draft.as_str().into());
+        desk.set_rate_full_draft(self.full_draft.as_str().into());
+        desk.set_rate_draft_initialized(self.initialized);
+        desk.set_rate_request_key(self.request_key.as_str().into());
+        desk.set_rate_request_full(self.request_full.as_str().into());
+        desk.set_rate_request_mode(self.request_mode);
+    }
+
+    fn applied_matches(&self, ui: &DeskWindow, mode: i32) -> bool {
+        let desk = ui.global::<Desk>();
+        desk.get_mode() == mode && desk.get_key_rate() == self.key && desk.get_full_rate() == self.full
+    }
+}
+
+fn rate_draft_is(ui: &DeskWindow, key: &str, full: &str) -> bool {
+    let desk = ui.global::<Desk>();
+    desk.get_rate_key_draft().to_string() == key && desk.get_rate_full_draft().to_string() == full
+}
+
+#[derive(Clone, Copy)]
+enum RatePhase {
+    Incomplete,
+    Empty,
+    Resume,
+    Pending,
+    Partial,
+    Accepted,
+    Restored,
+}
+
+fn rate_fail(ui: &DeskWindow, probe: &mut Probe, actions: &Rc<RefCell<Vec<(String, String)>>>,
+             code: &'static str, case: Case) {
+    if let Some(saved) = probe.rate_state.take() { saved.restore(ui); }
+    actions.borrow_mut().clear();
+    fail(probe, code, case);
+}
+
 enum Phase {
     Configure,
     Inspect(Case),
     CheckAction(Case),
     Keyboard(Case, KeyboardPhase),
+    Rate(Case, RatePhase),
 }
 
 // Only fixed codes are reported. Callback values never leave the probe.
@@ -305,6 +378,7 @@ struct Probe {
     escape_failures: Vec<(EscapeFailure, Case)>,
     terminal: Option<(&'static str, Case)>,
     keyboard_state: Option<(bool, bool)>,
+    rate_state: Option<RateDraftState>,
 }
 
 fn fail(probe: &mut Probe, code: &'static str, case: Case) {
@@ -380,6 +454,7 @@ fn main() {
         escape_failures: Vec::new(),
         terminal: None,
         keyboard_state: None,
+        rate_state: None,
     }));
     let weak = ui.as_weak();
     let state = probe.clone();
@@ -434,6 +509,34 @@ fn main() {
                 }
                 state.previous = Some((case, hash));
                 actions.borrow_mut().clear();
+                // Exercise drafts after the original snapshot, without changing the case order.
+                if scale == 1.0 && !case.wide && case.view == 6 && case.language == 0 {
+                    if state.rate_state.is_some() || !desk.get_rate_draft_initialized()
+                        || desk.get_rate_request_mode() != -1 {
+                        rate_fail(&ui, &mut state, &actions, "rate-initial-state", case);
+                        return;
+                    }
+                    state.rate_state = Some(RateDraftState::read(&ui));
+                    desk.set_mode(7);
+                    desk.set_rate_key_draft("1".into());
+                    desk.set_rate_full_draft("".into());
+                    state.phase = Phase::Rate(case, RatePhase::Incomplete);
+                    return;
+                }
+                if scale == 1.0 && !case.wide && case.view == 6 && case.language == 1 {
+                    let Some(saved) = state.rate_state.clone() else {
+                        rate_fail(&ui, &mut state, &actions, "rate-missing-state", case);
+                        return;
+                    };
+                    if !rate_draft_is(&ui, "", "") || !saved.applied_matches(&ui, saved.mode)
+                        || desk.get_rate_request_mode() != -1 {
+                        rate_fail(&ui, &mut state, &actions, "rate-recreated", case);
+                        return;
+                    }
+                    desk.set_mode(7);
+                    state.phase = Phase::Rate(case, RatePhase::Resume);
+                    return;
+                }
                 if scale == 1.0 && !case.wide && case.language == 0 && case.view == 0 {
                     if !ui.get_shell_focus_ready() {
                         fail(&mut state, "keyboard-shell-focus", case);
@@ -528,6 +631,99 @@ fn main() {
                             dispatch_probe_key(&ui, "\u{1b}");
                             state.phase = Phase::CheckAction(case);
                         }
+                    }
+                }
+            }
+            Phase::Rate(case, step) => {
+                let desk = ui.global::<Desk>();
+                let Some(saved) = state.rate_state.clone() else {
+                    rate_fail(&ui, &mut state, &actions, "rate-missing-state", case);
+                    return;
+                };
+                if !actions.borrow().is_empty() {
+                    rate_fail(&ui, &mut state, &actions, "rate-unexpected-action", case);
+                    return;
+                }
+                match step {
+                    RatePhase::Incomplete => {
+                        if !rate_draft_is(&ui, "1", "") || !saved.applied_matches(&ui, 7)
+                            || desk.get_rate_request_mode() != -1 {
+                            rate_fail(&ui, &mut state, &actions, "rate-incomplete", case);
+                            return;
+                        }
+                        desk.set_rate_key_draft("".into());
+                        state.phase = Phase::Rate(case, RatePhase::Empty);
+                    }
+                    RatePhase::Empty => {
+                        if !rate_draft_is(&ui, "", "") || !saved.applied_matches(&ui, 7)
+                            || desk.get_rate_request_mode() != -1 {
+                            rate_fail(&ui, &mut state, &actions, "rate-empty", case);
+                            return;
+                        }
+                        // Leave the page in its original mode. The empty draft must
+                        // survive the normal page sequence and the next SettingsPage init.
+                        desk.set_mode(saved.mode);
+                        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "\u{1b}".into() });
+                        ui.window().dispatch_event(WindowEvent::KeyReleased { text: "\u{1b}".into() });
+                        state.phase = Phase::CheckAction(case);
+                    }
+                    RatePhase::Resume => {
+                        if !rate_draft_is(&ui, "", "") || !saved.applied_matches(&ui, 7)
+                            || desk.get_rate_request_mode() != -1 {
+                            rate_fail(&ui, &mut state, &actions, "rate-resume", case);
+                            return;
+                        }
+                        desk.set_rate_key_draft("120".into());
+                        desk.set_rate_full_draft("60".into());
+                        state.phase = Phase::Rate(case, RatePhase::Pending);
+                    }
+                    RatePhase::Pending => {
+                        if !rate_draft_is(&ui, "120", "60") || !saved.applied_matches(&ui, 7)
+                            || desk.get_rate_request_mode() != -1 {
+                            rate_fail(&ui, &mut state, &actions, "rate-unapplied", case);
+                            return;
+                        }
+                        // Simulate the pending request and a partial controller readback.
+                        // No callback is invoked. SettingsPage must retain the draft.
+                        desk.set_rate_request_key("120".into());
+                        desk.set_rate_request_full("60".into());
+                        desk.set_rate_request_mode(7);
+                        desk.set_key_rate(120);
+                        desk.set_full_rate(30);
+                        state.phase = Phase::Rate(case, RatePhase::Partial);
+                    }
+                    RatePhase::Partial => {
+                        if !rate_draft_is(&ui, "120", "60") || desk.get_rate_request_mode() != 7
+                            || desk.get_mode() != 7 || desk.get_key_rate() != 120
+                            || desk.get_full_rate() != 30 {
+                            rate_fail(&ui, &mut state, &actions, "rate-partial-readback", case);
+                            return;
+                        }
+                        desk.set_full_rate(60);
+                        state.phase = Phase::Rate(case, RatePhase::Accepted);
+                    }
+                    RatePhase::Accepted => {
+                        if !rate_draft_is(&ui, "120", "60") || desk.get_rate_request_mode() != -1
+                            || desk.get_mode() != 7 || desk.get_key_rate() != 120
+                            || desk.get_full_rate() != 60 {
+                            rate_fail(&ui, &mut state, &actions, "rate-matched-readback", case);
+                            return;
+                        }
+                        saved.restore(&ui);
+                        state.phase = Phase::Rate(case, RatePhase::Restored);
+                    }
+                    RatePhase::Restored => {
+                        if !saved.applied_matches(&ui, saved.mode)
+                            || !rate_draft_is(&ui, &saved.key_draft, &saved.full_draft)
+                            || desk.get_rate_request_mode() != saved.request_mode
+                            || desk.get_rate_draft_initialized() != saved.initialized {
+                            rate_fail(&ui, &mut state, &actions, "rate-restore", case);
+                            return;
+                        }
+                        state.rate_state = None;
+                        ui.window().dispatch_event(WindowEvent::KeyPressed { text: "\u{1b}".into() });
+                        ui.window().dispatch_event(WindowEvent::KeyReleased { text: "\u{1b}".into() });
+                        state.phase = Phase::CheckAction(case);
                     }
                 }
             }

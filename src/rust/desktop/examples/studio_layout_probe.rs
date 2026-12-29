@@ -1,6 +1,7 @@
 //! Hosted synthetic Studio layout and keyboard probe. Never included in product bundles.
 //! OpenAI-Codex_StudioLayoutQA
 //! OpenAI-Codex_studio_probe_u
+//! OpenAI-Codex_restore_entry_probe_y
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
@@ -178,10 +179,19 @@ enum Phase {
     Configure, Prepare(Case), PrimeArea(Case), WaitArea(Case), Inspect(Case), CheckCancel(Case), CheckConfirm(Case),
     CheckConfirmed(Case), FormInspect(Case),
     TabToEntry(Case, u8), CheckMigrationOpen(Case, u64),
-    TabToMigrationPreview(Case, u8), CheckEntryTarget(Case),
+    TabToMigrationPreview(Case, u8), CheckEntryTarget(Case), CheckRestoreFocus(Case), CheckRestoreTarget(Case),
     SeekLanguage(Case, u8), TabToReview(Case, u8), CheckReview(Case, u64),
     TabToAnnotation(Case, u8), CheckAnnotation(Case),
     TabToTarget(Case, u8), CheckTarget(Case), CheckAreaCancel(Case),
+}
+
+// The synthetic action hook must leave the cold entry view unchanged.
+fn cold_entry_unchanged(ui: &DeskWindow) -> bool {
+    let desk = ui.global::<Desk>();
+    let studio = ui.global::<Studio>();
+    !desk.get_confirming() && !ui.get_language_panel_open() && !ui.get_status_panel_open()
+        && desk.get_page() == 5 && studio.get_tab() == 1 && studio.get_k_game_id().is_empty()
+        && !studio.get_k_editing() && !studio.get_k_reviewing()
 }
 
 struct Probe {
@@ -270,6 +280,7 @@ fn main() {
             | Phase::CheckConfirmed(c) | Phase::FormInspect(c)
             | Phase::TabToEntry(c, _) | Phase::CheckMigrationOpen(c, _)
             | Phase::TabToMigrationPreview(c, _) | Phase::CheckEntryTarget(c)
+            | Phase::CheckRestoreFocus(c) | Phase::CheckRestoreTarget(c)
             | Phase::SeekLanguage(c, _) | Phase::TabToReview(c, _) | Phase::CheckReview(c, _)
             | Phase::TabToAnnotation(c, _) | Phase::CheckAnnotation(c)
             | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
@@ -443,6 +454,28 @@ fn main() {
                     } else if case.view == 5 {
                         s.phase = Phase::FormInspect(case);
                         None
+                    } else if !cold_entry_unchanged(&ui) {
+                        Some("cold-entry-changed")
+                    } else {
+                        // New game remains verified. Move exactly once to the adjacent restore button.
+                        key(&ui, "\t");
+                        s.phase = Phase::CheckRestoreFocus(case);
+                        None
+                    }
+                }
+                Phase::CheckRestoreFocus(_) => {
+                    if !actions.borrow().is_empty() || !cold_entry_unchanged(&ui) {
+                        Some("unexpected-restore-focus")
+                    } else {
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckRestoreTarget(case);
+                        None
+                    }
+                }
+                Phase::CheckRestoreTarget(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    if events.len() != 1 || events[0] != "knowledge-restore-game" || !cold_entry_unchanged(&ui) {
+                        Some("restore-entry-target")
                     } else {
                         s.count += 1;
                         s.phase = Phase::Configure;

@@ -433,10 +433,22 @@ class StudioHostTests(unittest.TestCase):
                 self.assertEqual(events.count("released"), 1)
                 self.assertFalse(studio._retiring)
                 self.assertIsNone(studio._video)
-                with self.assertRaises(ValueError):
+                # OpenAI-Codex_RetirementFixY: Studio control reports a replaced root
+                # as a fixed view; other routes still reject the stale root.
+                with self.assertRaisesRegex(ValueError, "^workspace_studio_root$"):
                     self.video_ack(first, action, "a" * 32)
+                for request in (("select", second), ("reset", ""), ("revoke", ""), ("games", "")):
+                    with self.subTest(request=request):
+                        self.assertEqual(self.control(*request), {
+                            "games": [], "game_id": "", "status": "root_changed"})
+                        self.assertFalse(studio._video_enabled)
+                        self.assertFalse(studio._retiring)
+                        self.assertIsNone(studio._video)
+                with self.assertRaisesRegex(ValueError, "^workspace_studio_root$"):
+                    self.knowledge("new-game")
                 with self.assertRaises(ValueError):
-                    self.control("select", second)
+                    self.workspace("files")
+                self.assertEqual(list(self.root.iterdir()), [])
                 self.assertEqual(events.count("released"), 1)
 
     def test_idle_revoke_and_pending_close_preserve_session_until_ack(self):

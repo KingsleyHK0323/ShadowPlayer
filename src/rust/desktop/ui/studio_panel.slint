@@ -105,6 +105,9 @@ export global Studio {
     in-out property <string> v-sync-source-time : "";
     in-out property <string> v-sync-target-time : "";
     in-out property <string> v-transfer-path : "";
+    // OpenAI-Codex_VS_Designer01: Inventory status is supplied by the host, never a path draft.
+    in-out property <int> v-reference-pending: -1;
+    in-out property <string> v-reference-suggestion: "";
     // Batch status is supplied by the host; only the path draft is editable.
     in-out property <string> v-batch-paths: "";
     in-out property <string> v-batch-summary: "";
@@ -529,6 +532,9 @@ export component StudioPanel inherits Rectangle {
                 sync-source-time <=> Studio.v-sync-source-time;
                 sync-target-time <=> Studio.v-sync-target-time;
                 transfer-path <=> Studio.v-transfer-path;
+                reference-pending: Studio.v-reference-pending;
+                reference-suggestion: Studio.v-reference-suggestion;
+                reference-idle: root.can-switch;
                 batch-paths <=> Studio.v-batch-paths;
                 batch-summary: Studio.v-batch-summary;
                 batch-count: Studio.v-batch-count;
@@ -703,6 +709,11 @@ export component StudioPanel inherits Rectangle {
                         caption: Desk.tx("New game", "New game", "新增遊戲", "新增遊戲", "新增游戏");
                         enabled: root.can-switch;
                         activated => { Desk.action("knowledge-new-game", ""); }
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Create game from backup", "Create game from backup", "從備份建立遊戲", "從備份建立遊戲", "从备份创建游戏");
+                        enabled: root.can-switch && !Studio.k-dirty && !Studio.k-editing;
+                        activated => { Desk.action("knowledge-restore-game", ""); }
                     }
                     for game in Studio.k-games : DeskButton {
                         caption: game.title + " · " + game.id;

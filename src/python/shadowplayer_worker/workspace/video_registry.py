@@ -7,6 +7,7 @@ supply file capabilities to the physical-removal service.
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_VideoResultBounded58
 # OpenAI-Codex_WindowProofX
+# OpenAI-Codex_InventoryRegistryY
 
 from contextlib import contextmanager, ExitStack
 import ctypes
@@ -394,6 +395,8 @@ class VideoRegistry:
             raise StorageError("incomplete_registry")
         self.repositories.sort(key=lambda repo: os.path.normcase(str(repo._root)))
         self.sources: dict[str, FileEvidence] = {}
+        # Inventory evidence never grants a source capability.
+        self.inventory: dict[str, tuple[int, str, FileEvidence]] = {}
         self.attested: dict[str, set[str]] = {}
         self.results: dict[str, BoundResult] = {}
         self.owned_intents: set[str] = set()
@@ -414,6 +417,7 @@ class VideoRegistry:
 
     def close(self):
         self.sources.clear()
+        self.inventory.clear()
         self.attested.clear()
         self.results.clear()
         self.owned_intents.clear()
@@ -472,6 +476,49 @@ class _Transaction:
         finally:
             self._held_target = None
 
+    def reference_rows(self):
+        """Resolve registered metadata without opening unselected files.
+
+        Inventory receipts are valid only for the exact document revision and
+        row. A genuine binding always takes precedence, even when invalid.
+        """
+        rows, paths, identities, files = [], {}, {}, {}
+        for game, (revision, value) in sorted(self.docs.items()):
+            for clip in (value or {}).get("clips", ()):
+                path = clip["path"]
+                if not path:
+                    continue
+                if (not Path(path).is_absolute() or str(Path(path)) != path
+                        or ".." in Path(path).parts or path.startswith(("//", "\\\\")) or any(c in path for c in "*?[]")):
+                    raise StorageError("incomplete_registry")
+                ref = _ref(game, clip["id"])
+                normalized = os.path.normcase(os.path.normpath(path))
+                identity = (path, clip["sha256"])
+                if normalized in paths and paths[normalized] != identity:
+                    raise StorageError("registry_changed")
+                paths[normalized] = identity
+                source = self.registry.sources.get(ref)
+                if source is None:
+                    receipt = self.registry.inventory.get(ref)
+                    if receipt is not None and receipt[:2] == (revision, _digest(clip)):
+                        source = receipt[2]
+                if source is not None:
+                    if source.path != path or source.digest != clip["sha256"] or source.links != 1:
+                        raise StorageError("registry_changed")
+                    try:
+                        physical = _identity(source)
+                    except ValueError:
+                        raise StorageError("registry_changed") from None
+                    if path in files and files[path] != source:
+                        raise StorageError("registry_changed")
+                    files[path] = source
+                    previous = identities.get(physical)
+                    if previous is not None and previous != identity:
+                        raise StorageError("registry_changed")
+                    identities[physical] = identity
+                rows.append((ref, clip, source))
+        return tuple(rows)
+
     def snapshot(self):
         entries = []
         stamps = []
@@ -483,33 +530,25 @@ class _Transaction:
                 staged[intent.reference_id] = intent
         for game, (revision, value) in sorted(self.docs.items()):
             stamps.append((game, revision, _digest(value)))
-            if value is None:
-                continue
-            for clip in value["clips"]:
-                if not clip["path"]:
-                    continue
-                ref = _ref(game, clip["id"])
-                source = self.registry.sources.get(ref)
-                if source is None or source.digest != clip["sha256"] or source.path != clip["path"]:
-                    raise StorageError("incomplete_registry")
-                # A held target is checked through its original descriptor.
-                # Other staged files must also be verified, never silently skipped.
-                pending = staged.get(ref)
-                if pending is not None and pending.target != source:
-                    raise StorageError("registry_changed")
-                if self._held_target is not None and self._held_target[0] == source:
-                    self._held_target[1]()
-                else:
-                    physical = replace(source, path=pending.staging_path) if pending else source
-                    with _open_verified(physical) as (fd, parent):
-                        _check_open_path(fd, parent, physical)
-                result = self.registry.results.get(ref)
-                group = result.receipt.result_id if result and result.members else None
-                entries.append(Registration(VideoReference(ref, source), False,
-                                            result.receipt.file if result else None, group))
+        for ref, clip, source in self.reference_rows():
+            if source is None:
+                raise StorageError("incomplete_registry")
+            pending = staged.get(ref)
+            if pending is not None:
+                if (pending.target != source or self.registry.sources.get(ref) != source
+                        or self._held_target is None or self._held_target[0] != source):
+                    raise StorageError("recovery_required")
+                self._held_target[1]()
+            elif self._held_target is not None and self._held_target[0] == source:
+                self._held_target[1]()
+            # Other files are represented by verified session metadata only.
+            # The selected removal target and its result are verified separately.
+            result = self.registry.results.get(ref)
+            group = result.receipt.result_id if result and result.members else None
+            entries.append(Registration(VideoReference(ref, source), False,
+                                        result.receipt.file if result else None, group))
         media = [entry.reference.source for entry in entries]
         results = [entry for entry in entries if entry.result is not None]
-        checked = set()
         for index, entry in enumerate(results):
             file = entry.result
             def aliases(other):
@@ -521,13 +560,14 @@ class _Transaction:
                 if aliases(other.result) and (file != other.result or entry.result_group is None
                         or entry.result_group != other.result_group):
                     raise StorageError("result_is_media")
-            if file not in checked:
-                with _open_verified(file) as (fd, parent):
-                    _check_open_path(fd, parent, file)
-                checked.add(file)
+            if file.links != 1:
+                raise StorageError("independent_result_unverified")
+            # Result files are verified only for the explicitly selected target.
         bindings = [(key, asdict(value)) for key, value in sorted(self.registry.sources.items())]
         results = [(key, asdict(value)) for key, value in sorted(self.registry.results.items())]
-        return RegistrySnapshot(_digest((stamps, bindings, results)), tuple(entries))
+        inventory = [(key, revision, fingerprint, asdict(file))
+                     for key, (revision, fingerprint, file) in sorted(self.registry.inventory.items())]
+        return RegistrySnapshot(_digest((stamps, bindings, results, inventory)), tuple(entries))
 
     def _hold(self, file):
         pair = self._held_files.get(file)
@@ -643,7 +683,8 @@ class _Transaction:
         self._save(game, journal, video)
 
     def persist_intent(self, intent):
-        if intent.intent_id in self._records() or intent.action != "delete_source":
+        if (intent.intent_id in self._records() or intent.action != "delete_source"
+                or self.registry.sources.get(intent.reference_id) != intent.target):
             raise StorageError("invalid_intent")
         snapshot = self.snapshot()
         entries = [e for e in snapshot.entries if e.reference.reference_id == intent.reference_id]
@@ -693,6 +734,8 @@ class _Transaction:
                 or record[1] != "staged" or record[0].reference_id != reference_id):
             raise StorageError("registry_changed")
         intent = record[0]
+        if self.registry.sources.get(reference_id) != intent.target:
+            raise StorageError("source_not_bound")
         if self.verify_result(reference_id) != intent.result:
             raise StorageError("independent_result_unverified")
         game, clip = _split(reference_id)
