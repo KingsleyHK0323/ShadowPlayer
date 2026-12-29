@@ -679,5 +679,121 @@ class UpgradeResetTests(unittest.TestCase):
             prepare.assert_not_called()
 
 
+# OpenAI-Codex_WindowsSeedAW: Exercise the real read-only Windows startup on owned fixtures.
+@unittest.skipUnless(
+    os.name == "nt" and sys.platform == "win32"
+    and os.environ.get("GITHUB_ACTIONS") == "true"
+    and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    and os.environ.get("RUNNER_OS") == "Windows",
+    "The seeded Windows profile check requires a hosted Windows runner.",
+)
+class WindowsSeedTests(unittest.TestCase):
+    # Reuse the existing current-token ownership checks for synthetic files only.
+    _own_fixture = UpgradeResetTests._own_fixture
+
+    def test_seeded_redirected_profile_is_read_only(self):
+        from shadowplayer_worker.app import native_profile as native
+
+        stage = "guard"
+        try:
+            temp = Path(os.environ["RUNNER_TEMP"])
+            if not temp.is_absolute() or ".." in temp.parts or len(temp.anchor) != 3:
+                raise ValueError("guard")
+            for path in (*reversed(temp.parents), temp):
+                info = path.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & 0x400):
+                    raise ValueError("guard")
+            self._win = reset._Windows()
+            if self._win.drive_type(temp.anchor) != 3:
+                raise ValueError("guard")
+
+            stage = "fixture"
+            with tempfile.TemporaryDirectory(prefix="shadowplayer-profile-seed-", dir=temp) as root:
+                self.root = Path(root)
+                self._own_fixture(self.root)
+                self.directory = self.root / "ShadowPlayer"
+                self.directory.mkdir()
+                self._own_fixture(self.directory)
+                fixtures = {
+                    "notice-acceptance.json": b'{"version":"2026-12-16-r1"}',
+                    "app-preferences.json": (
+                        b'{"schema":"shadowplayer-app-preferences/1","storage_consent":false,'
+                        b'"update_check_permission":false}'
+                    ),
+                    "upgrade-reset-1.1.1.json": b'{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}',
+                }
+                for name, data in fixtures.items():
+                    path = self.directory / name
+                    with path.open("xb") as stream:
+                        stream.write(data)
+                    self._own_fixture(path)
+
+                def unchanged():
+                    if {entry.name for entry in self.root.iterdir()} != {"ShadowPlayer"}:
+                        return False
+                    if {entry.name for entry in self.directory.iterdir()} != set(fixtures):
+                        return False
+                    for name, data in fixtures.items():
+                        path = self.directory / name
+                        info = path.lstat()
+                        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & 0x400
+                                or info.st_nlink != 1 or path.read_bytes() != data):
+                            return False
+                    return True
+
+                # The redirected directory is new and never the account's real profile.
+                with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}):
+                    stage = "startup"
+                    directory, restricted = reset._startup_profile_directory()
+                    self.assertTrue(directory == self.directory and restricted is True, "startup")
+                    profile = native.NativeProfile()
+                    try:
+                        stage = "check"
+                        first = profile.handle("profile_check", {})
+                        self.assertTrue(type(first) is dict and set(first) == {
+                            "reset", "accepted", "updates", "lang", "remember", "stamp"
+                        }, "view")
+                        self.assertTrue(first["reset"] is False and first["accepted"] is True
+                                        and first["updates"] is False and first["remember"] is False
+                                        and type(first["lang"]) is int and first["lang"] == 0, "view")
+                        stamp = first["stamp"]
+                        self.assertTrue(type(stamp) is str and len(stamp) == 64
+                                        and all(c in "0123456789abcdef" for c in stamp), "stamp")
+                        second = profile.handle("profile_check", {})
+                        self.assertTrue(second == first and unchanged(), "repeat")
+
+                        # Valid requests must still be refused without changing the fixture.
+                        requests = (
+                            ("profile_accept", {"remember": True, "lang": 0}, "read_only"),
+                            ("profile_accept", {"remember": False, "lang": 0}, "forget_required"),
+                            ("profile_preferences", {"remember": True, "lang": 0}, "read_only"),
+                            ("profile_preferences", {"remember": False, "lang": 0}, "read_only"),
+                            ("profile_updates", {"enabled": True}, "read_only"),
+                            ("profile_updates", {"enabled": False}, "read_only"),
+                            ("profile_forget", {"confirmed": True}, "read_only"),
+                            ("profile_reset", {"confirmed": True}, "no_pending_reset"),
+                            ("profile_reset", {"confirmed": False}, "confirmation_required"),
+                        )
+                        for index, (op, params, expected) in enumerate(requests):
+                            stage = "refusal-" + str(index)
+                            try:
+                                profile.handle(op, params)
+                            except native.ProfileError as error:
+                                self.assertTrue(error.code == expected, "refusal")
+                            else:
+                                self.fail("refusal")
+                            self.assertTrue(unchanged(), "fixture-changed")
+                        stage = "recheck"
+                        self.assertTrue(profile.handle("profile_check", {}) == first, "recheck")
+                    finally:
+                        profile.close()
+                stage = "final-tree"
+                self.assertTrue(unchanged(), "fixture-changed")
+        except Exception:
+            # Do not include paths, account identities, environment values or state bytes.
+            raise AssertionError("Windows synthetic profile stage=" + stage) from None
+
 if __name__ == "__main__":
     unittest.main()

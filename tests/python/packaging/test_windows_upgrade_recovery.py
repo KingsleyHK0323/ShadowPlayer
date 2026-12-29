@@ -8,6 +8,8 @@ installation remains responsible for exercising Windows Installer itself.
 # OpenAI-Codex_SourceCode03: check the installed native desktop acceptance contract.
 
 import json
+import os
+import sys
 from pathlib import Path
 import re
 import unittest
@@ -280,16 +282,44 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
             "Assert-SyntheticLearningSnapshotPreserved",
         ):
             self.assertIn(evidence, block)
-        fixture = self.installed[self.installed.index("function Test-InstalledUnknownProfileRefusal"):
+        refusal = self.installed[self.installed.index("function Test-InstalledUnknownProfileRefusal"):
                                  self.installed.index("function Test-InstalledReturningHome")]
         for evidence in (
             "if (-not $WithoutReceipt)", "2026-12-13-r1", "shadowplayer-upgrade-reset/99",
             '"version":"99.0.0"', "$KnownReceipt -or $WithoutReceipt",
-            "Synthetic profile access was not refused.", "Unknown synthetic profile data changed.",
-            "[IO.FileMode]::CreateNew", "Read-PracticeProtocolLine", "WaitForExit(15000)",
+            "Synthetic profile access was not refused.", "[IO.FileMode]::CreateNew",
+            "Read-PracticeProtocolLine", "WaitForExit(15000)",
             "(Get-Sha256Hex -Path $EnginePath) -cne $ExpectedSha256",
         ):
-            self.assertIn(evidence, fixture)
+            self.assertIn(evidence, refusal)
+        # OpenAI-Codex_RegistrationTestAW: Check fixture preservation at its own boundary.
+        helper = self.installed[self.installed.index("function Assert-InstalledProfileFixtures"):
+                                self.installed.index("function Test-InstalledUnknownProfileRefusal")]
+        for evidence in (
+            "Assert-NoReparseAncestors -Path $IsolatedProfile.AppState",
+            "Get-ChildItem -LiteralPath $IsolatedProfile.AppState -Force",
+            ".Count -ne $Fixtures.Count", "foreach ($fixture in $Fixtures)",
+            "Assert-NoReparseAncestors -Path $fixture.Path",
+            "(Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256",
+            "Unknown synthetic profile contents changed.", "Unknown synthetic profile data changed.",
+        ):
+            self.assertIn(evidence, helper)
+        check = "Assert-InstalledProfileFixtures -IsolatedProfile $isolatedProfile -Fixtures $fixtures"
+        requests = refusal[refusal.index("foreach ($request in $requests)"):
+                           refusal.index("$script:profileCheckStage = 'stdin-close'")]
+        self.assert_order(requests, "Write-PracticeProtocolMessage", "Read-PracticeProtocolLine",
+                          check, "ConvertFrom-Json", "Synthetic profile access was not refused.")
+        self.assertEqual(refusal.count(check), 2)
+        cleanup = refusal[refusal.index("    finally {", refusal.index("    catch {", refusal.index("foreach ($request in $requests)"))):
+                          refusal.index("    $script:profileCheckStage = 'complete'")]
+        self.assert_order(cleanup, "$process.Dispose()", check, "$script:profileCheckCleanupFailed = $true",
+                          "if ($null -eq $profileFailure)", "$failedStage = 'cleanup'", "throw $profileFailure")
+        start = self.installed.index("if ($failureStage -cin @('installed isolated read-only profile precheck'")
+        report = self.installed[start:self.installed.index("if ($failureStage -ceq 'installed returning-visitor", start)]
+        self.assertIn("$script:profileCheckId -is [int] -and $script:profileCheckId -ge 0 -and $script:profileCheckId -le 8", report)
+        self.assertIn("$failure += \" Profile stage=$script:profileCheckStage id=$script:profileCheckId.\"", report)
+        self.assertIn("if ($script:profileCheckCleanupFailed -eq $true)", report)
+        self.assertNotRegex(report, r"\$_|\.Exception|\.Message|\.Path|ReadAllText")
 
     def test_profile_check_is_outside_fresh_only_branch(self):
         # OpenAI-Codex_UpgradeWindowsAQ: the common check must follow the closed fresh branch.
@@ -492,3 +522,151 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertIn("$consentRefusalDiagnostic.Check.Phase.ToString($invariant)", report)
         self.assertIn("$consentRefusalDiagnostic.Check.Rc.ToString($invariant)", report)
         self.assertNotRegex(report, r"\$_|\.Exception|\.Message|\.Path|ReadAllText")
+
+# OpenAI-Codex_RegistrationTestAW: Compile only the reviewed pure classifier on hosted Windows.
+_REGISTRATION_ENUM = """
+private enum UninstallClass
+{
+    NonTarget, Allowed, NoExpectedProduct, DifferentProduct, MachineScope
+}
+"""
+_REGISTRATION_METHOD = """
+private static UninstallClass ClassifyUninstallRegistration(
+    bool currentUser, string name, string displayName, string expectedProduct)
+{
+    if (string.IsNullOrEmpty(displayName) ||
+        !(string.Equals(displayName, "ShadowPlayer", StringComparison.OrdinalIgnoreCase) ||
+          displayName.StartsWith("ShadowPlayer ", StringComparison.OrdinalIgnoreCase)))
+    {
+        return UninstallClass.NonTarget;
+    }
+    if (string.IsNullOrEmpty(expectedProduct)) { return UninstallClass.NoExpectedProduct; }
+    if (!string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase))
+    {
+        return UninstallClass.DifferentProduct;
+    }
+    return currentUser ? UninstallClass.Allowed : UninstallClass.MachineScope;
+}
+"""
+_REGISTRATION_HARNESS = """
+public static int Main()
+{
+    const string id = "{ABCDEF01-2345-6789-ABCD-EF0123456789}";
+    const string lower = "{abcdef01-2345-6789-abcd-ef0123456789}";
+    if (ClassifyUninstallRegistration(true, id, "ShadowPlayer", id) != UninstallClass.Allowed) return 1;
+    if (ClassifyUninstallRegistration(true, lower, "sHaDoWpLaYeR Beta", id) != UninstallClass.Allowed) return 2;
+    if (ClassifyUninstallRegistration(false, id, null, null) != UninstallClass.NonTarget) return 3;
+    if (ClassifyUninstallRegistration(true, id, "", id) != UninstallClass.NonTarget) return 4;
+    if (ClassifyUninstallRegistration(true, id, "ShadowPlayerX", id) != UninstallClass.NonTarget) return 5;
+    if (ClassifyUninstallRegistration(true, id, "Other ShadowPlayer", id) != UninstallClass.NonTarget) return 6;
+    if (ClassifyUninstallRegistration(true, id, "ShadowPlayer", null) != UninstallClass.NoExpectedProduct) return 7;
+    if (ClassifyUninstallRegistration(false, id, "ShadowPlayer", "") != UninstallClass.NoExpectedProduct) return 8;
+    if (ClassifyUninstallRegistration(true, "other", "ShadowPlayer", id) != UninstallClass.DifferentProduct) return 9;
+    if (ClassifyUninstallRegistration(false, "other", "ShadowPlayer", id) != UninstallClass.DifferentProduct) return 10;
+    if (ClassifyUninstallRegistration(false, lower, "ShadowPlayer", id) != UninstallClass.MachineScope) return 11;
+    return 0;
+}
+"""
+
+
+def _registration_tokens(source):
+    # Only the reviewed expression and declaration tokens may enter the compiler.
+    token = re.compile(r'"[^"\\\r\n]*"|[A-Za-z_][A-Za-z_0-9]*|==|!=|\|\||&&|[{}(),.;!?:]')
+    if token.sub("", source).strip():
+        raise AssertionError("Unexpected classifier syntax")
+    return token.findall(source)
+
+
+def _registration_fragments(source):
+    patterns = (
+        r"(?ms)^    private enum UninstallClass\s*\{.*?^    \}",
+        r"(?ms)^    private static UninstallClass ClassifyUninstallRegistration\s*\(.*?^    \}",
+    )
+    fragments = []
+    for pattern, approved in zip(patterns, (_REGISTRATION_ENUM, _REGISTRATION_METHOD)):
+        matches = re.findall(pattern, source)
+        if len(matches) != 1 or _registration_tokens(matches[0]) != _registration_tokens(approved):
+            raise AssertionError("Classifier changed or is not the reviewed pure declaration")
+        fragments.append(matches[0])
+    return fragments
+
+
+def _hosted_windows_registration():
+    return (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("RUNNER_OS") == "Windows")
+
+
+def _registration_regular(path, *, directory=False):
+    # Reject reparse points in every existing ancestor before accessing hosted tools.
+    import stat
+
+    if not path.is_absolute() or ".." in path.parts:
+        raise AssertionError("Invalid hosted path")
+    for entry in (path, *path.parents):
+        info = entry.lstat()
+        if getattr(info, "st_file_attributes", 0) & 0x400:
+            raise AssertionError("Reparse point in hosted path")
+        if entry == path and not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+            raise AssertionError("Unexpected hosted path type")
+    return path
+
+
+class RegistrationClassificationTests(unittest.TestCase):
+    def test_classifier_and_phase_contract(self):
+        source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
+        _registration_fragments(source)
+        start = source.index("private static void VerifyUninstallRegistrations(")
+        section = source[start:source.index("#if !FRESH_ONLY", start)]
+        for evidence in (
+            "hive == Microsoft.Win32.RegistryHive.CurrentUser ? 0 : 10",
+            "view == Microsoft.Win32.RegistryView.Registry64 ? 0 : 5",
+            "int phase = 80 +", "CheckPhase(phase + 1)",
+            "CheckPhase(phase + 2)", "CheckPhase(phase + 3)", "CheckPhase(phase + 4)",
+            "UninstallClass.NoExpectedProduct", "UninstallClass.DifferentProduct",
+            "UninstallClass.NonTarget || classification == UninstallClass.Allowed",
+            "throw new InvalidOperationException(RelatedProductFailureMessage)",
+        ):
+            self.assertIn(evidence, section)
+        self.assertRegex(section, r"if\s*\(entry == null\)\s*\{\s*CheckPhase\(phase \+ 1\)")
+        self.assertRegex(
+            section,
+            r"if\s*\(classification == UninstallClass\.NoExpectedProduct\)\s*\{\s*CheckPhase\(phase \+ 2\);\s*\}"
+            r"\s*else if\s*\(classification == UninstallClass\.DifferentProduct\)\s*\{\s*CheckPhase\(phase \+ 3\);\s*\}"
+            r"\s*else\s*\{\s*CheckPhase\(phase \+ 4\);\s*\}",
+        )
+        self.assertEqual({base + offset for base in (80, 85, 90, 95) for offset in range(5)},
+                         set(range(80, 100)))
+
+    @unittest.skipUnless(_hosted_windows_registration(), "Requires GitHub-hosted Windows")
+    def test_hosted_classifier_with_inbox_csharp_compiler(self):
+        import subprocess
+        import tempfile
+
+        source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
+        enum, method = _registration_fragments(source)
+        temp = _registration_regular(Path(os.environ["RUNNER_TEMP"]), directory=True)
+        windows = Path(os.environ["WINDIR"])
+        self.assertEqual(str(windows).casefold(), os.environ["SystemRoot"].casefold())
+        compiler = _registration_regular(windows / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe")
+        work = Path(tempfile.mkdtemp(prefix="shadowplayer-registration-", dir=temp))
+        _registration_regular(work, directory=True)
+        program = work / "Classifier.cs"
+        executable = work / "Classifier.exe"
+        with program.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write("using System;\ninternal static class Harness\n{\n" + enum + "\n" + method
+                         + "\n" + _REGISTRATION_HARNESS + "\n}\n")
+        env = {"SystemRoot": str(windows), "WINDIR": str(windows), "TEMP": str(work), "TMP": str(work)}
+        compile_result = subprocess.run(
+            [str(compiler), "/noconfig", "/nologo", "/target:exe", "/platform:x64", "/warnaserror+",
+             "/out:" + str(executable), str(program)],
+            cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=30, check=False,
+        )
+        self.assertEqual(compile_result.returncode, 0, "Synthetic classifier compilation failed")
+        _registration_regular(executable)
+        result = subprocess.run(
+            [str(executable)], cwd=work, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, "Synthetic classifier case failed")

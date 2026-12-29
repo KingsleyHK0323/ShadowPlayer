@@ -2,6 +2,9 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Limit the Debian preinst transient half-installed state to the verified 1.1.0 to 1.1.1 upgrade context. Keep per-file checks before and after replacement. <!-- OpenAI-Codex_docs_as -->
+- Distinguish Windows profile handshake and existing installation identity failures and Linux upgrade stages in bounded hosted diagnostics. Preserve rejection and restoration checks. Full upgrades and human acceptance remain unverified. <!-- OpenAI-Codex_docs_as -->
+
 - Add fixed-stage numeric diagnostics to hosted Windows silent rejection and classify returning Home failures by reason. Distinguish stopped and paused practice from insufficient demonstration support in Linux and Windows first journeys. Include separated left and right demonstrations and irregular-clock regression cases. <!-- OpenAI-Codex_docs_as -->
 
 - Include VideoTools/ in the Windows candidate payload boundary and require its nine files, SHA-256 values, platform, build information and source identity to be checked before packaging. <!-- OpenAI-Codex_docs_au -->

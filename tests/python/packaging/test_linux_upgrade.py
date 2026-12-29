@@ -506,9 +506,81 @@ class HostedTarDescriptorTests(unittest.TestCase):
 
 
 
+# OpenAI-Codex_LinuxCheckAW: Exercise only the diagnostic boundary with synthetic failures.
+class LinuxUpgradeDiagnosticTests(unittest.TestCase):
+    def test_failure_detail_never_formats_untrusted_errors_or_arguments(self):
+        secret = "/private/synthetic-user/private-file"
+        for error, reason in ((OSError(secret), "io"), (ValueError(secret), "invalid"),
+                              (probe.guard.UpgradeError(secret), "invalid"),
+                              (probe.guard.UpgradeError("candidate_hash"), "candidate_hash")):
+            with self.subTest(reason=reason):
+                trace = probe.CheckTrace(secret, secret)
+                trace.mark("candidate_hash")
+                trace.fail(error)
+                self.assertEqual(trace.primary, ("candidate_hash", reason))
+                self.assertNotIn(secret, trace.detail())
+                self.assertIn("kind=unknown scenario=unknown", trace.detail())
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual(probe.main(["--kind", secret]), 1)
+        self.assertNotIn(secret, output.getvalue())
+        self.assertIn("stage=arguments reason=arguments", output.getvalue())
+        self.assertTrue(output.getvalue().startswith("LINUX_UPGRADE_QA_FAIL\n"))
+
+    def test_cleanup_failure_does_not_replace_primary_deb_failure(self):
+        trace = probe.CheckTrace("deb", "upgrade")
+        fixture = Mock()
+        primary = probe.guard.UpgradeError("candidate_hash")
+        cleanup = probe.guard.UpgradeError("tree_missing")
+        with patch.object(probe.guard, "read_deb_manifest", side_effect=[{}, {}]), \
+                patch.object(probe, "installed_version", side_effect=[
+                    None, "1.1.0\ninstall ok installed", "1.1.0\ninstall ok installed"]), \
+                patch.object(probe.os.path, "lexists", return_value=False), \
+                patch.object(probe, "dpkg", side_effect=[0, primary]) as dpkg, \
+                patch.object(probe.guard, "verify_deb", side_effect=[None, cleanup]):
+            with self.assertRaises(probe.guard.UpgradeError) as caught:
+                probe.check_deb(Path("old"), Path("new"), "upgrade", Path("work"), {}, fixture, trace)
+        self.assertIs(caught.exception, primary)
+        self.assertEqual(trace.primary, ("candidate_install", "candidate_hash"))
+        self.assertEqual(trace.cleanup, ("cleanup_verify", "tree_missing"))
+        self.assertEqual(dpkg.call_count, 2)  # An unverified installation must not be removed.
+
+    def test_cleanup_only_failure_is_reported_and_not_suppressed(self):
+        trace = probe.CheckTrace("tar", "cancel")
+        with self.assertRaises(OSError):
+            with probe.cleanup_guard(trace, "temporary_cleanup"):
+                raise OSError("/private/synthetic")
+        self.assertEqual(trace.primary, ("temporary_cleanup", "io"))
+        self.assertEqual(trace.cleanup, ("temporary_cleanup", "io"))
+        self.assertNotIn("/private", trace.detail())
+
+    def test_success_keeps_the_existing_fixed_summary(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(probe, "require_hosted", return_value=Path(temporary)), \
+                patch.object(probe, "hosted_file", side_effect=lambda path, _: path), \
+                patch.object(probe.guard, "pinned_file", side_effect=lambda path, _: path), \
+                patch.object(probe, "candidate_sha", return_value="a" * 64), \
+                patch.object(probe, "ProfileFixture") as fixture, \
+                patch.object(probe, "check_deb") as check, \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                                        "GITHUB_REPOSITORY": probe.REPOSITORY}), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            fixture.return_value.home = Path(temporary)
+            result = probe.main(["--kind", "deb", "--scenario", "upgrade",
+                                 "--previous", "old", "--candidate", "new"])
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), "LINUX_UPGRADE_QA_OK kind=deb scenario=upgrade\n")
+        self.assertEqual(errors.getvalue(), "")
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[-1].kind, "deb")
+        fixture.return_value.unchanged.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
 
 # OpenAI-Codex_UpgradeLinuxAQ
 # OpenAI-Codex_UpgradeTarAR
 # OpenAI-Codex_ResetReplayAS
+# OpenAI-Codex_LinuxCheckAW

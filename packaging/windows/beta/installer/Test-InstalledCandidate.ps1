@@ -1487,17 +1487,37 @@ function New-PreparedLegacyProfile {
         throw
     }
 }
+# OpenAI-Codex_WindowsProfileAW: Verify only the exact synthetic profile files.
+function Assert-InstalledProfileFixtures {
+    param($IsolatedProfile, $Fixtures)
+    Assert-NoReparseAncestors -Path $IsolatedProfile.AppState
+    if (@(Get-ChildItem -LiteralPath $IsolatedProfile.AppState -Force).Count -ne $Fixtures.Count) {
+        throw 'Unknown synthetic profile contents changed.'
+    }
+    foreach ($fixture in $Fixtures) {
+        Assert-NoReparseAncestors -Path $fixture.Path
+        if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) {
+            throw 'Unknown synthetic profile data changed.'
+        }
+    }
+}
+
 function Test-InstalledUnknownProfileRefusal {
     param([Parameter(Mandatory = $true)][string]$EnginePath,
           [Parameter(Mandatory = $true)][string]$WorkingDirectory,
           [Parameter(Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedSha256,
           [switch]$KnownReceipt, [switch]$WithoutReceipt, [switch]$UnknownSchema, $PreparedLegacy)
+    $script:profileCheckStage = 'binding'
+    $script:profileCheckId = 0
+    $script:profileCheckCleanupFailed = $false
     if (($KnownReceipt -and $WithoutReceipt) -or ($KnownReceipt -and $UnknownSchema) -or
         ($WithoutReceipt -and $UnknownSchema)) { throw 'Conflicting synthetic profile cases.' }
+    $script:profileCheckStage = 'hash'
     Assert-NoReparseAncestors -Path $EnginePath
     if ((Get-Sha256Hex -Path $EnginePath) -cne $ExpectedSha256) {
         throw 'The installed profile verifier no longer matches the verified payload.'
     }
+    $script:profileCheckStage = 'fixture'
     if ($WithoutReceipt) {
         if ($null -eq $PreparedLegacy) { throw 'The legacy profile must be prepared before upgrade.' }
         Assert-PreparedLegacyProfile -Prepared $PreparedLegacy
@@ -1506,34 +1526,35 @@ function Test-InstalledUnknownProfileRefusal {
     }
     else {
         if ($null -ne $PreparedLegacy) { throw 'Unexpected prepared legacy profile.' }
-    $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
-    [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
-    Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
-    # A recognized legacy notice without a receipt must still be refused.
-    $noticeText = if ($WithoutReceipt) { '{"version":"2026-12-13-r1"}' } else { '{"version":"2026-12-16-r1"}' }
-    $fixtures = @(
-        @{ Path = $isolatedProfile.Notice; Text = $noticeText },
-        @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
-    )
-    if (-not $WithoutReceipt) {
-        $receiptText = if ($KnownReceipt) { '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' } elseif ($UnknownSchema) {
-            '{"schema":"shadowplayer-upgrade-reset/99","version":"1.1.1"}'
-        } else { '{"schema":"shadowplayer-upgrade-reset/1","version":"99.0.0"}' }
-        $fixtures += @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = $receiptText }
-    }
-    $encoding = [Text.UTF8Encoding]::new($false, $true)
-    foreach ($fixture in $fixtures) {
-        Assert-NoReparseAncestors -Path $fixture.Path
-        $bytes = $encoding.GetBytes($fixture.Text)
-        $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
-        finally { $stream.Dispose() }
-        Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $fixture.Path -Directory $false
-        $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
-        if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) { throw 'Unknown-profile fixture verification failed.' }
-    }
+        $isolatedProfile = New-InstalledGuiProfile -WorkingDirectory $WorkingDirectory
+        [void](New-Item -ItemType Directory -Path $isolatedProfile.AppState -ErrorAction Stop)
+        Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $isolatedProfile.AppState -Directory $true
+        # A recognized legacy notice without a receipt must still be refused.
+        $noticeText = if ($WithoutReceipt) { '{"version":"2026-12-13-r1"}' } else { '{"version":"2026-12-16-r1"}' }
+        $fixtures = @(
+            @{ Path = $isolatedProfile.Notice; Text = $noticeText },
+            @{ Path = $isolatedProfile.Preferences; Text = '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}' }
+        )
+        if (-not $WithoutReceipt) {
+            $receiptText = if ($KnownReceipt) { '{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}' } elseif ($UnknownSchema) {
+                '{"schema":"shadowplayer-upgrade-reset/99","version":"1.1.1"}'
+            } else { '{"schema":"shadowplayer-upgrade-reset/1","version":"99.0.0"}' }
+            $fixtures += @{ Path = (Join-Path $isolatedProfile.AppState 'upgrade-reset-1.1.1.json'); Text = $receiptText }
+        }
+        $encoding = [Text.UTF8Encoding]::new($false, $true)
+        foreach ($fixture in $fixtures) {
+            Assert-NoReparseAncestors -Path $fixture.Path
+            $bytes = $encoding.GetBytes($fixture.Text)
+            $stream = [IO.File]::Open($fixture.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+            finally { $stream.Dispose() }
+            Set-InstalledFixtureOwner -ProfileRoot $isolatedProfile.Root -CreatedPath $fixture.Path -Directory $false
+            $fixture['Sha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) { throw 'Unknown-profile fixture verification failed.' }
+        }
 
     }
+    $script:profileCheckStage = 'launch-info'
     $startInfo = New-InstalledGuiStartInfo -ExecutablePath $EnginePath -IsolatedProfile $isolatedProfile
     $startInfo.ArgumentList.Add('--native-engine')
     $startInfo.RedirectStandardInput = $true
@@ -1542,7 +1563,11 @@ function Test-InstalledUnknownProfileRefusal {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     $started = $false
+    $profileFailure = $null
+    $failedStage = $null
+    $failedId = 0
     try {
+        $script:profileCheckStage = 'start'
         $started = $process.Start()
         if (-not $started) { throw 'The installed profile verifier did not start.' }
         [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -1566,12 +1591,25 @@ function Test-InstalledUnknownProfileRefusal {
             )
         }
         foreach ($request in $requests) {
+            $script:profileCheckId = [int]$request.id
+            $script:profileCheckStage = 'write'
             Write-PracticeProtocolMessage -Process $process -Message $request
+            $script:profileCheckStage = 'read'
             $line = Read-PracticeProtocolLine -Process $process -TimeoutMilliseconds 60000
+            $script:profileCheckStage = 'fixture-recheck'
+            Assert-InstalledProfileFixtures -IsolatedProfile $isolatedProfile -Fixtures $fixtures
+            $script:profileCheckStage = 'parse'
             $reply = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop
-            if ($reply -isnot [System.Collections.IDictionary] -or $reply.id -ne $request.id -or
+            $script:profileCheckStage = 'envelope'
+            if ($reply -isnot [System.Collections.IDictionary] -or $reply.Count -ne 3 -or
+                @($reply.Keys) -cnotcontains 'id' -or @($reply.Keys) -cnotcontains 'ok' -or
+                ($reply.id -isnot [int] -and $reply.id -isnot [long]) -or $reply.id -ne $request.id -or
                 $reply.ok -isnot [bool]) { throw 'The installed profile verifier returned an invalid reply.' }
+            if ($reply.ok) {
+                if (@($reply.Keys) -cnotcontains 'result') { throw 'Invalid profile result envelope.' }
+            } elseif (@($reply.Keys) -cnotcontains 'error') { throw 'Invalid profile error envelope.' }
             if ($KnownReceipt -and $request.op -eq 'profile_check') {
+                $script:profileCheckStage = 'check-keys'
                 $view = $reply.result
                 # OpenAI-Codex_SourceCode02_ProfileStamp
                 if ($reply.Count -ne 3 -or -not $reply.ok -or $view -isnot [System.Collections.IDictionary] -or
@@ -1583,6 +1621,7 @@ function Test-InstalledUnknownProfileRefusal {
                         throw 'The isolated read-only profile did not report the expected state.'
                     }
                 }
+                $script:profileCheckStage = 'check-state'
                 if ($view.reset -isnot [bool] -or $view.reset -or
                     $view.accepted -isnot [bool] -or -not $view.accepted -or
                     $view.updates -isnot [bool] -or $view.updates -or
@@ -1593,44 +1632,63 @@ function Test-InstalledUnknownProfileRefusal {
                 }
             }
             elseif ($request.op -like 'profile_*') {
-                if ($reply.Count -ne 3 -or $reply.ok -or $reply.error -cne 'delegate_error') {
+                $script:profileCheckStage = 'refusal'
+                if ($reply.Count -ne 3 -or $reply.ok -or $reply.error -isnot [string] -or $reply.error -cne 'delegate_error') {
                     throw 'Synthetic profile access was not refused.'
                 }
             }
             else {
+                $script:profileCheckStage = if ($request.op -eq 'ping') { 'ping' } else { 'control' }
                 if ($reply.Count -ne 3 -or -not $reply.ok -or $reply.result -isnot [System.Collections.IDictionary]) {
                     throw 'The installed profile verifier did not acknowledge its control request.'
                 }
-                if (($request.op -eq 'ping' -and $reply.result.version -cne '1.1.1') -or
+                if (($request.op -eq 'ping' -and ($reply.result.Count -ne 1 -or @($reply.result.Keys) -cnotcontains 'version' -or $reply.result.version -isnot [string] -or $reply.result.version -cne '1.1.1')) -or
                     ($request.op -eq 'stop' -and $reply.result.Count -ne 0)) {
                     throw 'The installed profile verifier control reply did not match.'
                 }
             }
         }
+        $script:profileCheckStage = 'stdin-close'
         $process.StandardInput.Close()
+        $script:profileCheckStage = 'exit'
         if (-not $process.WaitForExit(15000) -or $process.ExitCode -ne 0) {
             throw 'The installed profile verifier did not close normally.'
         }
+        $script:profileCheckStage = 'eof'
         $extra = [byte[]]::new(1)
         $read = $process.StandardOutput.BaseStream.ReadAsync($extra, 0, 1)
         if (-not $read.Wait(5000) -or $read.Result -ne 0) { throw 'The installed profile verifier returned extra output.' }
     }
+    catch {
+        $profileFailure = $_
+        $failedStage = $script:profileCheckStage
+        $failedId = $script:profileCheckId
+    }
     finally {
-        if ($started -and -not $process.HasExited) {
-            try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+        try {
+            $script:profileCheckStage = 'cleanup'
+            $script:profileCheckId = 0
+            if ($started -and -not $process.HasExited) {
+                try { $process.Kill(); [void]$process.WaitForExit(5000) } catch { }
+            }
+            $process.Dispose()
+            Assert-InstalledProfileFixtures -IsolatedProfile $isolatedProfile -Fixtures $fixtures
         }
-        $process.Dispose()
-        Assert-NoReparseAncestors -Path $isolatedProfile.AppState
-        if (@(Get-ChildItem -LiteralPath $isolatedProfile.AppState -Force).Count -ne $fixtures.Count) {
-            throw 'Unknown synthetic profile contents changed.'
-        }
-        foreach ($fixture in $fixtures) {
-            Assert-NoReparseAncestors -Path $fixture.Path
-            if ((Get-Sha256Hex -Path $fixture.Path) -cne $fixture.Sha256) {
-                throw 'Unknown synthetic profile data changed.'
+        catch {
+            $script:profileCheckCleanupFailed = $true
+            if ($null -eq $profileFailure) {
+                $profileFailure = $_
+                $failedStage = 'cleanup'
+                $failedId = 0
             }
         }
     }
+    if ($null -ne $profileFailure) {
+        $script:profileCheckStage = $failedStage
+        $script:profileCheckId = $failedId
+        throw $profileFailure
+    }
+    $script:profileCheckStage = 'complete'
 }
 
 function Test-InstalledReturningHome {
@@ -3887,6 +3945,9 @@ $installReturnCode = $null
 $selfCheckExitCode = $null
 $uiExitCode = $null
 $uninstallCode = $null
+$script:profileCheckStage = $null
+$script:profileCheckId = 0
+$script:profileCheckCleanupFailed = $false
 $profileCheckCompleted = $false
 $preparedLegacyProfile = $null
 $installedByThisTest = $false
@@ -4576,17 +4637,24 @@ try {
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 
     # OpenAI-Codex_InstallerCheckAV: Verify a separate read-only synthetic profile before the UI.
-    if ($Scenario -ceq 'fresh') {
-        $currentStep = 'installed isolated read-only profile precheck'
-        $precheckEngine = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayerEngine.exe' })
-        if ($precheckEngine.Count -ne 1) { throw 'The verified MSI did not identify exactly one engine.' }
-        Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp -ExpectedSha256 $precheckEngine[0].Sha256 -KnownReceipt
-    }
+        if ($Scenario -ceq 'fresh') {
+            $script:profileCheckStage = 'binding'
+            $script:profileCheckId = 0
+            $script:profileCheckCleanupFailed = $false
+            $currentStep = 'installed isolated read-only profile precheck'
+            $precheckEngine = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayerEngine.exe' })
+            if ($precheckEngine.Count -ne 1) { throw 'The verified MSI did not identify exactly one engine.' }
+            $precheckHash = $precheckEngine[0].Sha256
+            if ($precheckHash -isnot [string] -or $precheckHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid verified engine hash.' }
+            Test-InstalledUnknownProfileRefusal -EnginePath $enginePath -WorkingDirectory $runnerTemp -ExpectedSha256 ($precheckHash) -KnownReceipt
+        }
 
-    $currentStep = 'installed returning-visitor main window check'
+        $currentStep = 'installed returning-visitor main window check'
         $installedGuiPayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayer.exe' })
         if ($installedGuiPayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one main executable.' }
-        Test-InstalledReturningHome -ExecutablePath $guiPath -WorkingDirectory $runnerTemp -ExpectedSha256 $installedGuiPayload[0].Sha256
+        $installedGuiHash = $installedGuiPayload[0].Sha256
+        if ($installedGuiHash -isnot [string] -or $installedGuiHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid verified GUI hash.' }
+        Test-InstalledReturningHome -ExecutablePath $guiPath -WorkingDirectory $runnerTemp -ExpectedSha256 ($installedGuiHash)
         $currentStep = 'synthetic learning snapshot after returning-visitor UI check'
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
     }
@@ -4602,16 +4670,31 @@ try {
                 throw 'The profile check requires the verified successful hosted upgrade.'
             }
         }
+        $script:profileCheckStage = 'binding'
+        $script:profileCheckId = 0
+        $script:profileCheckCleanupFailed = $false
         $currentStep = 'installed isolated profile refusal check'
         $installedEnginePayload = @($payloadMap | Where-Object { $_.Path -ceq 'ShadowPlayerEngine.exe' })
         if ($installedEnginePayload.Count -ne 1) { throw 'The verified MSI did not identify exactly one engine.' }
         $profileArgs = @{ EnginePath = $enginePath; WorkingDirectory = $runnerTemp
                           ExpectedSha256 = $installedEnginePayload[0].Sha256 }
+        $script:profileCheckStage = 'binding'
+        $script:profileCheckId = 0
+        $script:profileCheckCleanupFailed = $false
         Test-InstalledUnknownProfileRefusal @profileArgs
+        $script:profileCheckStage = 'binding'
+        $script:profileCheckId = 0
+        $script:profileCheckCleanupFailed = $false
         Test-InstalledUnknownProfileRefusal @profileArgs -KnownReceipt
         if ($Scenario -cne 'fresh') {
+            $script:profileCheckStage = 'binding'
+            $script:profileCheckId = 0
+            $script:profileCheckCleanupFailed = $false
             Test-InstalledUnknownProfileRefusal @profileArgs -WithoutReceipt -PreparedLegacy $preparedLegacyProfile
             Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile
+            $script:profileCheckStage = 'binding'
+            $script:profileCheckId = 0
+            $script:profileCheckCleanupFailed = $false
             Test-InstalledUnknownProfileRefusal @profileArgs -UnknownSchema
         }
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
@@ -4624,6 +4707,15 @@ catch {
     $failureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
     $failure = "Candidate $Kind validation failed at $failureStage."
     if ($null -ne $failureScriptLine) { $failure += " InvocationInfo.ScriptLineNumber=$failureScriptLine." }
+    # OpenAI-Codex_WindowsProfileAW: Emit only fixed stages and bounded request IDs.
+    if ($failureStage -cin @('installed isolated read-only profile precheck','installed isolated profile refusal check') -and
+        $script:profileCheckStage -cin @('binding','hash','fixture','launch-info','start','write','read',
+            'fixture-recheck','parse','envelope','ping','check-keys','check-state','refusal','control',
+            'stdin-close','exit','eof','cleanup') -and
+        $script:profileCheckId -is [int] -and $script:profileCheckId -ge 0 -and $script:profileCheckId -le 8) {
+        $failure += " Profile stage=$script:profileCheckStage id=$script:profileCheckId."
+        if ($script:profileCheckCleanupFailed -eq $true) { $failure += ' Profile cleanup=failed.' }
+    }
     if ($failureStage -ceq 'installed returning-visitor main window check' -and
         $script:homeCheckReason -cin @('prepare','process-exited','no-window','multiple-matching',
             'multiple-windows','other-title','minimized','no-size','not-responsive','capture-error',

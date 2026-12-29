@@ -631,7 +631,30 @@ internal static class SetupLauncher
         return value.ToString();
     }
 
-    // Reject ambiguous registrations without changing registry data or inspecting user folders.
+    // OpenAI-Codex_RegistrationAW: Classify only the fields needed for the existing rejection policy.
+    private enum UninstallClass
+    {
+        NonTarget, Allowed, NoExpectedProduct, DifferentProduct, MachineScope
+    }
+
+    private static UninstallClass ClassifyUninstallRegistration(
+        bool currentUser, string name, string displayName, string expectedProduct)
+    {
+        if (string.IsNullOrEmpty(displayName) ||
+            !(string.Equals(displayName, "ShadowPlayer", StringComparison.OrdinalIgnoreCase) ||
+              displayName.StartsWith("ShadowPlayer ", StringComparison.OrdinalIgnoreCase)))
+        {
+            return UninstallClass.NonTarget;
+        }
+        if (string.IsNullOrEmpty(expectedProduct)) { return UninstallClass.NoExpectedProduct; }
+        if (!string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase))
+        {
+            return UninstallClass.DifferentProduct;
+        }
+        return currentUser ? UninstallClass.Allowed : UninstallClass.MachineScope;
+    }
+
+    // OpenAI-Codex_RegistrationAW: Unreadable registrations remain fatal.
     private static void VerifyUninstallRegistrations(string expectedProduct)
     {
         CheckPhase(12);
@@ -641,6 +664,10 @@ internal static class SetupLauncher
             foreach (Microsoft.Win32.RegistryView view in new[] {
                 Microsoft.Win32.RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32 })
             {
+                // Groups of five: HKCU64, HKCU32, HKLM64, HKLM32.
+                int phase = 80 + (hive == Microsoft.Win32.RegistryHive.CurrentUser ? 0 : 10)
+                    + (view == Microsoft.Win32.RegistryView.Registry64 ? 0 : 5);
+                CheckPhase(phase);
                 using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.RegistryKey.OpenBaseKey(hive, view))
                 using (Microsoft.Win32.RegistryKey uninstall = root.OpenSubKey(
                     @"Software\Microsoft\Windows\CurrentVersion\Uninstall", false))
@@ -648,23 +675,26 @@ internal static class SetupLauncher
                     if (uninstall == null) { continue; }
                     foreach (string name in uninstall.GetSubKeyNames())
                     {
+                        CheckPhase(phase);
                         using (Microsoft.Win32.RegistryKey entry = uninstall.OpenSubKey(name, false))
                         {
-                            if (entry == null) { throw new InvalidOperationException(RelatedProductFailureMessage); }
+                            if (entry == null)
+                            {
+                                CheckPhase(phase + 1);
+                                throw new InvalidOperationException(RelatedProductFailureMessage);
+                            }
                             string displayName = entry.GetValue("DisplayName", null,
                                 Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
-                            if (string.IsNullOrEmpty(displayName) ||
-                                !(string.Equals(displayName, "ShadowPlayer", StringComparison.OrdinalIgnoreCase) ||
-                                  displayName.StartsWith("ShadowPlayer ", StringComparison.OrdinalIgnoreCase)))
+                            UninstallClass classification = ClassifyUninstallRegistration(
+                                hive == Microsoft.Win32.RegistryHive.CurrentUser, name, displayName, expectedProduct);
+                            if (classification == UninstallClass.NonTarget || classification == UninstallClass.Allowed)
                             {
                                 continue;
                             }
-                            if (hive != Microsoft.Win32.RegistryHive.CurrentUser ||
-                                string.IsNullOrEmpty(expectedProduct) ||
-                                !string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase))
-                            {
-                                throw new InvalidOperationException(RelatedProductFailureMessage);
-                            }
+                            if (classification == UninstallClass.NoExpectedProduct) { CheckPhase(phase + 2); }
+                            else if (classification == UninstallClass.DifferentProduct) { CheckPhase(phase + 3); }
+                            else { CheckPhase(phase + 4); }
+                            throw new InvalidOperationException(RelatedProductFailureMessage);
                         }
                     }
                 }

@@ -238,9 +238,17 @@ def deb_preinst(arguments, entries):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=10, check=False,
     )
-    require(result.returncode == 0 and result.stdout in (
+    # OpenAI-Codex_DebPreinstAW: dpkg marks the old package half-installed before preinst.
+    in_progress = (
+        len(arguments) == 3 and arguments[1:] == [PREVIOUS, VERSION]
+        and os.environ.get("DPKG_MAINTSCRIPT_PACKAGE") == "shadowplayer"
+        and os.environ.get("DPKG_MAINTSCRIPT_ARCH") == "amd64"
+        and os.environ.get("DPKG_MAINTSCRIPT_NAME") == "preinst"
+        and result.stdout == b"1.1.0\ninstall reinstreq half-installed"
+    )
+    require(result.returncode == 0 and (in_progress or result.stdout in (
         b"1.1.0\ninstall ok installed", b"1.1.0\ninstall ok half-configured",
-    ), "package_identity")
+    )), "package_identity")
     verify_deb(entries)
     require(confirm_upgrade(), "cancelled")
     verify_deb(entries)
