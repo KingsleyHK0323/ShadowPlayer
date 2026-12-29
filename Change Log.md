@@ -1,5 +1,9 @@
 # Change Log
 
+## Unreleased — Game and video history and recovery review
+
+- Describe the candidate's read-only, paged per-game knowledge and video change history, separate game-data restore review, and explicit active-profile selection. Clarify duplicate physical control restrictions for selected bindings.
+- Explain read-only JSONL preview reasons and the independent, non-overwriting records copy. Document recovery review for one verifiable session-owned pending operation, default cancellation and explicit confirmation. Preserve files for manual inspection when the state is uncertain. Hosted acceptance remains unverified. <!-- OpenAI-Codex_studio_docs_v -->
 ## Unreleased — Paged workspace editing and masked video preview
 
 - Describe JSON and JSONL page navigation, the shared full-document draft, explicit saving and the 4 MiB document limit. Navigation targets 80 lines or 64 KiB and does not save.

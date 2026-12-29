@@ -3,12 +3,14 @@
 OpenAI-Codex_SourceCode02_Registry58
 OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
+OpenAI-Codex_RecoveryServiceV
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+from pathlib import Path
 import re
 import unicodedata
 from time import monotonic
@@ -92,6 +94,20 @@ _STORAGE_WORDS = {
     "unknown": ("Unknown", "Unknown", "未知", "未知", "未知"),
     "stage": ("Confirmation stage", "Confirmation stage", "確認階段", "確認階段", "确认阶段"),
     "staging": ("Staging path", "Staging path", "暫存路徑", "暫存路徑", "暂存路径"),
+    "prepared": ("Prepared", "Prepared", "已準備", "已準備", "已准备"),
+    "staged": ("Staged", "Staged", "已暫存", "已暫存", "已暂存"),
+    "recovery_effect": (
+        "This may cancel a prepared operation or restore a staged original. No file will be deleted.",
+        "This may cancel a prepared operation or restore a staged original. No file will be deleted.",
+        "這可能會取消已準備的操作或還原已暫存的原片，不會刪除檔案。",
+        "這可能會取消已準備的操作或還原已暫存的原始影片，不會刪除檔案。",
+        "这可能会取消已准备的操作或恢复已暂存的原始视频，不会删除文件。"),
+    "manual": (
+        "Keep the original, staging file and workspace. Inspect them manually before any further action.",
+        "Keep the original, staging file and workspace. Inspect them manually before any further action.",
+        "請保留原片、暫存檔及工作區，進一步操作前請先手動核對。",
+        "請保留原始影片、暫存檔案及工作區，進一步操作前請先手動核對。",
+        "请保留原始视频、暂存文件和工作区，进一步操作前请先手动核对。"),
 }
 _MESSAGES["export_uncertain"] = (
     "The export could not be verified. Check the destination before trying again.",
@@ -101,23 +117,25 @@ _MESSAGES["export_uncertain"] = (
     "无法核实导出结果。再次尝试前请先检查目标文件。",
 )
 _MESSAGES["save_uncertain"] = (
-    "The save could not be verified. Check the workspace before adding files again.",
-    "The save could not be verified. Check the workspace before adding files again.",
-    "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
-    "無法核實儲存結果。再次新增檔案前請先檢查工作區。",
-    "无法核实保存结果。再次添加文件前请先检查工作区。",
+    "The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.",
+    "The write could not be verified. Keep the workspace and any original or staging files. Check them before trying again.",
+    "無法核實寫入結果。請保留工作區及原始或暫存檔案，檢查後再操作。",
+    "無法核實寫入結果。請保留工作區及原始或暫存檔案，檢查後再操作。",
+    "无法核实写入结果。请保留工作区及原始或临时文件，检查后再操作。",
 )
+
 _MESSAGES["busy"] = ("The decoder is still using this source. Wait for it to stop.",
                      "The decoder is still using this source. Wait for it to stop.",
                      "解碼器仍在使用此來源，請等候停止。", "解碼器仍在使用此來源，請等候停止。",
                      "解码器仍在使用此来源，请等待停止。")
 _MESSAGES["source_required"] = (
-    "Relink the verified source before authorizing a region.",
-    "Relink the verified source before authorising a region.",
-    "授權區域前請先重新連結並核實來源。",
-    "授權範圍前請先重新連結並核實來源。",
-    "授权区域前请先重新关联并核实来源。",
+    "Relink the verified source or analyse it again before reviewing local evidence.",
+    "Relink the verified source or analyse it again before reviewing local evidence.",
+    "審閱本機證據前，請重新連結並核實來源，或重新分析。",
+    "檢視本機證據前，請重新連結並核實來源，或重新分析。",
+    "审阅本地证据前，请重新关联并核实来源，或重新分析。",
 )
+
 _MESSAGES["stopping"] = ("Waiting for the decoder to stop.", "Waiting for the decoder to stop.",
                          "正在等候解碼器停止。", "正在等候解碼器停止。", "正在等待解码器停止。")
 _MESSAGES["export_unbound"] = (
@@ -352,6 +370,12 @@ class NativeVideo:
         self._position = 0.0
         self._status = "ready"
         self._analysis_counts = None
+        # Local evidence receipts are not permissions and never cross an export.
+        self._local_features = {}
+
+    def _local_feature(self, game, feature):
+        key = (game, feature.clip_id, feature.evidence_id)
+        return self._local_features.get(key) == _digest(_feature_data(feature))
 
     def _cancel_storage(self):
         pending, self._storage_pending = self._storage_pending, None
@@ -397,6 +421,9 @@ class NativeVideo:
             lines.append(f'{word(key)}: {value if type(value) is int else word("unknown")}')
         if info.get("staging_path"):
             lines.append(f'{word("staging")}: {_display_path(info["staging_path"])}')
+        if pending["kind"] == "recovery":
+            lines.append(word(pending["details"]["intent_state"]))
+            lines.append(word("recovery_effect"))
         return "\n".join(lines)
 
     def _storage_challenge(self, reply, repository, game, clip, index, revision, kind, stage, previous_token=""):
@@ -404,6 +431,10 @@ class NativeVideo:
               and reply["token"], "changed")
         inner = reply["token"]
         try:
+            expected_stage = ("restore" if kind == "recovery" else
+                              ("review" if stage == 1 else "delete_source") if kind == "delete_source"
+                              else "confirm")
+            _need(reply.get("stage") == expected_stage, "changed")
             info = reply["info"]
             _need(type(info) is dict and _display_path(clip["path"]) == clip["path"])
             if kind in ("delete_source", "unlink_reference", "recovery"):
@@ -414,6 +445,14 @@ class NativeVideo:
                 _display_path(info["staging_path"])
             details = {"game_id": game, "clip_id": clip["id"], "path": clip["path"],
                        "index": index, "stage": stage}
+            if kind == "recovery":
+                intent_id, intent_state = info.get("intent_id"), info.get("intent_state")
+                staging = _display_path(info.get("staging_path"))
+                _need(type(intent_id) is str and re.fullmatch(r"[0-9a-f]{32}", intent_id)
+                      and intent_state in ("prepared", "staged") and staging
+                      and staging != clip["path"] and Path(staging).parent == Path(clip["path"]).parent,
+                      "changed")
+                details.update(intent_id=intent_id, staging_path=staging, intent_state=intent_state)
             token = _new_id()
             _need(token != previous_token, "changed")
             self._storage_pending = {"token": token, "inner": inner, "kind": kind, "stage": stage,
@@ -446,6 +485,7 @@ class NativeVideo:
             if action == "cancel-review":
                 if pending and value == pending["token"]:
                     self._cancel_storage()
+                    self._status = "ready"
                 return {}
             _need(pending is not None and value == pending["token"], "changed")
             if (pending["repository"] is not repository or pending["game"] != game
@@ -467,6 +507,9 @@ class NativeVideo:
                 _need(reply["token"] != pending["inner"], "changed")
                 return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
                                 revision, pending["kind"], 2, pending["token"])}
+            if reply.get("error") == "recovery_uncertain":
+                self._status = "save_uncertain"
+                return {}
             _need(reply["status"] == "ok" and pending["stage"] == (
                 2 if pending["kind"] == "delete_source" else 1), "changed")
             self._status = "saved"
@@ -479,10 +522,15 @@ class NativeVideo:
         info = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
         _need(info["status"] == "ok", "changed")
         info = info["info"]
+        recovery = None
         if action == "review-recovery":
-            _need(any(r["id"] == value for r in info.get("recoveries", [])), "changed")
+            matches = [r for r in info.get("recoveries", []) if r.get("id") == value]
+            _need(info.get("manual_recovery_required") is False and len(info.get("recoveries", [])) == 1
+                  and len(matches) == 1 and matches[0].get("state") in ("prepared", "staged"), "changed")
+            recovery = matches[0]
             inner_token = value
         else:
+            _need(not info.get("manual_recovery_required") and not info.get("recoveries"), "changed")
             _need(value.isascii() and value.isdecimal() and len(value) <= 4
                   and int(value) == index, "changed")
             inner_token = ""
@@ -492,6 +540,11 @@ class NativeVideo:
         reply = self._storage.handle(method, repository=repository, game_id=game,
                                      clip_id=clip["id"], token=inner_token)
         if reply.get("status") == "confirm" and type(reply.get("info")) is dict:
+            if recovery and (reply["info"].get("intent_id") != recovery["id"]
+                             or reply["info"].get("intent_state") != recovery["state"]):
+                self._storage.handle("cancel-review", repository=repository, game_id=game,
+                                     clip_id=clip["id"], token=reply["token"])
+                raise ValueError("changed")
             reply["info"] = {**reply["info"], "bytes": info.get("bytes"),
                              "references": info.get("shared_references")}
         return {"confirmation": self._storage_challenge(reply, repository, game, clip, index,
@@ -506,6 +559,8 @@ class NativeVideo:
             reply = self._storage.handle("info", repository=repository, game_id=game, clip_id=clip["id"])
             if reply["status"] == "ok":
                 info = reply["info"]
+            else:
+                info = {"manual_recovery_required": True}
         rows = []
         for index, clip in enumerate(state["clips"]):
             current = info if index == selected else {}
@@ -517,10 +572,13 @@ class NativeVideo:
         view["storage_items"] = rows
         view["storage_recoveries"] = info.get("recoveries", [])
         view["manual_recovery_required"] = info.get("manual_recovery_required", False)
-        enabled = bool(info) and not self._uses and self._job is None
+        enabled = (bool(info) and not self._uses and self._job is None
+                   and not view["manual_recovery_required"] and not view["storage_recoveries"])
         view["can_unlink"] = enabled
         view["can_clear_cache"] = enabled
         view["can_delete_original"] = (enabled and self._delete_ready(info, state["clips"][selected]))
+        if view["manual_recovery_required"] and view["status_code"] in ("ready", "changed"):
+            view["status"] = _STORAGE_WORDS["manual"][_LANG.index(language)]
         pending = self._storage_pending
         if pending:
             view.update(review_stage=pending["stage"], review_kind=pending["kind"],
@@ -550,6 +608,7 @@ class NativeVideo:
         self._game_id = None
         self._revision = None
         self._catalog_query = ""
+        self._local_features.clear()
         return [{"job_id": key, "kind": use["kind"]} for key, use in self._uses.items()]
 
     @staticmethod
@@ -896,11 +955,24 @@ class NativeVideo:
         extra = {}
         self._status = "confirm" if self._pending or self._storage_pending else "ready"
 
+        write_started = False
+        write_verified = False
+
         def save():
-            nonlocal revision
+            nonlocal revision, write_started, write_verified
             _state(state)
-            revision = repository.write(game, "video", revision, state, "Video review")
+            key = "analyze" if action == "ingest" else action
+            _need(key in ("add-clip", "add-clips", "review-area", "add-mask", "remove-mask",
+                          "analyze", "save-annotation", "confirm-observation", "reject-observation",
+                          "save-configuration", "save-sync", "relink", "reload", "merge"), "changed")
+            before = revision
+            write_started = True
+            revision = repository.write(game, "video", before, state, "video:" + key)
             _number(revision)
+            actual_revision, actual = repository.read(game, "video")
+            _need(revision in (before, before + 1) and actual_revision == revision
+                  and _canonical(actual) == _canonical(state), "save_uncertain")
+            write_verified = True
             self._revision = revision
             self._status = "saved"
 
@@ -977,11 +1049,14 @@ class NativeVideo:
                 book, features, model = _model(state)
                 existing = {(f.clip_id, f.frame.at_ms, f.scope_id): f for f in features}
                 added = 0
+                receipts = {}
                 for frame in parsed:
                     key = (clip["id"], frame.at_ms, job["scope_id"])
                     if key in existing:
                         _need(existing[key].frame == frame and
                               [list(r) for r in existing[key].masks] == job["masks"])
+                        f = existing[key]
+                        receipts[game, f.clip_id, f.evidence_id] = _digest(_feature_data(f))
                         continue
                     _need(len(state["features"]) < 256)
                     evidence_id = _new_id()
@@ -989,6 +1064,7 @@ class NativeVideo:
                     f = FeatureEvidence(evidence_id, clip["id"], clip["sha256"], job["scope_id"],
                                         tuple(tuple(r) for r in job["masks"]), frame)
                     state["features"].append(_feature_data(f))
+                    receipts[game, f.clip_id, f.evidence_id] = _digest(_feature_data(f))
                     existing[key] = f
                     scope = book.get_scope(job["scope_id"])
                     prediction = model.predict(frame, scope, f.masks)
@@ -1003,6 +1079,11 @@ class NativeVideo:
                     added += 1
                 state["book"] = json.loads(book.to_json())
                 save()
+                # Publish only after the complete authorized batch was verified.
+                self._local_features.update(receipts)
+                if len(self._local_features) > 256:
+                    live_ids = {f.evidence_id for f in _model(state)[1]}
+                    self._local_features = {k: v for k, v in self._local_features.items() if k[2] in live_ids}
                 self._analysis_counts = {"processed": processed, "retained": len(parsed)}
                 self._status = "analyzed"
                 extra["ingested"] = added
@@ -1194,12 +1275,16 @@ class NativeVideo:
                     no_payload()
                     clip = current()
                     area = clip["area"]
-                    _need(area is not None)
                     at = _time(edits.get("annotation_time", ""))
                     book, features, _ = _model(state)
-                    feature = next((f for f in features if f.clip_id == clip["id"]
-                                    and f.scope_id == area["scope_id"] and f.frame.at_ms == at), None)
-                    _need(feature is not None)
+                    # A relink does not restore a live scope. Review only an exact
+                    # locally observed feature, even when its old scope is historical.
+                    matches = [f for f in features if f.clip_id == clip["id"]
+                               and f.clip_sha256 == clip["sha256"] and f.frame.at_ms == at
+                               and (area is None or f.scope_id == area["scope_id"])
+                               and self._local_feature(game, f)]
+                    _need(len(matches) == 1, "source_required")
+                    feature = matches[0]
                     label = edits.get("annotation_label", "")
                     correction = edits.get("annotation_value", "")
                     if correction:
@@ -1225,8 +1310,10 @@ class NativeVideo:
                     else:
                         review = book.review(previous.id, "local_user", "correct", at, link)
                     state["book"] = json.loads(book.to_json())
-                    save()
-                    self._attest(repository, game, clip["id"], review)
+                    with self._storage.review_guard(repository, game, clip["id"], revision, state,
+                                                    review.proposal_id, review.sequence):
+                        save()
+                        self._attest(repository, game, clip["id"], review)
                 elif action in ("confirm-observation", "reject-observation"):
                     no_payload()
                     book, features, _ = _model(state)
@@ -1240,13 +1327,19 @@ class NativeVideo:
                     decision = "reject" if action == "reject-observation" else (
                         "correct" if link != p.link else "confirm")
                     feature = next((f for f in features if f.evidence_id == p.evidence_id), None)
-                    _need(decision == "reject" or feature is not None)
+                    selected_clip = current()
+                    _need(feature is not None and feature.clip_id == selected_clip["id"]
+                          and feature.clip_sha256 == selected_clip["sha256"]
+                          and self._local_feature(game, feature), "source_required")
                     review = book.review(p.id, "local_user", decision, link.input_ms,
                                          link if decision == "correct" else None)
                     state["book"] = json.loads(book.to_json())
-                    save()
-                    if decision != "reject":
-                        self._attest(repository, game, feature.clip_id, review)
+                    with self._storage.review_guard(repository, game, feature.clip_id, revision, state,
+                                                    review.proposal_id, review.sequence,
+                                                    rejected=decision == "reject"):
+                        save()
+                        if decision != "reject":
+                            self._attest(repository, game, feature.clip_id, review)
                 elif action == "save-configuration":
                     no_payload()
                     name = _text(edits.get("configuration_name", ""), 80)
@@ -1347,19 +1440,31 @@ class NativeVideo:
                             extra["confirmation"] = confirmation
                 else:
                     raise ValueError("invalid")
-        except (ValueError, TypeError, KeyError, IndexError, OverflowError, UnicodeError, RecursionError) as exc:
-            self._status = str(exc) if str(exc) in ("changed", "capacity", "source_required", "busy") else "invalid"
+        except Exception as exc:
+            if write_started:
+                # Never retry a write or present an unverified result as saved.
+                self._status = "unbound" if write_verified else "save_uncertain"
+                self._permit = None
+                self._storage.revoke()
+            elif isinstance(exc, StorageError):
+                self._status = ("source_required" if exc.code in ("source_not_bound", "file_identity")
+                                else "busy" if exc.code == "source_in_use" else "changed")
+            else:
+                self._status = (str(exc) if str(exc) in ("changed", "capacity", "source_required", "busy")
+                                else "invalid" if isinstance(exc, (ValueError, TypeError, KeyError,
+                                    IndexError, OverflowError, UnicodeError, RecursionError)) else "changed")
             self._pending = None
-            # Read the committed revision again; failed edits must not leak into the view.
-            _, committed = repository.read(game, "video")
-            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
             extra = {}
-        except Exception:
-            self._status = "changed"
-            self._pending = None
-            _, committed = repository.read(game, "video")
-            state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
-            extra = {}
+            # Only a committed snapshot may replace the view after a failure.
+            try:
+                self._revision, committed = repository.read(game, "video")
+                state = _state(json.loads(_canonical(committed)) if committed is not None else _empty())
+            except Exception:
+                self._revoke()
+                self._storage.revoke()
+                self._selected = {k: -1 for k in self._selected}
+                state = _empty()
+                self._status = "save_uncertain" if write_started else "changed"
         view = self._view(state, knowledge, language, extra)
         return self._storage_view(repository, game, state, language, view)
 

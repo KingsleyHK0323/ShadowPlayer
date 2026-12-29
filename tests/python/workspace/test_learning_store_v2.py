@@ -1,4 +1,6 @@
-"""Synthetic SQLite migration and exchange tests. OpenAI-Codex_Store56."""
+"""Synthetic SQLite migration and exchange tests. OpenAI-Codex_Store56.
+OpenAI-Codex_StepsStoreV.
+"""
 
 import hashlib
 import io
@@ -319,6 +321,116 @@ class LearningStoreTests(unittest.TestCase):
             store.discover_game_id(self.db.to_bytes())
         with self.assertRaises(ValueError):
             self.db.write_document("knowledge", 0, {}, "Legacy identity")
+
+    def test_document_steps_are_bounded_private_and_do_not_replay_values(self):
+        game = store.LearningStore.create_manual()
+        self.addCleanup(game.close)
+        game.write_document("knowledge", 0, {"private": "/secret/first"}, "Unrecognized /secret/first")
+        game.add("session", {"private": "not a document"})
+        game.write_document("video", 0, {"private": "clip"}, "Video review")
+        game.write_document("knowledge", 1, {"private": "second"}, "Video review")
+        game.write_document("video", 1, {"private": "third"}, "Video storage reference")
+        game.write_document("video", 2, {"private": "fourth"}, "Independent video result")
+        before = game.to_bytes()
+        statements = []
+        game._db.set_trace_callback(statements.append)
+        try:
+            with patch.object(game, "document_history", side_effect=AssertionError("expanded")), \
+                 patch.object(game, "history", side_effect=AssertionError("expanded")), \
+                 patch.object(store, "_replay_document", side_effect=AssertionError("replayed")):
+                first = game.document_steps(limit=2)
+                second = game.document_steps(before_seq=first["items"][-1]["seq"], limit=2)
+                last = game.document_steps(before_seq=second["items"][-1]["seq"], limit=2)
+        finally:
+            game._db.set_trace_callback(None)
+        self.assertEqual(first, {"items": [
+            {"seq": 6, "domain": "video", "revision": 3, "action": "independent-result"},
+            {"seq": 5, "domain": "video", "revision": 2, "action": "storage-reference"},
+        ], "has_more": True})
+        self.assertEqual(second, {"items": [
+            {"seq": 4, "domain": "knowledge", "revision": 2, "action": "changed"},
+            {"seq": 3, "domain": "video", "revision": 1, "action": "review"},
+        ], "has_more": True})
+        self.assertEqual(last, {"items": [
+            {"seq": 1, "domain": "knowledge", "revision": 1, "action": "changed"},
+        ], "has_more": False})
+        self.assertTrue(all("LIMIT" in statement.upper() for statement in statements))
+        self.assertNotIn("private", repr(first) + repr(second) + repr(last))
+        self.assertNotIn("/secret", repr(first) + repr(second) + repr(last))
+        self.assertEqual(game.to_bytes(), before)
+        self.assertEqual(game.write_document("video", 3, {"private": "fourth"}, "No change"), 3)
+        with self.assertRaises(ValueError):
+            game.write_document("video", 2, {"private": "failed"}, "Conflict")
+        self.assertEqual(game.to_bytes(), before)
+        self.assertEqual(game.document_steps(before_seq=1), {"items": [], "has_more": False})
+
+    def test_document_step_actions_are_exact_and_domain_bound(self):
+        knowledge = ("create-game", "save", "delete", "create-field", "edit-field",
+                     "delete-field", "new-profile", "copy-profile", "edit-profile",
+                     "use-profile", "import", "restore")
+        video = ("add-clip", "add-clips", "review-area", "add-mask", "remove-mask",
+                 "analyze", "save-annotation", "confirm-observation", "reject-observation",
+                 "save-configuration", "save-sync", "relink", "reload", "merge", "unlink",
+                 "clear-cache", "delete-source", "recover-source")
+        for domain, actions, other in (("knowledge", knowledge, "video"),
+                                       ("video", video, "knowledge")):
+            for action in actions:
+                with self.subTest(domain=domain, action=action):
+                    self.assertEqual(store._DOCUMENT_STEP_ACTIONS.get(
+                        (domain, domain + ":" + action), "changed"), action)
+                    self.assertEqual(store._DOCUMENT_STEP_ACTIONS.get(
+                        (other, domain + ":" + action), "changed"), "changed")
+                    self.assertEqual(store._DOCUMENT_STEP_ACTIONS.get(
+                        (domain, domain + ":" + action + " "), "changed"), "changed")
+        for domain, summary in (("knowledge", "Video review"), ("video", "knowledge:save"),
+                                ("knowledge", "knowledge:unknown"), ("video", "video:unknown")):
+            self.assertEqual(store._DOCUMENT_STEP_ACTIONS.get((domain, summary), "changed"), "changed")
+
+        game = store.LearningStore.create_manual()
+        self.addCleanup(game.close)
+        game.write_document("knowledge", 0, {"private": 1}, "knowledge:create-game")
+        game.write_document("video", 0, {"private": 2}, "video:add-clips")
+        game.write_document("video", 1, {"private": 3}, "knowledge:save")
+        self.assertEqual([row["action"] for row in game.document_steps()["items"]],
+                         ["changed", "add-clips", "create-game"])
+
+    def test_document_step_window_requires_exact_bounded_integers(self):
+        game = store.LearningStore.create_manual()
+        self.addCleanup(game.close)
+        for value in (True, False, 0, -1, 51, 1.0, "1", None, store.MAX_ID + 1):
+            with self.subTest(limit=value), self.assertRaises(ValueError):
+                game.document_steps(limit=value)
+        for value in (True, False, 0, -1, 1.0, "1", store.MAX_ID + 1):
+            with self.subTest(before_seq=value), self.assertRaises(ValueError):
+                game.document_steps(before_seq=value)
+        self.assertEqual(game.document_steps(before_seq=store.MAX_ID, limit=50),
+                         {"items": [], "has_more": False})
+
+    def test_legacy_v2_document_steps_are_read_without_migration(self):
+        game_id = "0123456789abcdef0123456789abcdef"
+        db = store._connection()
+        try:
+            store._install(db, game_id)
+            value = store._encode({"private": "旧資料"})
+            envelope = store._document_encoded("video", 1, "Video review", value)
+            db.execute("INSERT INTO user_documents VALUES (?,?,?,?)",
+                       ("video", 1, "Video review", value))
+            db.execute("INSERT INTO changes(entity,entity_id,revision,before_value,after_value) "
+                       "VALUES (?,?,?,?,?)", ("document", 2, 1, None, envelope))
+            original = db.serialize()
+        finally:
+            db.close()
+        legacy = store.LearningStore.from_bytes(original, game_id)
+        try:
+            before = legacy.to_bytes()
+            self.assertEqual(legacy.document_steps(),
+                             {"items": [{"seq": 1, "domain": "video", "revision": 1,
+                                         "action": "review"}], "has_more": False})
+            self.assertEqual(legacy.to_bytes(), before)
+            self.assertEqual(store._version(legacy._db), 2)
+            self.assertEqual(legacy.document_history("video")[0]["value"], {"private": "旧資料"})
+        finally:
+            legacy.close()
 
     def test_document_numeric_types_are_distinct_revisions(self):
         manual = store.LearningStore.create_manual()

@@ -5,6 +5,7 @@ OpenAI-Codex_JourneyHost, OpenAI-Codex_JourneyStat, OpenAI-Codex_InstalledFlow
 """
 
 from __future__ import annotations
+# OpenAI-Codex_editor_wire_v
 
 import ctypes
 import hashlib
@@ -29,6 +30,7 @@ import zipfile
 # OpenAI-Codex_journey_verifier_r
 
 if __package__:
+    from . import verify_journey_editor as editor
     from . import verify_journey_video as media
     from . import verify_native_desktop as qa
     from .verify_windows_profile import verify_windows_profile
@@ -36,6 +38,7 @@ else:
     # Isolated Python omits the script directory. Import only the checked sibling.
     sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
     try:
+        import verify_journey_editor as editor
         import verify_journey_video as media
         import verify_native_desktop as qa
         from verify_windows_profile import verify_windows_profile
@@ -53,6 +56,7 @@ EVIDENCE = {
     "replay": b"SHADOWPLAYER_JOURNEY_REPLAY_OK",
     "video": b"SHADOWPLAYER_JOURNEY_VIDEO_OK",
     "studio": b"SHADOWPLAYER_JOURNEY_STUDIO_OK",
+    "editor": b"SHADOWPLAYER_JOURNEY_EDITOR_OK",
 }
 
 
@@ -355,6 +359,9 @@ studio_game_identity studio_game_selection studio_entry_review studio_game_chang
 studio_video_identity studio_video_authority studio_return_identity studio_exit_state
 video_environment video_tools video_fixture video_profile video_root video_game video_entry
 video_select video_clip video_mask video_scope video_analyze video_reload video_exit
+editor_environment editor_exists editor_fixture editor_path editor_bytes editor_changed
+editor_tree editor_backup editor_replace editor_timeout editor_state editor_navigation
+editor_cancel editor_save editor_reload
 """.split())
 FAILURE_LINES = {
     b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending: code
@@ -717,6 +724,13 @@ def verify_hosted_media(executable, bundle, home, child_env, env, system, deadli
     media.verify_media(home, evidence, deadline, journey)
 
 
+def verify_hosted_editor(home, child_env, system, deadline, probe):
+    """Prepare and verify only the fixed synthetic editor fixture."""
+    journey = sys.modules[__name__]
+    evidence = editor.prepare_editor(home, deadline, journey)
+    run_phase(probe, "editor", studio_environment(child_env, system), system, deadline)
+    editor.verify_editor(home, evidence, deadline, journey)
+
 def verify_hosted_windows_profile(system, child_env, home, deadline):
     """Run the separate Windows diagnosis only after the hosted target is approved."""
     if system == "win32":
@@ -767,6 +781,7 @@ def verify(executable):
     run_phase(sandbox_probe, "studio", studio_environment(child_env, system), system, deadline)
     verify_studio(home, deadline)
     verify_hosted_media(executable, bundle, home, child_env, env, system, deadline, sandbox_probe)
+    verify_hosted_editor(home, child_env, system, deadline, sandbox_probe)
     require_archive_unchanged(archive, archive_hash)
     qa.require(file_copy_or_hash(executable, deadline) == original_main
                and file_copy_or_hash(engine, deadline) == engine_hash

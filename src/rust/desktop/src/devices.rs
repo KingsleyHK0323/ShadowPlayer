@@ -4,6 +4,7 @@
 //! OpenAI-Codex_CalibBridge
 //! OpenAI-Codex_InputState
 //! OpenAI-Codex_SourceCode02
+//! OpenAI-Codex_DeviceOverlapV
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -50,6 +51,7 @@ enum Notice {
     Expired,
     StopFirst,
     Invalid,
+    Overlap,
     Canvas,
     Bound,
     Draft,
@@ -116,6 +118,17 @@ struct Binding {
 }
 
 impl Binding {
+    fn overlaps(self, other: Self) -> bool {
+        if self.slot != other.slot { return false; }
+        match (self.control, other.control) {
+            (Control::Axis(a, _), Control::Axis(b, _)) => a == b,
+            (Control::Pov, Control::Pov) => true,
+            (Control::Buttons(a, b), Control::Buttons(c, d)) =>
+                (a == c && b == d) || (a == d && b == c),
+            _ => false,
+        }
+    }
+
     fn parse(value: &str) -> Option<(usize, Self)> {
         let parts: Vec<_> = value.split(',').collect();
         let (source, slot, control) = match parts.as_slice() {
@@ -212,6 +225,20 @@ impl Binding {
         };
         format!("{slot} {} · {control}", u16::from(self.slot) + 1)
     }
+}
+
+// Physical identity excludes calibration and direction. A slot may still host
+// distinct axes, a POV and button pairs.
+fn overlaps_selected_binding(
+    binding: Binding, source: usize, bindings: &[Option<Binding>; 14], selected: i32,
+) -> bool {
+    (4..14).any(|i| i != source && selected & (1_i32 << i) != 0
+        && bindings[i].is_some_and(|other| binding.overlaps(other)))
+}
+
+fn selected_bindings_overlap(bindings: &[Option<Binding>; 14], selected: i32) -> bool {
+    (4..14).any(|i| selected & (1_i32 << i) != 0 && bindings[i].is_some_and(|binding|
+        overlaps_selected_binding(binding, i, bindings, selected)))
 }
 
 fn applied_model(bindings: &[Option<Binding>; 14]) -> Vec<i32> {
@@ -348,6 +375,7 @@ impl Devices {
             Notice::Expired => ["Controller input expired. Resume only after checking the device.", "Controller input expired. Resume only after checking the device.", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器輸入已逾期。請檢查裝置後再繼續。", "控制器输入已过期。请检查设备后再继续。"],
             Notice::StopFirst => ["Stop Teach before changing or testing devices.", "Stop Teach before changing or testing devices.", "請先停止教學再變更或測試裝置。", "請先停止教學再變更或測試裝置。", "请先停止教学再更改或测试设备。"],
             Notice::Invalid => ["Invalid device binding.", "Invalid device binding.", "裝置綁定無效。", "裝置綁定無效。", "设备绑定无效。"],
+            Notice::Overlap => ["Selected controls overlap. Adjust the selected bindings before Teach.", "Selected controls overlap. Adjust the selected bindings before Teach.", "所選控制項重複。請先調整已選綁定再教學。", "所選控制項重複。請先調整已選綁定再開始教學。", "所选控制项重复。请先调整已选绑定再教学。"],
             Notice::Canvas => ["Test keyboard and pointer input on the Teach canvas.", "Test keyboard and pointer input on the Teach canvas.", "請在教學畫布測試鍵盤及指標輸入。", "請在教學畫布測試鍵盤及指標輸入。", "请在教学画布测试键盘和指针输入。"],
             Notice::Draft => ["Apply or discard the device changes before testing or starting Teach.", "Apply or discard the device changes before testing or starting Teach.", "測試或開始教學前，請先套用或捨棄裝置變更。", "測試或開始教學前，請先套用或捨棄裝置變更。", "测试或开始教学前，请先应用或放弃设备更改。"],
             Notice::Bound => ["Controller binding saved for this session.", "Controller binding saved for this session.", "已在本次工作階段儲存控制器綁定。", "已在本次工作階段儲存控制器綁定。", "已在本次会话保存控制器绑定。"],
@@ -430,6 +458,15 @@ impl Devices {
         self.send(op, params, kind)
     }
 
+    fn apply_binding(&mut self, source: usize, binding: Binding, selected: i32) -> bool {
+        if overlaps_selected_binding(binding, source, &self.bindings, selected) {
+            return false;
+        }
+        self.bindings[source] = Some(binding);
+        self.drafts[source] = false;
+        true
+    }
+
     /// Handle only explicit device actions. Movement is owned by the shell.
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, _confirmed: bool) -> bool {
         if !matches!(op, "device" | "device-bind" | "device-test" | "device-draft" | "device-restore") {
@@ -483,8 +520,11 @@ impl Devices {
         match op {
             "device" => {
                 if let Some(i) = index(value, 13) {
-                    desk.set_selected_devices((desk.get_selected_devices() & DEVICE_MASK) ^ (1 << i));
-                    self.notice = Notice::Ready;
+                    let selected = (desk.get_selected_devices() & DEVICE_MASK) ^ (1 << i);
+                    desk.set_selected_devices(selected);
+                    self.notice = if selected_bindings_overlap(&self.bindings, selected) {
+                        Notice::Overlap
+                    } else { Notice::Ready };
                     self.blocked = false;
                 } else {
                     self.notice = Notice::Invalid;
@@ -495,10 +535,15 @@ impl Devices {
                 if let Some(i) = source { self.drafts[i] = true; }
                 match Binding::parse(value) {
                     Some((i, binding)) if desk.get_selected_devices() & (1_i32 << i) != 0 => {
-                        self.bindings[i] = Some(binding);
-                        self.drafts[i] = false;
-                        self.notice = Notice::Bound;
-                        self.blocked = false;
+                        if self.apply_binding(i, binding, desk.get_selected_devices() & DEVICE_MASK) {
+                            self.notice = Notice::Bound;
+                            self.blocked = false;
+                        } else {
+                            // Keep the previous binding and the uncommitted draft.
+                            self.retire();
+                            self.blocked = true;
+                            self.notice = Notice::Overlap;
+                        }
                     }
                     _ => { self.notice = Notice::Invalid; }
                 }
@@ -538,6 +583,13 @@ impl Devices {
             self.blocked = false;
         }
         self.active = active;
+        // Reject overlap before consuming a queued reply or submitting another poll.
+        if active && selected_bindings_overlap(&self.bindings, desk.get_selected_devices() & DEVICE_MASK) {
+            self.fail_poll(false);
+            self.notice = Notice::Overlap;
+            self.render(ui);
+            return;
+        }
         if active && (self.deferred.as_ref().is_some_and(|d| matches!(d.kind, Request::Test(_)))
             || self.pending.as_ref().is_some_and(|p| matches!(p.kind, Request::Test(_))))
         {
@@ -663,6 +715,7 @@ impl Devices {
     /// Check explicit mappings only. Device availability still requires a fresh read.
     pub fn bindings_ready(&self, selected: i32) -> bool {
         selected >= 0 && selected & !DEVICE_MASK == 0
+            && !selected_bindings_overlap(&self.bindings, selected)
             && (0..14).all(|i| selected & (1_i32 << i) == 0 || !self.drafts[i])
             && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
@@ -934,6 +987,50 @@ mod control_map_tests {
         assert!(pedal.summary(6, 0).contains("Negative direction"));
         assert!(buttons.summary(4, 0).contains("Right button 32"));
         assert!(buttons.summary(4, 0).contains("Slot 3"));
+    }
+
+    #[test]
+    fn physical_overlap_ignores_calibration_and_button_direction() {
+        let (_, axis) = Binding::parse("4,2,0").unwrap();
+        let (_, calibrated) = Binding::parse("6,2,0,0,32767,65535,8,1,1,0").unwrap();
+        let (_, other_axis) = Binding::parse("6,2,1").unwrap();
+        let (_, other_slot) = Binding::parse("6,3,0").unwrap();
+        let (_, pov) = Binding::parse("5,2,pov").unwrap();
+        let (_, other_pov) = Binding::parse("6,2,pov").unwrap();
+        let (_, buttons) = Binding::parse("4,2,buttons,1,8").unwrap();
+        let (_, reversed) = Binding::parse("6,2,buttons,8,1").unwrap();
+        let (_, other_buttons) = Binding::parse("6,2,buttons,1,9").unwrap();
+        assert!(axis.overlaps(calibrated));
+        assert!(pov.overlaps(other_pov));
+        assert!(buttons.overlaps(reversed));
+        assert!(!axis.overlaps(other_axis));
+        assert!(!axis.overlaps(other_slot));
+        assert!(!axis.overlaps(pov));
+        assert!(!pov.overlaps(buttons));
+        assert!(!buttons.overlaps(other_buttons));
+    }
+
+    #[test]
+    fn overlap_blocks_only_simultaneously_selected_bindings_and_preserves_drafts() {
+        let mut devices = Devices::default();
+        let (_, axis) = Binding::parse("4,2,0").unwrap();
+        let (_, distinct) = Binding::parse("6,2,1").unwrap();
+        let (_, duplicate) = Binding::parse("6,2,0,0,32767,65535,8,1,1,0").unwrap();
+        devices.bindings[4] = Some(axis);
+        devices.bindings[6] = Some(distinct);
+        devices.drafts[6] = true;
+        let selected = (1 << 4) | (1 << 6);
+        assert!(!devices.apply_binding(6, duplicate, selected));
+        assert_eq!(devices.bindings[6], Some(distinct));
+        assert!(devices.drafts[6]);
+        devices.drafts[6] = false;
+        assert!(devices.bindings_ready(selected));
+        // A previously saved mapping must be checked again when reselected.
+        devices.bindings[6] = Some(duplicate);
+        assert!(devices.bindings_ready(1 << 4));
+        assert!(!devices.bindings_ready(selected));
+        assert!(devices.apply_binding(6, distinct, selected));
+        assert!(devices.bindings_ready(selected));
     }
 
     #[test]

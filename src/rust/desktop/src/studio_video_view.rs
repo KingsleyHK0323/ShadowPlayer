@@ -3,6 +3,7 @@
 //! OpenAI-Codex_BatchHost52
 //! OpenAI-Codex_PlayerHostU
 //! OpenAI-Codex_HostOnlyU
+//! OpenAI-Codex_RecoveryHostV
 
 use crate::{Desk, DeskWindow, Studio, VideoClip, VideoEntry, VideoStorageItem};
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,7 @@ pub(super) struct Storage {
 pub(super) enum StatusCode {
     Ready, Invalid, Confirm, Saved, Cancelled, Running, Paused, Expired, Changed, Capacity,
     Analyzed, Unbound, SourceRequired, ExportUncertain, ExportUnbound, Busy, SaveUncertain,
+    CommittedStageRetained, RecoveryRequired,
 }
 
 impl StatusCode {
@@ -104,9 +106,15 @@ mod batch_status_tests {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RecoveryState { Prepared, Staged }
+pub(super) enum RecoveryState { Prepared, Staged, #[serde(other)] Unknown }
 
-#[derive(Clone, Debug, Deserialize)]
+impl RecoveryState {
+    pub(super) fn wire(self) -> Option<&'static str> {
+        match self { Self::Prepared => Some("prepared"), Self::Staged => Some("staged"), Self::Unknown => None }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Recovery { pub id: String, pub state: RecoveryState }
 
@@ -147,6 +155,10 @@ pub(super) struct View {
 }
 
 fn index_ok(index: i32, len: usize) -> bool { index == -1 || (index >= 0 && (index as usize) < len) }
+pub(super) fn storage_identity(row: &Storage) -> bool {
+    hex(&row.title, 32) && hex(&row.clip_sha256, 64) && !row.path.is_empty()
+}
+
 pub(super) fn storage_known(row: &Storage) -> bool {
     fn decimal(s: &str) -> Option<u64> {
         if s.is_empty() || s.len() > 20 || (s.len() > 1 && s.starts_with('0'))
@@ -196,6 +208,38 @@ impl View {
         Some(v)
     }
 
+    /// A recovery is actionable only for the selected, identified clip.
+    pub(super) fn recovery_choice(&self) -> Option<&Recovery> {
+        if self.manual_recovery_required || self.storage_recoveries.len() != 1 { return None; }
+        let index = usize::try_from(self.storage_index).ok()?;
+        let row = self.storage_items.get(index)?;
+        let clip = self.clips.get(index)?;
+        let recovery = self.storage_recoveries.first()?;
+        (storage_identity(row) && row.path == clip.path && hex(&recovery.id, 32)
+            && recovery.state.wire().is_some()).then_some(recovery)
+    }
+
+    pub(super) fn recovery_manual(&self) -> bool {
+        self.manual_recovery_required || (!self.storage_recoveries.is_empty() && self.recovery_choice().is_none())
+    }
+
+    pub(super) fn cleanup_allowed(&self) -> bool {
+        !self.recovery_manual() && self.storage_recoveries.is_empty()
+    }
+
+    pub(super) fn paint_recovery(&self, ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        let choice = self.recovery_choice();
+        s.set_v_recovery_id(choice.map_or("", |r| r.id.as_str()).into());
+        s.set_v_recovery_state(choice.and_then(|r| r.state.wire()).unwrap_or("").into());
+        s.set_v_recovery_manual(self.recovery_manual());
+    }
+
+    pub(super) fn clear_recovery(ui: &DeskWindow) {
+        let s = ui.global::<Studio>();
+        s.set_v_recovery_id("".into()); s.set_v_recovery_state("".into()); s.set_v_recovery_manual(false);
+    }
+
     pub fn selected(&self) -> Option<(&Clip, &Storage)> {
         let i = usize::try_from(self.clip_index).ok()?;
         Some((self.clips.get(i)?, self.storage_items.get(i)?))
@@ -217,6 +261,8 @@ impl View {
             || self.region_authorized != fresh.region_authorized
             || self.extra.get("area_revision") != fresh.extra.get("area_revision")
             || self.region_summary != fresh.region_summary
+            || self.storage_recoveries != fresh.storage_recoveries
+            || self.manual_recovery_required != fresh.manual_recovery_required
         { return false; }
         self.busy = fresh.busy; self.paused = fresh.paused;
         self.can_edit = fresh.can_edit; self.can_analyze = fresh.can_analyze;
@@ -262,7 +308,9 @@ impl View {
         s.set_v_can_compose(false); s.set_v_can_predict(false); s.set_v_prediction_current(false);
         s.set_v_can_configure(self.can_configure); s.set_v_can_transfer(self.can_transfer); s.set_v_can_relink(self.can_relink);
         let known = usize::try_from(self.storage_index).ok().and_then(|i| self.storage_items.get(i)).is_some_and(storage_known);
-        s.set_v_can_unlink(known && self.can_unlink); s.set_v_can_clear_cache(known && self.can_clear_cache);
-        s.set_v_can_delete_original(known && self.can_delete_original && !self.manual_recovery_required && self.storage_recoveries.is_empty());
+        self.paint_recovery(ui);
+        s.set_v_can_unlink(known && self.cleanup_allowed() && self.can_unlink);
+        s.set_v_can_clear_cache(known && self.cleanup_allowed() && self.can_clear_cache);
+        s.set_v_can_delete_original(known && self.cleanup_allowed() && self.can_delete_original);
     }
 }

@@ -5,6 +5,7 @@ OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
 OpenAI-Codex_direction_matrix_qa
+OpenAI-Codex_DeviceOverlapV
 """
 
 from dataclasses import replace
@@ -432,6 +433,68 @@ class NativeDevicesTests(unittest.TestCase):
                     "calibration": [0, 32767, 65535, 8, 0, 0, 0],
                 })
                 self.assertEqual(result["value"], expected)
+
+    def test_duplicate_physical_controls_are_rejected_before_open(self):
+        class NoOpenDevices(NativeDevices):
+            def _get_backend(self):
+                raise AssertionError("An invalid mapping must not open a backend")
+
+        calibrated = [0, 32767, 65535, 8, 1, 1, 0]
+        pairs = (
+            ([4, 2, 0], [6, 2, 0, *calibrated]),
+            ([4, 2, "pov"], [6, 2, "pov"]),
+            ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 1, 8]),
+            ([4, 2, "buttons", 1, 8], [6, 2, "buttons", 8, 1]),
+        )
+        for first, second in pairs:
+            with self.subTest(first=first, second=second):
+                devices = NoOpenDevices()
+                with self.assertRaises(ValueError):
+                    devices.handle("devices_poll", poll_params(
+                        (1 << 4) | (1 << 6), [first, second]))
+                self.assertFalse(devices._polling)
+
+    def test_distinct_controls_and_slots_can_share_a_controller(self):
+        sample = JoystickReading((32767,) * 6, 0, observed_buttons=frozenset((1, 8)))
+        backend = FakeBackend({2: sample, 3: sample}, {2: "connected", 3: "connected"})
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_poll", poll_params(
+            sum(1 << i for i in range(4, 9)),
+            [[4, 2, 0], [5, 2, 1], [6, 2, "pov"],
+             [7, 2, "buttons", 1, 8], [8, 3, 0, 0, 32767, 65535, 8, 0, 0, 0]],
+        ))
+        self.assertEqual(result, {"value": 0.0, "states": [[i, "connected"] for i in range(4, 9)]})
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(set(backend.calls[0][0]), {2, 3})
+        self.assertEqual(backend.calls[0][1:], (True, True))
+        devices.close()
+        self.assertEqual(backend.closes, 1)
+
+    def test_overlap_closes_existing_poll_without_reading_again(self):
+        backend = FakeBackend({2: reading()}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        devices.handle("devices_poll", poll_params())
+        self.assertTrue(devices._polling)
+        with self.assertRaises(ValueError):
+            devices.handle("devices_poll", poll_params(
+                (1 << 4) | (1 << 6), [[4, 2, 0], [6, 2, 0]]))
+        self.assertEqual(len(backend.calls), 1)
+        self.assertEqual(backend.closes, 1)
+        self.assertFalse(devices._polling)
+        devices.close()
+        self.assertEqual(backend.closes, 1)
+
+    def test_single_device_test_remains_independent_of_other_bindings(self):
+        backend = FakeBackend({2: reading()}, {2: "connected"})
+        devices = NativeDevices(backend=backend)
+        for source in (4, 6):
+            if source == 6:
+                devices = NativeDevices(backend=backend)
+            result = devices.handle("devices_test", {
+                "index": source, "slot": 2, "axis": 0, "focused": True})
+            self.assertEqual(result["states"], [[source, "connected"]])
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(backend.closes, 2)
 
     def test_unknown_operation_does_not_read(self):
         backend = FakeBackend()

@@ -318,6 +318,10 @@ export component VideoLearning inherits Rectangle {
     in property <bool> can-unlink: false;
     in property <bool> can-clear-cache: false;
     in property <bool> can-delete-original: false;
+    in property <string> recovery-id: "";
+    in property <string> recovery-state: "";
+    in property <bool> recovery-manual: false;
+    in property <bool> panel-active: false;
     in-out property <string> video-path: "";
     in-out property <string> clip-start: "";
     in-out property <string> clip-end: "";
@@ -391,7 +395,7 @@ export component VideoLearning inherits Rectangle {
         // Stop and cancel carry no draft. All other requests belong to the current game.
         if ((name == "cancel-size" && root.size-state == 1) ||
             (name == "preview-stop" && root.can-stop-preview) ||
-            name == "cancel-job" || (root.draft-current &&
+            name == "cancel-job" || (name == "cancel-review" && root.review-token != "") || (root.draft-current &&
             (!root.can-discard-draft || name == "discard-draft" || name == "cancel-review"))) {
             root.request(name, value);
         }
@@ -420,14 +424,35 @@ export component VideoLearning inherits Rectangle {
     in property <string> prediction-status: "";
     in property <string> prediction-label: "";
     in property <string> prediction-support: "";
-    property <bool> review-valid: root.verified && root.draft-current && !root.can-discard-draft && !root.busy &&
-        !root.review-pending && !root.review-invalid && root.review-token != "" &&
+    // Recovery is bound to the selected owned intent, even if the original is absent.
+    property <bool> recovery-blocked: root.recovery-manual || root.recovery-id != "" || root.recovery-state != "";
+    property <bool> recovery-ready: root.panel-active && root.verified && root.draft-current &&
+        !root.can-discard-draft && !root.recovery-manual && root.recovery-id != "" &&
+        ((root.recovery-state == "prepared") || (root.recovery-state == "staged")) &&
+        root.storage-index >= 0 && root.storage-index < root.storage-items.length;
+    property <bool> recovery-requested: false;
+    property <string> recovery-snapshot-id: "";
+    property <string> recovery-snapshot-state: "";
+    property <string> recovery-snapshot-game: "";
+    property <int> recovery-snapshot-index: -1;
+    property <string> cancelled-recovery-token: "";
+    property <string> submitted-review-token: "";
+    property <int> submitted-review-stage: 0;
+    property <bool> review-submitted: root.review-token != "" && root.submitted-review-token == root.review-token &&
+        root.submitted-review-stage == root.review-stage;
+    property <bool> recovery-current: root.recovery-ready && root.recovery-requested &&
+        root.recovery-id == root.recovery-snapshot-id && root.recovery-state == root.recovery-snapshot-state &&
+        root.game-id == root.recovery-snapshot-game && root.storage-index == root.recovery-snapshot-index;
+    property <bool> review-valid: root.panel-active && root.verified && root.draft-current && !root.can-discard-draft && !root.busy &&
+        !root.review-pending && !root.review-invalid && !root.review-submitted && root.review-token != "" &&
         (root.review-kind != "delete_source" || root.review-path != "") &&
-        ((root.review-stage == 1 && (root.review-kind == "delete_source" ||
-          root.review-kind == "unlink_reference" || root.review-kind == "clear_cache" ||
+        ((root.review-stage == 1 && (((root.review-kind == "delete_source") && !root.recovery-blocked) ||
+          ((root.review-kind == "unlink_reference") && !root.recovery-blocked) ||
+          ((root.review-kind == "clear_cache") && !root.recovery-blocked) ||
+          ((root.review-kind == "recovery") && root.recovery-current && root.review-path != "" && root.review-detail != "") ||
           ((root.review-kind == "area") && (root.clip-index >= 0) && !root.mask-draft) ||
           (((root.review-kind == "merge") || (root.review-kind == "reload")) && root.trust-import))) ||
-         (root.review-stage == 2 && root.review-kind == "delete_source"));
+         (root.review-stage == 2 && root.review-kind == "delete_source" && !root.recovery-blocked));
     function begin-review(kind: string, argument: string) {
         if (root.verified && root.draft-current && !root.can-discard-draft && !root.busy && !root.review-pending && root.review-stage == 0) {
             root.review-invalid = false;
@@ -435,22 +460,63 @@ export component VideoLearning inherits Rectangle {
             root.send(kind, argument);
         }
     }
+    function begin-recovery() {
+        if (root.recovery-ready && !root.busy && !root.review-pending && root.review-stage == 0 && !Desk.confirming) {
+            root.recovery-snapshot-id = root.recovery-id;
+            root.recovery-snapshot-state = root.recovery-state;
+            root.recovery-snapshot-game = root.game-id;
+            root.recovery-snapshot-index = root.storage-index;
+            root.recovery-requested = true;
+            root.begin-review("review-recovery", root.recovery-id);
+        }
+    }
     function cancel-review() {
-        if (!root.review-pending && !root.busy && root.review-token != "") {
+        if (!root.review-pending && !root.busy && !root.review-submitted && root.review-token != "") {
+            if (root.recovery-requested) { root.cancelled-recovery-token = root.review-token; }
             root.review-pending = true;
             root.send("cancel-review", root.review-token);
         }
     }
-    changed review-token => { root.review-pending = false; }
+    function invalidate-recovery() {
+        if (root.recovery-requested && !root.recovery-current) {
+            root.review-invalid = true;
+        }
+        root.cancel-stale-recovery();
+    }
+    function cancel-stale-recovery() {
+        if (root.recovery-requested && root.review-invalid && !root.review-pending && !root.busy &&
+            root.review-token != "" && root.cancelled-recovery-token != root.review-token) {
+            root.cancel-review();
+        }
+    }
+    changed panel-active => { if (!root.panel-active) { root.invalidate-recovery(); } }
+    changed verified => { if (!root.verified) { root.invalidate-recovery(); } }
+    changed can-discard-draft => { if (root.can-discard-draft) { root.invalidate-recovery(); } }
+    changed review-invalid => { if (root.review-invalid) { root.cancel-stale-recovery(); } }
+    changed recovery-id => { root.invalidate-recovery(); }
+    changed recovery-state => { root.invalidate-recovery(); }
+    changed recovery-manual => { root.invalidate-recovery(); }
+    changed review-token => {
+        root.review-pending = false;
+        root.cancelled-recovery-token = "";
+        root.invalidate-recovery();
+    }
     changed review-response => {
         root.review-pending = false;
-        if (root.review-stage == 0) { root.review-invalid = false; }
+        if (root.review-stage == 0 && root.review-token == "") {
+            root.review-invalid = false;
+            root.recovery-requested = false;
+        } else {
+            root.invalidate-recovery();
+        }
     }
     changed review-stage => {
         if (root.review-stage == 0) {
             root.review-pending = false;
             root.review-invalid = false;
             root.trust-import = false;
+            root.recovery-requested = false;
+            root.cancelled-recovery-token = "";
         }
     }
     changed area-revision => {
@@ -469,11 +535,13 @@ export component VideoLearning inherits Rectangle {
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+        root.invalidate-recovery();
     }
     changed draft-owner => {
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+        root.invalidate-recovery();
     }
     changed video-path => {
         root.area-edited = true;
@@ -496,7 +564,8 @@ export component VideoLearning inherits Rectangle {
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
     }
     changed storage-index => {
-        if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+        if (root.review-stage != 0 || root.review-pending || root.recovery-requested) { root.review-invalid = true; }
+        root.cancel-stale-recovery();
     }
     changed transfer-path => {
         root.trust-import = false;
@@ -507,9 +576,13 @@ export component VideoLearning inherits Rectangle {
             root.trust-import = false;
             root.area-edited = true;
             if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
+            root.invalidate-recovery();
         }
     }
-    changed busy => { if (!root.busy && root.review-stage == 0) { root.review-pending = false; } }
+    changed busy => {
+        if (!root.busy && root.review-stage == 0 && !root.recovery-requested) { root.review-pending = false; }
+        if (!root.busy) { root.cancel-stale-recovery(); }
+    }
     background: #0c1014;
     VerticalLayout {
         padding: 12px;
@@ -830,6 +903,14 @@ export component VideoLearning inherits Rectangle {
                         time-label: root.time-label;
                         request(name, value) => { root.send(name, value); }
                     }
+                    VideoCopy {
+                        text: Desk.tx("Confirm only with verified evidence for this clip. Imported annotations do not grant access to the original. Actions using the original need separate authorization.",
+                            "Confirm only with verified evidence for this clip. Imported annotations do not grant access to the original. Actions using the original need separate authorisation.",
+                            "僅在此片段有已核實證據時確認。匯入標註不代表可存取原片。使用原片須另行授權。",
+                            "僅在此片段有已核實證據時確認。匯入標註不代表可存取原片。使用原片須另行授權。",
+                            "仅在此片段有已核实证据时确认。导入标注不代表可访问原片。使用原片须另行授权。");
+                        wrap: word-wrap;
+                    }
                     for observation[index] in root.observations : VideoRow {
                         title: observation.title;
                         detail: observation.detail;
@@ -872,12 +953,12 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Confirm suggestion", "Confirm suggestion", "確認建議", "確認建議", "确认建议");
                         primary: true;
-                        available: root.verified && root.can-review && !root.busy && root.observation-index >= 0 && root.observation-index < root.observations.length;
+                        available: root.verified && root.can-review && !root.busy && root.clip-index >= 0 && root.clip-index < root.clips.length && root.observation-index >= 0 && root.observation-index < root.observations.length;
                         invoke => { root.send("confirm-observation", "\{root.observation-index}"); }
                     }
                     VideoButton {
                         caption: Desk.tx("Reject suggestion", "Reject suggestion", "拒絕建議", "拒絕建議", "拒绝建议");
-                        available: root.verified && root.can-review && !root.busy && root.observation-index >= 0 && root.observation-index < root.observations.length;
+                        available: root.verified && root.can-review && !root.busy && root.clip-index >= 0 && root.clip-index < root.clips.length && root.observation-index >= 0 && root.observation-index < root.observations.length;
                         invoke => { root.send("reject-observation", "\{root.observation-index}"); }
                     }
                 }
@@ -934,7 +1015,7 @@ export component VideoLearning inherits Rectangle {
                     VideoHeading { text: Desk.tx("Storage references", "Storage references", "儲存引用", "儲存引用", "存储引用"); }
                     for item[index] in root.storage-items : VideoRow {
                         title: item.title;
-                        detail: "\{item.path}\n\{item.size}\n\{item.references}";
+                        detail: (index == root.storage-index && !root.recovery-blocked) ? "\{item.path}\n\{item.size}\n\{item.references}" : "\{item.size}\n\{item.references}";
                         status: "";
                         selected: index == root.storage-index;
                         available: !root.busy;
@@ -975,21 +1056,43 @@ export component VideoLearning inherits Rectangle {
                         available: root.verified && root.game-selected && root.can-transfer && !root.busy && !root.review-pending && root.trust-import && root.transfer-path != "";
                         invoke => { root.begin-review("reload", ""); }
                     }
+                    if root.recovery-ready : VideoCopy {
+                        text: Desk.tx("Review the owned recovery attempt before any cleanup. A prepared attempt may not have moved the original.",
+                            "Review the owned recovery attempt before any cleanup. A prepared attempt may not have moved the original.",
+                            "清理前請先檢視此復原作業。已準備的作業可能尚未搬動原片。",
+                            "清理前請先檢視此復原作業。已準備的作業可能尚未搬動原片。",
+                            "清理前请先审阅此恢复操作。已准备的操作可能尚未移动原片。");
+                        wrap: word-wrap;
+                    }
+                    if root.recovery-ready : VideoButton {
+                        caption: Desk.tx("Review recovery", "Review recovery", "檢視復原", "檢視復原", "审阅恢复");
+                        available: !root.busy && !root.review-pending && root.review-stage == 0 && !Desk.confirming;
+                        invoke => { root.begin-recovery(); }
+                    }
+                    if root.recovery-blocked && !root.recovery-ready : VideoCopy {
+                        text: Desk.tx("Keep the original, temporary file and workspace. Inspect them manually. Do not retry or delete here.",
+                            "Keep the original, temporary file and workspace. Inspect them manually. Do not retry or delete here.",
+                            "請保留原片、暫存檔及工作區並手動核對。請勿在此重送或刪除。",
+                            "請保留原片、暫存檔及工作區並手動核對。請勿在此重送或刪除。",
+                            "请保留原片、临时文件和工作区并手动核对。请勿在此重试或删除。");
+                        color: #ffce8d;
+                        wrap: word-wrap;
+                    }
                     VideoButton {
                         caption: Desk.tx("Reconnect original", "Reconnect original", "重新連結原片", "重新連結原片", "重新连接原片");
-                        available: root.verified && root.game-selected && root.can-relink && !root.busy && !root.review-pending &&
+                        available: root.verified && root.game-selected && root.can-relink && !root.recovery-blocked && !Desk.confirming && root.review-stage == 0 && !root.busy && !root.review-pending &&
                             root.storage-index >= 0 && root.storage-index < root.storage-items.length;
                         invoke => { root.send("relink", ""); }
                     }
                     VideoButton {
                         caption: Desk.tx("Review unlink", "Review unlink", "檢視解除引用", "檢視解除引用", "审阅解除引用");
-                        available: root.verified && root.game-selected && root.can-unlink && !root.busy && !root.review-pending &&
+                        available: root.verified && root.game-selected && root.can-unlink && !root.recovery-blocked && !Desk.confirming && root.review-stage == 0 && !root.busy && !root.review-pending &&
                             root.storage-index >= 0 && root.storage-index < root.storage-items.length;
                         invoke => { root.begin-review("review-unlink", "\{root.storage-index}"); }
                     }
                     VideoButton {
                         caption: Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除");
-                        available: root.verified && root.game-selected && root.can-clear-cache && !root.busy && !root.review-pending &&
+                        available: root.verified && root.game-selected && root.can-clear-cache && !root.recovery-blocked && !Desk.confirming && root.review-stage == 0 && !root.busy && !root.review-pending &&
                             root.storage-index >= 0 && root.storage-index < root.storage-items.length;
                         invoke => { root.begin-review("review-clear-cache", "\{root.storage-index}"); }
                     }
@@ -1002,7 +1105,7 @@ export component VideoLearning inherits Rectangle {
                     VideoButton {
                         caption: Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片");
                         danger: true;
-                        available: root.verified && root.game-selected && root.can-delete-original && !root.busy && !root.review-pending &&
+                        available: root.verified && root.game-selected && root.can-delete-original && !root.recovery-blocked && !Desk.confirming && root.review-stage == 0 && !root.busy && !root.review-pending &&
                             root.storage-index >= 0 && root.storage-index < root.storage-items.length;
                         invoke => { root.begin-review("review-delete", "\{root.storage-index}"); }
                     }
@@ -1032,6 +1135,7 @@ export component VideoLearning inherits Rectangle {
                     spacing: 10px;
                     VideoHeading {
                         text: root.review-kind == "area" ? Desk.tx("Review area permission", "Review area permission", "檢視區域授權", "檢視範圍授權", "查看区域授权") :
+                              root.review-kind == "recovery" ? Desk.tx("Review recovery", "Review recovery", "檢視復原", "檢視復原", "审阅恢复") :
                               root.review-kind == "delete_source" ? Desk.tx("Review original deletion", "Review original deletion", "檢視刪除原片", "檢視刪除原片", "审阅删除原片") :
                               root.review-kind == "unlink_reference" ? Desk.tx("Review unlink", "Review unlink", "檢視解除引用", "檢視解除引用", "审阅解除引用") :
                               root.review-kind == "clear_cache" ? Desk.tx("Review cache removal", "Review cache removal", "檢視快取清除", "檢視快取清除", "审阅缓存清除") :
@@ -1051,8 +1155,25 @@ export component VideoLearning inherits Rectangle {
                         color: #ffce8d;
                         wrap: word-wrap;
                     }
-                    VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
-                    VideoCopy { text: root.review-detail; wrap: char-wrap; }
+                    if root.review-kind != "recovery" : VideoCopy { text: root.review-path; color: #ffce8d; wrap: char-wrap; }
+                    if root.review-kind != "recovery" : VideoCopy { text: root.review-detail; wrap: char-wrap; }
+                    if root.review-kind == "recovery" && root.recovery-current && !root.review-invalid : VideoCopy {
+                        text: Desk.tx("Original and temporary locations", "Original and temporary locations", "原片及暫存位置", "原片及暫存位置", "原片和临时位置");
+                        color: #ffce8d;
+                        wrap: word-wrap;
+                    }
+                    if root.review-kind == "recovery" && root.recovery-current && !root.review-invalid : VideoCopy {
+                        text: root.review-detail;
+                        wrap: char-wrap;
+                    }
+                    if root.review-kind == "recovery" && root.recovery-current && !root.review-invalid : VideoCopy {
+                        text: Desk.tx("Confirm to restore a verified staged original or cancel a prepared attempt. The original may not have moved. Results and unrelated files remain.",
+                            "Confirm to restore a verified staged original or cancel a prepared attempt. The original may not have moved. Results and unrelated files remain.",
+                            "確認後會復原已核實的暫存原片，或取消已準備的作業。原片可能未搬動。成果及無關檔案會保留。",
+                            "確認後會復原已核實的暫存原片，或取消已準備的作業。原片可能未搬動。成果及無關檔案會保留。",
+                            "确认后会恢复已核实的暂存原片，或取消已准备的操作。原片可能未移动。成果和无关文件会保留。");
+                        wrap: word-wrap;
+                    }
                     if root.review-kind == "area" : VideoCopy {
                         text: Desk.tx("Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "Check the selected clip, rectangle and masks. Cancel if any are wrong; no analysis starts here.", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核對所選片段、範圍及遮罩。若有誤請取消，此處不會開始分析。", "核对所选片段、范围及遮罩。若有误请取消，此处不会开始分析。");
                     }
@@ -1070,13 +1191,22 @@ export component VideoLearning inherits Rectangle {
                         text: Desk.tx("Selection changed. Cancel and review again.", "Selection changed. Cancel and review again.", "選取內容已變更。請取消並重新檢視。", "選取內容已變更。請取消並重新檢視。", "选择内容已更改。请取消并重新审阅。");
                         color: #ffce8d;
                     }
+                    if root.review-submitted : VideoCopy {
+                        text: Desk.tx("Request sent. Check the status before taking any further action. Do not retry.",
+                            "Request sent. Check the status before taking any further action. Do not retry.",
+                            "請求已送出。請先核對狀態，勿重送。",
+                            "請求已送出。請先核對狀態，勿重送。",
+                            "请求已发送。请先核对状态，勿重试。");
+                        color: #ffce8d;
+                        wrap: word-wrap;
+                    }
                     if root.review-pending || root.busy || root.review-token == "" : VideoCopy {
                         text: Desk.tx("Waiting for review…", "Waiting for review…", "正在等待核對…", "正在等待核對…", "正在等待核对…");
                     }
                     cancel-button := VideoButton {
                         caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
                         primary: true;
-                        available: !root.review-pending && !root.busy && root.review-token != "";
+                        available: !root.review-pending && !root.busy && !root.review-submitted && root.review-token != "";
                         invoke => { root.cancel-review(); }
                         init => { self.focus(); }
                     }
@@ -1085,11 +1215,15 @@ export component VideoLearning inherits Rectangle {
                             ? Desk.tx("Delete original permanently", "Delete original permanently", "永久刪除原始影片", "永久刪除原始影片", "永久删除原始视频")
                             : root.review-kind == "delete_source"
                                 ? Desk.tx("Continue to final confirmation", "Continue to final confirmation", "繼續至最後確認", "繼續至最後確認", "继续至最终确认")
-                                : Desk.tx("Confirm reviewed action", "Confirm reviewed action", "確認已檢視操作", "確認已檢視操作", "确认已审阅操作");
+                                 : root.review-kind == "recovery"
+                                     ? Desk.tx("Confirm recovery", "Confirm recovery", "確認復原", "確認復原", "确认恢复")
+                                     : Desk.tx("Confirm reviewed action", "Confirm reviewed action", "確認已檢視操作", "確認已檢視操作", "确认已审阅操作");
                         danger: root.review-kind == "delete_source";
                         available: root.review-valid;
                         invoke => {
                             if (root.review-valid) {
+                                root.submitted-review-token = root.review-token;
+                                root.submitted-review-stage = root.review-stage;
                                 root.review-pending = true;
                                 root.send("confirm-review", root.review-token);
                             }

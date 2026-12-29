@@ -3,6 +3,7 @@
 # OpenAI-Codex_studio_journey_qa
 # OpenAI-Codex_journey_wire_u
 # OpenAI-Codex_journey_verifier_r
+# OpenAI-Codex_editor_wire_v
 
 from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
@@ -739,5 +740,106 @@ class NativeJourneyVerifierTests(unittest.TestCase):
                     journey.verify_studio(home, deadline)
                 self.assertEqual(error.exception.code, "studio_tree")
                 self.assertEqual(unexpected.read_bytes(), b"synthetic")
+    def test_editor_phase_requires_exact_evidence_and_exit(self):
+        expected = b"SHADOWPLAYER_JOURNEY_EDITOR_OK"
+        self.assertEqual(journey.EVIDENCE["editor"], expected)
+        for lines, exit_ok, stderr_seen, success in (
+            ([expected + b"\n", b""], True, False, True),
+            ([expected + b"\r\n", b""], True, False, True),
+            ([b""], True, False, False),
+            ([b"SHADOWPLAYER_JOURNEY_VIDEO_OK\n"], True, False, False),
+            ([expected + b"\n", b"extra\n"], True, False, False),
+            ([expected + b"\n", b""], False, False, False),
+            ([expected + b"\n", b""], True, True, False),
+        ):
+            child = FakeChild(lines, exit_ok=exit_ok)
+            child.stderr_seen = stderr_seen
+            calls = []
+
+            def factory(*args):
+                calls.append(args)
+                return child
+
+            with self.subTest(lines=lines, exit_ok=exit_ok, stderr_seen=stderr_seen):
+                if success:
+                    journey.run_phase(None, "editor", {}, "linux", time.monotonic() + 30, factory)
+                else:
+                    with self.assertRaises(journey.qa.Failure):
+                        journey.run_phase(None, "editor", {}, "linux", time.monotonic() + 30, factory)
+                self.assertTrue(child.closed)
+                self.assertEqual(len(calls), 1)
+        with self.assertRaises(journey.qa.Failure):
+            journey.run_phase(None, "editor", {}, "linux", time.monotonic() - 30,
+                              lambda *_: self.fail("expired editor must not start"))
+
+    def test_editor_failure_codes_are_exact(self):
+        codes = ("editor_environment", "editor_exists", "editor_fixture", "editor_path",
+                 "editor_bytes", "editor_changed", "editor_tree", "editor_backup",
+                 "editor_replace", "editor_timeout", "editor_state", "editor_navigation",
+                 "editor_cancel", "editor_save", "editor_reload")
+        for code in codes:
+            for ending in (b"\n", b"\r\n"):
+                line = b"SHADOWPLAYER_JOURNEY_FAILED " + code.encode("ascii") + ending
+                with self.subTest(code=code, ending=ending):
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line)), (code, True, False))
+                    self.assertEqual(journey.read_journey_stderr(io.BytesIO(line + b"warning\n")),
+                                     (None, True, False))
+        self.assertEqual(journey.read_journey_stderr(io.BytesIO(
+            b"SHADOWPLAYER_JOURNEY_FAILED editor_unknown\n")), (None, True, False))
+
+    def test_editor_fixture_preserves_bom_and_mixed_endings(self):
+        original = journey.editor._target_bytes(False)
+        edited = journey.editor._target_bytes(True)
+        self.assertTrue(original.startswith(b"\xef\xbb\xbf"))
+        lines = original[3:].splitlines(keepends=True)
+        self.assertEqual(len(lines), 121)
+        for i, line in enumerate(lines):
+            ending = (b"\r\n", b"\n", b"\r")[i % 3]
+            self.assertTrue(line.endswith(ending))
+        self.assertEqual(original.count(b"\r\n"), 41)
+        expected = original.replace("繁中000".encode(), "已改000".encode(), 1)
+        expected = expected.replace("繁中080".encode(), "已改080".encode(), 1)
+        self.assertEqual(edited, expected)
+
+    def test_editor_preparation_phase_and_verification_are_ordered(self):
+        home, probe = Path("/synthetic/home"), Path("/synthetic/probe")
+        child_env = {"HOME": "synthetic"}
+        deadline, evidence = time.monotonic() + 30, object()
+        calls = []
+
+        def prepare(*args):
+            calls.append("prepare")
+            self.assertEqual(args, (home, deadline, journey))
+            return evidence
+
+        def phase(*args):
+            calls.append("phase")
+            self.assertEqual(args, (probe, "editor", journey.studio_environment(child_env, "linux"),
+                                    "linux", deadline))
+
+        def verify(*args):
+            calls.append("verify")
+            self.assertEqual(args, (home, evidence, deadline, journey))
+
+        with patch.object(journey.editor, "prepare_editor", side_effect=prepare), \
+                patch.object(journey, "run_phase", side_effect=phase), \
+                patch.object(journey.editor, "verify_editor", side_effect=verify):
+            journey.verify_hosted_editor(home, child_env, "linux", deadline, probe)
+        self.assertEqual(calls, ["prepare", "phase", "verify"])
+
+        with patch.object(journey.editor, "prepare_editor", side_effect=journey.qa.Failure("editor_fixture")), \
+                patch.object(journey, "run_phase") as phase, \
+                patch.object(journey.editor, "verify_editor") as verify:
+            with self.assertRaises(journey.qa.Failure):
+                journey.verify_hosted_editor(home, child_env, "linux", deadline, probe)
+            phase.assert_not_called()
+            verify.assert_not_called()
+        with patch.object(journey.editor, "prepare_editor", return_value=evidence), \
+                patch.object(journey, "run_phase", side_effect=journey.qa.Failure("journey_timeout")), \
+                patch.object(journey.editor, "verify_editor") as verify:
+            with self.assertRaises(journey.qa.Failure):
+                journey.verify_hosted_editor(home, child_env, "linux", deadline, probe)
+            verify.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

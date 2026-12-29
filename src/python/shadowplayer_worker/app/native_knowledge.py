@@ -194,7 +194,59 @@ _TEXT = {
     "copy-profile": _words("Copy profile", "複製配置", "複製配置", "复制配置"),
     "edit-profile": _words("Edit profile", "編輯配置", "編輯配置", "编辑配置"),
     "use-profile": _words("Select active profile", "選用配置", "選用配置", "选用配置"),
+    "active-profile": _words("Active profile", "使用中", "已啟用", "使用中"),
 }
+
+_CHANGE_LABELS = {
+    "create-game": _words("Created game", "建立遊戲", "建立遊戲", "创建游戏"),
+    "save": _words("Saved knowledge", "儲存資料", "儲存知識資料", "保存知识数据"),
+    "delete": _words("Deleted entry", "刪除項目", "刪除項目", "删除条目"),
+    "create-field": _words("Created field", "建立欄位", "建立欄位", "创建字段"),
+    "edit-field": _words("Edited field", "編輯欄位", "編輯欄位", "编辑字段"),
+    "delete-field": _words("Deleted field", "刪除欄位", "刪除欄位", "删除字段"),
+    "new-profile": _words("Created profile", "建立配置", "建立配置", "创建配置"),
+    "copy-profile": _words("Copied profile", "複製配置", "複製配置", "复制配置"),
+    "edit-profile": _words("Edited profile", "編輯配置", "編輯配置", "编辑配置"),
+    "use-profile": _words("Selected profile", "選用配置", "選用配置", "选用配置"),
+    "import": _words("Imported knowledge", "匯入資料", "匯入知識資料", "导入知识数据"),
+    "restore": _words("Restored knowledge", "還原資料", "還原知識資料", "恢复知识数据"),
+    "review": _words("Reviewed video", "檢閱影片", "檢閱影片", "审阅视频"),
+    "storage-reference": _words("Updated video storage reference", "更新影片儲存參照", "更新影片儲存參照", "更新视频存储引用"),
+    "independent-result": _words("Recorded independent video result", "記錄獨立影片結果", "記錄獨立影片結果", "记录独立视频结果"),
+    "add-clip": _words("Added clip", "新增片段", "新增片段", "添加片段"),
+    "add-clips": _words("Added clips", "新增多個片段", "新增多個片段", "添加多个片段"),
+    "review-area": _words("Reviewed area", "檢閱區域", "檢閱區域", "审阅区域"),
+    "add-mask": _words("Added mask", "新增遮罩", "新增遮罩", "添加遮罩"),
+    "remove-mask": _words("Removed mask", "移除遮罩", "移除遮罩", "移除遮罩"),
+    "analyze": _words("Analyzed video", "分析影片", "分析影片", "分析视频"),
+    "save-annotation": _words("Saved annotation", "儲存標註", "儲存標註", "保存标注"),
+    "confirm-observation": _words("Confirmed observation", "確認觀察", "確認觀察", "确认观察"),
+    "reject-observation": _words("Rejected observation", "拒絕觀察", "拒絕觀察", "拒绝观察"),
+    "save-configuration": _words("Saved configuration", "儲存設定", "儲存設定", "保存设置"),
+    "save-sync": _words("Saved synchronization", "儲存同步設定", "儲存同步設定", "保存同步设置"),
+    "relink": _words("Relinked source", "重新連結來源", "重新連結來源", "重新关联来源"),
+    "reload": _words("Reloaded source", "重新載入來源", "重新載入來源", "重新加载来源"),
+    "merge": _words("Merged clips", "合併片段", "合併片段", "合并片段"),
+    "unlink": _words("Unlinked source", "取消連結來源", "取消連結來源", "解除关联来源"),
+    "clear-cache": _words("Cleared cache", "清除快取", "清除快取", "清除缓存"),
+    "delete-source": _words("Deleted source", "刪除來源", "刪除來源", "删除来源"),
+    "recover-source": _words("Recovered source", "復原來源", "復原來源", "恢复来源"),
+    "changed": _words("Changed", "已變更", "已變更", "已更改"),
+}
+
+_VIDEO_CHANGE_ACTIONS = frozenset((
+    "review", "storage-reference", "independent-result", "add-clip", "add-clips",
+    "review-area", "add-mask", "remove-mask", "analyze", "save-annotation",
+    "confirm-observation", "reject-observation", "save-configuration", "save-sync",
+    "relink", "reload", "merge", "unlink", "clear-cache", "delete-source", "recover-source",
+))
+# Cover the store limit of 200,000 changes at 20 per page.
+_MAX_CHANGE_PAGES = 10000
+_TEXT.update({
+    "change-knowledge": _words("Knowledge", "知識資料", "知識資料", "知识数据"),
+    "change-video": _words("Video", "影片", "影片", "视频"),
+    "change-revision": _words("Revision", "修訂", "修訂", "修订"),
+})
 
 
 def _t(language, key):
@@ -497,6 +549,7 @@ class NativeKnowledge:
         self._language = "en-US"
         self._notice = "ready"
         self._uncertain = False
+        self._clear_changes()
 
     def _reset_view(self):
         self._view = "entries"
@@ -506,6 +559,80 @@ class NativeKnowledge:
         self._query = ""
         self._filter = self._page = 0
         self._transfer_path = ""
+        self._clear_changes()
+
+    def _clear_changes(self):
+        self._change_items = []
+        self._change_cursors = []
+        self._change_head = None
+        self._change_more = False
+        self._change_games = {}
+
+    def _change_fetch(self, repository, before=None, limit=20):
+        # Only the repository's verified, bounded projection reaches this view.
+        result = repository.document_steps(self._game, before_seq=before, limit=limit)
+        _keys(result, ("items", "has_more"))
+        items, more = result["items"], result["has_more"]
+        _require(type(items) is list and len(items) <= limit and type(more) is bool)
+        _require(not more or len(items) == limit)
+        previous = before
+        clean = []
+        for item in items:
+            _keys(item, ("seq", "domain", "revision", "action"))
+            seq, domain, revision, action = (item[k] for k in ("seq", "domain", "revision", "action"))
+            _require(type(seq) is int and 0 < seq <= 2**63 - 1
+                     and (previous is None or seq < previous))
+            _require(type(revision) is int and 0 < revision <= 2**63 - 1)
+            _require(type(domain) is str and domain in ("knowledge", "video"))
+            _require(type(action) is str and
+                     (action == "changed" or action in
+                      (_ACTIONS if domain == "knowledge" else _VIDEO_CHANGE_ACTIONS)))
+            clean.append({"seq": seq, "domain": domain, "revision": revision, "action": action})
+            previous = seq
+        return clean, more
+
+    def _change_start(self, repository, games):
+        _require(bool(self._game) and self._game in games, "choose")
+        try:
+            items, more = self._change_fetch(repository)
+        except Exception:
+            if self._section == 5:
+                self._clear_changes()
+                self._page = 0
+            raise
+        self._section = 5
+        self._reset_view()
+        self._change_games = dict(games)
+        self._change_cursors = [None]
+        self._change_items, self._change_more = items, more
+        self._change_head = items[0]["seq"] if items else None
+
+    def _change_page(self, repository, value):
+        try:
+            _require(re.fullmatch(r"0|[1-9][0-9]{0,4}", value))
+            target = int(value)
+            _require(self._change_cursors and abs(target - self._page) == 1)
+            _require(target < _MAX_CHANGE_PAGES and
+                     (target < self._page or (self._change_more and self._change_items)))
+            first, _ = self._change_fetch(repository, limit=1)
+            head = first[0]["seq"] if first else None
+            if head != self._change_head:
+                self._change_start(repository, self._change_games)
+                self._notice = "stale"
+                return
+            cursors = list(self._change_cursors)
+            if target < self._page:
+                cursors.pop()
+            else:
+                cursors.append(self._change_items[-1]["seq"])
+            items, more = self._change_fetch(repository, before=cursors[-1])
+            _require(bool(items), "stale")
+            self._change_cursors = cursors
+            self._change_items, self._change_more, self._page = items, more, target
+        except Exception:
+            self._clear_changes()
+            self._page = 0
+            raise
 
     def _select_game(self, repository, game_id, games):
         _require(game_id in games)
@@ -875,6 +1002,15 @@ class NativeKnowledge:
         self._uncertain = False
 
     def _dispatch(self, action, value, repository, games):
+        if self._section == 5:
+            # Audit identifiers are never restoration targets or editable selections.
+            _require(action in ("refresh", "page", "section", "game", "new-game"))
+            if action == "refresh":
+                self._change_start(repository, games)
+                return
+            if action == "page":
+                self._change_page(repository, value)
+                return
         if action == "refresh":
             self._refresh(repository, games)
             return
@@ -900,12 +1036,16 @@ class NativeKnowledge:
         _require(not self._uncertain, "stale")
         if action == "game":
             self._guard_navigation()
+            was_changes = self._section == 5
             self._select_game(repository, _game_id(value), games)
+            if was_changes:
+                self._section = 0
             return
         if action == "new-game":
             self._guard_navigation()
             _require(value == "")
             self._section = 0
+            self._clear_changes()
             self._view = "entries"
             self._editor_start("game", "", {"game-name": ""})
             return
@@ -922,7 +1062,12 @@ class NativeKnowledge:
             return
         if action == "section":
             self._guard_navigation()
-            _require(value in ("0", "1", "2", "3", "4"))
+            _require(value in ("0", "1", "2", "3", "4", "5"))
+            if value == "5":
+                self._change_start(repository, games)
+                return
+            if self._section == 5:
+                self._refresh(repository, games)
             self._section = int(value)
             self._editor = None
             self._reset_view()
@@ -1059,7 +1204,7 @@ class NativeKnowledge:
         elif self._view == "profiles" and self._section == 1:
             game = _game_bindings(self._domain)
             rows = [_row(id=p.id, title=p.name, origin=t("manual"),
-                         detail=t("use-profile") if p.id == game.active_profile_id else "")
+                         detail=t("active-profile") if p.id == game.active_profile_id else "")
                     for p in game.profiles]
         elif self._section in (0, 2):
             game = self._domain.manual if self._section == 0 else self._domain.catalogue
@@ -1099,16 +1244,25 @@ class NativeKnowledge:
     def _snapshot(self, games, *, hide=False):
         t = lambda key: _t(self._language, key)
         domain = None if hide else self._domain
-        rows = [] if hide or self._section in (3, 4) else self._rows()
+        rows = [] if hide or self._section in (3, 4, 5) else self._rows()
         total = len(domain.steps) if domain is not None and self._section == 4 else len(rows)
-        page = 0 if hide else min(self._page, max(0, (total - 1) // MAX_ROWS))
+        if self._section == 5:
+            page = 0 if hide else self._page
+            more = not hide and self._change_more and page + 1 < _MAX_CHANGE_PAGES
+            steps = [] if hide else [
+                _row(id=str(s["seq"]), title=f'#{s["seq"]} · {t("change-" + s["domain"])}',
+                     detail=f'{_CHANGE_LABELS[s["action"]][LANGUAGES.index(self._language)]} · '
+                            f'{t("change-revision")} {s["revision"]}')
+                for s in self._change_items]
+        else:
+            page = 0 if hide else min(self._page, max(0, (total - 1) // MAX_ROWS))
+            more = (page + 1) * MAX_ROWS < total
+            steps = [] if domain is None else [
+                _row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
+                     version=str(s["number"])) for s in
+                list(reversed(domain.steps))[page * MAX_ROWS:(page + 1) * MAX_ROWS]]
         if not hide:
             self._page = page
-        visible = rows[page * MAX_ROWS:(page + 1) * MAX_ROWS]
-        steps = [] if domain is None else [
-            _row(id=str(s["number"]), title=t(s["action"]), detail=s["subject"],
-                 version=str(s["number"])) for s in
-            list(reversed(domain.steps))[page * MAX_ROWS:(page + 1) * MAX_ROWS]]
         review = None if hide else self._review
         lines = []
         if review is not None:
@@ -1129,7 +1283,7 @@ class NativeKnowledge:
             "rows": visible, "selected_id": "" if hide else self._selected,
             "fields": [] if hide else self._ui_fields(),
             "query": "" if hide else self._query, "filter": 0 if hide else self._filter,
-            "page": page, "more": (page + 1) * MAX_ROWS < total,
+            "page": page, "more": more,
             "editing": editor is not None, "dirty": False if hide else self._dirty(),
             "can_save": not hide and not self._uncertain and review is None and self._valid_editor(),
             "can_delete": can_delete and review is None, "busy": False,
@@ -1165,10 +1319,18 @@ class NativeKnowledge:
             self._language = language
             self._repository = repository
         try:
-            games = _games(repository)
+            # Paging uses the already validated game list; document_steps rechecks
+            # the selected game and root without materializing all game documents.
+            games = (dict(self._change_games) if self._section == 5 and action == "page"
+                     and not edits else _games(repository))
         except Exception:
+            if self._section == 5:
+                self._clear_changes()
+                self._page = 0
             self._notice = "failed"
-            return self._snapshot({}, hide=True)
+            result = self._snapshot({}, hide=True)
+            result["notice"] = _t(self._language, self._notice)
+            return result
         if self._game and self._game not in games and action not in ("game", "discard"):
             self._review = None
             self._notice = "stale"
@@ -1180,7 +1342,7 @@ class NativeKnowledge:
             if self._review is not None and prior != self._draft_hash():
                 self._review = None
                 raise KnowledgeServiceError("stale")
-            if self._review is None:
+            if self._review is None and self._section != 5:
                 if query != self._query or filter_index != self._filter:
                     self._page = 0
                 self._query, self._filter = query, filter_index
@@ -1200,8 +1362,13 @@ class NativeKnowledge:
             self._notice = "invalid"
         except Exception:
             self._notice = "failed"
+        if self._section == 5 and not self._change_cursors:
+            result = self._snapshot({}, hide=True)
+            result["notice"] = _t(self._language, self._notice)
+            return result
         return self._snapshot(games)
 
 
 # OpenAI-Codex_KnowledgeService53
 # OpenAI-Codex_SourceCode03
+# OpenAI-Codex_StepsServiceV

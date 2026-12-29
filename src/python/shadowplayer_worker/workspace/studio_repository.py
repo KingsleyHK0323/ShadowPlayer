@@ -5,6 +5,7 @@ publishes verified snapshots and retains originals as exclusive backups.
 """
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_StepsStoreV
 
 from contextlib import contextmanager
 import ctypes
@@ -19,7 +20,7 @@ import threading
 import uuid
 
 from shadowplayer_worker.privacy.verified_storage import write_verified_exclusive
-from .learning_store_v2 import LearningStore, MAX_BYTES, _same_json
+from .learning_store_v2 import LearningStore, MAX_BYTES, _load_bytes, _same_json
 from .learning_workspace import (
     WorkspaceConflict, WorkspaceError, _reject_internal, _reject_sensitive_relative,
     resolve_in_root,
@@ -458,6 +459,8 @@ class StudioRepository:
         self._other_roots = tuple(item for item in allowed if _key(item) != _key(raw))
         self._namespace = self._root / _NAMESPACE
         self._namespace_identity = None
+        # Cache one exact, fully validated byte image for read-only step projections.
+        self._steps_verified = None
 
     def _check_root(self):
         if _directory_id(self._root) != self._root_id:
@@ -526,7 +529,7 @@ class StudioRepository:
         _directory_id(directory)
         return directory / "learning.spdb"
 
-    def _load(self, game_id: str):
+    def _load(self, game_id: str, *, document_steps=False):
         path = self._path(game_id)
         for suffix in ("-wal", "-shm", "-journal"):
             if os.path.lexists(str(path) + suffix):
@@ -535,12 +538,17 @@ class StudioRepository:
         data, stamp = _read_file(path)
         if self._path(game_id) != path or _directory_id(path.parent) != directory_id:
             raise WorkspaceConflict("The studio game directory changed")
+        if document_steps and self._steps_verified == (game_id, data):
+            # Reopen the identical verified image without replaying its history.
+            return LearningStore(_load_bytes(data), game_id), data, stamp
         store = LearningStore.from_bytes(data, game_id)
         try:
             _metadata(store, game_id)
         except BaseException:
             store.close()
             raise
+        if document_steps:
+            self._steps_verified = (game_id, data)
         return store, data, stamp
 
     def _game_ids(self) -> list[str]:
@@ -676,6 +684,17 @@ class StudioRepository:
             store, _, _ = self._load(game_id)
             try:
                 return store.document_history(domain)
+            finally:
+                store.close()
+
+    def document_steps(self, game_id: str, *, before_seq: int | None = None, limit: int = 20) -> dict:
+        """Read a bounded cross-domain audit page from the verified game store."""
+        with self._guard() as exists:
+            if not exists:
+                raise WorkspaceError("Unknown studio game")
+            store, _, _ = self._load(game_id, document_steps=True)
+            try:
+                return store.document_steps(before_seq=before_seq, limit=limit)
             finally:
                 store.close()
 

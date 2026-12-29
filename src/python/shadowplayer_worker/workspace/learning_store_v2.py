@@ -1,4 +1,5 @@
 """Versioned, single-game learning storage. OpenAI-Codex_Store56.
+OpenAI-Codex_StepsStoreV.
 
 Stores are edited in memory. Publish immutable snapshots with save_new; migration
 never replaces the source. Legacy record envelopes remain exchangeable.
@@ -35,6 +36,25 @@ _DOCUMENT_FORMAT = "shadowplayer-document-splice/1"
 MAX_ID = (1 << 63) - 1
 ORIGINS = frozenset({"manual", "observed", "external", "unknown"})
 DOMAINS = {"knowledge": 1, "video": 2}
+
+# Only exact, domain-bound summaries may become public step labels.
+_KNOWLEDGE_STEP_ACTIONS = frozenset((
+    "create-game", "save", "delete", "create-field", "edit-field", "delete-field",
+    "new-profile", "copy-profile", "edit-profile", "use-profile", "import", "restore",
+))
+_VIDEO_STEP_ACTIONS = frozenset((
+    "add-clip", "add-clips", "review-area", "add-mask", "remove-mask", "analyze",
+    "save-annotation", "confirm-observation", "reject-observation", "save-configuration",
+    "save-sync", "relink", "reload", "merge", "unlink", "clear-cache", "delete-source",
+    "recover-source",
+))
+_DOCUMENT_STEP_ACTIONS = {
+    **{("knowledge", "knowledge:" + action): action for action in _KNOWLEDGE_STEP_ACTIONS},
+    **{("video", "video:" + action): action for action in _VIDEO_STEP_ACTIONS},
+    ("video", "Video review"): "review",
+    ("video", "Video storage reference"): "storage-reference",
+    ("video", "Independent video result"): "independent-result",
+}
 KINDS = frozenset({"session", "observation", "action", "outcome", "annotation",
                    "model_version", "evaluation"})
 _LEGACY = (
@@ -736,6 +756,45 @@ class LearningStore:
             if number == revision:
                 return _decode(encoded, limit=MAX_BYTES)["value"]
         raise StoreError("unknown_revision")
+
+    def document_steps(self, *, before_seq: int | None = None, limit: int = 20) -> dict:
+        """Project bounded document audit metadata without replaying document values."""
+        _integer(limit, 1, 50)
+        if before_seq is not None:
+            _integer(before_seq)
+        # Both v2 envelopes and v3 compact entries keep the summary at the top level.
+        # SQLite extracts only that field. No document value or path leaves this method.
+        sql = ("SELECT seq,entity_id,revision,json_extract(after_value,'$.summary') "
+               "FROM changes WHERE entity='document' AND entity_id IN (1,2)")
+        args = ()
+        if before_seq is not None:
+            sql += " AND seq < ?"
+            args = (before_seq,)
+        sql += " ORDER BY seq DESC LIMIT ?"
+        try:
+            cursor = self._db.execute(sql, (*args, limit + 1))
+            try:
+                items = []
+                has_more = False
+                previous = before_seq
+                for seq, ident, revision, summary in cursor:
+                    _integer(seq)
+                    _integer(ident, 1, 2)
+                    _integer(revision)
+                    _text(summary, 200)
+                    _check(previous is None or seq < previous)
+                    previous = seq
+                    if len(items) == limit:
+                        has_more = True
+                        break
+                    domain = ("knowledge", "video")[ident - 1]
+                    action = _DOCUMENT_STEP_ACTIONS.get((domain, summary), "changed")
+                    items.append(dict(seq=seq, domain=domain, revision=revision, action=action))
+                return dict(items=items, has_more=has_more)
+            finally:
+                cursor.close()
+        except sqlite3.Error:
+            raise StoreError("invalid_document_steps") from None
 
     def document_history(self, domain):
         result = []

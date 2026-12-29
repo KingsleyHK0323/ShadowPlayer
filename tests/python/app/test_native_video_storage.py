@@ -1,4 +1,7 @@
-"""Synthetic confirmation-boundary checks for native video storage."""
+"""Synthetic confirmation-boundary checks for native video storage.
+
+OpenAI-Codex_RecoveryServiceV
+"""
 
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode02_StorageRelink58
@@ -58,6 +61,83 @@ class NativeVideoStorageTests(unittest.TestCase):
     def call(self, action, token="", game=None):
         return self.storage.handle(action, repository=object(), game_id=game or self.game,
                                    clip_id=self.clip, token=token)
+
+    def recovery_fixture(self, state="prepared"):
+        from shadowplayer_worker.workspace.video_storage_io import RemovalIntent, _stage_path
+
+        source = self.registry.sources[self.ref]
+        intent_id = "d" * 32
+        intent = RemovalIntent(intent_id, "revision", self.ref, "delete_source", "plan",
+                               (), source, None, _stage_path(source, intent_id))
+        record = [(intent, state)]
+        self.registry.owned_intents.add(intent_id)
+        self.registry.transaction = lambda: nullcontext(SimpleNamespace(
+            pending_intents=lambda: tuple(record) if record[0][1] not in ("aborted", "restored") else (),
+            get_intent=lambda key: record[0] if key == intent_id else None))
+        return intent, record
+
+    def test_recovery_requires_owned_exact_pending_and_does_not_disclose_errors(self):
+        intent, record = self.recovery_fixture()
+        info = self.call("info")["info"]
+        self.assertEqual(info["recoveries"], [{"id": intent.intent_id, "state": "prepared"}])
+        self.assertFalse(info["manual_recovery_required"])
+        self.registry.owned_intents.clear()
+        info = self.call("info")["info"]
+        self.assertEqual(info["recoveries"], [])
+        self.assertTrue(info["manual_recovery_required"])
+        self.assertEqual(self.call("review-recovery", intent.intent_id)["status"], "error")
+        self.registry.owned_intents.add(intent.intent_id)
+        record[0] = (intent, "committed")
+        self.assertTrue(self.call("info")["info"]["manual_recovery_required"])
+        self.assertEqual(self.call("review-delete")["status"], "error")
+        self.assertEqual(api._error(StorageError("manual_recovery_required", "/private/stage"))["info"], {})
+        self.service.restore_pending.assert_not_called()
+
+    def test_recovery_revalidates_state_and_consumes_ticket_once(self):
+        intent, record = self.recovery_fixture()
+        with patch.object(Path, "lstat", side_effect=FileNotFoundError):
+            ticket = self.call("review-recovery", intent.intent_id)
+            self.assertEqual((ticket["status"], ticket["stage"]), ("confirm", "restore"))
+            self.assertEqual(ticket["info"]["staging_path"], intent.staging_path)
+            self.assertEqual(self.call("cancel-review", ticket["token"])["status"], "cancelled")
+            self.assertEqual(self.call("confirm-review", ticket["token"])["status"], "error")
+            ticket = self.call("review-recovery", intent.intent_id)
+            record[0] = (intent, "staged")
+            self.assertEqual(self.call("confirm-review", ticket["token"])["status"], "error")
+            self.service.restore_pending.assert_not_called()
+            ticket = self.call("review-recovery", intent.intent_id)
+            self.service.restore_pending.side_effect = lambda *_a, **_kw: record.__setitem__(0, (intent, "restored"))
+            self.assertEqual(self.call("confirm-review", ticket["token"])["status"], "ok")
+            self.service.restore_pending.assert_called_once_with(intent.intent_id, confirmed=True)
+            self.assertEqual(self.call("confirm-review", ticket["token"])["status"], "error")
+            self.assertEqual(self.call("info")["info"]["recoveries"], [])
+
+    def test_recovery_uncertain_never_retries_or_claims_success(self):
+        intent, _ = self.recovery_fixture("staged")
+        self.service.restore_pending.side_effect = StorageError("io_failure", "/private/stage")
+        with patch.object(Path, "lstat", side_effect=FileNotFoundError):
+            ticket = self.call("review-recovery", intent.intent_id)
+            reply = self.call("confirm-review", ticket["token"])
+            self.assertEqual((reply["status"], reply["error"], reply["info"]),
+                             ("error", "recovery_uncertain", {}))
+            self.assertEqual(self.call("confirm-review", ticket["token"])["status"], "error")
+        self.service.restore_pending.assert_called_once_with(intent.intent_id, confirmed=True)
+
+    def test_review_guard_checks_binding_and_holds_lease_before_write(self):
+        source = self.registry.sources[self.ref]
+        with patch.object(api, "_review_proof") as proof,              patch.object(self.storage._use_leases, "hold", return_value=nullcontext()) as hold:
+            with self.storage.review_guard(object(), self.game, self.clip, 1, {}, "p", 2):
+                proof.assert_called_once_with({}, self.clip, source.digest, "p", 2)
+                hold.assert_called_once_with(source)
+            with self.assertRaisesRegex(StorageError, "source_not_bound"):
+                with self.storage.review_guard(object(), self.game, self.clip, 0, {}, "p", 2):
+                    self.fail("A stale revision cannot authorize review")
+            self.assertEqual(proof.call_count, 1)
+            self.registry.sources.clear()
+            with self.assertRaisesRegex(StorageError, "source_not_bound"):
+                with self.storage.review_guard(object(), self.game, self.clip, 1, {}, "p", 2):
+                    self.fail("Unbound evidence cannot authorize review")
+            self.assertEqual(hold.call_count, 1)
 
     def test_two_distinct_confirmations_and_replay_rejection(self):
         self.service.confirm.side_effect = (self.second, None)

@@ -73,6 +73,10 @@ export global Studio {
     in-out property <bool> v-can-unlink : false;
     in-out property <bool> v-can-clear-cache : false;
     in-out property <bool> v-can-delete-original : false;
+    // Recovery is available only for a single verified owned intent.
+    in-out property <string> v-recovery-id: "";
+    in-out property <string> v-recovery-state: "";
+    in-out property <bool> v-recovery-manual: false;
     in-out property <string> v-video-path : "";
     in-out property <string> v-clip-start : "";
     in-out property <string> v-clip-end : "";
@@ -488,6 +492,10 @@ export component StudioPanel inherits Rectangle {
                 can-unlink : Studio.v-can-unlink;
                 can-clear-cache : Studio.v-can-clear-cache;
                 can-delete-original : Studio.v-can-delete-original;
+                recovery-id: Studio.v-recovery-id;
+                recovery-state: Studio.v-recovery-state;
+                recovery-manual: Studio.v-recovery-manual;
+                panel-active: Desk.page == 5 && Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
                 video-path <=> Studio.v-video-path;
                 clip-start <=> Studio.v-clip-start;
                 clip-end <=> Studio.v-clip-end;

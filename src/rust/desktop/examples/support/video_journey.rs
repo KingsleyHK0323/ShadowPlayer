@@ -1,9 +1,10 @@
 //! Hosted, isolated video journey. No product test hooks or external input.
 //! OpenAI-Codex_SourceCode03
-//! The hash adapter below is shared in substance with the production decoder.
+//! OpenAI-Codex_JourneyVideoFixV
+//! The fixture uses the production decoder's source fingerprint.
 
 use super::{action, checked_directory, plain_file, Desk, DeskWindow, Studio};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{ComponentHandle, Model, Timer, TimerMode};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,6 +128,7 @@ struct Probe {
     root: PathBuf,
     clip: PathBuf,
     digest: [u8; 32],
+    clip_id: String,
     game: String,
     entry: String,
     knowledge: Vec<Vec<String>>,
@@ -180,11 +182,27 @@ impl Probe {
         clips.row_count() == 1 && storage.row_count() == 1 && studio.get_v_clip_index() == 0
             && clips.row_data(0).is_some_and(|r| Path::new(r.path.as_str()) == self.clip.as_path()
                 && r.start.as_str() == "0" && r.end.as_str() == "1000")
-            && storage.row_data(0).is_some_and(|r| id(r.title.as_str()) && Path::new(r.path.as_str()) == self.clip.as_path())
+            && storage.row_data(0).is_some_and(|r| id(r.title.as_str())
+                && (self.clip_id.is_empty() || r.title.as_str() == self.clip_id)
+                && pin(Some(r.clip_sha256.as_str())) == Ok(self.digest)
+                && Path::new(r.path.as_str()) == self.clip.as_path())
     }
     fn mask_matches(&self, ui: &DeskWindow) -> bool {
         let rows = ui.global::<Studio>().get_v_masks();
         rows.row_count() == 1 && rows.row_data(0).is_some_and(|r| r.detail.as_str() == "0, 0, 8, 8")
+    }
+    // Recheck the selected manual label and the exact authorized clip before each save.
+    fn annotation_matches(&self, ui: &DeskWindow) -> bool {
+        let s = ui.global::<Studio>();
+        let catalog = s.get_v_catalog();
+        self.clip_matches(ui) && self.mask_matches(ui) && s.get_v_region_authorized()
+            && s.get_v_region_summary().as_str() == "0, 0, 64, 48"
+            && s.get_v_can_compose() && s.get_v_binding_index() == -1 && s.get_v_card_index() == -1
+            && s.get_v_object_label().as_str() == ENTRY && s.get_v_catalog_query().is_empty()
+            && s.get_v_annotation_label().is_empty() && s.get_v_annotation_value().is_empty()
+            && usize::try_from(s.get_v_object_index()).ok().and_then(|i| catalog.row_data(i))
+                .is_some_and(|r| r.status.as_str() == "object_id"
+                    && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY)
     }
     fn step(&mut self, ui: &DeskWindow) {
         if self.stage == Stage::Done { return; }
@@ -193,7 +211,10 @@ impl Probe {
         }
         let desk = ui.global::<Desk>();
         let studio = ui.global::<Studio>();
-        if desk.get_error() || desk.get_authorized() || desk.get_running() {
+        if desk.get_error() || desk.get_authorized() || desk.get_running() || studio.get_v_has_preview() {
+            self.fail(self.stage.code()); return;
+        }
+        if !matches!(self.stage, Stage::Profile | Stage::Consent | Stage::Page) && desk.get_page() != 5 {
             self.fail(self.stage.code()); return;
         }
         let ready = !desk.get_busy() && !desk.get_confirming() && !studio.get_k_busy() && !studio.get_v_busy();
@@ -261,6 +282,8 @@ impl Probe {
             }
             Stage::Clip => {
                 if !ready || !studio.get_v_verified() || !self.clip_matches(ui) { return; }
+                let Some(row) = studio.get_v_storage_items().row_data(0) else { self.fail("video_clip"); return; };
+                self.clip_id = row.title.to_string();
                 studio.set_v_mask_left("0".into()); studio.set_v_mask_top("0".into());
                 studio.set_v_mask_right("8".into()); studio.set_v_mask_bottom("8".into());
                 self.go(Stage::MaskDraft); action(ui, "video-draft-changed", "");
@@ -285,7 +308,8 @@ impl Probe {
             Stage::AreaReview => {
                 if !ready || studio.get_v_review_stage() == 0 { return; }
                 let token = studio.get_v_review_token().to_string();
-                if studio.get_v_review_stage() != 1 || studio.get_v_review_kind().as_str() != "area" || !id(&token)
+                if studio.get_v_region_authorized() || !self.clip_matches(ui) || !self.mask_matches(ui)
+                    || studio.get_v_review_stage() != 1 || studio.get_v_review_kind().as_str() != "area" || !id(&token)
                 { self.fail("video_scope"); return; }
                 self.go(Stage::AreaReady); action(ui, "video-confirm-review", &token);
             }
@@ -300,10 +324,13 @@ impl Probe {
                 if !studio.get_v_region_authorized() || !self.clip_matches(ui) || !self.mask_matches(ui)
                     || studio.get_v_region_summary().as_str() != "0, 0, 64, 48" { self.fail("video_analyze"); return; }
                 let catalog = studio.get_v_catalog();
-                if catalog.row_count() > 100 { self.fail("video_entry"); return; }
-                let index = (0..catalog.row_count()).find(|&i| catalog.row_data(i).is_some_and(|r|
+                if catalog.row_count() > 100 || !studio.get_v_catalog_query().is_empty()
+                    || studio.get_v_binding_index() != -1 || studio.get_v_card_index() != -1
+                { self.fail("video_entry"); return; }
+                let mut matches = (0..catalog.row_count()).filter(|&i| catalog.row_data(i).is_some_and(|r|
                     r.status.as_str() == "object_id" && r.detail.as_str() == self.entry && r.title.as_str() == ENTRY));
-                let Some(index) = index else { self.fail("video_entry"); return; };
+                let Some(index) = matches.next() else { self.fail("video_entry"); return; };
+                if matches.next().is_some() { self.fail("video_entry"); return; }
                 action(ui, "video-select-object", &index.to_string());
                 studio.set_v_annotation_time("0".into());
                 self.go(Stage::LabelZeroDraft); action(ui, "video-draft-changed", "");
@@ -311,7 +338,9 @@ impl Probe {
             Stage::LabelZeroDraft | Stage::LabelHalfDraft => {
                 if !ready || !studio.get_v_can_compose() { return; }
                 let zero = self.stage == Stage::LabelZeroDraft;
-                if studio.get_v_annotation_time().as_str() != if zero { "0" } else { "500" } {
+                if !self.annotation_matches(ui)
+                    || studio.get_v_observations().row_count() != if zero { 0 } else { 1 }
+                    || studio.get_v_annotation_time().as_str() != if zero { "0" } else { "500" } {
                     self.fail("video_analyze"); return;
                 }
                 self.go(if zero { Stage::LabelZero } else { Stage::LabelHalf });
@@ -320,14 +349,17 @@ impl Probe {
             Stage::LabelZero => {
                 if !ready || studio.get_v_observations().row_count() != 1 { return; }
                 let rows = studio.get_v_observations();
-                if !rows.row_data(0).is_some_and(|r| r.detail.as_str() == format!("0 ms · {}", self.entry)
-                    && r.status.as_str() == "Confirmed") { self.fail("video_analyze"); return; }
+                let Some(row) = rows.row_data(0) else { self.fail("video_analyze"); return; };
+                if !id(row.title.as_str()) || row.detail.as_str() != format!("0 ms · {}", self.entry)
+                    || row.status.as_str() != "Confirmed" { self.fail("video_analyze"); return; }
+                self.observations.push((row.title.to_string(), row.detail.to_string(), row.status.to_string()));
                 studio.set_v_annotation_time("500".into());
                 self.go(Stage::LabelHalfDraft); action(ui, "video-draft-changed", "");
             }
             Stage::LabelHalf => {
                 if !ready || studio.get_v_observations().row_count() != 2 { return; }
                 let Some(rows) = observations(ui, &self.entry) else { self.fail("video_analyze"); return; };
+                if rows.first() != self.observations.first() { self.fail("video_analyze"); return; }
                 self.observations = rows;
                 self.go(Stage::Return); action(ui, "studio-tab", "1");
             }
@@ -335,6 +367,7 @@ impl Probe {
                 if !ready || studio.get_tab() != 1 || studio.get_k_game_id().is_empty() { return; }
                 if studio.get_k_game_id().as_str() != self.game || knowledge_rows(ui).as_ref() != Some(&self.knowledge)
                     || studio.get_k_dirty() || studio.get_k_editing() || studio.get_k_reviewing()
+                    || studio.get_v_region_authorized()
                 { self.fail("video_reload"); return; }
                 self.go(Stage::Reload); action(ui, "studio-tab", "2");
             }
@@ -384,7 +417,7 @@ pub(super) fn run(zip: PathBuf) {
         Err(code) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}"); std::process::exit(1); }
     };
     let probe = Rc::new(RefCell::new(Probe { stage: Stage::Profile, started: Instant::now(),
-        entered: Instant::now(), root, clip, digest, game: String::new(), entry: String::new(),
+        entered: Instant::now(), root, clip, digest, clip_id: String::new(), game: String::new(), entry: String::new(),
         knowledge: Vec::new(), observations: Vec::new(), failure: None, completed: false }));
     let timer = Rc::new(Timer::default());
     let hook_probe = Rc::clone(&probe);

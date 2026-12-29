@@ -1,6 +1,7 @@
 """Synthetic tests for the bounded studio repository."""
 
 # OpenAI-Codex_SourceCode01
+# OpenAI-Codex_StepsStoreV
 
 from copy import deepcopy
 import json
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src" / "python"))
 
+from shadowplayer_worker.workspace import learning_store_v2 as store
 from shadowplayer_worker.workspace import studio_repository as repo
 
 
@@ -108,6 +110,42 @@ class StudioRepositoryTests(unittest.TestCase):
         self.addCleanup(self.version_patch.stop)
         self.repo = repo.StudioRepository(self.root, registered_roots=(self.root,))
 
+
+    def test_document_steps_are_scoped_to_the_verified_game(self):
+        # Use the real store so the projection and game identity are checked together.
+        self.store_patch.stop()
+        self.version_patch.stop()
+        first = self.repo.create_game("First")
+        second = self.repo.create_game("Second")
+        self.repo.write(first, "knowledge", 0, {"private": "first"}, "Unknown /private/first")
+        self.repo.write(second, "video", 0, {"private": "second"}, "Video review")
+        self.repo.write(first, "video", 0, {"private": "third"}, "Video storage reference")
+        self.assertEqual(self.repo.document_steps(first, limit=1), {
+            "items": [{"seq": 2, "domain": "video", "revision": 1,
+                       "action": "storage-reference"}], "has_more": True})
+        self.assertEqual(self.repo.document_steps(first, before_seq=2), {
+            "items": [{"seq": 1, "domain": "knowledge", "revision": 1,
+                       "action": "changed"}], "has_more": False})
+        self.assertEqual(self.repo.document_steps(second), {
+            "items": [{"seq": 1, "domain": "video", "revision": 1,
+                       "action": "review"}], "has_more": False})
+        with self.assertRaises(repo.WorkspaceError):
+            self.repo.document_steps("../other")
+        for value in (True, 0, 51, "2"):
+            with self.subTest(limit=value), self.assertRaises(ValueError):
+                self.repo.document_steps(first, limit=value)
+        with self.assertRaises(ValueError):
+            self.repo.document_steps(first, before_seq=store.MAX_ID + 1)
+        self.assertNotIn("/private", repr(self.repo.document_steps(first)))
+        # Only an identical, already validated byte image may avoid full validation.
+        with patch.object(store.LearningStore, "from_bytes", wraps=store.LearningStore.from_bytes) as validate:
+            self.repo.document_steps(first)
+            self.repo.document_steps(first, before_seq=2)
+            self.assertEqual(validate.call_count, 0)
+            self.repo.write(first, "knowledge", 1, {"private": "changed"}, "knowledge:save")
+            validate.reset_mock()
+            self.assertEqual(self.repo.document_steps(first)["items"][0]["action"], "save")
+            self.assertEqual(validate.call_count, 1)
 
     def test_retention_is_bounded_and_legacy_files_are_untouched(self):
         game = self.repo.create_game("Retention")

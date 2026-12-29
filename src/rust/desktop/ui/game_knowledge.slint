@@ -238,7 +238,21 @@ export component GameKnowledge inherits Rectangle {
                 HorizontalLayout {
                     spacing: 4px;
                     DeskButton { caption: Desk.tx("Import / export", "Import / export", "匯入／匯出", "匯入／匯出", "导入／导出"); enabled: !root.locked; selected: root.section == 3; activated => { root.request("section", "3"); } }
-                    DeskButton { caption: Desk.tx("Steps", "Steps", "步驟", "步驟", "步骤"); enabled: !root.locked; selected: root.section == 4; activated => { root.request("section", "4"); } }
+                    DeskButton { caption: Desk.tx("Game data steps", "Game data steps", "遊戲資料步驟", "遊戲資料步驟", "游戏数据步骤"); enabled: !root.locked; selected: root.section == 4; activated => { root.request("section", "4"); } }
+                }
+                // The audit history is separate from restorable game-data steps.
+                DeskButton {
+                    caption: Desk.tx("Game and video change history", "Game and video change history", "遊戲與影片變更紀錄", "遊戲與影片變更紀錄", "游戏与视频更改记录");
+                    enabled: !root.locked && !root.dirty && !root.editing && root.game-id != "";
+                    selected: root.section == 5;
+                    activated => {
+                        if (!root.locked && !root.dirty && !root.editing && root.game-id != "") {
+                            root.request("section", "5");
+                        }
+                    }
+                }
+                if root.game-id == "" || root.dirty || root.editing : BodyText {
+                    value: Desk.tx("Choose a game and finish or cancel edits to open change history.", "Choose a game and finish or cancel edits to open change history.", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "請先選擇遊戲並儲存或取消編輯，才能開啟變更紀錄。", "请先选择游戏并保存或取消编辑，才能打开更改记录。");
                 }
                 if root.section >= 0 && root.section <= 2 : VerticalLayout {
                     spacing: 8px;
@@ -319,7 +333,7 @@ export component GameKnowledge inherits Rectangle {
                             activated => { root.request("copy-profile", root.selected-id); }
                         }
                         DeskButton {
-                            caption: Desk.tx("Review active profile", "Review active profile", "預覽啟用配置", "預覽啟用配置", "预览启用配置");
+                            caption: Desk.tx("Review activation", "Review activation", "預覽啟用所選配置", "預覽啟用所選配置", "预览启用所选配置");
                             enabled: !root.locked;
                             activated => { root.request("use-profile", root.selected-id); }
                         }
@@ -381,16 +395,74 @@ export component GameKnowledge inherits Rectangle {
                 }
                 if root.section == 4 : VerticalLayout {
                     spacing: 6px;
-                    if root.steps.length == 0 : BodyText { value: Desk.tx("No matching records", "No matching records", "沒有符合的記錄", "沒有符合的記錄", "没有匹配的记录"); }
+                    BodyText {
+                        value: Desk.tx("Select a game-data step to preview a restore.", "Select a game-data step to preview a restore.", "選取遊戲資料步驟以預覽還原。", "選取遊戲資料步驟以預覽還原。", "选择游戏数据步骤以预览恢复。");
+                    }
+                    if root.steps.length == 0 : BodyText { value: Desk.tx("No game-data steps", "No game-data steps", "沒有遊戲資料步驟", "沒有遊戲資料步驟", "没有游戏数据步骤"); }
                     for step in root.steps : DeskButton {
                         caption: step.title + " · " + step.detail;
                         selected: root.selected-step == step.id;
                         enabled: !root.locked;
                         activated => { root.request("select-step", step.id); }
                     }
-                    DeskButton { caption: Desk.tx("Review restore", "Review restore", "預覽還原", "預覽還原", "预览还原"); enabled: !root.locked && root.selected-step != "";  activated => { root.request("review-restore", root.selected-step); } }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DeskButton {
+                            caption: Desk.tx("Previous", "Previous", "上一頁", "上一頁", "上一页");
+                            enabled: !root.locked && root.page > 0;
+                            activated => { root.request("page", "\{root.page - 1}"); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Next", "Next", "下一頁", "下一頁", "下一页");
+                            enabled: !root.locked && root.more;
+                            activated => { root.request("page", "\{root.page + 1}"); }
+                        }
+                    }
+                    DeskButton { caption: Desk.tx("Review restore", "Review restore", "預覽還原", "預覽還原", "预览恢复"); enabled: !root.locked && root.selected-step != ""; activated => { root.request("review-restore", root.selected-step); } }
                 }
-            }
+                if root.section == 5 && root.view == 0 && root.game-id != "" : VerticalLayout {
+                    spacing: 8px;
+                    BodyText {
+                        value: Desk.tx("Read-only history of game and video changes. Restore game data from Game data steps.", "Read-only history of game and video changes. Restore game data from Game data steps.", "此處唯讀顯示遊戲與影片變更。若要還原遊戲資料，請前往「遊戲資料步驟」。", "此處唯讀顯示遊戲與影片變更。若要還原遊戲資料，請前往「遊戲資料步驟」。", "此处只读显示游戏与视频更改。要恢复游戏数据，请前往“游戏数据步骤”。");
+                    }
+                    BodyText {
+                        value: root.page == 0 ? Desk.tx("Latest changes first", "Latest changes first", "最新變更在前", "最新變更在前", "最新更改在前")
+                            : Desk.tx("Earlier changes", "Earlier changes", "較早的變更", "較早的變更", "较早的更改");
+                    }
+                    if root.steps.length == 0 : BodyText {
+                        value: Desk.tx("No game or video changes yet", "No game or video changes yet", "尚無遊戲或影片變更紀錄", "尚無遊戲或影片變更紀錄", "尚无游戏或视频更改记录");
+                    }
+                    for step in root.steps : VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: step.title;
+                            color: #eef5fa;
+                            font-size: 16px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        BodyText { value: step.detail; }
+                        Rectangle { height: 1px; background: #26323b; }
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Latest", "Latest", "最新", "最新", "最新");
+                        enabled: !root.locked && !root.dirty && !root.editing;
+                        activated => { root.request("section", "5"); }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DeskButton {
+                            caption: Desk.tx("Newer", "Newer", "較新", "較新", "较新");
+                            enabled: !root.locked && !root.dirty && !root.editing && root.page > 0;
+                            activated => { root.request("page", "\{root.page - 1}"); }
+                        }
+                        DeskButton {
+                            caption: Desk.tx("Older", "Older", "較早", "較早", "较早");
+                            enabled: !root.locked && !root.dirty && !root.editing && root.more;
+                            activated => { root.request("page", "\{root.page + 1}"); }
+                        }
+                    }
+                }
             if root.notice != "" : BodyText { value: root.notice; }
         }
     }
@@ -435,3 +507,4 @@ export component GameKnowledge inherits Rectangle {
 // OpenAI-Codex_StudioIntegration
 // OpenAI-Codex_VS_Designer02
 // OpenAI-Codex_KnowledgeOrderR
+// OpenAI-Codex_StepsPanelV

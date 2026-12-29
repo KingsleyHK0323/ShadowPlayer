@@ -3,6 +3,7 @@
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode02_StorageRelink58
 # OpenAI-Codex_VideoBatchBinding
+# OpenAI-Codex_RecoveryServiceV
 
 import json
 import re
@@ -13,11 +14,11 @@ from time import monotonic
 from shadowplayer_worker.workspace.video_registry import (
     VideoRegistry, VideoUseLeases, _digest, _identity, _ref, _split, _review_proof, bind_independent_result, inspect_source,
 )
-from shadowplayer_worker.workspace.video_storage_io import StorageError, VideoStorageService
+from shadowplayer_worker.workspace.video_storage_io import StorageError, VideoStorageService, _stage_path
 from shadowplayer_worker.workspace.studio_repository import _key
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 
 def _batch_json(value):
@@ -38,8 +39,8 @@ def _error(exc):
     code = exc.code if isinstance(exc, StorageError) else "verification_failed"
     if type(code) is not str or re.fullmatch(r"[a-z_]{1,48}", code) is None:
         code = "verification_failed"
-    info = {"recovery_path": exc.recovery_name} if isinstance(exc, StorageError) and exc.recovery_name else {}
-    return _reply("error", error=code, info=info)
+    # Recovery paths are disclosed only in an explicit review challenge.
+    return _reply("error", error=code)
 
 
 class NativeVideoStorage:
@@ -331,6 +332,69 @@ class NativeVideoStorage:
             except (StorageError, OSError, ValueError, TypeError, KeyError) as exc:
                 return _error(exc)
 
+    @contextmanager
+    def review_guard(self, repository, game_id, clip_id, revision, state, proposal_id, sequence, *, rejected=False):
+        """Verify local evidence before a review write and hold the source through it."""
+        with self._lock:
+            registry, _ = self._registry(repository)
+            ref = _ref(game_id, clip_id)
+            current_revision, clip = self._clip(repository, game_id, clip_id)
+            source = registry.sources.get(ref)
+            if (current_revision != revision or source is None or self._use_leases is None
+                    or source.path != clip["path"] or source.digest != clip["sha256"]):
+                raise StorageError("source_not_bound")
+            if rejected:
+                from shadowplayer_worker.app.native_video import _model
+                book, features, _ = _model(state)
+                proposal = book.get_proposal(proposal_id)
+                history = book.review_history(proposal_id)
+                if (proposal is None or not history or history[-1].sequence != sequence
+                        or history[-1].reviewer_id != "local_user" or history[-1].decision != "reject"
+                        or not any(f.evidence_id == proposal.evidence_id and f.clip_id == clip_id
+                                   and f.clip_sha256 == source.digest for f in features)):
+                    raise StorageError("unverified_review")
+            else:
+                _review_proof(state, clip_id, source.digest, proposal_id, sequence)
+            with self._use_leases.hold(source):
+                if self._clip(repository, game_id, clip_id) != (revision, clip):
+                    raise StorageError("registry_changed")
+                yield
+
+    def _recovery_record(self, registry, ref, clip, intent_id=None, *, verify=False):
+        # Only this session's unambiguous, owned source-removal intent is eligible.
+        with registry.transaction() as tx:
+            pending = [(i, state) for i, state in tx.pending_intents() if i.reference_id == ref]
+            if not pending:
+                if intent_id is not None:
+                    raise StorageError("untrusted_journal")
+                return None
+            if len(pending) != 1:
+                raise StorageError("manual_recovery_required")
+            intent, state = pending[0]
+            source = registry.sources.get(ref)
+            if (intent.intent_id not in registry.owned_intents or state not in ("prepared", "staged")
+                    or intent_id is not None and intent.intent_id != intent_id
+                    or tx.get_intent(intent.intent_id) != (intent, state)
+                    or intent.action != "delete_source" or source is None or intent.target != source
+                    or source.path != clip["path"] or source.digest != clip["sha256"]
+                    or intent.staging_path != _stage_path(source, intent.intent_id)):
+                raise StorageError("manual_recovery_required")
+        if verify:
+            if self._use_leases is None:
+                raise StorageError("usage_unverified")
+            # Ambiguous prepared/staged locations are never adopted automatically.
+            absent = intent.staging_path if state == "prepared" else source.path
+            try:
+                Path(absent).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise StorageError("manual_recovery_required")
+            file = source if state == "prepared" else replace(source, path=intent.staging_path)
+            with self._use_leases.hold(file):
+                pass
+        return intent, state
+
     def attest_review(self, repository, game_id, clip_id, proposal_id, sequence):
         """Call only after a successful explicit local review, never for an import.
 
@@ -428,18 +492,32 @@ class NativeVideoStorage:
                     if token:
                         raise StorageError("invalid_token")
                     source = registry.sources.get(ref)
-                    with registry.transaction() as tx:
-                        pending = [(i, s) for i, s in tx.pending_intents() if i.reference_id == ref]
-                    recoveries = [{"id": i.intent_id, "state": s} for i, s in pending
-                                  if i.intent_id in registry.owned_intents and s in ("prepared", "staged")]
+                    try:
+                        recovery = self._recovery_record(registry, ref, clip)
+                        recoveries = ([{"id": recovery[0].intent_id, "state": recovery[1]}]
+                                      if recovery else [])
+                        manual = False
+                    except (StorageError, OSError, ValueError):
+                        recoveries, manual = [], True
                     shared = None
-                    if source is not None and source.path == clip["path"] and source.digest == clip["sha256"]:
+                    if (not recoveries and not manual and source is not None
+                            and source.path == clip["path"] and source.digest == clip["sha256"]):
                         try:
-                            from shadowplayer_worker.workspace.video_storage import _identity
+                            # Selection only reads registry metadata. Physical checks
+                            # belong to the explicitly confirmed storage operation.
                             with registry.transaction() as tx:
-                                entries = tx.snapshot().entries
-                            shared = sum(_identity(e.reference.source) == _identity(source) for e in entries)
-                        except (StorageError, OSError, ValueError):
+                                references = []
+                                for game, (_, document) in tx.docs.items():
+                                    for row in (document or {}).get("clips", ()):
+                                        if not row["path"]:
+                                            continue
+                                        bound = registry.sources.get(_ref(game, row["id"]))
+                                        if (bound is None or bound.path != row["path"]
+                                                or bound.digest != row["sha256"]):
+                                            raise StorageError("incomplete_registry")
+                                        references.append(bound)
+                            shared = sum(_identity(item) == _identity(source) for item in references)
+                        except (StorageError, OSError, ValueError, AttributeError):
                             pass
                     return _reply("ok", info={"path": clip["path"], "bytes": source.size if source else None,
                                                "shared_references": shared,
@@ -447,7 +525,7 @@ class NativeVideoStorage:
                                                "result_ready": ref in registry.results and
                                                registry.results[ref].source_revision == revision,
                                                "persistent_cache": False, "recoveries": recoveries,
-                                               "manual_recovery_required": len(recoveries) != len(pending)})
+                                               "manual_recovery_required": manual})
                 if action == "cancel-review":
                     item = self._pending.get(token)
                     if item is None or item[:3] != (key, game_id, clip_id) or item[7] != self._generation:
@@ -462,6 +540,9 @@ class NativeVideoStorage:
                         self._discard(item)
                         raise StorageError("invalid_token")
                     kind, stage, payload = item[3], item[4], item[6]
+                    if kind != "recovery" and self._recovery_record(registry, ref, clip) is not None:
+                        self._discard(item)
+                        raise StorageError("recovery_required")
                     if kind == "delete":
                         service, inner = payload
                         source = registry.sources.get(ref)
@@ -482,21 +563,28 @@ class NativeVideoStorage:
                         registry.results.pop(ref, None)
                         return _reply("ok", info={"operation": "delete_source"})
                     if kind == "recovery":
-                        intent_id, parent = payload
-                        if intent_id not in registry.owned_intents:
-                            raise StorageError("untrusted_journal")
-                        if self._use_leases is None:
-                            raise StorageError("usage_unverified")
-                        with registry.transaction() as tx:
-                            record = tx.get_intent(intent_id)
-                        if record is None or record[1] not in ("prepared", "staged"):
-                            raise StorageError("untrusted_journal")
-                        intent, state = record
+                        expected, fingerprint, intent_id, state, digest = payload
+                        record = self._recovery_record(registry, ref, clip, intent_id, verify=True)
+                        if (record is None or revision != expected or _digest(clip) != fingerprint
+                                or record[1] != state or _digest(asdict(record[0])) != digest):
+                            raise StorageError("registry_changed")
+                        intent = record[0]
                         file = (replace(intent.target, path=intent.staging_path)
                                 if state == "staged" else intent.target)
                         with self._use_leases.hold(file):
-                            VideoStorageService(registry, staging=parent).restore_pending(intent_id, confirmed=True)
+                            try:
+                                VideoStorageService(registry, staging=str(Path(intent.target.path).parent)).restore_pending(
+                                    intent_id, confirmed=True)
+                                with registry.transaction() as tx:
+                                    finished = tx.get_intent(intent_id)
+                                if finished is None or finished[0] != intent or finished[1] not in ("aborted", "restored"):
+                                    raise StorageError("recovery_uncertain")
+                            except Exception:
+                                raise StorageError("recovery_uncertain") from None
                         return _reply("ok", info={"operation": "restore"})
+                    if self._recovery_record(registry, ref, clip) is not None:
+                        self._discard(item)
+                        raise StorageError("recovery_required")
                     expected, fingerprint = payload
                     if revision != expected or _digest(clip) != fingerprint:
                         raise StorageError("registry_changed")
@@ -510,21 +598,20 @@ class NativeVideoStorage:
                     return _reply("ok", info={"operation": "unlink_reference" if kind == "unlink"
                                                else "clear_cache", "persistent_cache": False})
                 if action == "review-recovery":
-                    with registry.transaction() as tx:
-                        record = tx.get_intent(token)
-                    if (record is None or record[1] not in ("prepared", "staged")
-                            or _split(record[0].reference_id) != (game_id, clip_id)):
+                    record = self._recovery_record(registry, ref, clip, token, verify=True)
+                    if record is None:
                         raise StorageError("untrusted_journal")
-                    if self._use_leases is None:
-                        raise StorageError("usage_unverified")
-                    intent = record[0]
-                    parent = str(Path(intent.target.path).parent)
+                    intent, state = record
                     ticket = self._ticket(key, game_id, clip_id, "recovery", "restore",
-                                          (intent.intent_id, parent))
+                                          (revision, _digest(clip), intent.intent_id, state, _digest(asdict(intent))))
                     return _reply("confirm", stage="restore", token=ticket,
-                                  info={"path": intent.target.path, "staging_path": intent.staging_path})
+                                  info={"path": intent.target.path, "staging_path": intent.staging_path,
+                                        "intent_id": intent.intent_id, "intent_state": state})
                 if token:
                     raise StorageError("invalid_token")
+                if action in ("review-delete", "review-unlink", "review-cache"):
+                    if self._recovery_record(registry, ref, clip) is not None:
+                        raise StorageError("recovery_required")
                 if action == "review-delete":
                     source = registry.sources.get(ref)
                     if source is None:

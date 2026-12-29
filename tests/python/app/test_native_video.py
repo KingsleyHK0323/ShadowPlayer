@@ -3,6 +3,7 @@
 OpenAI-Codex_SourceCode02_Registry58
 OpenAI-Codex_VideoBatchSession
 OpenAI-Codex_VideoBatchSession_Proof
+OpenAI-Codex_RecoveryServiceV
 """
 import copy
 from contextlib import contextmanager
@@ -137,6 +138,9 @@ class FakeStorage:
         self.counter = 0
         self.unknown = False
         self.references = 1
+        self.recoveries = []
+        self.manual = False
+        self.recovery_uncertain = False
 
     def revoke(self):
         self.bound.clear()
@@ -205,6 +209,18 @@ class FakeStorage:
         finally:
             self.leases.remove(key)
 
+    @contextmanager
+    def review_guard(self, repository, game, clip, revision, state, proposal, sequence, *, rejected=False):
+        from shadowplayer_worker.workspace.video_storage_io import StorageError
+
+        current_revision, current = repository.read(game, "video")
+        row = next((c for c in (current or {}).get("clips", []) if c["id"] == clip), None)
+        bound = self.bound.get((game, clip))
+        if (current_revision != revision or row is None or bound != (row["path"], row["sha256"])
+                or (game, clip) in self.leases):
+            raise StorageError("source_not_bound")
+        yield
+
     def handle(self, action, *, repository, game_id, clip_id, token=""):
         key = (game_id, clip_id)
         bound = self.bound.get(key)
@@ -212,7 +228,8 @@ class FakeStorage:
             return {"status": "ok", "info": {"path": bound[0] if bound else "",
                     "bytes": 42 if bound else None, "shared_references": None if self.unknown else
                     (self.references if bound else None), "bound": bound is not None,
-                    "result_ready": game_id in self.results, "recoveries": []}}
+                    "result_ready": game_id in self.results, "recoveries": list(self.recoveries),
+                    "manual_recovery_required": self.manual}}
         if action == "cancel-review":
             self.tickets.pop(token, None)
             return {"status": "cancelled"}
@@ -223,6 +240,12 @@ class FakeStorage:
             _, operation, stage, info = item
             if operation == "review-delete" and stage == 1:
                 return self.challenge(key, operation, 2, info)
+            if operation == "review-recovery":
+                if self.recovery_uncertain:
+                    return {"status": "error", "error": "recovery_uncertain"}
+                if not self.recoveries or self.recoveries[0]["state"] != info["intent_state"]:
+                    return {"status": "error"}
+                self.recoveries = []
             self.completed.append(operation)
             return {"status": "ok"}
         if action not in ("review-delete", "review-unlink", "review-cache", "review-recovery"):
@@ -231,13 +254,20 @@ class FakeStorage:
             return {"status": "error"}
         info = {"path": bound[0] if bound else "", "bytes": 42 if bound else None,
                 "references": 1 if bound else None}
+        if action == "review-recovery":
+            if not bound or self.manual or len(self.recoveries) != 1 or self.recoveries[0]["id"] != token:
+                return {"status": "error"}
+            info.update(intent_id=token, intent_state=self.recoveries[0]["state"],
+                        staging_path=bound[0].rsplit("/", 1)[0] + "/.shadowplayer-stage-" + token)
         return self.challenge(key, action, 1, info)
 
     def challenge(self, key, operation, stage, info):
         self.counter += 1
         token = "inner-" + str(self.counter)
         self.tickets[token] = (key, operation, stage, info)
-        return {"status": "confirm", "token": token, "stage": str(stage), "info": info}
+        step = ("review" if stage == 1 else "delete_source") if operation == "review-delete" else (
+            "restore" if operation == "review-recovery" else "confirm")
+        return {"status": "confirm", "token": token, "stage": step, "info": info}
 
 
 class NativeVideoTests(unittest.TestCase):
@@ -259,6 +289,104 @@ class NativeVideoTests(unittest.TestCase):
         first = self.call("review-area", edits=AREA)
         token = first["confirmation"]["token"]
         return self.call("review-area", edits=AREA, payload={"confirm": token})
+
+    def test_recovery_requires_selected_owned_intent_and_separate_confirmation(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        intent = "6" * 32
+        self.storage.recoveries = [{"id": intent, "state": "prepared"}]
+        before = self.repo.writes
+        view = self.call("review-recovery", intent, language="zh-TW")
+        confirmation = view["confirmation"]
+        self.assertEqual(confirmation["kind"], "review-recovery")
+        self.assertEqual(confirmation["details"]["intent_state"], "prepared")
+        self.assertEqual(confirmation["details"]["intent_id"], intent)
+        self.assertNotEqual(confirmation["details"]["path"], confirmation["details"]["staging_path"])
+        self.assertIn(confirmation["details"]["staging_path"], view["review_detail"])
+        self.assertFalse(view["can_delete_original"])
+        self.call("cancel-review", confirmation["token"])
+        self.assertEqual(self.storage.completed, [])
+        self.assertNotIn("confirmation", self.call("confirm-review", confirmation["token"]))
+        view = self.call("review-recovery", intent)
+        token = view["confirmation"]["token"]
+        self.call("confirm-review", token)
+        self.assertEqual(self.storage.completed, ["review-recovery"])
+        self.assertEqual(self.storage.recoveries, [])
+        self.assertEqual(self.repo.writes, before)
+        self.call("confirm-review", token)
+        self.assertEqual(self.storage.completed, ["review-recovery"])
+
+    def test_recovery_ambiguous_or_uncertain_never_retries(self):
+        self.authorize()
+        self.call("select-storage", "0")
+        intent = "6" * 32
+        self.storage.recoveries = [{"id": intent, "state": "staged"}]
+        self.storage.manual = True
+        self.assertNotIn("confirmation", self.call("review-recovery", intent))
+        self.storage.manual = False
+        self.assertNotIn("confirmation", self.call("review-delete", "0"))
+        self.assertNotIn("confirmation", self.call("review-recovery", "7" * 32))
+        self.storage.recovery_uncertain = True
+        token = self.call("review-recovery", intent)["confirmation"]["token"]
+        before = self.repo.writes
+        self.assertEqual(self.call("confirm-review", token)["status_code"], "save_uncertain")
+        self.call("confirm-review", token)
+        self.assertEqual(self.storage.completed, [])
+        self.assertEqual(self.repo.writes, before)
+
+    def test_local_review_after_navigation_requires_relinked_evidence(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.call("leave")
+        before = self.repo.writes
+        edits = {"annotation_time": "100", "annotation_value": json.dumps(LINK)}
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "source_required")
+        self.assertEqual(self.repo.writes, before)
+        self.call("select-storage", "0")
+        self.call("relink", payload={"path": "/private/clip.mp4", "clip_sha256": SHA})
+        self.assertFalse(self.call("refresh")["region_authorized"])
+        self.assertEqual(self.call("save-annotation", edits=edits)["status_code"], "saved")
+        self.assertEqual(self.repo.writes, before + 2)
+        self.call("select-observation", "0")
+        self.call("leave")
+        before = self.repo.writes
+        self.assertEqual(self.call("reject-observation", "0")["status_code"], "source_required")
+        self.assertEqual(self.repo.writes, before)
+
+    def test_new_session_cannot_review_unproven_local_features(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.video.close()
+        self.video = NativeVideo(clock=lambda: self.now, storage=self.storage)
+        self.call("select-clip", "0")
+        self.call("select-storage", "0")
+        self.call("relink", payload={"path": "/private/clip.mp4", "clip_sha256": SHA})
+        before = self.repo.writes
+        view = self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+        self.assertEqual(view["status_code"], "source_required")
+        self.assertEqual(self.repo.writes, before)
+        self.assertFalse(view["region_authorized"])
+        first = self.call("review-area", edits=AREA)["confirmation"]
+        self.call("confirm-review", first["token"], edits=AREA)
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertEqual(self.call("save-annotation", edits={"annotation_time": "100",
+                         "annotation_value": json.dumps(LINK)})["status_code"], "saved")
+
+    def test_video_step_summaries_use_fixed_original_actions(self):
+        from unittest.mock import patch
+
+        with patch.object(self.repo, "write", wraps=self.repo.write) as write:
+            self.authorize()
+            job = self.call("analyze", edits=AREA)["job"]
+            self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+            self.call("save-annotation", edits={"annotation_time": "100", "annotation_value": json.dumps(LINK)})
+            self.call("reject-observation", "0")
+        self.assertEqual([call.args[-1] for call in write.call_args_list],
+                         ["video:add-clip", "video:review-area", "video:analyze",
+                          "video:save-annotation", "video:reject-observation"])
 
     def test_batch_add_commits_once_without_restoring_authorization(self):
         self.authorize()

@@ -6,6 +6,7 @@
 //! OpenAI-Codex_windows_journey_audit
 //! OpenAI-Codex_StudioJourneyR
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_editor_wire_v
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -31,6 +32,8 @@ mod video_decoder;
 mod workspace_pages;
 #[path = "../src/workspace.rs"]
 mod workspace;
+#[path = "support/editor_journey.rs"]
+mod editor_journey;
 #[path = "support/studio_journey.rs"]
 mod studio_journey;
 #[path = "support/video_journey.rs"]
@@ -722,6 +725,14 @@ impl Journey {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [arg] if arg == "editor") {
+        let zip = match isolated_path() {
+            Ok(path) => path,
+            Err(code) => { eprintln!("SHADOWPLAYER_JOURNEY_FAILED {code}"); std::process::exit(1); }
+        };
+        editor_journey::run(zip);
+        return;
+    }
     if matches!(args.as_slice(), [arg] if arg == "video") {
         let zip = match isolated_path() {
             Ok(path) => path,

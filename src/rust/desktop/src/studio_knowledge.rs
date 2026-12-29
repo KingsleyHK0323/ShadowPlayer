@@ -93,15 +93,105 @@ fn valid_edit(id: &str, value: &str) -> bool {
     item_id(id) && value.len() <= 65536 && !value.contains('\0')
 }
 
+const CHANGE_PAGE_SIZE: usize = 20;
+const CHANGE_PAGE_LIMIT: i32 = 10_000;
+
+fn change_number(s: &str) -> Option<u64> {
+    let n = s.parse::<u64>().ok()?;
+    (n > 0 && n <= i64::MAX as u64 && n.to_string() == s).then_some(n)
+}
+
+fn valid_changes(s: &Snapshot) -> bool {
+    if s.view != 0 || s.game_id.is_empty()
+        || !s.games.iter().any(|g| g.id == s.game_id)
+        || s.page >= CHANGE_PAGE_LIMIT || s.steps.len() > CHANGE_PAGE_SIZE
+        || (s.more && (s.steps.len() != CHANGE_PAGE_SIZE || s.page + 1 >= CHANGE_PAGE_LIMIT))
+        || (s.page > 0 && s.steps.is_empty())
+        || !s.rows.is_empty() || !s.fields.is_empty() || !s.selected_id.is_empty()
+        || !s.selected_step.is_empty() || !s.transfer_path.is_empty()
+        || !s.query.is_empty() || s.filter != 0
+        || s.editing || s.dirty || s.can_save || s.can_delete || s.reviewing || s.can_confirm
+        || !s.review_id.is_empty() || !s.review_title.is_empty() || !s.review_lines.is_empty()
+    {
+        return false;
+    }
+    let mut previous = None;
+    for r in &s.steps {
+        let Some(n) = change_number(&r.id) else { return false };
+        if previous.is_some_and(|p| n >= p)
+            || !r.title.strip_prefix(format!("#{n} · ").as_str()).is_some_and(|v| !v.is_empty())
+            || r.detail.is_empty() || r.title.len() > 256 || r.detail.len() > 512
+            || [&r.origin, &r.version, &r.cost, &r.effect, &r.trigger, &r.profile,
+                &r.combination, &r.duration, &r.device, &r.conflict_id, &r.conflict_text]
+                .iter().any(|v| !v.is_empty())
+        {
+            return false;
+        }
+        previous = Some(n);
+    }
+    true
+}
+
+// Audit sequence numbers are display identifiers, never restore targets.
+fn change_request(s: &Snapshot, action: &str, value: &str) -> bool {
+    if action == "section" && value == "5" {
+        return !s.game_id.is_empty() && !s.editing && !s.dirty && !s.reviewing
+            && s.games.iter().any(|g| g.id == s.game_id);
+    }
+    if s.section != 5 { return false; }
+    match action {
+        "refresh" | "new-game" => value.is_empty(),
+        "game" => game_id(value) && s.games.iter().any(|g| g.id == value),
+        "section" => matches!(value, "0" | "1" | "2" | "3" | "4"),
+        "page" => {
+            let Ok(n) = value.parse::<i32>() else { return false };
+            n.to_string() == value && (0..CHANGE_PAGE_LIMIT).contains(&n)
+                && (n == s.page - 1 || (n == s.page + 1 && s.more))
+        }
+        _ => false,
+    }
+}
+
+fn change_reply_allowed(old: Option<&Snapshot>, action: &str, value: &str, next: &Snapshot) -> bool {
+    let was_changes = old.is_some_and(|s| s.section == 5);
+    if !was_changes && next.section != 5 && !(action == "section" && value == "5") {
+        return true;
+    }
+    let Some(old) = old else { return false };
+    if !change_request(old, action, value) { return false; }
+    match action {
+        "section" if value != "5" => next.section.to_string() == value && next.game_id == old.game_id,
+        "game" => next.section == 0 && next.game_id == value,
+        "new-game" => next.section == 0 && next.game_id == old.game_id,
+        "section" | "refresh" => next.section == 5 && next.game_id == old.game_id && next.page == 0,
+        "page" if next.section == 5 && next.game_id == old.game_id => {
+            let Ok(target) = value.parse::<i32>() else { return false };
+            let first = |s: &Snapshot| s.steps.first().and_then(|r| change_number(&r.id));
+            let last = |s: &Snapshot| s.steps.last().and_then(|r| change_number(&r.id));
+            if next.page != target {
+                // The service resets to the latest page when the audit head changes.
+                return next.page == 0 && first(next).zip(first(old)).is_some_and(|(a, b)| a > b);
+            }
+            if target > old.page {
+                first(next).zip(last(old)).is_some_and(|(a, b)| a < b)
+            } else {
+                last(next).zip(first(old)).is_some_and(|(a, b)| a > b)
+            }
+        }
+        _ => false,
+    }
+}
+
 fn valid(s: &Snapshot) -> bool {
     (s.game_id.is_empty() || game_id(&s.game_id))
-        && (0..=4).contains(&s.section) && (0..=2).contains(&s.view)
+        && (0..=5).contains(&s.section) && (0..=2).contains(&s.view)
         && (0..=2).contains(&s.filter) && s.page >= 0 && !s.busy
         && s.games.len() <= 256 && s.games.iter().all(|g| game_id(&g.id))
         && s.rows.len() <= 100 && s.steps.len() <= 100 && s.fields.len() <= 100
         && s.rows.iter().all(|r| item_id(&r.id))
         && s.fields.iter().all(|f| item_id(&f.id) && f.choices.len() <= 16
             && matches!(f.kind.as_str(), "text" | "number" | "multiline" | "choice"))
+        && (s.section != 5 || valid_changes(s))
         && (!s.reviewing || (!s.review_id.is_empty() && s.review_id.len() <= 128))
 }
 
@@ -307,6 +397,13 @@ impl KnowledgeHost {
             super::notice(ui, if self.suspended { "draft" } else { "busy" });
             return true;
         }
+        let in_changes = self.snapshot.as_ref().is_some_and(|s| s.section == 5);
+        if in_changes || (action == "section" && value == "5") {
+            if self.dirty() || !self.snapshot.as_ref().is_some_and(|s| change_request(s, action, value)) {
+                super::notice(ui, "failed");
+                return true;
+            }
+        }
         let _ = self.submit(ui, worker, action, value);
         true
     }
@@ -320,6 +417,7 @@ impl KnowledgeHost {
                 reply.result.ok().and_then(|v| serde_json::from_value::<Snapshot>(v).ok()).filter(valid)
             } else { None };
             let decoded = decoded.filter(|next| {
+                if !change_reply_allowed(self.snapshot.as_ref(), &request.action, &request.value, next) { return false; }
                 let previous = self.game_id();
                 if request.action == "game" {
                     next.game_id == request.value
@@ -392,6 +490,89 @@ impl KnowledgeHost {
 mod tests {
     use super::*;
 
+    fn audit_snapshot(page: i32, ids: &[u64], more: bool) -> Snapshot {
+        let row = |n: &u64| json!({
+            "id": n.to_string(), "title": format!("#{n} · Knowledge"),
+            "detail": "Changed · Revision 1", "origin": "", "version": "", "cost": "",
+            "effect": "", "trigger": "", "profile": "", "combination": "", "duration": "",
+            "device": "", "conflict_id": "", "conflict_text": ""
+        });
+        let id = "a".repeat(32);
+        serde_json::from_value(json!({
+            "games": [{"id": id, "title": "Game"}], "game_id": id,
+            "section": 5, "view": 0, "rows": [], "selected_id": "", "fields": [],
+            "query": "", "filter": 0, "page": page, "more": more, "editing": false,
+            "dirty": false, "can_save": false, "can_delete": false, "busy": false,
+            "transfer_path": "", "steps": ids.iter().map(row).collect::<Vec<_>>(),
+            "selected_step": "", "reviewing": false, "review_id": "", "review_title": "",
+            "review_lines": [], "can_confirm": false, "notice": ""
+        })).unwrap()
+    }
+
+    #[test]
+    fn audit_is_read_only_and_requires_ordered_canonical_sequences() {
+        let good = audit_snapshot(0, &[24, 23, 20], false);
+        assert!(valid(&good));
+        assert!(valid(&audit_snapshot(0, &[], false)));
+        assert!(!valid(&audit_snapshot(0, &[2, 2], false)));
+        assert!(!valid(&audit_snapshot(0, &[2, 3], false)));
+        assert!(!valid(&audit_snapshot(1, &[], false)));
+        assert!(!valid(&audit_snapshot(0, &[2], true)));
+        let mut bad = good.clone();
+        bad.steps[0].id = "024".into();
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.steps[0].version = "24".into();
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.selected_step = "24".into();
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.can_confirm = true;
+        assert!(!valid(&bad));
+        bad = good.clone();
+        bad.game_id.clear();
+        assert!(!valid(&bad));
+        bad = good;
+        bad.view = 1;
+        assert!(!valid(&bad));
+    }
+
+    #[test]
+    fn audit_navigation_never_restores_and_checks_page_order() {
+        let ids: Vec<u64> = (21..=40).rev().collect();
+        let latest = audit_snapshot(0, &ids, true);
+        let earlier = audit_snapshot(1, &[20, 19], false);
+        assert!(valid(&latest) && valid(&earlier));
+        assert!(change_request(&latest, "page", "1"));
+        assert!(!change_request(&latest, "page", "2"));
+        assert!(!change_request(&latest, "page", "01"));
+        assert!(!change_request(&earlier, "page", "2"));
+        assert!(!change_request(&latest, "select-step", "40"));
+        assert!(!change_request(&latest, "review-restore", "40"));
+        assert!(!change_request(&latest, "confirm", "40"));
+        assert!(change_reply_allowed(Some(&latest), "page", "1", &earlier));
+        assert!(change_reply_allowed(Some(&earlier), "page", "0", &latest));
+        let overlap = audit_snapshot(1, &[21, 20], false);
+        assert!(!change_reply_allowed(Some(&latest), "page", "1", &overlap));
+        let new_ids: Vec<u64> = (22..=41).rev().collect();
+        let refreshed = audit_snapshot(0, &new_ids, true);
+        assert!(change_reply_allowed(Some(&latest), "page", "1", &refreshed));
+        assert!(!change_reply_allowed(Some(&latest), "page", "1", &latest));
+        assert!(!change_reply_allowed(Some(&latest), "review-restore", "40", &earlier));
+        let mut editing = latest.clone();
+        editing.section = 4;
+        editing.editing = true;
+        assert!(!change_request(&editing, "section", "5"));
+        editing.editing = false;
+        editing.dirty = true;
+        assert!(!change_request(&editing, "section", "5"));
+        editing.dirty = false;
+        assert!(change_request(&editing, "section", "5"));
+        assert!(change_reply_allowed(Some(&editing), "section", "5", &latest));
+        editing.section = 4;
+        assert!(change_reply_allowed(Some(&latest), "section", "4", &editing));
+    }
     #[test]
     fn ids_preserve_portable_record_names_without_widening_game_ids() {
         assert!(item_id("card.v1-2"));

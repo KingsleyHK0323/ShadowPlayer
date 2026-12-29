@@ -4,6 +4,7 @@
 //! OpenAI-Codex_BatchPath
 //! OpenAI-Codex_PlayerHostU
 //! OpenAI-Codex_HostOnlyU
+//! OpenAI-Codex_RecoveryHostV
 //!
 //! Decoder frames are provisional until the source digest has been checked again.
 //! Only a finished, bounded batch is handed to the evidence service.
@@ -52,6 +53,26 @@ impl Context {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Grant { context: Context, clip: String, digest: String, path: String }
+
+// This is evidence provenance, not a source grant. A new live grant is still required.
+#[derive(Clone, PartialEq, Eq)]
+struct ReviewEvidence {
+    context: Context, proposal: String, clip: String, digest: String,
+    interval: (u64, u64), rect: [u32; 4], masks: Vec<[u32; 4]>,
+}
+
+impl ReviewEvidence {
+    fn matches(&self, proposal: &str, grant: &Grant, edits: &Edits, view: &View) -> bool {
+        let masks: Option<Vec<[u32; 4]>> = view.masks.iter().map(|m| {
+            let parts: Vec<u32> = m.detail.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
+            parts.try_into().ok()
+        }).collect();
+        self.proposal == proposal && self.context == grant.context && self.clip == grant.clip
+            && self.digest == grant.digest && supported_interval(&edits.clip_start, &edits.clip_end) == Some(self.interval)
+            && edges(&edits.region_left, &edits.region_top, &edits.region_right, &edits.region_bottom) == Some(self.rect)
+            && masks.as_ref() == Some(&self.masks) && view.region_authorized
+    }
+}
 
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -271,6 +292,99 @@ fn local_video_path(s: &str) -> Option<PathBuf> {
     crate::worker::batch_video_path_key(s)?;
     local_path(s)
 }
+// Validate spelling only. The storage service rechecks identity and ownership.
+fn recovery_paths(source: &str, staging: &str) -> bool {
+    fn checked(s: &str) -> Option<PathBuf> {
+        if s.len() > 4096 || s.chars().any(char::is_control)
+            || s.split(['/', '\\']).any(|part| part == "." || part == "..") { return None; }
+        #[cfg(windows)]
+        {
+            let b = s.as_bytes();
+            if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || s[2..].contains(':') {
+                return None;
+            }
+        }
+        #[cfg(not(windows))]
+        if s.contains('\\') || s.contains(':') { return None; }
+        local_path(s).filter(|p| p.file_name().is_some())
+    }
+    let (Some(a), Some(b)) = (checked(source), checked(staging)) else { return false; };
+    let (Some(ap), Some(bp)) = (a.parent().and_then(Path::to_str), b.parent().and_then(Path::to_str))
+        else { return false; };
+    same_batch_path(ap, bp) && !same_batch_path(source, staging)
+}
+
+fn recovery_detail(ui: &DeskWindow, st: &StorageReview) -> Option<String> {
+    let proof = st.recovery.as_ref()?;
+    let lang = ui.global::<Desk>().get_lang();
+    let explanation = match proof.state {
+        view::RecoveryState::Prepared => crate::messages::tr(lang,
+            "Cancel the prepared intent if it is still safe. No file movement is assumed.",
+            "Cancel the prepared intent if it is still safe. No file movement is assumed.",
+            "如仍可安全處理，將撤銷已準備的復原意圖。無法假定檔案已移動。",
+            "如仍可安全處理，將撤銷已準備的復原意圖。無法假定檔案已移動。",
+            "如仍可安全处理，将撤销已准备的恢复意图。无法假定文件已移动。"),
+        view::RecoveryState::Staged => crate::messages::tr(lang,
+            "Restore the staged file to its original location only if revalidation succeeds.",
+            "Restore the staged file to its original location only if revalidation succeeds.",
+            "只有重新驗證成功才會將暫存檔還原至原位置。", "只有重新驗證成功才會將暫存檔還原至原位置。",
+            "仅在重新验证成功后才将暂存文件恢复到原位置。"),
+        view::RecoveryState::Unknown => return None,
+    };
+    let source = crate::messages::tr(lang, "Original path", "Original path", "原路徑", "原路徑", "原路径");
+    let staging = crate::messages::tr(lang, "Staging path", "Staging path", "暫存路徑", "暫存路徑", "暂存路径");
+    Some(format!("{}: {}\n{}: {}\n{}", source, st.path, staging, proof.staging, explanation))
+}
+
+fn evidence_notice(ui: &DeskWindow) {
+    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
+        "This suggestion has no verifiable evidence in this session. Keep it for review or reject it.",
+        "This suggestion has no verifiable evidence in this session. Keep it for review or reject it.",
+        "本次工作階段無法核實此建議的證據。請保留供檢視或拒絕。",
+        "本次工作階段無法核實此建議的證據。請保留供檢視或拒絕。",
+        "本次会话无法核实此建议的证据。请保留供查看或拒绝。"));
+}
+
+fn source_review_notice(ui: &DeskWindow) {
+    ui.global::<Studio>().set_v_status(crate::messages::tr(ui.global::<Desk>().get_lang(),
+        "Select and reauthorize the matching video source and region before reviewing its evidence.",
+        "Select and reauthorise the matching video source and region before reviewing its evidence.",
+        "覆核證據前，請選取並重新授權相符的影片來源及範圍。",
+        "覆核證據前，請選取並重新授權相符的影片來源及範圍。",
+        "复核证据前，请选择并重新授权相符的视频来源和范围。"));
+}
+
+fn recovery_notice(ui: &DeskWindow, code: view::StatusCode) {
+    let lang = ui.global::<Desk>().get_lang();
+    let message = match code {
+        view::StatusCode::CommittedStageRetained => crate::messages::tr(lang,
+            "The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.",
+            "The change was saved but a staged file remains. Keep the original, staged file and workspace for manual inspection.",
+            "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。",
+            "變更已儲存，但仍有暫存檔。請保留原檔、暫存檔及工作區以供人工檢查。",
+            "更改已保存，但仍有暂存文件。请保留原文件、暂存文件和工作区以供人工检查。"),
+        view::StatusCode::RecoveryRequired => crate::messages::tr(lang,
+            "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
+            "Recovery could not be verified. Keep the original, staged file and workspace for manual inspection.",
+            "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。",
+            "無法核實復原。請保留原檔、暫存檔及工作區以供人工檢查。",
+            "无法核实恢复。请保留原文件、暂存文件和工作区以供人工检查。"),
+        view::StatusCode::Unbound => crate::messages::tr(lang,
+            "The change was saved but source binding was not verified. Check the workspace before any further action.",
+            "The change was saved but source binding was not verified. Check the workspace before any further action.",
+            "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。",
+            "變更已儲存，但來源綁定未核實。進一步操作前請檢查工作區。",
+            "更改已保存，但来源绑定未核实。继续操作前请检查工作区。"),
+        _ => crate::messages::tr(lang,
+            "The export was saved but its registration was not verified. Check the destination before any further action.",
+            "The export was saved but its registration was not verified. Check the destination before any further action.",
+            "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。",
+            "匯出已儲存，但登記未核實。進一步操作前請檢查目的檔案。",
+            "导出已保存，但登记未核实。继续操作前请检查目标文件。"),
+    };
+    ui.global::<Studio>().set_v_status(message);
+}
+
 fn video_tools_root(executable: &Path) -> Option<PathBuf> {
     if !executable.is_absolute() { return None; }
     Some(executable.parent()?.join("VideoTools"))
@@ -303,7 +417,12 @@ struct Pending {
     batch: Option<BatchCommit>,
 }
 #[derive(Clone, PartialEq, Eq)]
-struct StorageReview { kind: String, clip: String, path: String, digest: String, index: usize, stage: u8, token: String }
+struct RecoveryProof { id: String, state: view::RecoveryState, staging: String }
+#[derive(Clone, PartialEq, Eq)]
+struct StorageReview {
+    kind: String, clip: String, path: String, digest: String, index: usize, stage: u8, token: String,
+    recovery: Option<RecoveryProof>,
+}
 struct Release { context: Context, epoch: u64, edits: Edits, action: &'static str, value: String }
 struct PreviewResult { context: Context, epoch: u64, edits: Edits, job: Job, feature: FrameFeature, image: MaskedPreview }
 struct Review {
@@ -334,14 +453,14 @@ enum LateReview { Cancel, Committed, Invalid }
 
 fn review_request(p: &Pending) -> bool {
     !p.release && matches!(p.action.as_str(), "review-area" | "reload" | "merge" |
-        "review-delete" | "review-unlink" | "review-clear-cache" | "confirm-review")
+        "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery" | "confirm-review")
 }
 
 #[derive(Default)]
 pub(super) struct VideoHost {
     context: Option<Context>, epoch: u64, view: Option<View>, baseline: Option<Edits>, dirty: bool,
     grant: Option<Grant>, bound: Vec<Grant>, review: Option<Review>, pending: Option<Pending>,
-    invalid_review_id: Option<u64>,
+    invalid_review_id: Option<u64>, review_evidence: Vec<ReviewEvidence>,
     fingerprint: Option<Fingerprint>, decode: Option<Decode>, retiring: Vec<VideoDecoder>,
     releases: VecDeque<Release>, preview_result: Option<PreviewResult>, revoke_needed: bool, export_uncertain: bool, faulted: bool, fault_write: bool,
     seek: Option<Seek>, paused: bool,
@@ -378,6 +497,31 @@ impl VideoHost {
         true
     }
 
+    // Only newly returned proposals from a verified ingest can be associated with
+    // its exact source and mask scope. Older or imported rows have no such proof.
+    fn remember_ingest(&mut self, p: &Pending, fresh: &View) {
+        let Some(job) = p.job.as_ref() else { return; };
+        let Some(old) = self.view.as_ref() else { return; };
+        let Some(grant) = self.grant.as_ref() else { return; };
+        let Some(interval) = supported_interval(&p.edits.clip_start, &p.edits.clip_end) else { return; };
+        if p.action != "ingest" || self.context.as_ref() != Some(&p.context) || self.epoch != p.epoch
+            || !job.valid(&p.context, grant, &p.edits, old) || !job.valid(&p.context, grant, &p.edits, fresh)
+            || fresh.observations.len() < old.observations.len()
+            || !old.observations.iter().zip(&fresh.observations).all(|(a,b)| a.title == b.title)
+        { return; }
+        let new = &fresh.observations[old.observations.len()..];
+        let Some(added) = fresh.extra.get("ingested").and_then(Value::as_u64) else { return; };
+        if new.len() as u64 > added || new.iter().any(|r| !view::hex(&r.title, 32))
+            || new.iter().enumerate().any(|(i,r)| fresh.observations[..old.observations.len()+i]
+                .iter().any(|p| p.title == r.title))
+            || self.review_evidence.len().saturating_add(new.len()) > 256
+        { return; }
+        for row in new {
+            self.review_evidence.push(ReviewEvidence { context:p.context.clone(), proposal:row.title.clone(),
+                clip:job.clip_id.clone(), digest:job.clip_sha256.clone(), interval, rect:job.rect, masks:job.masks.clone() });
+        }
+    }
+
     fn media_scope(&self, ui: &DeskWindow) -> Option<MediaScope> {
         let grant = self.grant.as_ref()?;
         let context = self.context.as_ref()?;
@@ -386,6 +530,7 @@ impl VideoHost {
         if Context::read(ui).as_ref() != Some(context) || grant.context != *context
             || row.title != grant.clip || row.clip_sha256 != grant.digest
             || clip.path != grant.path || edits.video_path != grant.path || mask_pending(&edits)
+            || supported_interval(&edits.clip_start, &edits.clip_end).is_none()
             || milliseconds(&clip.start) != milliseconds(&edits.clip_start)
             || milliseconds(&clip.end) != milliseconds(&edits.clip_end)
         { return None; }
@@ -588,6 +733,7 @@ impl VideoHost {
         self.grant = None; self.bound.clear(); self.view = None; self.last_frame = None;
         self.preview_result = None; self.seek = None; self.needs_enter = false;
         self.faulted = true; self.revoke_needed = true; self.refresh_after_release = None;
+        View::clear_recovery(ui);
         if let Some(base) = &self.baseline { self.dirty = !same_draft(base, &Edits::read(ui)); }
         self.clear_review(ui); Self::clear_preview(ui);
         let s = ui.global::<Studio>();
@@ -743,6 +889,18 @@ impl VideoHost {
                 "写入结果未知。请重新打开视频页以核对已保存状态。")
         });
     }
+    fn storage_details(context: &Context, st: &StorageReview) -> Option<Value> {
+        let mut details = json!({"game_id":context.game, "clip_id":st.clip, "path":st.path,
+            "index":st.index, "stage":st.stage});
+        if let Some(proof) = &st.recovery {
+            let map = details.as_object_mut()?;
+            map.insert("intent_id".into(), json!(proof.id));
+            map.insert("staging_path".into(), json!(proof.staging));
+            map.insert("intent_state".into(), json!(proof.state.wire()?));
+        }
+        Some(details)
+    }
+
     fn storage_challenge(v: &View, context: &Context, action: &str, value: &str,
                          previous: Option<&StorageReview>) -> Option<StorageReview> {
         if v.status_code != view::StatusCode::Confirm { return None; }
@@ -750,35 +908,58 @@ impl VideoHost {
         if c.len() != 3 { return None; }
         let kind = c.get("kind")?.as_str()?;
         let mapped = match kind { "review-delete" => "delete_source", "review-unlink" => "unlink_reference",
-            "review-clear-cache" => "clear_cache", _ => return None };
+            "review-clear-cache" => "clear_cache", "review-recovery" => "recovery", _ => return None };
         let token = c.get("token")?.as_str()?;
         let details = c.get("details")?.as_object()?;
-        if details.len() != 5 || !view::hex(token, 32) || details.get("game_id")?.as_str()? != context.game { return None; }
+        if !view::hex(token, 32) || details.get("game_id")?.as_str()? != context.game { return None; }
         let index = usize::try_from(details.get("index")?.as_u64()?).ok()?;
         let stage = u8::try_from(details.get("stage")?.as_u64()?).ok()?;
         let row = v.storage_items.get(index)?;
-        if usize::try_from(v.storage_index).ok()? != index || !view::storage_known(row)
+        if usize::try_from(v.storage_index).ok()? != index || !view::storage_identity(row)
             || details.get("clip_id")?.as_str()? != row.title || details.get("path")?.as_str()? != row.path
             || v.extra.get("review_stage")?.as_u64()? != u64::from(stage)
             || v.extra.get("review_kind")?.as_str()? != mapped
             || v.extra.get("review_token")?.as_str()? != token
             || v.extra.get("review_path")?.as_str()? != row.path { return None; }
-        match previous {
-            None if action == kind && stage == 1 && value == index.to_string() => {},
-            Some(old) if action == "confirm-review" && old.kind == "review-delete" && kind == old.kind
-                && old.stage == 1 && stage == 2 && old.token == value && token != old.token
-                && old.index == index && old.clip == row.title && old.path == row.path
-                && old.digest == row.clip_sha256 => {},
-            _ => return None,
-        }
-        Some(StorageReview { kind:kind.into(), clip:row.title.clone(), path:row.path.clone(), digest:row.clip_sha256.clone(),
-            index, stage, token:token.into() })
+        let recovery = if kind == "review-recovery" {
+            if details.len() != 8 || action != kind || stage != 1 || previous.is_some() { return None; }
+            let choice = v.recovery_choice()?;
+            let staging = details.get("staging_path")?.as_str()?;
+            if value != choice.id || details.get("intent_id")?.as_str()? != choice.id
+                || details.get("intent_state")?.as_str()? != choice.state.wire()?
+                || !recovery_paths(&row.path, staging) { return None; }
+            Some(RecoveryProof { id:choice.id.clone(), state:choice.state, staging:staging.into() })
+        } else {
+            if details.len() != 5 || !view::storage_known(row) || !v.cleanup_allowed() { return None; }
+            match previous {
+                None if action == kind && stage == 1 && value == index.to_string() => {},
+                Some(old) if action == "confirm-review" && old.kind == "review-delete" && kind == old.kind
+                    && old.stage == 1 && stage == 2 && old.token == value && token != old.token
+                    && old.index == index && old.clip == row.title && old.path == row.path
+                    && old.digest == row.clip_sha256 => {},
+                _ => return None,
+            }
+            None
+        };
+        let st = StorageReview { kind:kind.into(), clip:row.title.clone(), path:row.path.clone(),
+            digest:row.clip_sha256.clone(), index, stage, token:token.into(), recovery };
+        (Self::storage_details(context, &st).as_ref() == Some(&Value::Object(details.clone()))).then_some(st)
     }
+
     fn write_ack(p: &Pending, v: &View) -> bool {
         if p.action == "add-clips" {
             return p.batch.as_ref().is_some_and(|c| batch_ack(c, v));
         }
         if let Some(old) = &p.storage_review {
+            if old.kind == "review-recovery" {
+                let row = v.storage_items.get(old.index);
+                return old.stage == 1 && old.recovery.is_some() && v.status_code == view::StatusCode::Saved
+                    && v.extra.get("confirmation").is_none()
+                    && v.extra.get("review_stage").and_then(Value::as_u64) == Some(0)
+                    && v.storage_index == i32::try_from(old.index).unwrap_or(-1)
+                    && row.is_some_and(|r| r.title == old.clip && r.path == old.path && r.clip_sha256 == old.digest)
+                    && v.cleanup_allowed();
+            }
             if old.kind == "review-delete" && old.stage == 1 {
                 return v.status_code == view::StatusCode::Confirm
                     && Self::storage_challenge(v, &p.context, &p.action, &p.value, Some(old)).is_some();
@@ -801,6 +982,7 @@ impl VideoHost {
         v.status_code == view::StatusCode::Saved
     }
     fn mark_committed(&mut self, p: &Pending) {
+        if p.storage_review.is_some() { return; }
         let Some(base) = self.baseline.as_mut() else { return; };
         let e = &p.edits;
         match p.action.as_str() {
@@ -916,6 +1098,7 @@ impl VideoHost {
     }
 
     pub(super) fn reset(&mut self, ui: &DeskWindow) {
+        View::clear_recovery(ui);
         self.epoch = self.epoch.wrapping_add(1);
         self.refresh_after_release = None;
         self.stop_size(); self.stop_playback(ui, 0);
@@ -1304,13 +1487,20 @@ impl VideoHost {
                 self.clear_review(ui); interval_error(ui); return true;
             }
             let valid = matches!(r.kind.as_str(), "review-area" | "reload" | "merge" |
-                "review-delete" | "review-unlink" | "review-clear-cache")
+                "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery")
                 && r.token == value && r.epoch == self.epoch && self.context.as_ref() == Some(&r.context)
                 && r.edits == Edits::read(ui)
                 && (r.trusted_sha.is_none() || (ui.global::<Studio>().get_v_trust_import()
                     && self.trust_path.as_ref() == Some(&r.edits.transfer_path)))
-                && r.storage.as_ref().map_or(true, |st| self.view.as_ref()
-                    .is_some_and(|v| Self::storage_current(v, &r.context, st)));
+                && r.storage.as_ref().map_or(!matches!(r.kind.as_str(), "review-delete" | "review-unlink" |
+                    "review-clear-cache" | "review-recovery"), |st| self.view.as_ref()
+                    .is_some_and(|v| Self::storage_current(v, &r.context, st)
+                        && ui.global::<Studio>().get_v_storage_index() == v.storage_index
+                        && st.recovery.as_ref().map_or(true, |proof| {
+                            let s = ui.global::<Studio>();
+                            !s.get_v_recovery_manual() && s.get_v_recovery_id().to_string() == proof.id
+                                && s.get_v_recovery_state().to_string().as_str() == proof.state.wire().unwrap_or("")
+                        })));
             if !valid {
                 self.release(r.context, r.epoch, r.edits, "cancel-review", r.token);
                 self.clear_review(ui); Self::error(ui); return true;
@@ -1358,12 +1548,22 @@ impl VideoHost {
                 let index = usize::try_from(v.storage_index).ok();
                 let allowed = match action { "review-unlink" => v.can_unlink,
                     "review-clear-cache" => v.can_clear_cache, _ => v.can_delete_original };
-                if !allowed || (action == "review-delete" && (v.manual_recovery_required || !v.storage_recoveries.is_empty()))
+                if !allowed || !v.cleanup_allowed()
                     || !index.is_some_and(|i| value == i.to_string()
                     && v.storage_items.get(i).is_some_and(view::storage_known))
                     || ui.global::<Studio>().get_v_storage_index() != v.storage_index {
                     Self::error(ui); return true;
                 }
+                let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
+            }
+            "review-recovery" => {
+                let Some(v) = self.view.as_ref() else { Self::error(ui); return true; };
+                let Some(choice) = v.recovery_choice() else { Self::error(ui); return true; };
+                let s = ui.global::<Studio>();
+                if value != choice.id || s.get_v_recovery_id().to_string() != choice.id
+                    || s.get_v_recovery_state().to_string().as_str() != choice.state.wire().unwrap_or("")
+                    || s.get_v_recovery_manual() || s.get_v_storage_index() != v.storage_index
+                { Self::error(ui); return true; }
                 let _ = self.submit(ui, worker, action, value, json!({}), false, None, None);
             }
             "seek" => {
@@ -1423,6 +1623,25 @@ impl VideoHost {
                     || self.trust_path.as_ref() != Some(&Edits::read(ui).transfer_path)) {
                     Self::error(ui); return true;
                 }
+                if matches!(action, "analyze" | "save-annotation" | "confirm-observation")
+                    && !self.media_scope(ui).is_some_and(|_| self.view.as_ref().is_some_and(|v| v.region_authorized))
+                { source_review_notice(ui); return true; }
+                if matches!(action, "confirm-observation" | "reject-observation") {
+                    let selected = self.view.as_ref().is_some_and(|v| {
+                        usize::try_from(v.observation_index).ok().is_some_and(|i|
+                            value == i.to_string() && v.observations.get(i).is_some_and(|r| view::hex(&r.title, 32))
+                                && ui.global::<Studio>().get_v_observation_index() == v.observation_index)
+                    });
+                    if !selected { Self::error(ui); return true; }
+                    if action == "confirm-observation" {
+                        let proven = self.grant.as_ref().zip(self.view.as_ref()).is_some_and(|(grant, v)| {
+                            usize::try_from(v.observation_index).ok().and_then(|i| v.observations.get(i))
+                                .is_some_and(|row| self.review_evidence.iter().any(|e|
+                                    e.matches(&row.title, grant, &Edits::read(ui), v)))
+                        });
+                        if !proven { evidence_notice(ui); return true; }
+                    }
+                }
                 if action == "analyze" {
                     let edits = Edits::read(ui);
                     if supported_interval(&edits.clip_start, &edits.clip_end).is_none() {
@@ -1449,11 +1668,19 @@ impl VideoHost {
     fn storage_current(v: &View, ctx: &Context, st: &StorageReview) -> bool {
         let Some(row) = v.storage_items.get(st.index) else { return false; };
         let mapped = match st.kind.as_str() { "review-delete" => "delete_source",
-            "review-unlink" => "unlink_reference", "review-clear-cache" => "clear_cache", _ => return false };
-        view::storage_known(row) && usize::try_from(v.storage_index).ok() == Some(st.index)
+            "review-unlink" => "unlink_reference", "review-clear-cache" => "clear_cache",
+            "review-recovery" => "recovery", _ => return false };
+        let eligible = if let Some(proof) = &st.recovery {
+            st.kind == "review-recovery" && st.stage == 1 && recovery_paths(&st.path, &proof.staging)
+                && v.recovery_choice().is_some_and(|r| r.id == proof.id && r.state == proof.state)
+        } else { st.kind != "review-recovery" && v.cleanup_allowed() && view::storage_known(row) };
+        eligible && view::storage_identity(row) && usize::try_from(v.storage_index).ok() == Some(st.index)
             && row.title == st.clip && row.path == st.path && row.clip_sha256 == st.digest
-            && v.extra.get("confirmation") == Some(&json!({"kind":st.kind, "token":st.token,
-                "details":{"game_id":ctx.game, "clip_id":st.clip, "path":st.path, "index":st.index, "stage":st.stage}}))
+            && v.extra.get("confirmation").is_some_and(|c| {
+                c.as_object().is_some_and(|o| o.len() == 3) && c.get("kind").and_then(Value::as_str) == Some(st.kind.as_str())
+                    && c.get("token").and_then(Value::as_str) == Some(st.token.as_str())
+                    && c.get("details").cloned() == Self::storage_details(ctx, st)
+            })
             && v.extra.get("review_stage").and_then(Value::as_u64) == Some(u64::from(st.stage))
             && v.extra.get("review_kind").and_then(Value::as_str) == Some(mapped)
             && v.extra.get("review_token").and_then(Value::as_str) == Some(st.token.as_str())
@@ -1489,12 +1716,19 @@ impl VideoHost {
             let Some(ctx) = self.context.clone() else { self.revoke_needed = true; return; };
             let kind = c.get("kind").and_then(Value::as_str).unwrap_or("");
             let token = c.get("token").and_then(Value::as_str).unwrap_or("");
-            if matches!(kind, "review-delete" | "review-unlink" | "review-clear-cache") {
+            if matches!(kind, "review-delete" | "review-unlink" | "review-clear-cache" | "review-recovery") {
                 if let Some(st) = Self::storage_challenge(v, &ctx, &p.action, &p.value, p.storage_review.as_ref()) {
-                    let mapped = match kind { "review-delete" => "delete_source", "review-unlink" => "unlink_reference", _ => "clear_cache" };
+                    let mapped = match kind { "review-delete" => "delete_source", "review-unlink" => "unlink_reference",
+                        "review-recovery" => "recovery", _ => "clear_cache" };
                     s.set_v_review_kind(mapped.into()); s.set_v_review_token(st.token.as_str().into());
-                    s.set_v_review_path(st.path.as_str().into()); s.set_v_review_stage(i32::from(st.stage));
-                    s.set_v_review_detail(v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("").into());
+                    // The panel requires a nonempty review path but displays recovery paths only in the detail.
+                    s.set_v_review_path(st.path.as_str().into());
+                    s.set_v_review_stage(i32::from(st.stage));
+                    let detail = if kind == "review-recovery" {
+                        let Some(detail) = recovery_detail(ui, &st) else { self.revoke_needed = true; return; };
+                        detail
+                    } else { v.extra.get("review_detail").and_then(Value::as_str).unwrap_or("").to_owned() };
+                    s.set_v_review_detail(detail.into());
                     s.set_v_review_response(s.get_v_review_response().wrapping_add(1));
                     self.review = Some(Review { token:st.token.clone(), kind:st.kind.clone(), edits:Edits::read(ui),
                         context:ctx, epoch:self.epoch, trusted_sha:None, storage:Some(st) });
@@ -1647,6 +1881,17 @@ impl VideoHost {
                         self.uncertain_write(ui, &p);
                     } else { Self::error(ui); }
                     self.revoke_needed = true;
+                } else if let Some(code) = v.as_ref().map(|v| v.status_code).filter(|code|
+                    matches!(code, view::StatusCode::CommittedStageRetained | view::StatusCode::RecoveryRequired |
+                        view::StatusCode::Unbound | view::StatusCode::ExportUnbound)) {
+                    // A committed change and an uncertain recovery require different notices.
+                    // Neither permits an automatic retry or further cleanup.
+                    if p.write { self.uncertain_write(ui, &p); }
+                    self.fault_write = true;
+                    self.revoke_needed = true;
+                    if p.write || matches!(code, view::StatusCode::CommittedStageRetained | view::StatusCode::RecoveryRequired) {
+                        recovery_notice(ui, code);
+                    } else { Self::error(ui); }
                 } else if self.revoke_needed && p.write {
                     self.uncertain_write(ui, &p);
                 } else if v.as_ref().is_some_and(|v| (v.extra.contains_key("size_job") && p.action != "read-size")
@@ -1685,7 +1930,7 @@ impl VideoHost {
                             self.mark_committed(&p);
                             self.accept_view(ui, v, &p);
                             if p.storage_review.as_ref().is_some_and(|r|
-                                matches!(r.kind.as_str(), "review-delete" | "review-unlink")) {
+                                matches!(r.kind.as_str(), "review-delete" | "review-unlink" | "review-recovery")) {
                                 self.bound.clear(); self.grant = None; self.last_frame = None;
                                 Self::clear_preview(ui);
                             }
@@ -1707,11 +1952,12 @@ impl VideoHost {
                         if p.write && !(p.storage_review.as_ref().is_some_and(|r| r.kind == "review-delete" && r.stage == 1)) {
                             self.mark_committed(&p);
                         }
+                        if p.action == "ingest" { self.remember_ingest(&p, &v); }
                         self.accept_view(ui, &v, &p);
                         if p.action == "add-clips" { self.finish_batch(ui, &p, &v); }
                         if p.action == "add-mask" { self.finish_mask(ui, &p); }
                         if p.storage_review.as_ref().is_some_and(|r|
-                            matches!(r.kind.as_str(), "review-delete" | "review-unlink")
+                            matches!(r.kind.as_str(), "review-delete" | "review-unlink" | "review-recovery")
                             && !(r.kind == "review-delete" && r.stage == 1)) {
                             self.bound.clear(); self.grant = None; self.last_frame = None; Self::clear_preview(ui);
                         }
@@ -1996,6 +2242,114 @@ mod tests {
         View::parse(storage_value(stage, token)).unwrap()
     }
 
+    fn recovery_fixture() -> Value {
+        let token = "c".repeat(32);
+        let path = if cfg!(windows) { r"C:\local\clip.mp4" } else { "/local/clip.mp4" };
+        let staging = if cfg!(windows) { r"C:\local\.stage.tmp" } else { "/local/.stage.tmp" };
+        let mut value = storage_value(1, &token);
+        value["clips"][0]["path"] = json!(path);
+        value["storage_items"][0]["path"] = json!(path);
+        value["storage_items"][0]["size"] = json!("Unknown");
+        value["storage_items"][0]["references"] = json!("Unknown");
+        value["storage_recoveries"] = json!([{"id":"d".repeat(32),"state":"staged"}]);
+        value["review_kind"] = json!("recovery");
+        value["review_path"] = json!(path);
+        value["confirmation"] = json!({"kind":"review-recovery","token":token,"details":{
+            "game_id":"b".repeat(32),"clip_id":"a".repeat(32),"path":path,"index":0,"stage":1,
+            "intent_id":"d".repeat(32),"staging_path":staging,"intent_state":"staged"
+        }});
+        value
+    }
+
+    #[test]
+    fn review_evidence_requires_matching_source_scope_and_live_authority() {
+        let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
+        let grant = Grant { context:ctx.clone(), clip:"a".repeat(32), digest:"e".repeat(64), path:"/local/clip.mp4".into() };
+        let evidence = ReviewEvidence { context:ctx, proposal:"c".repeat(32), clip:grant.clip.clone(),
+            digest:grant.digest.clone(), interval:(0,1000), rect:[0,0,10,10], masks:vec![] };
+        let edits = Edits { clip_start:"0".into(), clip_end:"1000".into(), region_left:"0".into(),
+            region_top:"0".into(), region_right:"10".into(), region_bottom:"10".into(), ..Edits::default() };
+        let mut view = storage_fixture(1, &"c".repeat(32));
+        view.region_authorized = true;
+        assert!(evidence.matches(&"c".repeat(32), &grant, &edits, &view));
+        assert!(!evidence.matches(&"d".repeat(32), &grant, &edits, &view));
+        let mut other = grant.clone(); other.clip = "d".repeat(32);
+        assert!(!evidence.matches(&"c".repeat(32), &other, &edits, &view));
+        other = grant.clone(); other.digest = "f".repeat(64);
+        assert!(!evidence.matches(&"c".repeat(32), &other, &edits, &view));
+        let mut changed = edits.clone(); changed.region_right = "9".into();
+        assert!(!evidence.matches(&"c".repeat(32), &grant, &changed, &view));
+        changed = edits.clone(); changed.clip_end = "999".into();
+        assert!(!evidence.matches(&"c".repeat(32), &grant, &changed, &view));
+        view.region_authorized = false;
+        assert!(!evidence.matches(&"c".repeat(32), &grant, &edits, &view));
+    }
+
+    #[test]
+    fn recovery_requires_exact_owned_selection_and_distinct_local_paths() {
+        let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
+        let id = "d".repeat(32);
+        let value = recovery_fixture();
+        let v = View::parse(value.clone()).unwrap();
+        // Unknown file size and references do not authorize cleanup, but can be reviewed.
+        assert!(!view::storage_known(&v.storage_items[0]));
+        assert!(!v.cleanup_allowed());
+        assert_eq!(v.recovery_choice().map(|r| r.id.as_str()), Some(id.as_str()));
+        let st = VideoHost::storage_challenge(&v, &ctx, "review-recovery", &id, None).unwrap();
+        assert!(VideoHost::storage_current(&v, &ctx, &st));
+        assert!(VideoHost::storage_challenge(&v, &ctx, "review-recovery", &"e".repeat(32), None).is_none());
+        assert!(VideoHost::storage_challenge(&v, &ctx, "review-recovery", &id, Some(&st)).is_none());
+        for (field, wrong) in [
+            ("intent_id", json!("e".repeat(32))), ("intent_state", json!("committed")),
+            ("staging_path", json!("relative.tmp")), ("stage", json!(2)),
+            ("clip_id", json!("e".repeat(32))), ("index", json!(1)),
+        ] {
+            let mut bad = value.clone(); bad["confirmation"]["details"][field] = wrong;
+            let bad = View::parse(bad).unwrap();
+            assert!(VideoHost::storage_challenge(&bad, &ctx, "review-recovery", &id, None).is_none());
+            assert!(!VideoHost::storage_current(&bad, &ctx, &st));
+        }
+        let mut same = value.clone();
+        same["confirmation"]["details"]["staging_path"] = same["review_path"].clone();
+        assert!(VideoHost::storage_challenge(&View::parse(same).unwrap(), &ctx, "review-recovery", &id, None).is_none());
+        let mut extra = value.clone(); extra["confirmation"]["details"]["unexpected"] = json!(true);
+        assert!(VideoHost::storage_challenge(&View::parse(extra).unwrap(), &ctx, "review-recovery", &id, None).is_none());
+        let mut manual = value.clone(); manual["manual_recovery_required"] = json!(true);
+        let manual = View::parse(manual).unwrap();
+        assert!(manual.recovery_manual() && !manual.cleanup_allowed());
+        assert!(VideoHost::storage_challenge(&manual, &ctx, "review-recovery", &id, None).is_none());
+        let mut unknown = value; unknown["storage_recoveries"][0]["state"] = json!("committed");
+        let unknown = View::parse(unknown).unwrap();
+        assert!(unknown.recovery_manual() && unknown.recovery_choice().is_none());
+        assert!(VideoHost::storage_challenge(&unknown, &ctx, "review-recovery", &id, None).is_none());
+    }
+
+    #[test]
+    fn recovery_ack_requires_saved_and_no_remaining_intent() {
+        let ctx = Context { root:"/local".into(), index:0, game:"b".repeat(32) };
+        let id = "d".repeat(32);
+        let value = recovery_fixture();
+        let v = View::parse(value.clone()).unwrap();
+        let st = VideoHost::storage_challenge(&v, &ctx, "review-recovery", &id, None).unwrap();
+        let mut p = pending_review("confirm-review", true);
+        p.storage_review = Some(st);
+        assert!(!VideoHost::write_ack(&p, &v));
+        let mut saved = value;
+        saved.as_object_mut().unwrap().remove("confirmation");
+        saved["status_code"] = json!("saved");
+        saved["review_stage"] = json!(0);
+        saved["review_kind"] = json!("");
+        saved["review_token"] = json!("");
+        saved["review_path"] = json!("");
+        saved["storage_recoveries"] = json!([]);
+        assert!(VideoHost::write_ack(&p, &View::parse(saved.clone()).unwrap()));
+        saved["status_code"] = json!("committed_stage_retained");
+        assert!(!VideoHost::write_ack(&p, &View::parse(saved.clone()).unwrap()));
+        saved["status_code"] = json!("saved");
+        saved["storage_recoveries"] = json!([{"id":id,"state":"staged"}]);
+        assert!(!VideoHost::write_ack(&p, &View::parse(saved).unwrap()));
+    }
+
     #[test]
     fn release_refresh_restores_capabilities_without_replacing_the_view() {
         let mut old = storage_fixture(1, &"c".repeat(32));
@@ -2098,7 +2452,7 @@ mod tests {
     #[test]
     fn focus_loss_invalidates_only_review_requests() {
         for action in ["review-area", "reload", "merge", "review-delete", "review-unlink",
-            "review-clear-cache", "confirm-review"] {
+            "review-clear-cache", "review-recovery", "confirm-review"] {
             assert!(review_request(&pending_review(action, false)));
             assert!(review_request(&pending_review(action, true)));
         }

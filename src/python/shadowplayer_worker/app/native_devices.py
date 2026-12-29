@@ -4,6 +4,7 @@ OpenAI-Codex_Inputs
 OpenAI-Codex_ControlMap
 OpenAI-Codex_CalibRuntime
 OpenAI-Codex_SourceCode02
+OpenAI-Codex_DeviceOverlapV
 """
 
 from __future__ import annotations
@@ -70,6 +71,15 @@ def _binding(index, slot, control, *buttons, calibration=None):
         JOYSTICK_SOURCES[index - 4], slot, axis, calibration=calibration,
         left_button=left, right_button=right, use_pov=use_pov,
     )
+
+
+def _control_key(binding):
+    # Calibration and button direction do not change the physical control.
+    if binding.axis is not None:
+        return binding.slot, "axis", binding.axis
+    if binding.use_pov:
+        return binding.slot, "pov"
+    return binding.slot, "buttons", *sorted((binding.left_button, binding.right_button))
 
 
 class NativeDevices:
@@ -154,6 +164,7 @@ class NativeDevices:
             raise ValueError("invalid_device_request")
         bindings = []
         seen = set()
+        controls = set()
         for entry in params["bindings"]:
             if type(entry) is not list or len(entry) not in (3, 5, 10):
                 raise ValueError("invalid_device_request")
@@ -161,9 +172,11 @@ class NativeDevices:
                 index, binding = _binding(*entry[:3], calibration=_axis_calibration(entry[3:]))
             else:
                 index, binding = _binding(*entry)
-            if index in seen or not selected & (1 << index):
+            key = _control_key(binding)
+            if index in seen or not selected & (1 << index) or key in controls:
                 raise ValueError("invalid_device_request")
             seen.add(index)
+            controls.add(key)
             bindings.append((index, binding))
         expected = {i for i in range(4, len(SUPPORTED_SOURCES)) if selected & (1 << i)}
         if not params["focused"] or not expected:

@@ -149,6 +149,10 @@ jobs:
             'src/rust/desktop/examples/support/video_journey.rs',
             'tests/python/integration/verify_journey_video.py',
             'tests/python/integration/test_verify_journey_video.py',
+            # OpenAI-Codex_EditorGateV: require the hosted editor journey inputs.
+            'src/rust/desktop/examples/support/editor_journey.rs',
+            'tests/python/integration/verify_journey_editor.py',
+            'tests/python/integration/test_verify_journey_editor.py',
             'packaging/windows/beta/ShadowPlayer.spec',
             'packaging/windows/beta/validate_bundle.py',
             'packaging/windows/beta/stage_bundle.py',

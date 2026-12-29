@@ -3,6 +3,7 @@
 OpenAI-Codex_KnowledgeService53
 OpenAI-Codex_SourceCode03
 OpenAI-Codex_KnowledgeFixR
+OpenAI-Codex_StepsServiceV
 """
 
 import copy
@@ -66,6 +67,27 @@ class FakeRepository:
         if path in self.files:
             raise FileExistsError("private detail")
         self.files[path] = bytes(data)
+
+
+class ChangeRepository(FakeRepository):
+    """Bounded synthetic audit projection, separate from document contents."""
+
+    def __init__(self):
+        super().__init__()
+        self.changes = {}
+        self.change_reads = []
+        self.change_error = False
+        self.change_override = None
+
+    def document_steps(self, game_id, *, before_seq=None, limit=20):
+        self.change_reads.append((game_id, before_seq, limit))
+        if self.change_error:
+            raise OSError("private fixture detail")
+        if self.change_override is not None:
+            return self.change_override
+        entries = [item for item in self.changes.get(game_id, [])
+                   if before_seq is None or item["seq"] < before_seq]
+        return {"items": copy.deepcopy(entries[:limit]), "has_more": len(entries) > limit}
 
 
 class NativeKnowledgeTests(unittest.TestCase):
@@ -174,6 +196,47 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.call("section", "2")
         self.create_record("Catalogue card", effect="Effect", trigger="On draw")
         self.assertEqual(self.call("refresh")["rows"][0]["title"], "Catalogue card")
+
+    def test_active_profile_status_is_localized_and_changes_only_on_confirm(self):
+        self.create_game("Game")
+        self.call("section", "1")
+        self.call("new-profile")
+        self.confirm(self.call("save", edits={"profile-name": "First"}))
+        self.call("profiles")
+        first = self.call("refresh")["rows"][0]["id"]
+        self.call("copy-profile", first)
+        self.confirm(self.call("save", edits={"profile-name": "Second"}))
+        self.call("profiles")
+        profiles = {row["title"]: row["id"] for row in self.call("refresh")["rows"]}
+        self.assertEqual(profiles["First"], first)
+        second = profiles["Second"]
+        self.assertNotEqual(first, second)
+        labels = ("Active profile", "Active profile", "使用中", "已啟用", "使用中")
+
+        def check_status(active):
+            for language, label in zip(LANGUAGES, labels):
+                with self.subTest(language=language, active=active):
+                    self.language = language
+                    rows = self.call("refresh")["rows"]
+                    self.assertEqual({row["id"]: row["detail"] for row in rows},
+                                     {first: label if active == first else "",
+                                      second: label if active == second else ""})
+
+        check_status(first)
+        writes = list(self.repo.writes)
+        review = self.call("use-profile", second)
+        self.assertTrue(review["can_confirm"])
+        check_status(first)
+        self.call("cancel-review")
+        check_status(first)
+        self.assertEqual(self.repo.writes, writes)
+        self.confirm(self.call("use-profile", second))
+        self.call("profiles")
+        check_status(second)
+        self.assertEqual(len(self.repo.writes), len(writes) + 1)
+        self.language = "en-US"
+        history = self.call("section", "4")["steps"]
+        self.assertEqual(history[0]["title"], "Select active profile")
 
     def test_profiles_copy_and_conflicts(self):
         self.create_game("Game")
@@ -474,6 +537,151 @@ class NativeKnowledgeTests(unittest.TestCase):
         self.assertFalse(knowledge._step_subject("create-field", 0, "bad.field"))
         self.assertFalse(knowledge._step_subject("save", 2, "../card"))
         self.assertEqual(len(self.repo.writes), count)
+
+
+    def test_changes_are_readonly_bounded_and_game_scoped(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game A")
+        other = self.create_game("Game B")
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "knowledge" if n % 2 else "video",
+             "revision": n, "action": "save" if n % 2 else "review"}
+            for n in range(43, 0, -1)]
+        self.repo.changes[other] = [
+            {"seq": 100, "domain": "video", "revision": 1, "action": "add-clip"}]
+        self.call("game", game)
+        writes = list(self.repo.writes)
+        first = self.call("section", "5")
+        self.assertEqual((first["section"], first["view"], first["page"]), (5, 0, 0))
+        self.assertEqual(first["game_id"], game)
+        self.assertEqual([int(s["id"]) for s in first["steps"]], list(range(43, 23, -1)))
+        self.assertEqual(first["steps"][0]["title"], "#43 · Knowledge")
+        self.assertEqual(first["steps"][1]["detail"], "Reviewed video · Revision 42")
+        self.assertTrue(first["more"])
+        for key in ("rows", "fields", "review_lines"):
+            self.assertEqual(first[key], [])
+        for key in ("selected_id", "selected_step", "transfer_path", "review_id"):
+            self.assertEqual(first[key], "")
+        for key in ("editing", "dirty", "can_save", "can_delete", "reviewing", "can_confirm"):
+            self.assertFalse(first[key])
+        second = self.call("page", "1")
+        third = self.call("page", "2")
+        self.assertEqual([int(s["id"]) for s in second["steps"]], list(range(23, 3, -1)))
+        self.assertEqual([int(s["id"]) for s in third["steps"]], [3, 2, 1])
+        self.assertFalse(third["more"])
+        self.assertEqual(self.call("page", "1")["steps"], second["steps"])
+        self.assertEqual(self.call("section", "5")["steps"], first["steps"])
+        self.assertEqual(self.repo.writes, writes)
+        self.assertIn((game, 24, 20), self.repo.change_reads)
+        self.assertIn((game, 4, 20), self.repo.change_reads)
+        self.assertTrue(all(call[0] == game for call in self.repo.change_reads))
+        self.assertEqual(self.call("game", other)["section"], 0)
+        self.assertEqual([s["id"] for s in self.call("section", "5")["steps"]], ["100"])
+        self.assertEqual(self.repo.writes, writes)
+
+    def test_changes_reject_mutations_dirty_drafts_and_stale_cursors(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        self.repo.changes[game] = [
+            {"seq": n, "domain": "knowledge", "revision": n, "action": "save"}
+            for n in range(22, 0, -1)]
+        self.call("new")
+        dirty = self.call("edit", edits={"name": "Unfinished"})
+        self.assertTrue(dirty["dirty"])
+        self.assertEqual(self.call("section", "5")["section"], 0)
+        self.assertTrue(self.call("refresh")["dirty"])
+        self.call("discard")
+        first = self.call("section", "5")
+        writes = list(self.repo.writes)
+        for action, value in (("select-step", "1"), ("review-restore", "1"),
+                              ("save", ""), ("new", ""), ("select", "1"),
+                              ("confirm", "1")):
+            with self.subTest(action=action):
+                result = self.call(action, value)
+                self.assertFalse(result["reviewing"])
+                self.assertFalse(result["can_save"])
+                self.assertEqual(result["selected_step"], "")
+                self.assertEqual(self.repo.writes, writes)
+        self.repo.changes[game].insert(0, {"seq": 23, "domain": "video",
+                                           "revision": 1, "action": "changed"})
+        stale = self.call("page", "1")
+        self.assertEqual(stale["page"], 0)
+        self.assertEqual(stale["steps"][0]["id"], "23")
+        self.assertEqual(stale["notice"], knowledge._t(self.language, "stale"))
+        self.assertNotEqual(stale["steps"], first["steps"])
+        self.assertEqual(self.call("page", "2")["steps"], [])
+        self.assertEqual(self.call("section", "5")["steps"][0]["id"], "23")
+        self.repo.change_error = True
+        failed = self.call("page", "1")
+        self.assertEqual((failed["game_id"], failed["steps"], failed["games"]), ("", [], []))
+        self.assertNotIn("private", failed["notice"])
+        self.assertEqual(self.repo.writes, writes)
+        self.repo.change_error = False
+        self.assertEqual(self.call("section", "5")["steps"][0]["id"], "23")
+
+    def test_changes_validate_projection_and_localize_without_private_values(self):
+        self.repo = ChangeRepository()
+        game = self.create_game("Game")
+        self.repo.changes[game] = [
+            {"seq": 2, "domain": "video", "revision": 3, "action": "add-clips"},
+            {"seq": 1, "domain": "knowledge", "revision": 1, "action": "create-game"}]
+        for language in LANGUAGES:
+            self.language = language
+            result = self.call("section", "5")
+            self.assertEqual([row["id"] for row in result["steps"]], ["2", "1"])
+            self.assertIn(knowledge._CHANGE_LABELS["add-clips"][LANGUAGES.index(language)],
+                          result["steps"][0]["detail"])
+            self.assertIn(knowledge._t(language, "change-revision"), result["steps"][0]["detail"])
+        valid = {"seq": 2, "domain": "video", "revision": 1, "action": "review"}
+        for invalid in (dict(valid, seq=True), dict(valid, revision=0),
+                        dict(valid, action="private path"), dict(valid, action="save"),
+                        dict(valid, domain="knowledge"), dict(valid, extra="private")):
+            with self.subTest(invalid=invalid):
+                self.repo.change_override = {"items": [invalid], "has_more": False}
+                result = self.call("section", "5")
+                self.assertEqual(result["steps"], [])
+                self.assertNotIn("private", result["notice"])
+        self.repo.change_override = {"items": [valid, valid], "has_more": False}
+        self.assertEqual(self.call("section", "5")["steps"], [])
+
+    def test_changes_read_real_v2_and_v3_without_migrating_on_read(self):
+        import tempfile
+        from shadowplayer_worker.workspace import learning_store_v2 as store
+        from shadowplayer_worker.workspace.studio_repository import StudioRepository
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = StudioRepository(root, registered_roots=(root,))
+            game = repo.create_game("Synthetic")
+            db = store._connection()
+            try:
+                store._install(db, game)
+                legacy = store.LearningStore(db, game)
+                legacy.add("session", {"role": "studio-game", "name": "Synthetic"})
+                encoded = store._encode({"synthetic": 1})
+                db.execute("INSERT INTO user_documents VALUES (?,?,?,?)",
+                           ("video", 1, "Video review", encoded))
+                db.execute("INSERT INTO changes(entity,entity_id,revision,before_value,after_value) "
+                           "VALUES ('document',2,1,NULL,?)",
+                           (store._document_encoded("video", 1, "Video review", encoded),))
+                raw = legacy.to_bytes()
+            finally:
+                db.close()
+            path = repo._path(game)
+            path.write_bytes(raw)
+            self.assertEqual(raw[60:64], b"\x00\x00\x00\x02")
+            self.repo = repo
+            self.call("game", game)
+            result = self.call("section", "5")
+            self.assertEqual(result["steps"][0]["detail"], "Reviewed video · Revision 1")
+            self.assertEqual(path.read_bytes(), raw)
+            repo.write(game, "video", 1, {"synthetic": 2}, "video:add-clip")
+            upgraded = path.read_bytes()
+            self.assertEqual(upgraded[60:64], b"\x00\x00\x00\x03")
+            result = self.call("refresh")
+            self.assertEqual([row["detail"] for row in result["steps"]],
+                             ["Added clip · Revision 2", "Reviewed video · Revision 1"])
+            self.assertEqual(path.read_bytes(), upgraded)
 
 
 if __name__ == "__main__":

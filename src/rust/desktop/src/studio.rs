@@ -2,6 +2,7 @@
 //! OpenAI-Codex_StudioRust56
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_BatchShell52
+//! OpenAI-Codex_RecordsReasonV
 
 use crate::{messages::tr, worker::Worker, Desk, DeskWindow, Studio as StudioState};
 use serde::Deserialize;
@@ -225,7 +226,7 @@ impl RecordsPaths {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Records {
     source: String, destination: String, source_version: u8, game_id: String,
@@ -267,6 +268,36 @@ fn records_saved(reply: &RecordsSaved, preview: &RecordsPreview) -> bool {
         && reply.records.bytes == preview.records.bytes && reply.records.sha256 == preview.records.sha256
 }
 
+// Explain why a preview cannot create a copy without granting a new ticket.
+fn records_readonly_reason(lang: i32, r: &Records) -> slint::SharedString {
+    let words = if r.records == 0 {
+        ["The source has no records. Select a source with records and preview again.",
+         "The source has no records. Select a source with records and preview again.",
+         "來源沒有記錄。請選取含記錄的來源並重新預覽。",
+         "來源沒有記錄。請選取含記錄的來源並重新預覽。",
+         "来源没有记录。请选择含记录的来源并重新预览。"]
+    } else if r.bytes > 4 * 1024 * 1024 {
+        ["The JSONL exceeds the 4 MiB editing limit. Select a smaller source and preview again.",
+         "The JSONL exceeds the 4 MiB editing limit. Select a smaller source and preview again.",
+         "JSONL 超過 4 MiB 編輯上限。請選取較小的來源並重新預覽。",
+         "JSONL 超過 4 MiB 編輯上限。請選取較小的來源並重新預覽。",
+         "JSONL 超过 4 MiB 编辑上限。请选择较小的来源并重新预览。"]
+    } else if r.destination.is_empty() {
+        ["No destination was selected. Choose a new JSONL destination and preview again.",
+         "No destination was selected. Choose a new JSONL destination and preview again.",
+         "尚未指定目的地。請選取新的 JSONL 目的地並重新預覽。",
+         "尚未指定目的地。請選取新的 JSONL 目的地並重新預覽。",
+         "尚未指定目标。请选择新的 JSONL 目标并重新预览。"]
+    } else {
+        ["The export did not pass the editing checks. Review the source records and destination before previewing again.",
+         "The export did not pass the editing checks. Review the source records and destination before previewing again.",
+         "匯出內容未通過編輯檢查。請核對來源記錄及目的地，再重新預覽。",
+         "匯出內容未通過編輯檢查。請核對來源記錄及目的地，再重新預覽。",
+         "导出内容未通过编辑检查。请核对来源记录及目标，再重新预览。"]
+    };
+    tr(lang, words[0], words[1], words[2], words[3], words[4])
+}
+
 // Record labels are shown verbatim after validation. No payload, history or
 // training authorization is included in this independent JSONL copy.
 fn records_detail(lang: i32, r: &Records) -> slint::SharedString {
@@ -279,12 +310,17 @@ fn records_detail(lang: i32, r: &Records) -> slint::SharedString {
         tr(lang, "Confirm to create a new file", "Confirm to create a new file",
             "確認後建立新檔", "確認後建立新檔", "确认后创建新文件")
     };
-    tr(lang,
+    let detail = tr(lang,
         &format!("{mode} · v{version} · {count} records · {bytes} bytes\nDestination: {target}\n{preview}\nRecords only. No full history or training authorization."),
         &format!("{mode} · v{version} · {count} records · {bytes} bytes\nDestination: {target}\n{preview}\nRecords only. No full history or training authorisation."),
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
         &format!("{mode} · v{version} · {count} 筆記錄 · {bytes} 位元組\n目的地：{target}\n{preview}\n僅複製記錄，不含完整歷史或訓練授權。"),
-        &format!("{mode} · v{version} · {count} 条记录 · {bytes} 字节\n目标：{target}\n{preview}\n仅复制记录，不含完整历史或训练授权。"))
+        &format!("{mode} · v{version} · {count} 条记录 · {bytes} 字节\n目标：{target}\n{preview}\n仅复制记录，不含完整历史或训练授权。"));
+    if r.ticket.is_empty() {
+        let no_write = tr(lang, "This preview writes no files.", "This preview writes no files.",
+            "此預覽不會寫入任何檔案。", "此預覽不會寫入任何檔案。", "此预览不会写入任何文件。");
+        format!("{detail}\n{}\n{no_write}", records_readonly_reason(lang, r)).into()
+    } else { detail }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1379,6 +1415,38 @@ mod tests {
             assert!(detail.contains(destination) && detail.contains("card: Example"));
         }
         assert!(!jsonl_path("../copy.jsonl"));
+    }
+
+    #[test]
+    fn records_details_explain_readonly_without_changing_user_text() {
+        let record = Records {
+            source: "source.sqlite3".into(), destination: "new.jsonl".into(),
+            source_version: 3, game_id: "a".repeat(32), records: 2, bytes: 12,
+            sha256: "b".repeat(64), preview: "自訂 label · kind".into(), ticket: String::new(),
+        };
+        let empty = Records { records: 0, bytes: 0, ..record.clone() };
+        let large = Records { bytes: 4 * 1024 * 1024 + 1, ..record.clone() };
+        let no_dest = Records { destination: String::new(), ..record.clone() };
+        let writable = Records { ticket: "c".repeat(32), ..record.clone() };
+        let expected = [
+            ["no records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
+            ["no records", "4 MiB", "No destination", "editing checks", "writes no files", "Confirm to create a new file"],
+            ["沒有記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
+            ["沒有記錄", "4 MiB", "尚未指定目的地", "未通過編輯檢查", "不會寫入", "確認後建立新檔"],
+            ["没有记录", "4 MiB", "尚未指定目标", "未通过编辑检查", "不会写入", "确认后创建新文件"],
+        ];
+        for lang in 0..5 {
+            for (index, r) in [&empty, &large, &no_dest, &record].iter().enumerate() {
+                let detail = records_detail(lang, r).to_string();
+                assert!(detail.contains(expected[lang as usize][index]));
+                assert!(detail.contains(expected[lang as usize][4]));
+                assert!(detail.contains(r.preview.as_str()));
+                if !r.destination.is_empty() { assert!(detail.contains(r.destination.as_str())); }
+            }
+            let success = records_detail(lang, &writable).to_string();
+            assert!(success.contains(expected[lang as usize][5]) && success.contains(record.preview.as_str()));
+            assert!(!success.contains(expected[lang as usize][4]));
+        }
     }
 
     #[test]

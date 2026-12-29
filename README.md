@@ -160,6 +160,17 @@ In **Storage**, enter a new absolute local path and choose **Export video learni
 Original deletion is separate from unlinking and requires two confirmations, a verified independent result and checks for shared files. On Linux, removal also requires a supported local filesystem, a writable source owned by the current user in a private owner-controlled directory, and the required cooperative locks. Shared or unverified sources cannot be deleted through this flow. If recovery is requested or the result is uncertain, inspect the retained files before further changes. Successful store transactions retain bounded protocol-managed recovery copies; unrelated legacy backups are left untouched.
 
 <!-- OpenAI-Codex_studio_r_docs -->
+### Change history and recovery in the unpublished candidate
+
+In **Game data**, choose a game and finish or cancel edits before opening **Game and video change history**. This read-only view lists that game's knowledge and video changes, newest first. Use **Newer**, **Older** or **Latest** to navigate. Game-data restoration is reviewed separately under **Game data steps**.
+
+In **Bindings**, select the active profile explicitly. Review the selected input source and control assignments before enabling a teaching session. The same controller axis, POV or button pair cannot be assigned twice to selected sources; reversing an axis or swapping the buttons does not make it a different control.
+
+In **Files → Inspect records / Save JSONL**, a read-only preview explains why no new file can be created, including an empty source, a document over 4 MiB, a missing destination or failed editing checks. Choose a new destination and preview again when appropriate. A saved JSONL contains records only and does not copy full history or training authorization.
+
+In **Video learning → Storage**, choose **Review recovery** only when the current session can verify one owned pending operation. Review the state and paths, then cancel by default or explicitly confirm recovery. A prepared operation may be cancelled or a staged original restored. If the state is unknown or cannot be verified, keep the original, staging file and workspace for manual inspection. Do not retry or delete files through this flow. Recovery does not authorize deletion or guarantee recovery after restarting.
+
+<!-- OpenAI-Codex_studio_docs_v -->
 ### Visual labels in Game Monitor
 
 For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. The visual readout does not request AI services or send game input.
