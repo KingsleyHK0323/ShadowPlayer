@@ -1,5 +1,7 @@
 # Change Log
 
+- Restore three match branches in the Studio layout probe. Limit Windows event checks to verified Winit event windows and report fixed stages for standard-account diagnostics. Revise the planned 1.1.0 rollback check to use a directory collision with the new engine payload. Hosted acceptance remains pending. <!-- OpenAI-Codex_docs_bc -->
+
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
 - Keep focused retained-frame rows visible and identify the selected clip by title and interval. Allow Up/Down scrolling in long reviews. Fix an uncommented line in the hosted layout probe. GUI and hosted acceptance remain pending. <!-- OpenAI-Codex_docs_bb -->

@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+# OpenAI-Codex_WindowsGateBC: Merge independent home-window and rollback acceptance changes.
 # OpenAI-Codex_ReturningHomeAZ: classify hosted window and rollback failures without exposing identities.
 # OpenAI-Codex_ReturningHomeAZ: verify the selected persistent source after a missing-source MSI upgrade.
 # OpenAI-Codex
@@ -1770,6 +1771,26 @@ function Test-InstalledUnknownProfileRefusal {
     $script:profileCheckStage = 'complete'
 }
 
+# OpenAI-Codex_HomeGateBC: filter only the verified winit event target for returning-home checks.
+function Get-ReturningHomeWindows {
+    param([Parameter(Mandatory = $true)][uint32]$ProcessId)
+    $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($ProcessId))
+    $main = @($windows | Where-Object {
+        $_.ProcessId -eq $ProcessId -and $_.ThreadId -ne 0 -and $_.Title -ceq 'ShadowPlayer' -and
+        $_.Visible -and -not $_.HasOwner -and -not $_.Minimized -and $_.ClassKind -eq 3 -and
+        -not $_.WinitEventTarget -and $_.Width -gt 0 -and $_.Height -gt 0
+    })
+    if ($main.Count -ne 1) { return $windows }
+    $helpers = @($windows | Where-Object {
+        $_.Handle -ne $main[0].Handle -and $_.ProcessId -eq $ProcessId -and
+        $_.ThreadId -eq $main[0].ThreadId -and $_.ThreadId -ne 0 -and
+        $_.Visible -and -not $_.HasOwner -and -not $_.Minimized -and
+        [string]::IsNullOrEmpty($_.Title) -and $_.Width -gt 0 -and $_.Height -gt 0 -and $_.WinitEventTarget
+    })
+    if ($helpers.Count -ne 1) { return $windows }
+    return @($windows | Where-Object { $_.Handle -ne $helpers[0].Handle })
+}
+
 function Test-InstalledReturningHome {
     param(
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
@@ -1831,7 +1852,7 @@ function Test-InstalledReturningHome {
         $homeEvidence = $null
         while ($deadline.ElapsedMilliseconds -lt 60000) {
             if ($process.HasExited) { $script:homeCheckReason = 'process-exited'; throw 'The installed GUI exited before the main window was verified.' }
-            $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+            $windows = @(Get-ReturningHomeWindows -ProcessId $processId)
             $matchingWindows = @($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' })
             $script:homeWindowFlags = 0
             $script:homeWindowCount = [int][Math]::Min($windows.Count, 9)
@@ -1959,7 +1980,7 @@ function Test-InstalledReturningHome {
                 throw 'The verified installed GUI process changed during idle sampling.'
             }
             Assert-InstalledGuiImage -Process $process -ExecutablePath $ExecutablePath
-            $idleWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+            $idleWindows = @(Get-ReturningHomeWindows -ProcessId $processId)
             if ($idleWindows.Count -ne 1 -or $idleWindows[0].Handle -ne $homeHandle -or
                 $idleWindows[0].Title -cne 'ShadowPlayer' -or $idleWindows[0].Minimized -or
                 -not $idleWindows[0].Visible -or $idleWindows[0].HasOwner -or $idleWindows[0].ClassKind -ne 3 -or
@@ -1999,7 +2020,7 @@ function Test-InstalledReturningHome {
             $idleCpuDelta = $delta.ToString([Globalization.CultureInfo]::InvariantCulture)
         }
         $script:installedHomeIdleSample = 'INSTALLED_HOME_IDLE_SAMPLE elapsed_ms={0} cpu_delta_ms={1} rss_start_bytes={2} rss_end_bytes={3}' -f $idleElapsed, $idleCpuDelta, $idleSamples[0].Rss, $idleSamples[1].Rss
-        $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
+        $confirmedWindows = @(Get-ReturningHomeWindows -ProcessId $processId)
         if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
             $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
             -not $confirmedWindows[0].Visible -or $confirmedWindows[0].HasOwner -or $confirmedWindows[0].ClassKind -ne 3 -or
@@ -2923,6 +2944,8 @@ namespace ShadowPlayerFirstRunUi {
         public int ClassKind { get; set; }
         public IntPtr OwnerHandle { get; set; }
         public int DiagnosticClass { get; set; }
+        public uint ThreadId { get; set; }
+        public bool WinitEventTarget { get; set; }
     }
 
     public static class NativeWindow {
@@ -2959,6 +2982,8 @@ namespace ShadowPlayerFirstRunUi {
         private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", SetLastError = true)]
+        private static extern int GetWindowLong(IntPtr hWnd, int index);
         [DllImport("user32.dll")]
         private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")]
@@ -2985,14 +3010,17 @@ namespace ShadowPlayerFirstRunUi {
 
         // OpenAI-Codex_ReturningHomeAZ: return fixed categories without exposing class names.
         // Diagnostic bits: unknown, IME, MSCTF, tooltip, dialog, console, CIC, winit, window class, other.
-        private static int GetClassKind(IntPtr hWnd, out int diagnosticClass) {
+        private static int GetClassKind(IntPtr hWnd, out int diagnosticClass, out bool winitTargetClass) {
             diagnosticClass = 1;
+            winitTargetClass = false;
             var name = new StringBuilder(256);
             int length = GetClassName(hWnd, name, name.Capacity);
             if (length <= 0) return 0;
             string value = name.ToString();
             if (length < name.Capacity - 1) {
-                if (String.Equals(value, "IME", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 2;
+                winitTargetClass = String.Equals(value, "Winit Thread Event Target", StringComparison.Ordinal);
+                if (winitTargetClass) diagnosticClass = 128;
+                else if (String.Equals(value, "IME", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 2;
                 else if (String.Equals(value, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 4;
                 else if (String.Equals(value, "tooltips_class32", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 8;
                 else if (String.Equals(value, "#32770", StringComparison.Ordinal)) diagnosticClass = 16;
@@ -3008,21 +3036,39 @@ namespace ShadowPlayerFirstRunUi {
             return 3;
         }
 
+        // OpenAI-Codex_HomeGateBC: winit 0.30.13 creates this thread event target with these styles.
+        // https://github.com/rust-windowing/winit/blob/v0.30.13/src/platform_impl/windows/event_loop.rs#L904-L960
+        private static bool IsWinitEventTarget(IntPtr hWnd, uint processId, uint threadId, bool targetClass,
+                bool emptyTitle, IntPtr owner) {
+            if (!targetClass || !emptyTitle || threadId == 0 || owner != IntPtr.Zero ||
+                !IsWindowVisible(hWnd) || IsIconic(hWnd)) return false;
+            // Require the complete style values. Failed reads return zero and cannot match.
+            uint style = unchecked((uint)GetWindowLong(hWnd, -16));
+            uint extended = unchecked((uint)GetWindowLong(hWnd, -20));
+            if (style != 0x90000000u || extended != 0x080800A0u) return false;
+            uint currentProcess;
+            uint currentThread = GetWindowThreadProcessId(hWnd, out currentProcess);
+            return currentThread == threadId && currentProcess == processId && GetWindow(hWnd, 4) == IntPtr.Zero;
+        }
+
         public static WindowSnapshot[] GetVisibleOwnedWindows(uint targetProcessId) {
             var results = new List<WindowSnapshot>();
             EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
                 uint processId;
-                GetWindowThreadProcessId(hWnd, out processId);
-                if (processId != targetProcessId || !IsWindowVisible(hWnd)) return true;
+                uint threadId = GetWindowThreadProcessId(hWnd, out processId);
+                if (threadId == 0 || processId != targetProcessId || !IsWindowVisible(hWnd)) return true;
 
                 int titleLength = GetWindowTextLength(hWnd);
                 var title = new StringBuilder(Math.Min(Math.Max(titleLength + 1, 1), 512));
-                GetWindowText(hWnd, title, title.Capacity);
+                Marshal.SetLastPInvokeError(0);
+                int copiedTitle = GetWindowText(hWnd, title, title.Capacity);
+                bool emptyTitle = titleLength == 0 && copiedTitle == 0 && Marshal.GetLastWin32Error() == 0;
                 RECT rect;
                 bool hasRect = GetWindowRect(hWnd, out rect);
                 IntPtr owner = GetWindow(hWnd, 4);
                 int diagnosticClass;
-                int classKind = GetClassKind(hWnd, out diagnosticClass);
+                bool targetClass;
+                int classKind = GetClassKind(hWnd, out diagnosticClass, out targetClass);
                 results.Add(new WindowSnapshot {
                     Handle = hWnd,
                     ProcessId = processId,
@@ -3034,7 +3080,9 @@ namespace ShadowPlayerFirstRunUi {
                     HasOwner = owner != IntPtr.Zero,
                     OwnerHandle = owner,
                     ClassKind = classKind,
-                    DiagnosticClass = diagnosticClass
+                    DiagnosticClass = diagnosticClass,
+                    ThreadId = threadId,
+                    WinitEventTarget = IsWinitEventTarget(hWnd, processId, threadId, targetClass, emptyTitle, owner)
                 });
                 return true;
             };
@@ -4317,13 +4365,244 @@ try {
         }
     }
 
+# OpenAI-Codex_RollbackBC: Only the hosted rollback fixture uses this directory handle.
+# OpenAI-Codex_RollbackProofBC: Bind the copy evidence to the pinned MSI File table.
+function Get-HostedRollbackFileIdentity {
+    param([string]$MsiPath)
+    $com = New-WindowsInstallerCom
+    $database = $null
+    try {
+        $database = $com.OpenDatabase($MsiPath, 0)
+        $dirs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($row in @(Read-MsiRows -Database $database -Table 'Directory' -Columns @('Directory','Directory_Parent','DefaultDir'))) {
+            $dirs.Add([string]$row.Directory, $row)
+        }
+        $components = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($row in @(Read-MsiRows -Database $database -Table 'Component' -Columns @('Component','Directory_'))) {
+            $components.Add([string]$row.Component, $row)
+        }
+        $files = @(Read-MsiRows -Database $database -Table 'File' -Columns @('File','Component_','FileName'))
+        $names = [Collections.Generic.Dictionary[string,int]]::new([StringComparer]::OrdinalIgnoreCase)
+        $targetRows = [Collections.Generic.List[object]]::new()
+        foreach ($file in $files) {
+            if (-not $components.ContainsKey([string]$file.Component_)) { throw 'Invalid rollback MSI component.' }
+            $dir = Resolve-InstalledDirectory -DirectoryId ([string]$components[[string]$file.Component_].Directory_) -DirectoryMap $dirs
+            $parts = @(([string]$file.FileName).Split('|'))
+            if ($parts.Count -ne 2 -or [string]::IsNullOrEmpty($parts[0]) -or [string]::IsNullOrEmpty($parts[1])) {
+                throw 'Invalid rollback MSI filename.'
+            }
+            $fileNames = @(@($parts[0]; $parts[1]; [string]$file.FileName) | Select-Object -Unique)
+            foreach ($name in $fileNames) {
+                if ($names.ContainsKey($name)) { $names[$name]++ } else { $names.Add($name, 1) }
+            }
+            $relative = if ($dir.Length -eq 0) { $parts[1] } else { $dir + '/' + $parts[1] }
+            if ($relative -ceq 'ShadowPlayerEngine.exe') {
+                $targetRows.Add([pscustomobject]@{ Key = [string]$file.File; Names = $fileNames })
+            }
+        }
+        if ($targetRows.Count -ne 1 -or $targetRows[0].Key -cnotmatch '^[A-Za-z_][A-Za-z0-9_.]*$') {
+            throw 'The rollback target does not have a unique MSI file identity.'
+        }
+        $uniqueNames = @($targetRows[0].Names | Where-Object { $names[$_] -eq 1 })
+        return [pscustomobject]@{ Key = $targetRows[0].Key; Names = $uniqueNames }
+    }
+    finally {
+        if ($null -ne $database) { Release-ComReference $database }
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com)
+    }
+}
+
+# OpenAI-Codex_RollbackProofBC: Correlate the scheduled action, actual copy and target error.
+function Get-HostedRollbackCollisionProof {
+    param([string]$Path, $FileIdentity, [string]$TargetPath)
+    $ignoreCase = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+    $invalid = $false
+    $scheduled = $false
+    $filesStarted = $false
+    $active = 'NONE'
+    $copyAction = 'NONE'
+    $copyAge = 33
+    $copySeen = $false
+    $errorSeen = $false
+    $failure = 'NONE'
+    $server = '^\s*MSI\s*\(\s*s\s*\)\s*(?:\([^)\r\n]{1,32}\)\s*)?(?:\[[0-9:.,]+\]\s*)?:\s*'
+    $otherMsi = '^\s*MSI\s*\('
+    $endPattern = '^Action\s+ended\b.*?:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\.\s+Return\s+value\s+(?<value>[0-9]+)\.\s*$'
+    $startPattern = '^(?:Action\s+start\b.*?:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\.|Doing\s+action:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\s*)$'
+    $targetPattern = [regex]::Escape($TargetPath) + '(?![A-Za-z0-9_\\/\-]|\.[A-Za-z0-9])'
+    $reader = [IO.StreamReader]::new($Path, [Text.Encoding]::UTF8, $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $isServer = [regex]::IsMatch($line, $server, $ignoreCase)
+            if ($isServer) { $line = [regex]::Replace($line, $server, '', $ignoreCase) }
+            elseif ([regex]::IsMatch($line, $otherMsi, $ignoreCase)) { continue }
+            if ($line.Length -gt 65536) { throw 'Rollback log line exceeds the proof bound.' }
+            if ([regex]::IsMatch($line, '^\s*(?:RollbackInfo\b|Rollback(?:\s+script)?\b|Executing\s+rollback\s+script\b|Doing\s+action:\s*Rollback\b|Executing\s+op:\s*Rollback)', $ignoreCase)) { break }
+            if ($copyAge -le 32) { $copyAge++ }
+            $end = [regex]::Match($line.Trim(), $endPattern, $ignoreCase)
+            if ($end.Success) {
+                $action = $end.Groups['action'].Value
+                $value = $end.Groups['value'].Value
+                if ($action -ieq 'InstallFiles' -and $value -eq '1' -and $filesStarted) { $scheduled = $true }
+                if ($errorSeen -and $value -eq '3' -and $action -in @('InstallFiles','InstallFinalize') -and $failure -eq 'NONE') {
+                    $failure = if ($action -ieq 'InstallFiles') { 'InstallFiles' } else { 'InstallFinalize' }
+                }
+                if ($active -ieq $action) { $active = 'NONE' }
+                $copyAge = 33
+                continue
+            }
+            $start = [regex]::Match($line.Trim(), $startPattern, $ignoreCase)
+            if ($start.Success) {
+                if ($errorSeen -and $failure -eq 'NONE') { $invalid = $true }
+                $active = $start.Groups['action'].Value
+                if ($active -ieq 'InstallFiles') { $filesStarted = $true }
+                $copyAge = 33
+                continue
+            }
+            if ($isServer -and [regex]::IsMatch($line, '^Executing\s+op:', $ignoreCase)) {
+                if ($errorSeen -and $failure -eq 'NONE') { $invalid = $true }
+                $copyAge = 33
+                $copy = [regex]::Match($line, '^Executing\s+op:\s*FileCopy\s*\((?<args>[^\r\n]*)\)\s*$', $ignoreCase)
+                if (-not $copy.Success -or $active -notin @('InstallFiles','InstallFinalize') -or
+                    -not ($scheduled -or ($filesStarted -and $active -ieq 'InstallFiles'))) { continue }
+                $fields = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($m in [regex]::Matches($copy.Groups['args'].Value, '(?:^|,)\s*(?<key>SourceName|SourceCabKey|DestName)\s*=\s*(?<value>[^,()]*)', $ignoreCase)) {
+                    $key = $m.Groups['key'].Value
+                    if ($fields.ContainsKey($key)) { throw 'Ambiguous rollback copy fields.' }
+                    $fields.Add($key, $m.Groups['value'].Value.Trim())
+                }
+                if ($fields.Count -eq 0) { continue }
+                $valid = $true
+                foreach ($key in $fields.Keys) {
+                    $value = $fields[$key]
+                    if ($key -ieq 'SourceCabKey') {
+                        if ($value -cne $FileIdentity.Key) { $valid = $false }
+                    }
+                    elseif (-not ($value -ieq $TargetPath -or $value -ceq $FileIdentity.Key -or
+                        $value -in $FileIdentity.Names)) { $valid = $false }
+                }
+                if ($valid) {
+                    $copySeen = $true
+                    $copyAction = $active
+                    $copyAge = 0
+                }
+                continue
+            }
+            $isCollisionError = [regex]::IsMatch($line.Trim(), '^(?:DEBUG:\s*)?Error\s+(?:1306|1310|1321)(?:\.|:|\s)', $ignoreCase)
+            if ($isCollisionError -and $copyAge -le 32 -and $active -ieq $copyAction -and
+                [regex]::IsMatch($line, $targetPattern, $ignoreCase)) {
+                $errorSeen = $true
+            }
+        }
+    }
+    finally { $reader.Dispose() }
+    return [pscustomobject]@{
+        Scheduled = [bool]($scheduled -or ($filesStarted -and $copyAction -ieq 'InstallFiles'))
+        FileCopy = $copySeen
+        Error = $errorSeen
+        Failure = $(if ($invalid) { 'NONE' } else { $failure })
+    }
+}
+
+$rollbackDirectorySource = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace ShadowPlayerBeta {
+    public static class RollbackDirectory {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Information {
+            public uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Disposition {
+            [MarshalAs(UnmanagedType.U1)] public bool DeleteFile;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Information info);
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind,
+            ref Disposition info, uint size);
+
+        private static SafeFileHandle Open(string path, bool deleteAccess) {
+            // Share read, write and delete so the probe does not lease an executable.
+            var handle = CreateFileW(path, 0x80U | (deleteAccess ? 0x10000U : 0U), 7,
+                IntPtr.Zero, 3, 0x02200000U, IntPtr.Zero);
+            try {
+                Identity(handle);
+                return handle;
+            } catch {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        public static string Identity(SafeFileHandle handle) {
+            Information info;
+            if (handle == null || handle.IsInvalid || handle.IsClosed ||
+                !GetFileInformationByHandle(handle, out info) || (info.Attributes & 0x400U) != 0 ||
+                (info.Attributes & 0x10U) == 0 || (info.IndexHigh == 0 && info.IndexLow == 0))
+                throw new IOException("Rollback directory identity is unavailable.");
+            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:X8}:{1:X8}:{2:X8}",
+                info.Volume, info.IndexHigh, info.IndexLow);
+        }
+
+        public static SafeFileHandle Create(string path) {
+            // CreateDirectoryW fails if the name already exists. Never remove an unknown occupant.
+            if (!CreateDirectoryW(path, IntPtr.Zero))
+                throw new IOException("Rollback directory could not be exclusively created.");
+            return Open(path, true);
+        }
+
+        public static void Remove(string path, SafeFileHandle handle, string expected) {
+            if (Identity(handle) != expected)
+                throw new IOException("Rollback directory handle changed.");
+            using (var check = Open(path, false)) {
+                if (Identity(check) != expected)
+                    throw new IOException("Rollback directory path changed.");
+            }
+            foreach (string entry in Directory.EnumerateFileSystemEntries(path))
+                throw new IOException("Rollback directory is not empty.");
+            var disposition = new Disposition { DeleteFile = true };
+            // Delete through the original handle; the filesystem must reject a nonempty directory.
+            if (!SetFileInformationByHandle(handle, 4, ref disposition, 1))
+                throw new IOException("Rollback directory could not be removed.");
+        }
+    }
+}
+'@
+
     if ($isRollbackScenario) {
-        # OpenAI-Codex_SourceCode03: a read lease on the test-owned executable can force an
-        # installer failure without changing either MSI or adding a product test hook.
+        # OpenAI-Codex_RollbackBC: Force a new-file collision without locking an installed executable.
         $script:rollbackProof.Stage = 'baseline-proof'
         $currentStep = 'rollback baseline payload and cache check'
         $oldPayload = @(Get-InstalledPayloadMapFromMsi -MsiPath $previousMsiCanonicalPath -TemporaryRoot $runnerTemp)
         Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $oldPayload
+        if ((Get-Sha256Hex -Path $msiPath) -cne $MsiSha256.ToLowerInvariant() -or
+            (Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) {
+            throw 'The hosted candidate artifacts changed.'
+        }
+        $newPayload = @(Get-InstalledPayloadMapFromMsi -MsiPath $msiPath -TemporaryRoot $runnerTemp)
+        $newEngine = @($newPayload | Where-Object { [string]$_.Path -ieq 'ShadowPlayerEngine.exe' })
+        $oldEngine = @($oldPayload | Where-Object {
+            [string]$_.Path -ieq 'ShadowPlayerEngine.exe' -or
+            ([string]$_.Path).StartsWith('ShadowPlayerEngine.exe/', [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($newEngine.Count -ne 1 -or $oldEngine.Count -ne 0 -or
+            [string]$newEngine[0].Path -cne 'ShadowPlayerEngine.exe' -or
+            [long]$newEngine[0].Size -le 0 -or [string]$newEngine[0].Sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'The candidate engine is not a unique new payload entry.'
+        }
         $cachePath = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage'
         [void](Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode)
         $cacheHash = Get-Sha256Hex -Path $cachePath
@@ -4335,21 +4614,42 @@ try {
             if ($priorLogs.Count -gt 256) { throw 'The private installer log inventory exceeds the test bound.' }
         }
         $priorNames = @($priorLogs | ForEach-Object { $_.Name })
-        Assert-NoReparseAncestors -Path $guiPath
+        $expectedRoot = Get-CanonicalPath (Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'ShadowPlayer')
+        $collisionPath = Get-CanonicalPath (Join-Path $expectedRoot 'ShadowPlayerEngine.exe')
+        if (-not [StringComparer]::OrdinalIgnoreCase.Equals((Get-CanonicalPath $installRoot), $expectedRoot) -or
+            -not [StringComparer]::OrdinalIgnoreCase.Equals((Get-CanonicalPath $enginePath), $collisionPath)) {
+            throw 'The hosted collision path is not the expected installation child.'
+        }
+        Assert-NoReparseAncestors -Path $installRoot
+        Assert-NoReparseAncestors -Path $collisionPath
+        if (-not (Test-Path -LiteralPath $installRoot -PathType Container) -or
+            (Test-Path -LiteralPath $collisionPath)) { throw 'The collision target must be absent.' }
+        Add-Type -TypeDefinition $rollbackDirectorySource -Language CSharp -ErrorAction Stop
         $script:rollbackProof.Stage = 'lease-open'
         [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=lease-opening')
-        $lease = [IO.File]::Open($guiPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        $script:rollbackProof.LeaseOpened = $true
+        $collision = [ShadowPlayerBeta.RollbackDirectory]::Create($collisionPath)
+        $collisionIdentity = $null
         try {
+            $collisionIdentity = [ShadowPlayerBeta.RollbackDirectory]::Identity($collision)
+            Assert-NoReparseAncestors -Path $collisionPath
+            $script:rollbackProof.LeaseOpened = $true
             [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=lease-opened')
             $script:rollbackProof.Stage = 'setup-attempt'
             $currentStep = 'candidate Setup rollback attempt'
             $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp -TrackRollback
             if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
         }
-        finally { $lease.Dispose() }
+        finally {
+            try {
+                if ($null -ne $collisionIdentity) {
+                    Assert-NoReparseAncestors -Path $collisionPath
+                    [ShadowPlayerBeta.RollbackDirectory]::Remove($collisionPath, $collision, $collisionIdentity)
+                }
+            }
+            finally { $collision.Dispose() }
+        }
         if ($installReturnCode -ne 1603 -or $installedByThisTest) {
-            throw 'The locked baseline did not produce a failed candidate installation.'
+            throw 'The new-file collision did not produce a failed candidate installation.'
         }
         $script:rollbackProof.Stage = 'rollback-evidence'
         $currentStep = 'rollback evidence check'
@@ -4363,13 +4663,17 @@ try {
         if ($logItem.Length -le 0 -or $logItem.Length -gt 16777216) { throw 'The private MSI log is outside the test bound.' }
         $logText = [IO.File]::ReadAllText($logItem.FullName)
         $diagnostic = Get-MsiFailureSummary -Path $logItem.FullName
-        $lockedFileError = $false
-        foreach ($errorLine in [regex]::Matches($logText, '(?im)\bError (?:1306|1310|1321)\b[^\r\n]*')) {
-            if ($errorLine.Value.Contains($guiPath, [StringComparison]::OrdinalIgnoreCase)) { $lockedFileError = $true }
-        }
-        if (-not $lockedFileError -or -not $logText.Contains($productCode) -or $diagnostic -notmatch 'rollbackSeen=YES' -or
-            $diagnostic -notmatch '^firstFailureAction=(?!NOT_FOUND)[A-Za-z][A-Za-z0-9_]*;') {
-            throw 'The failed candidate did not prove a Windows Installer rollback.'
+        $fileIdentity = Get-HostedRollbackFileIdentity -MsiPath $msiPath
+        $proof = Get-HostedRollbackCollisionProof -Path $logItem.FullName -FileIdentity $fileIdentity -TargetPath $collisionPath
+        $scheduleText = if ($proof.Scheduled) { 'YES' } else { 'NO' }
+        $copyText = if ($proof.FileCopy) { 'YES' } else { 'NO' }
+        $errorText = if ($proof.Error) { 'YES' } else { 'NO' }
+        [Console]::WriteLine(('SHADOWPLAYER_ROLLBACK_PROOF=collisionScheduled={0};collisionFileCopy={1};collisionError={2};collisionFailure={3}' -f
+            $scheduleText, $copyText, $errorText, $proof.Failure))
+        if (-not $proof.Scheduled -or -not $proof.FileCopy -or -not $proof.Error -or
+            $proof.Failure -notin @('InstallFiles','InstallFinalize') -or -not $logText.Contains($productCode) -or
+            $diagnostic -notmatch 'rollbackSeen=YES' -or $diagnostic -notmatch '^firstFailureAction=(?:InstallFiles|InstallFinalize);') {
+            throw 'The failed candidate did not prove an InstallFiles collision and Windows Installer rollback.'
         }
         $script:rollbackProof.RollbackVerified = $true
         [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=evidence-verified')

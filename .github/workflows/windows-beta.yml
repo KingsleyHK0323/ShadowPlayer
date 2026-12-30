@@ -2710,7 +2710,8 @@ jobs:
             if ($outTask.Result -ge $outBuffer.Length) { throw 'output-bound' }
             $stdout = [string]::new($outBuffer, 0, $outTask.Result)
             $success = [regex]::IsMatch($stdout, '\ASTANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1(?:\r?\n)?\z')
-            $failure = [regex]::Match($stdout, '\ASTANDARD_PROFILE_FAIL (?<code>parent_(?:gate|source|account|stage|child|protocol|recheck|process|disable)|child_(?:arguments|identity|paths|handshake|package|install|fixtures|cancel|stale|reset|reopen|uninstall|internal))(?:\r?\n)?\z')
+            # OpenAI-Codex_ProfileJobBC: accept only the fixed child path phases.
+            $failure = [regex]::Match($stdout, '\ASTANDARD_PROFILE_FAIL (?<code>parent_(?:gate|source|account|stage|child|protocol|recheck|process|disable)|child_(?:arguments|identity|paths|paths_profile|paths_temp|paths_stage|paths_acl|paths_entries|paths_digest|handshake|package|install|fixtures|cancel|stale|reset|reopen|uninstall|internal))(?:\r?\n)?\z')
             if ($process.ExitCode -eq 0 -and $success) {
               Write-Output 'STANDARD_PROFILE_WORKFLOW_OK'
             } elseif ($process.ExitCode -eq 1 -and $failure.Success) {

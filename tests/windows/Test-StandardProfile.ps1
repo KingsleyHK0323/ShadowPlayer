@@ -1,4 +1,5 @@
 # OpenAI-Codex_StandardResetAZ
+# OpenAI-Codex_ProfilePathBC
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
 
@@ -24,14 +25,94 @@ function Assert-Condition([bool]$Condition) {
 function Assert-PlainPath([string]$Path) {
     Assert-Condition ([IO.Path]::IsPathFullyQualified($Path))
     Assert-Condition ([string]::Equals([IO.Path]::GetFullPath($Path), $Path, [StringComparison]::OrdinalIgnoreCase))
+    # Check ancestors before accessing their children.
+    $parts = [Collections.Generic.Stack[string]]::new()
     $current = $Path
     while ($current) {
-        $attributes = [IO.File]::GetAttributes($current)
-        Assert-Condition (($attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+        $parts.Push($current)
         $parent = [IO.Directory]::GetParent($current)
         if ($null -eq $parent) { break }
         $current = $parent.FullName
     }
+    while ($parts.Count -gt 0) {
+        $attributes = [IO.File]::GetAttributes($parts.Pop())
+        Assert-Condition (($attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+    }
+}
+
+function Assert-LocalSyntax([string]$Path) {
+    Assert-Condition (-not [string]::IsNullOrWhiteSpace($Path))
+    Assert-Condition ($Path -cmatch '\A[A-Za-z]:\\' -and $Path.Length -gt 3)
+    Assert-Condition ($Path.Substring(3) -cnotmatch '[\x00-\x1f<>:"/|?*]')
+    foreach ($part in $Path.Substring(3).Split([char]'\')) {
+        Assert-Condition ($part.Length -gt 0 -and $part -cne '.' -and $part -cne '..' -and -not $part.EndsWith(' ') -and -not $part.EndsWith('.'))
+    }
+    Assert-Condition ([string]::Equals([IO.Path]::GetFullPath($Path), $Path, [StringComparison]::OrdinalIgnoreCase))
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path))
+    Assert-Condition ($drive.DriveType -eq [IO.DriveType]::Fixed)
+}
+
+function Resolve-VerifiedLocalPath([string]$Path) {
+    Assert-LocalSyntax $Path
+    Assert-PlainPath $Path
+    $buffer = [Text.StringBuilder]::new(32768)
+    $length = [StandardProfilePathNative]::GetLongPathNameW($Path, $buffer, [uint32]$buffer.Capacity)
+    Assert-Condition ($length -gt 0 -and $length -lt $buffer.Capacity)
+    $resolved = $buffer.ToString()
+    Assert-LocalSyntax $resolved
+    Assert-PlainPath $resolved
+    return $resolved
+}
+
+function Assert-AccountOwner([string]$Path, [string]$Sid) {
+    Assert-PlainPath $Path
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+    Assert-Condition ($owner.Value -ceq $Sid)
+}
+
+function Assert-PrivateWritableDirectory([string]$Path, [string]$Sid) {
+    Assert-AccountOwner $Path $Sid
+    $acl = Get-Acl -LiteralPath $Path
+    $danger = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+    $canCreate = $false
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $rights = $rule.FileSystemRights
+        if (($rights -band $danger) -eq 0) { continue }
+        Assert-Condition ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
+        $ruleSid = $rule.IdentityReference.Value
+        Assert-Condition ($ruleSid -cin @($Sid, 'S-1-5-18', 'S-1-5-32-544'))
+        if ($ruleSid -ceq $Sid -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and ($rights -band [Security.AccessControl.FileSystemRights]::CreateDirectories) -ne 0) {
+            $canCreate = $true
+        }
+    }
+    Assert-Condition $canCreate
+}
+
+function Resolve-AccountTemp([string]$Local, [string]$Profile, [string]$Sid) {
+    $temp = Join-Path $Local 'Temp'
+    foreach ($configured in @($env:TEMP, $env:TMP)) {
+        Assert-LocalSyntax $configured
+        Assert-Condition ([string]::Equals([IO.Path]::GetFileName($configured), 'Temp', [StringComparison]::OrdinalIgnoreCase))
+        Assert-Condition ([string]::Equals([IO.Path]::GetPathRoot($configured), [IO.Path]::GetPathRoot($Local), [StringComparison]::OrdinalIgnoreCase))
+        $parent = Resolve-VerifiedLocalPath ([IO.Path]::GetDirectoryName($configured))
+        Assert-Condition ([string]::Equals($parent, $Local, [StringComparison]::OrdinalIgnoreCase))
+    }
+    if (-not [IO.Directory]::Exists($temp)) {
+        Assert-Condition (-not [IO.File]::Exists($temp))
+        # Create only under the verified account-owned local directory, without replacing anything.
+        Assert-AccountOwner $Profile $Sid
+        Assert-PrivateWritableDirectory $Local $Sid
+        Assert-PlainPath $Local
+        Assert-Condition ([StandardProfilePathNative]::CreateDirectoryW($temp, [IntPtr]::Zero))
+        Assert-PrivateWritableDirectory $temp $Sid
+    }
+    $resolved = Resolve-VerifiedLocalPath $temp
+    Assert-Condition ([IO.Directory]::Exists($resolved))
+    foreach ($configured in @($env:TEMP, $env:TMP)) {
+        $actual = Resolve-VerifiedLocalPath $configured
+        Assert-Condition ([string]::Equals($actual, $resolved, [StringComparison]::OrdinalIgnoreCase))
+    }
+    return $resolved
 }
 
 function Get-FileDigest([string]$Path) {
@@ -136,6 +217,7 @@ function Start-Engine {
     $info.RedirectStandardError = $true
     $info.StandardInputEncoding = $script:encoding
     $info.StandardOutputEncoding = $script:encoding
+    $info.Environment['LOCALAPPDATA'] = $script:verifiedLocal
     $info.ArgumentList.Add('--native-engine')
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $info
@@ -228,24 +310,45 @@ try {
     $account = $Matches[2]
     $suffix = $Matches[3]
     Assert-Condition ([string]::Equals($computer, $env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase))
-    $script:stage = 'paths'
-    $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
-    $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-    $roaming = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+    $script:stage = 'paths_profile'
+    # Fixed system calls resolve aliases without accepting a different location.
+    Add-Type -TypeDefinition 'using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class StandardProfilePathNative {
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    public static extern uint GetLongPathNameW(string path, StringBuilder buffer, uint capacity);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CreateDirectoryW(string path, IntPtr security);
+}' -ErrorAction Stop
+    $profile = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
+    $local = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData))
+    $roaming = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData))
     foreach ($pair in @(@($profile, $env:USERPROFILE), @($local, $env:LOCALAPPDATA), @($roaming, $env:APPDATA))) {
-        Assert-Condition ([string]::Equals($pair[0], $pair[1], [StringComparison]::OrdinalIgnoreCase))
-        Assert-PlainPath $pair[0]
+        Assert-LocalSyntax ($pair[1])
+        Assert-Condition ([string]::Equals([IO.Path]::GetPathRoot($pair[0]), [IO.Path]::GetPathRoot($pair[1]), [StringComparison]::OrdinalIgnoreCase))
+        $configured = Resolve-VerifiedLocalPath ($pair[1])
+        Assert-Condition ([string]::Equals($pair[0], $configured, [StringComparison]::OrdinalIgnoreCase))
+        Assert-Condition ([IO.Directory]::Exists($pair[0]))
     }
     Assert-Condition ([string]::Equals([IO.Path]::GetFileName($profile), $account, [StringComparison]::OrdinalIgnoreCase))
     Assert-Condition ([string]::Equals($local, (Join-Path $profile 'AppData\Local'), [StringComparison]::OrdinalIgnoreCase))
     Assert-Condition ([string]::Equals($roaming, (Join-Path $profile 'AppData\Roaming'), [StringComparison]::OrdinalIgnoreCase))
-    $temp = Join-Path $local 'Temp'
-    Assert-PlainPath $temp
-    Assert-Condition ([string]::Equals($env:TEMP, $temp, [StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($env:TMP, $temp, [StringComparison]::OrdinalIgnoreCase))
+    $script:stage = 'paths_temp'
+    $temp = Resolve-AccountTemp $local $profile $ExpectedSid
+    $script:verifiedLocal = $local
+    $script:stage = 'paths_stage'
     $root = [IO.Path]::GetFullPath($PSScriptRoot)
     Assert-Condition ($root -cmatch ('\A[A-Za-z]:\\a\\_temp\\sp-profile-' + $suffix + '\z'))
-    Assert-PlainPath $root
     Assert-Condition ([IO.Path]::GetFullPath($PSCommandPath) -ceq (Join-Path $root 'Test-StandardProfile.ps1'))
+    $root = Resolve-VerifiedLocalPath $root
+    Assert-Condition ($root -cmatch ('\A[A-Za-z]:\\a\\_temp\\sp-profile-' + $suffix + '\z'))
+    $scriptPath = Resolve-VerifiedLocalPath $PSCommandPath
+    Assert-Condition ($scriptPath -ceq (Join-Path $root 'Test-StandardProfile.ps1'))
+    $script:stage = 'paths_acl'
     $acl = Get-Acl -LiteralPath $root
     Assert-Condition ($acl.AreAccessRulesProtected)
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
@@ -265,14 +368,16 @@ try {
             Assert-Condition (($rights -band $full) -eq $full)
         }
     }
+    $script:stage = 'paths_entries'
     $msi = Join-Path $root 'ShadowPlayer_1.1.1_x64_en-US.msi'
     $entries = [IO.Directory]::GetFileSystemEntries($root)
     Assert-Condition ($entries.Length -eq 2)
     foreach ($entry in $entries) {
         Assert-PlainPath $entry
-        Assert-Condition ($entry -ceq $msi -or $entry -ceq $PSCommandPath)
+        Assert-Condition ($entry -ceq $msi -or $entry -ceq $scriptPath)
         Assert-Condition (-not [IO.Directory]::Exists($entry))
     }
+    $script:stage = 'paths_digest'
     Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
     $script:stage = 'handshake'
     $stdin = [Console]::OpenStandardInput()
@@ -396,7 +501,7 @@ try {
             Assert-Product $false
         } catch {}
     }
-    if ($failedStage -cnotmatch '\A[a-z0-9_]{1,40}\z') { $failedStage = 'internal' }
+    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
 }

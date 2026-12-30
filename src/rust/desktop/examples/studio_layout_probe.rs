@@ -1652,6 +1652,51 @@ fn main() {
                         None
                     }
                 }
+                // OpenAI-Codex_ProbeRestoreBC: Restore the original views 8–10 navigation branches.
+                Phase::TabToTarget(_, n) => {
+                    // From the language trigger, traverse only. No intermediate control is activated.
+                    let target_tab = match case.view { 8 => 26, 9 => 21, 10 => 27, _ => unreachable!() };
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else if n == target_tab {
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckTarget(case);
+                        None
+                    } else {
+                        key(&ui, "\t");
+                        s.phase = Phase::TabToTarget(case, n + 1);
+                        None
+                    }
+                }
+                Phase::CheckTarget(_) => {
+                    let events = std::mem::take(&mut *actions.borrow_mut());
+                    let expected = match case.view {
+                        8 => "rates", 9 => "video-batch-add", 10 => "video-review-area", _ => unreachable!(),
+                    };
+                    if events.len() != 1 || events[0] != expected {
+                        Some("control-focus")
+                    } else if case.view == 10 {
+                        // Simulate the host's review response. No permission or files are involved.
+                        let studio = ui.global::<Studio>();
+                        studio.set_v_review_kind("area".into());
+                        studio.set_v_review_token(TOKEN.into());
+                        studio.set_v_review_detail("Synthetic rectangle and one mask".into());
+                        studio.set_v_review_stage(1);
+                        s.phase = Phase::CheckAreaCancel(case);
+                        None
+                    } else {
+                        s.count += 1;
+                        s.phase = Phase::Configure;
+                        None
+                    }
+                }
+                Phase::CheckAreaCancel(_) => {
+                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                    else {
+                        key(&ui, "\u{1b}");
+                        s.phase = Phase::CheckCancel(case);
+                        None
+                    }
+                }
                 Phase::CheckAnnotation(_) => {
                     let events = std::mem::take(&mut *actions.borrow_mut());
                     if !ui.global::<Studio>().get_v_annotation_review_open() { Some("review-not-open") }
