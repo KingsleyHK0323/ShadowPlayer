@@ -4,6 +4,7 @@ These checks inspect the integrated workflow and installer sources. Hosted
 installation remains responsible for exercising Windows Installer itself.
 """
 
+# OpenAI-Codex_GateFixBF
 # OpenAI-Codex_GateTestsBE
 # OpenAI-Codex_GateTestsBD
 # OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
@@ -178,18 +179,32 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertEqual(len(stage_lines), 1)
         self.assertEqual(len(parent_lines), 1)
         self.assertEqual(len(workflow_lines), 1)
-        stages = re.findall(r"'([a-z_]+)'", stage_lines[0])
+        # Match the complete allowlist statement and check its fallback separately.
+        stage_match = re.fullmatch(
+            r"\s*if \(\$failedStage -cnotin @\((?P<codes>'[a-z_]+'(?:,\s*'[a-z_]+')*)\)\)"
+            r" \{ \$failedStage = '(?P<fallback>[a-z_]+)' \}\s*", stage_lines[0],
+        )
+        self.assertIsNotNone(stage_match)
+        self.assertEqual(stage_match.group("fallback"), "internal")
+        stages = re.findall(r"'([a-z_]+)'", stage_match.group("codes"))
         self.assertEqual(len(stages), len(set(stages)))
+        self.assertEqual(stages.count("internal"), 1)
         self.assertTrue({"paths_temp_owner", "paths_temp_acl", "paths_temp_create",
                          "paths_temp_env", "paths_temp_verify"} <= set(stages))
-        child_codes = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0]).group(1).split("|")
-        workflow_child = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0]).group(1).split("|")
+        child_match = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0])
+        workflow_child_match = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0])
+        workflow_parent_match = re.search(r"parent_\(\?:([^)]*)\)", workflow_lines[0])
+        self.assertIsNotNone(child_match)
+        self.assertIsNotNone(workflow_child_match)
+        self.assertIsNotNone(workflow_parent_match)
+        child_codes = child_match.group(1).split("|")
+        workflow_child = workflow_child_match.group(1).split("|")
         self.assertEqual(stages, child_codes)
         self.assertEqual(stages, workflow_child)
-        parent_codes = re.search(r"parent_\(\?:([^)]*)\)", workflow_lines[0]).group(1).split("|")
-        actual_parent = set(re.findall(r"\$(?:phase|failure) = '(parent_[a-z_]+)'", parent))
+        parent_codes = workflow_parent_match.group(1).split("|")
+        actual_parent = list(dict.fromkeys(re.findall(r"\$(?:phase|failure) = '(parent_[a-z_]+)'", parent)))
         self.assertEqual(len(parent_codes), len(set(parent_codes)))
-        self.assertEqual({"parent_" + code for code in parent_codes}, actual_parent)
+        self.assertEqual(["parent_" + code for code in parent_codes], actual_parent)
         self.assert_order(child, "function New-AccountPrivateTemp", "$script:stage = 'paths_temp_owner'",
                           "$script:stage = 'paths_temp_acl'", "$script:stage = 'paths_temp_create'",
                           "CreatePrivateDirectory($temp", "$script:stage = 'paths_temp_acl'",
