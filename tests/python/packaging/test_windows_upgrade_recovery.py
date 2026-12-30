@@ -6,6 +6,7 @@ installation remains responsible for exercising Windows Installer itself.
 
 # OpenAI-Codex_GateFixBF
 # OpenAI-Codex_GateTestsBH
+# OpenAI-Codex_GateTestsBI
 # OpenAI-Codex_GateTestsBG
 # OpenAI-Codex_GateTestsBE
 # OpenAI-Codex_GateTestsBD
@@ -281,7 +282,7 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         ]
         self.assertEqual([stage for stage in stages if stage.startswith("install_")], [
             "install_hash", "install_launch", "install_exit", "install_timeout", "install_1603",
-            "install_1619", "install_1625", "install_other",
+            "install_1619", "install_1625", "install_policy_disable_msi", "install_policy_user", "install_policy_srp", "install_other",
         ] + [stage for _, stage in actions] + ["install_product", "install_path"])
         child_match = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0])
         workflow_child_match = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0])
@@ -319,8 +320,9 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertEqual(pairs, actions)
         self.assertIn("catch { $script:stage = 'install_1603' }", mapping)
         self.assertNotIn("default", mapping)
+        # OpenAI-Codex_GateTestsBI: Check the 1625 fallback before the policy diagnosis.
         self.assert_order(install, "1619 { $script:stage = 'install_1619' }",
-                          "1625 { $script:stage = 'install_1625' }", "default { $script:stage = 'install_other' }",
+                          "1625 {", "$script:stage = 'install_1625'", "default { $script:stage = 'install_other' }",
                           "$proc.ExitCode -in @(0, 3010)", "$packageLock.Dispose()", "$proc.Dispose()")
         main = child[child.index("$fixtureRoot = Join-Path $userProfile"):]
         self.assert_order(main, "$script:stage = 'install_product'", "Assert-Product $false",
@@ -331,11 +333,20 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assert_order(child, "function Assert-InstalledEngine", "Resolve-VerifiedLocalPath $script:enginePath",
                           "[string]::Equals($resolved, $script:enginePath", "(Get-FileDigest $resolved) -ceq $EngineSha256",
                           "function Assert-Product", "Assert-InstalledEngine")
-        diagnostic = child[child.index("function Read-FixedMsiFailureAction"):child.index("function Invoke-Msi")]
+        diagnostic = child[child.index("function Read-PrivateMsiLog"):child.index("function Invoke-Msi")]
         self.assert_order(diagnostic, "Assert-PlainPath $Path", "16777216", "$stream.Read",
                           "$stream.Dispose()", "Unicode.GetString", "BigEndianUnicode.GetString",
-                          "ASCII.GetString", "ShadowPlayerPreflight|LaunchConditions", "Return value 3", "return $null")
+                          "ASCII.GetString", "return $lineText", "function Read-FixedMsiFailureAction",
+                           "ShadowPlayerPreflight|LaunchConditions", "Return value 3", "return $null",
+                           "function Read-FixedMsiFailurePolicy", "Read-PrivateMsiLog $Path",
+                           "$reasons.Count -eq 1", "return 'install_1625'")
         self.assertNotIn("[Console]", diagnostic)
+        policy_reader = child[child.index("function Read-FixedMsiFailurePolicy"):child.index("function Invoke-Msi")]
+        self.assert_order(policy_reader, "Read-PrivateMsiLog $Path", "$reasons.Add('install_policy_disable_msi')",
+                          "$reasons.Add('install_policy_user')", "$reasons.Add('install_policy_srp')",
+                          "if (-not $ambiguous -and $reasons.Count -eq 1)", "return 'install_1625'")
+        self.assert_order(install, "1625 {", "$script:stage = 'install_1625'",
+                          "Read-FixedMsiFailurePolicy $logPath", "catch { $script:stage = 'install_1625' }")
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", child)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", parent)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", self.workflow)

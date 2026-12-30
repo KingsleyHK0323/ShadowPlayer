@@ -3,6 +3,7 @@
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode04
 # OpenAI-Codex_linux_identity_qa
+# OpenAI-Codex_LinuxTestBI
 
 from array import array
 from collections import deque
@@ -78,6 +79,16 @@ class InstalledLinuxWindowTests(unittest.TestCase):
             create_resource_object=Mock(),
             flush=Mock(),
         )
+        # Supply the protocol error type even when python-xlib is not installed.
+        xlib = ModuleType("Xlib")
+        xlib.__path__ = []
+        errors = ModuleType("Xlib.error")
+        errors.BadWindow = type("BadWindow", (Exception,), {})
+        xlib.error = errors
+        self.bad_window = errors.BadWindow
+        modules = patch.dict(sys.modules, {"Xlib": xlib, "Xlib.error": errors})
+        modules.start()
+        self.addCleanup(modules.stop)
 
     def test_connection_interns_client_list_on_high_level_display(self):
         xlib = ModuleType("Xlib")
@@ -214,6 +225,94 @@ class InstalledLinuxWindowTests(unittest.TestCase):
         self.connection.sync.assert_called_once_with()
         process.kill.assert_not_called()
         self.assertEqual(self.root.get_full_property.call_args_list, [call(CLIENT_LIST, Xatom.WINDOW)] * 3)
+
+    # OpenAI-Codex_LinuxTestBI: Only the verified closing notice may disappear.
+    def test_notice_close_accepts_verified_window_disappearance(self):
+        process = Mock(pid=777)
+        process.poll.side_effect = [None, 0, 0, 0]
+        window = Mock()
+        window.get_full_property.side_effect = [
+            SimpleNamespace(value=verifier.EXPECTED_NOTICE_TITLE.encode("utf-8")),
+            SimpleNamespace(value=verifier.EXPECTED_NOTICE_TITLE.encode("utf-8")),
+            self.bad_window(),
+        ]
+        self.root.get_full_property.return_value = window_list()
+        with (
+            patch.object(verifier, "_start_installed_app", return_value=process),
+            patch.object(verifier, "_require_running_image") as identity,
+            patch.object(verifier, "_require_no_first_run_settings") as settings,
+            patch.object(verifier, "_installed_clients", side_effect=[
+                [(901, window)], [(901, window)], [],
+            ]),
+            patch.object(verifier, "_wait_stable_home_layout", return_value=(window, ((100, 100), b"notice"))),
+            patch.object(verifier, "_request_close") as close,
+            patch.object(verifier, "time", HomeClock()),
+            patch.object(verifier, "_stop_direct_process") as stop,
+        ):
+            verifier._check_gui_window(
+                Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
+                root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
+            )
+        self.assertEqual(identity.call_count, 3)
+        self.assertEqual(settings.call_args_list, [call({}), call({})])
+        close.assert_called_once_with(self.connection, window, X=X, Xatom=Xatom, xevent=None)
+        self.root.get_full_property.assert_called_once_with(CLIENT_LIST, Xatom.WINDOW)
+        stop.assert_not_called()
+
+    def test_notice_close_rejects_other_window_and_unexpected_errors(self):
+        for candidate_id, error, expected in (
+            (902, self.bad_window(), "first_run_unexpected_window"),
+            (901, RuntimeError("synthetic"), None),
+        ):
+            with self.subTest(candidate_id=candidate_id):
+                process = Mock(pid=777)
+                process.poll.return_value = None
+                window = Mock()
+                window.get_full_property.side_effect = error
+                with (
+                    patch.object(verifier, "_start_installed_app", return_value=process),
+                    patch.object(verifier, "_require_running_image"),
+                    patch.object(verifier, "_require_no_first_run_settings"),
+                    patch.object(verifier, "_wait_installed_client", return_value=(901, window)),
+                    patch.object(verifier, "_wait_stable_home_layout", return_value=(window, ((100, 100), b"notice"))),
+                    patch.object(verifier, "_installed_clients", return_value=[(candidate_id, window)]),
+                    patch.object(verifier, "_request_close") as close,
+                    patch.object(verifier, "_stop_direct_process") as stop,
+                ):
+                    if expected is None:
+                        with self.assertRaisesRegex(RuntimeError, "^synthetic$"):
+                            verifier._check_gui_window(
+                                Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
+                                root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
+                            )
+                    else:
+                        with self.assertRaisesRegex(verifier.AcceptanceFailure, "^" + expected + "$"):
+                            verifier._check_gui_window(
+                                Path("ShadowPlayer"), environment={}, image=(1,), connection=self.connection,
+                                root=self.root, X=X, Xatom=Xatom, xevent=None, client_list_atom=CLIENT_LIST,
+                            )
+                    close.assert_called_once()
+                    stop.assert_called_once_with(process)
+                if candidate_id != 901:
+                    window.get_full_property.assert_not_called()
+
+    def test_window_disappearance_outside_close_is_rejected(self):
+        window = Mock()
+        window.get_full_property.side_effect = self.bad_window()
+        with (
+            patch.object(verifier, "_require_running_image"),
+            patch.object(verifier, "_installed_clients", return_value=[(901, window)]),
+        ):
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_changed$"):
+                verifier._wait_installed_client(
+                    Mock(pid=777), (1,), self.connection, self.root, X=X, Xatom=Xatom,
+                    client_list_atom=CLIENT_LIST, title=verifier.EXPECTED_HOME_TITLE,
+                )
+            with self.assertRaisesRegex(verifier.AcceptanceFailure, "^gui_window_changed$"):
+                verifier._read_home(
+                    Mock(pid=777), (1,), self.connection, self.root, 901,
+                    X=X, Xatom=Xatom, client_list_atom=CLIENT_LIST,
+                )
 
     def test_gui_identity_mismatch_before_close_does_not_send_a_close(self):
         process = Mock(pid=777)

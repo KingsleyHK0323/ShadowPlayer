@@ -53,6 +53,14 @@ MAX_CLIENT_PIXELS = 4_194_304
 MAX_SURFACE_SIBLINGS = 256
 MAX_SURFACE_DEPTH = 8
 MAX_HOME_EVENTS = 512
+# OpenAI-Codex_LinuxQABI: Emit only fixed diagnostic labels.
+_QA_STAGE = "initial"
+_QA_STAGES = frozenset({
+    "initial", "preflight", "self_check", "x11_connect", "first_run_wait",
+    "first_run_surface", "first_run_close", "practice", "returning_profile",
+    "home_wait", "home_surface", "home_resources", "home_resize", "home_close",
+    "final_checks",
+})
 PROTOCOL_VERSION = 1
 SESSION_ID = "0123456789abcdef0123456789abcdef"
 MAX_CAPTURE_BYTES = 4096
@@ -646,7 +654,14 @@ def _pid_for_window(window, pid_atom: int, Xatom) -> int | None:
         return None
 
 
+# OpenAI-Codex_LinuxQABI
+class _WindowDisappeared(AcceptanceFailure):
+    """The X server reports that the observed window no longer exists."""
+
+
 def _window_title(window, connection, Xatom) -> str | None:
+    from Xlib.error import BadWindow
+
     try:
         name_atom = connection.intern_atom("_NET_WM_NAME")
         utf8_atom = connection.intern_atom("UTF8_STRING")
@@ -656,6 +671,8 @@ def _window_title(window, connection, Xatom) -> str | None:
         if prop is None:
             return None
         return bytes(prop.value).decode("utf-8", errors="strict")
+    except BadWindow:
+        raise _WindowDisappeared("gui_window_changed") from None
     except (UnicodeError, TypeError, ValueError):
         return None
 
@@ -955,6 +972,8 @@ def _start_installed_app(executable: Path, environment: dict[str, str]) -> subpr
 
 def _check_gui_window(executable: Path, *, environment: dict[str, str], image: tuple,
                       connection, root, X, Xatom, xevent, client_list_atom: int) -> None:
+    global _QA_STAGE
+    _QA_STAGE = "first_run_wait"
     _require_no_first_run_settings(environment)
     process = _start_installed_app(executable, environment)
     try:
@@ -963,6 +982,7 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
             client_list_atom=client_list_atom, title=EXPECTED_NOTICE_TITLE,
         )
         _require_running_image(process, image)
+        _QA_STAGE = "first_run_surface"
         def read_notice():
             return _read_home(process, image, connection, root, window_id, X=X, Xatom=Xatom,
                               client_list_atom=client_list_atom, title=EXPECTED_NOTICE_TITLE)
@@ -971,6 +991,7 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
             read_notice, timeout=5.0, accepts=lambda surface: surface is not None,
         )
         _require(visible is not None, "notice_empty_content")
+        _QA_STAGE = "first_run_close"
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         deadline = time.monotonic() + 5.0
         while process.poll() is None and time.monotonic() < deadline:
@@ -978,9 +999,14 @@ def _check_gui_window(executable: Path, *, environment: dict[str, str], image: t
                 connection, root, process.pid, X=X, Xatom=Xatom, client_list_atom=client_list_atom,
             )
             for candidate_id, candidate in clients:
-                _require(candidate_id == window_id
-                         and _window_title(candidate, connection, Xatom) == EXPECTED_NOTICE_TITLE,
-                         "first_run_unexpected_window")
+                _require(candidate_id == window_id, "first_run_unexpected_window")
+                try:
+                    observed_title = _window_title(candidate, connection, Xatom)
+                except _WindowDisappeared:
+                    # Only the already verified closing window may disappear here.
+                    # Exit and the empty client list are still checked below.
+                    continue
+                _require(observed_title == EXPECTED_NOTICE_TITLE, "first_run_unexpected_window")
             time.sleep(0.05)
         _require(process.poll() == 0, "gui_stop")
         _wait_window_removed(root, window_id, Xatom, client_list_atom=client_list_atom,
@@ -1221,6 +1247,8 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
                               int | None, int | None, int | None, int | None,
                               tuple[int | None, int | None, int | None, int | None],
                           ]:
+    global _QA_STAGE
+    _QA_STAGE = "home_wait"
     startup_started = _sample_timestamp_ns()
     process = _start_installed_app(executable, environment)
     try:
@@ -1229,6 +1257,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
             client_list_atom=client_list_atom, title=EXPECTED_HOME_TITLE,
             allow_notice_transition=True,
         )
+        _QA_STAGE = "home_surface"
         region = None
 
         def read_home():
@@ -1240,6 +1269,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         )
         startup_finished = _sample_timestamp_ns()
         _require(initial is not None, "home_empty_content")
+        _QA_STAGE = "home_resources"
         rss_bytes, cpu_ms = _installed_home_resources(process, image)
         idle_sample = _installed_home_idle_sample(process, image)
         window, (original_size, controls) = initial
@@ -1247,6 +1277,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         resized_size = (width - 160 if width >= 960 else width + 160, height)
         region = (min(width, resized_size[0]), height)
         original_fingerprint = controls
+        _QA_STAGE = "home_resize"
         _checked_window_request(
             connection, window.change_attributes, "home_resize_watch", event_mask=X.StructureNotifyMask,
         )
@@ -1258,6 +1289,7 @@ def _check_installed_home(executable: Path, *, environment: dict[str, str], imag
         window, layout = read_home()
         _require(layout is not None and layout == (original_size, original_fingerprint),
                  "home_resize_restore_unstable")
+        _QA_STAGE = "home_close"
         close_started = _sample_timestamp_ns()
         _request_close(connection, window, X=X, Xatom=Xatom, xevent=xevent)
         _wait_for_exit(process, code="home_stop", timeout=5.0)
@@ -1409,7 +1441,30 @@ def _check_practice_child(binary: Path, *, environment: dict[str, str],
                 stream.close()
 
 
+# OpenAI-Codex_LinuxQABI: Never include exception messages in hosted output.
+def _exception_category(failure: Exception) -> str:
+    if isinstance(failure, TimeoutError):
+        return "timeout"
+    if isinstance(failure, OSError):
+        return "os"
+    if isinstance(failure, UnicodeError):
+        return "unicode"
+    if isinstance(failure, ValueError):
+        return "value"
+    if isinstance(failure, TypeError):
+        return "type"
+    if isinstance(failure, AttributeError):
+        return "attribute"
+    if isinstance(failure, LookupError):
+        return "lookup"
+    if type(failure).__module__ == "Xlib.error":
+        return "x11"
+    return "other"
+
+
 def main(argv=None) -> int:
+    global _QA_STAGE
+    _QA_STAGE = "initial"
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--executable")
@@ -1420,10 +1475,12 @@ def main(argv=None) -> int:
         if arguments.fixture_only:
             print("LINUX_WORKSPACE_FIXTURE_OK")
             return 0
+        _QA_STAGE = "preflight"
         executable, practice, _home, commit, _display_name, child_environment = _preflight(
             arguments.executable,
         )
         image = _image_identity(executable.lstat())
+        _QA_STAGE = "self_check"
         _require_no_first_run_settings(child_environment)
         _expect_self_check(
             executable, app="ShadowPlayer", commit=commit,
@@ -1438,6 +1495,7 @@ def main(argv=None) -> int:
             practice, app="ShadowPlayerPractice", commit=commit,
             environment=child_environment, gui=False,
         )
+        _QA_STAGE = "x11_connect"
         connection, root, X, Xatom, xevent, client_list_atom = _x11_connection()
         try:
             _check_gui_window(
@@ -1445,11 +1503,13 @@ def main(argv=None) -> int:
                 connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
                 client_list_atom=client_list_atom,
             )
+            _QA_STAGE = "practice"
             _check_practice_child(
                 practice, environment=child_environment,
                 connection=connection, root=root, X=X, Xatom=Xatom,
                 client_list_atom=client_list_atom,
             )
+            _QA_STAGE = "returning_profile"
             returning_environment, settings, names, original_settings = _new_returning_profile(
                 Path(os.environ["RUNNER_TEMP"]), child_environment,
             )
@@ -1458,6 +1518,7 @@ def main(argv=None) -> int:
                 connection=connection, root=root, X=X, Xatom=Xatom, xevent=xevent,
                 client_list_atom=client_list_atom,
             )
+            _QA_STAGE = "final_checks"
             _require(_returning_settings_snapshot(settings, names) == original_settings,
                      "returning_settings_changed")
         finally:
@@ -1468,8 +1529,10 @@ def main(argv=None) -> int:
     except AcceptanceFailure as failure:
         print(f"LINUX_INSTALL_QA_FAIL:{failure.code}", file=sys.stderr)
         return 1
-    except Exception:
+    except Exception as failure:
         print("LINUX_INSTALL_QA_FAIL:unexpected", file=sys.stderr)
+        stage = _QA_STAGE if _QA_STAGE in _QA_STAGES else "initial"
+        print(f"LINUX_INSTALL_QA_DIAGNOSTIC:{stage}:{_exception_category(failure)}", file=sys.stderr)
         return 1
     print("LINUX_INSTALLED_HOME_OK")
     print(_installed_home_sample_line(home_sample[:4]))

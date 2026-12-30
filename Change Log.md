@@ -10,7 +10,7 @@
 
 - For the planned 1.1.0 rollback check, use the new engine destination collision. Require the 1301 record to identify the exact target and correlate it with the forward copy and failure action. Distinguish RollbackInfo from actual rollback execution in bounded logs. <!-- OpenAI-Codex_docs_bg -->
 
-- Check the temporary standard account directory and create its private temp directory with a protected ACL before setting TEMP and TMP in the verified child. Check current-user MSI registration, product identity and the installed engine digest separately. Use fixed stages for install diagnostics, including timeout and installer codes 1603, 1619 and 1625. Keep the hosted failure codes on the fixed allowlist. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_bh -->
+- Check the temporary standard account directory and create its private temp directory with a protected ACL before setting TEMP and TMP in the verified child. Check current-user MSI registration, product identity and the installed engine digest separately. Use fixed stages for install diagnostics, including timeout and installer codes 1603, 1619 and 1625. Keep the hosted failure codes on the fixed allowlist. On Linux, handle X11 BadWindow only for the previously verified window during closure. Still require process exit and an empty client list. On Windows, policy rejection 1625 remains a failure; do not change the policy. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_bi -->
 
 - Consolidate the three predecessor MSIs in the standalone MSI preflight and avoid duplicate Setup resources. Require consent and verified missing-source recovery for direct MSI use. Standard-account upgrade acceptance remains pending. <!-- OpenAI-Codex_docs_as -->
 

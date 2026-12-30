@@ -4,6 +4,7 @@
 # OpenAI-Codex_ProfileBE
 # OpenAI-Codex_ProfileBG
 # OpenAI-Codex_ProfileBH
+# OpenAI-Codex_ProfilePolicyBI
 # OpenAI-Codex_ProfileBH: Report only approved fixed MSI action stages.
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
@@ -227,8 +228,10 @@ function Assert-StagedPackage {
     }
 }
 
-function Read-FixedMsiFailureAction([string]$Path) {
-    # Inspect a bounded private log only after a failed install. Never emit log text.
+function Read-PrivateMsiLog([string]$Path) {
+    # Only the synthetic install's private log may be inspected.
+    Assert-Condition ([string]::Equals($Path, (Join-Path $script:privateTemp 'install-diagnostic.log'), [StringComparison]::OrdinalIgnoreCase))
+    Assert-PrivateDirectory $script:privateTemp $ExpectedSid
     Assert-PlainPath $Path
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
@@ -250,9 +253,61 @@ function Read-FixedMsiFailureAction([string]$Path) {
         # The action names and MSI markers are ASCII even in an ANSI log.
         $lineText = [Text.Encoding]::ASCII.GetString($bytes)
     }
+    return $lineText
+}
+
+function Read-FixedMsiFailureAction([string]$Path) {
+    # Never emit the log or an unrecognized action.
+    $lineText = Read-PrivateMsiLog $Path
     $match = [regex]::Match($lineText, '(?m)^Action ended [0-9:]{1,16}: (ShadowPlayerPreflight|LaunchConditions|InstallValidate|InstallInitialize|ProcessComponents|InstallFiles|WriteRegistryValues|CreateShortcuts|RegisterProduct|PublishProduct|InstallFinalize|RemoveExistingProducts)\. Return value 3\.\r?$')
     if ($match.Success) { return $match.Groups[1].Value }
     return $null
+}
+
+function Read-FixedMsiFailurePolicy([string]$Path) {
+    # A policy value alone does not establish the reason for error 1625.
+    $lineText = Read-PrivateMsiLog $Path
+    $pattern = [regex]::new('(?im)^MSI \([cs]\) \([0-9a-f]{2}:[0-9a-f]{2}\) \[[0-9:]{8,12}\]: ([^\r\n]{0,512}(?:DisableMsi|DisableUserInstalls|Software Restriction Policy)[^\r\n]{0,512})\r?$', [Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(1))
+    $reasons = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $ambiguous = $false
+    foreach ($entry in $pattern.Matches($lineText)) {
+        $message = $entry.Groups[1].Value.ToLowerInvariant()
+        if ($message -cin @(
+            'installation is forbidden by the disablemsi policy.',
+            'installation is blocked by the disablemsi policy.',
+            'windows installer is disabled by the disablemsi policy.'
+        )) {
+            [void]$reasons.Add('install_policy_disable_msi')
+        } elseif ($message -cin @(
+            'installation is forbidden by the disableuserinstalls policy.',
+            'per-user installations are disabled by the disableuserinstalls policy.',
+            'per-user installation is blocked by the disableuserinstalls policy.'
+        )) {
+            [void]$reasons.Add('install_policy_user')
+        } else {
+            # Bind an explicit restriction to this exact verified synthetic package.
+            $matched = $false
+            foreach ($suffix in @(
+                ' is not allowed to run at the current user authorization level.',
+                ' has been disallowed by the previous policy entry.'
+            )) {
+                foreach ($name in @($script:packageMsi, ('"' + $script:packageMsi + '"'))) {
+                    if ([string]::Equals($entry.Groups[1].Value, ('Software Restriction Policy: ' + $name + $suffix), [StringComparison]::OrdinalIgnoreCase)) {
+                        $matched = $true
+                    }
+                }
+            }
+            if ($matched) {
+                [void]$reasons.Add('install_policy_srp')
+            } elseif ($message -cmatch 'forbidden|blocked|disabled|disallowed|not allowed|rejected|prevent') {
+                $ambiguous = $true
+            }
+        }
+    }
+    if (-not $ambiguous -and $reasons.Count -eq 1) {
+        foreach ($reason in $reasons) { return $reason }
+    }
+    return 'install_1625'
 }
 
 function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
@@ -332,7 +387,11 @@ function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
                     } catch { $script:stage = 'install_1603' }
                 }
                 1619 { $script:stage = 'install_1619' }
-                1625 { $script:stage = 'install_1625' }
+                1625 {
+                    $script:stage = 'install_1625'
+                    try { $script:stage = Read-FixedMsiFailurePolicy $logPath }
+                    catch { $script:stage = 'install_1625' }
+                }
                 default { $script:stage = 'install_other' }
             }
         }
@@ -728,7 +787,7 @@ public static class StandardProfileMsiRegistration {
             Assert-Product $false
         } catch {}
     }
-    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_timeout', 'install_1603', 'install_1619', 'install_1625', 'install_other', 'install_preflight', 'install_conditions', 'install_validate', 'install_initialize', 'install_components', 'install_files', 'install_registry', 'install_shortcuts', 'install_register', 'install_publish', 'install_finalize', 'install_remove', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
+    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_timeout', 'install_1603', 'install_1619', 'install_1625', 'install_policy_disable_msi', 'install_policy_user', 'install_policy_srp', 'install_other', 'install_preflight', 'install_conditions', 'install_validate', 'install_initialize', 'install_components', 'install_files', 'install_registry', 'install_shortcuts', 'install_register', 'install_publish', 'install_finalize', 'install_remove', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
 }
