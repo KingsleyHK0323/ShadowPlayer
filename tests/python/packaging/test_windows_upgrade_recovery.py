@@ -5,6 +5,7 @@ installation remains responsible for exercising Windows Installer itself.
 """
 
 # OpenAI-Codex_GateFixBF
+# OpenAI-Codex_GateTestsBH
 # OpenAI-Codex_GateTestsBG
 # OpenAI-Codex_GateTestsBE
 # OpenAI-Codex_GateTestsBD
@@ -213,43 +214,85 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Assert-SyntheticRelatedIdentity -Fixture $fixture", "'/x'",
                           "Get-ProductState -ProductCode $fixture.Product", "SingleRelatedProduct()")
 
+    def test_fresh_setup_refuses_noncurrent_before_staging(self):
+        # OpenAI-Codex_GateTestsBH: Only a uniquely registered installed product gets the fresh refusal.
+        fresh = self.setup_mode(msi_preflight=False, fresh_only=True)
+        select = fresh[fresh.index("private static RecoveryMsi SelectRecoveryMsi()"):
+                       fresh.index("private static void VerifyInstalledProduct(")]
+        self.assert_order(select, "MsiEnumRelatedProductsW(UpgradeCode, 0, 0",
+                          "CheckResult(first)", "if (first == MsiErrorNoMoreItems)",
+                          "VerifyUninstallRegistrations(null)", "return null;",
+                          "MsiEnumRelatedProductsW(UpgradeCode, 0, 1", "CheckResult(second)",
+                          "first != MsiErrorSuccess || second != MsiErrorNoMoreItems",
+                          "string registeredProduct = productCode.ToString()",
+                          "if (!string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))",
+                          'Guid.TryParseExact(registeredProduct, "B", out relatedProduct)',
+                          "relatedProduct == Guid.Empty", 'ReadInstalledProductProperty(registeredProduct, "State")',
+                          '"5", StringComparison.Ordinal', "throw new InvalidOperationException(RelatedProductFailureMessage)",
+                          "throw new FreshOnlyRelatedProductException()", "VerifyUninstallRegistrations(registeredProduct)",
+                          "VerifyInstalledProduct(CurrentProductCode, CurrentPackageCode, CurrentProductVersion")
+        refusal = select[select.index("if (!string.Equals(registeredProduct, CurrentProductCode"):
+                         select.index("VerifyUninstallRegistrations(registeredProduct)")]
+        self.assertNotIn("VerifyInstalledProduct", refusal)
+        self.assertNotIn("VerifyLegacyExecutable", refusal)
+        self.assertNotIn("CreateUniqueDirectory", refusal)
+        self.assert_order(fresh, "RecoveryMsi legacy = SelectRecoveryMsi()",
+                          'CreateUniqueDirectory(Path.GetTempPath(), "ShadowPlayerSetup-")',
+                          "ExtractAndVerifyEmbeddedMsi(setupPath, msiPath)")
+        full = self.setup_mode(msi_preflight=False, fresh_only=False)
+        full_select = full[full.index("private static RecoveryMsi SelectRecoveryMsi()"):
+                           full.index("private static void VerifyInstalledProduct(")]
+        self.assert_order(full_select, "VerifyUninstallRegistrations(registeredProduct)",
+                          "VerifyInstalledProduct(CurrentProductCode, CurrentPackageCode, CurrentProductVersion",
+                          "RecoveryMsi legacy = null", "Legacy100.ProductCode", "Legacy101.ProductCode",
+                          "Legacy110.ProductCode", "if (legacy == null)", "VerifyInstalledProduct(legacy.ProductCode",
+                          "VerifyLegacyExecutable(legacy)", "ReadSourceListPackageName(legacy.ProductCode)")
+        self.assertNotIn("FreshOnlyRelatedProductException", full_select)
+
     def test_standard_profile_fixed_codes_match_all_consumers(self):
-        # OpenAI-Codex_GateTestsBE: Keep child and parent failure codes synchronized without broad matching.
+        # OpenAI-Codex_GateTestsBH: Preserve exact fixed codes, including numeric install results.
         child = (ROOT / "tests/windows/Test-StandardProfile.ps1").read_text(encoding="utf-8-sig")
         parent = (ROOT / "tests/windows/Invoke-StandardProfileTest.ps1").read_text(encoding="utf-8-sig")
         stage_lines = [line for line in child.splitlines() if "$failedStage -cnotin @(" in line]
-        parent_lines = [line for line in parent.splitlines() if "STANDARD_PROFILE_FAIL" in line and "([regex]" not in line
-                        and "STANDARD_PROFILE_FAIL (" in line]
+        parent_lines = [line for line in parent.splitlines() if "STANDARD_PROFILE_FAIL (" in line]
         workflow_lines = [line for line in self.workflow.splitlines()
                           if "STANDARD_PROFILE_FAIL" in line and "child_" in line]
         self.assertEqual(len(stage_lines), 1)
         self.assertEqual(len(parent_lines), 1)
         self.assertEqual(len(workflow_lines), 1)
-        # Match the complete allowlist statement and check its fallback separately.
         stage_match = re.fullmatch(
-            r"\s*if \(\$failedStage -cnotin @\((?P<codes>'[a-z_]+'(?:,\s*'[a-z_]+')*)\)\)"
-            r" \{ \$failedStage = '(?P<fallback>[a-z_]+)' \}\s*", stage_lines[0],
+            r"\s*if \(\$failedStage -cnotin @\((?P<codes>'[a-z0-9_]+'(?:,\s*'[a-z0-9_]+')*)\)\)"
+            r" \{ \$failedStage = '(?P<fallback>[a-z0-9_]+)' \}\s*", stage_lines[0],
         )
         self.assertIsNotNone(stage_match)
         self.assertEqual(stage_match.group("fallback"), "internal")
-        stages = re.findall(r"'([a-z_]+)'", stage_match.group("codes"))
+        stages = re.findall(r"'([a-z0-9_]+)'", stage_match.group("codes"))
         self.assertEqual(len(stages), len(set(stages)))
         self.assertEqual(stages.count("internal"), 1)
         self.assertTrue({"paths_temp_owner", "paths_temp_acl", "paths_temp_create",
-                         "paths_temp_env", "paths_temp_verify", "install_hash", "install_launch",
-                         "install_exit", "install_product", "install_path"} <= set(stages))
+                         "paths_temp_env", "paths_temp_verify"} <= set(stages))
+        actions = [
+            ("ShadowPlayerPreflight", "install_preflight"), ("LaunchConditions", "install_conditions"),
+            ("InstallValidate", "install_validate"), ("InstallInitialize", "install_initialize"),
+            ("ProcessComponents", "install_components"), ("InstallFiles", "install_files"),
+            ("WriteRegistryValues", "install_registry"), ("CreateShortcuts", "install_shortcuts"),
+            ("RegisterProduct", "install_register"), ("PublishProduct", "install_publish"),
+            ("InstallFinalize", "install_finalize"), ("RemoveExistingProducts", "install_remove"),
+        ]
+        self.assertEqual([stage for stage in stages if stage.startswith("install_")], [
+            "install_hash", "install_launch", "install_exit", "install_timeout", "install_1603",
+            "install_1619", "install_1625", "install_other",
+        ] + [stage for _, stage in actions] + ["install_product", "install_path"])
         child_match = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0])
         workflow_child_match = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0])
         workflow_parent_match = re.search(r"parent_\(\?:([^)]*)\)", workflow_lines[0])
         self.assertIsNotNone(child_match)
         self.assertIsNotNone(workflow_child_match)
         self.assertIsNotNone(workflow_parent_match)
-        child_codes = child_match.group(1).split("|")
-        workflow_child = workflow_child_match.group(1).split("|")
-        self.assertEqual(stages, child_codes)
-        self.assertEqual(stages, workflow_child)
+        self.assertEqual(stages, child_match.group(1).split("|"))
+        self.assertEqual(stages, workflow_child_match.group(1).split("|"))
         parent_codes = workflow_parent_match.group(1).split("|")
-        actual_parent = list(dict.fromkeys(re.findall(r"\$(?:phase|failure) = '(parent_[a-z_]+)'", parent)))
+        actual_parent = list(dict.fromkeys(re.findall(r"\$(?:phase|failure) = '(parent_[a-z0-9_]+)'", parent)))
         self.assertEqual(len(parent_codes), len(set(parent_codes)))
         self.assertEqual(["parent_" + code for code in parent_codes], actual_parent)
         self.assert_order(child, "function New-AccountPrivateTemp", "$script:stage = 'paths_temp_owner'",
@@ -264,14 +307,35 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         install = child[child.index("function Invoke-Msi"):child.index("function Assert-Related")]
         self.assert_order(install, "if ($Installing)", "$script:stage = 'install_launch'",
                           "Assert-PlainPath $script:msiexec", "Assert-PrivateDirectory $script:privateTemp $ExpectedSid",
-                          "$proc.Start()", "if ($Installing) { $script:stage = 'install_exit' }",
-                          "$proc.WaitForExit", "$proc.ExitCode -in @(0, 3010)")
-        self.assert_order(child, "$script:stage = 'install_hash'", "(Get-FileDigest $msi) -ceq $MsiSha256",
-                          "Invoke-Msi -Arguments @('/i', $msi", "$script:stage = 'install_product'",
-                          "Assert-ProductRegistration $true", "$script:stage = 'install_path'", "Assert-InstalledEngine")
+                          "if ($Installing)", "$script:stage = 'install_hash'", "Assert-StagedPackage",
+                          "$packageLock = [IO.File]::Open($script:packageMsi", "HashData($packageLock)",
+                          "'install-diagnostic.log'", "$script:stage = 'install_launch'", "$proc.Start()",
+                          "$script:stage = 'install_exit'", "$proc.WaitForExit", "$script:stage = 'install_timeout'",
+                          "switch ($proc.ExitCode)", "$script:stage = 'install_1603'",
+                          "Assert-PrivateDirectory $script:privateTemp $ExpectedSid", "Read-FixedMsiFailureAction $logPath",
+                          "switch -CaseSensitive ($action)")
+        mapping = install[install.index("switch -CaseSensitive ($action)"):install.index("1619 {")]
+        pairs = re.findall(r"'([A-Za-z]+)' \{ \$script:stage = '(install_[a-z0-9_]+)' \}", mapping)
+        self.assertEqual(pairs, actions)
+        self.assertIn("catch { $script:stage = 'install_1603' }", mapping)
+        self.assertNotIn("default", mapping)
+        self.assert_order(install, "1619 { $script:stage = 'install_1619' }",
+                          "1625 { $script:stage = 'install_1625' }", "default { $script:stage = 'install_other' }",
+                          "$proc.ExitCode -in @(0, 3010)", "$packageLock.Dispose()", "$proc.Dispose()")
+        main = child[child.index("$fixtureRoot = Join-Path $userProfile"):]
+        self.assert_order(main, "$script:stage = 'install_product'", "Assert-Product $false",
+                          "$script:stage = 'install_path'", "$script:stage = 'install_hash'",
+                          "(Get-FileDigest $msi) -ceq $MsiSha256", "Invoke-Msi -Arguments @('/i', $msi",
+                          "$script:stage = 'install_product'", "Assert-ProductRegistration $true",
+                          "$script:stage = 'install_path'", "Assert-InstalledEngine")
         self.assert_order(child, "function Assert-InstalledEngine", "Resolve-VerifiedLocalPath $script:enginePath",
                           "[string]::Equals($resolved, $script:enginePath", "(Get-FileDigest $resolved) -ceq $EngineSha256",
                           "function Assert-Product", "Assert-InstalledEngine")
+        diagnostic = child[child.index("function Read-FixedMsiFailureAction"):child.index("function Invoke-Msi")]
+        self.assert_order(diagnostic, "Assert-PlainPath $Path", "16777216", "$stream.Read",
+                          "$stream.Dispose()", "Unicode.GetString", "BigEndianUnicode.GetString",
+                          "ASCII.GetString", "ShadowPlayerPreflight|LaunchConditions", "Return value 3", "return $null")
+        self.assertNotIn("[Console]", diagnostic)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", child)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", parent)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", self.workflow)

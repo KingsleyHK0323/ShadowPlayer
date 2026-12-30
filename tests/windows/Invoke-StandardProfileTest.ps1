@@ -374,7 +374,8 @@ try {
     $okLine = 'STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1'
     # OpenAI-Codex_ProfileCodesBE: accept the fixed temporary path phases.
     # OpenAI-Codex_ProfileCodesBG: accept the fixed install phases.
-    if ($reply.Exit -eq 1 -and $reply.Text -cmatch '\ASTANDARD_PROFILE_FAIL (arguments|identity|paths|paths_profile|paths_temp|paths_temp_owner|paths_temp_acl|paths_temp_create|paths_temp_env|paths_temp_verify|paths_stage|paths_acl|paths_entries|paths_digest|handshake|package|install|install_hash|install_launch|install_exit|install_product|install_path|fixtures|cancel|stale|reset|reopen|uninstall|internal)\r?\n\z') {
+    # OpenAI-Codex_ProfileCodesBH: accept the fixed installer failure codes.
+    if ($reply.Exit -eq 1 -and $reply.Text -cmatch '\ASTANDARD_PROFILE_FAIL (arguments|identity|paths|paths_profile|paths_temp|paths_temp_owner|paths_temp_acl|paths_temp_create|paths_temp_env|paths_temp_verify|paths_stage|paths_acl|paths_entries|paths_digest|handshake|package|install|install_hash|install_launch|install_exit|install_timeout|install_1603|install_1619|install_1625|install_other|install_preflight|install_conditions|install_validate|install_initialize|install_components|install_files|install_registry|install_shortcuts|install_register|install_publish|install_finalize|install_remove|install_product|install_path|fixtures|cancel|stale|reset|reopen|uninstall|internal)\r?\n\z') {
         $phase = 'child_' + $Matches[1]
         throw 'Rejected'
     }

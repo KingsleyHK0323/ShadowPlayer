@@ -3,6 +3,8 @@
 # OpenAI-Codex_ProfileTempBD
 # OpenAI-Codex_ProfileBE
 # OpenAI-Codex_ProfileBG
+# OpenAI-Codex_ProfileBH
+# OpenAI-Codex_ProfileBH: Report only approved fixed MSI action stages.
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
 
@@ -205,6 +207,54 @@ function Write-NewFixture([string]$Path, [string]$Text) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant()
 }
 
+function Assert-StagedPackage {
+    Assert-PlainPath $script:packageMsi
+    # The staged file inherits only the protected parent directory's three rules.
+    $acl = Get-Acl -LiteralPath $script:packageMsi
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-Condition ($rules.Count -eq 3)
+    foreach ($sid in @($ExpectedSid, 'S-1-5-18', 'S-1-5-32-544')) {
+        $matching = @($rules | Where-Object { $_.IdentityReference.Value -ceq $sid })
+        Assert-Condition ($matching.Count -eq 1)
+        $rule = $matching[0]
+        Assert-Condition ($rule.IsInherited -and $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
+        if ($sid -ceq $ExpectedSid) {
+            $expected = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor [Security.AccessControl.FileSystemRights]::Synchronize
+        } else {
+            $expected = [Security.AccessControl.FileSystemRights]::FullControl
+        }
+        Assert-Condition ($rule.FileSystemRights -eq $expected)
+    }
+}
+
+function Read-FixedMsiFailureAction([string]$Path) {
+    # Inspect a bounded private log only after a failed install. Never emit log text.
+    Assert-PlainPath $Path
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Assert-Condition ($stream.Length -gt 0 -and $stream.Length -le 16777216)
+        $bytes = [byte[]]::new([int]$stream.Length)
+        $offset = 0
+        while ($offset -lt $bytes.Length) {
+            $n = $stream.Read($bytes, $offset, $bytes.Length - $offset)
+            Assert-Condition ($n -gt 0)
+            $offset += $n
+        }
+        Assert-Condition ($stream.Position -eq $stream.Length)
+    } finally { $stream.Dispose() }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 255 -and $bytes[1] -eq 254) {
+        $lineText = [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+    } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 254 -and $bytes[1] -eq 255) {
+        $lineText = [Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+    } else {
+        # The action names and MSI markers are ASCII even in an ANSI log.
+        $lineText = [Text.Encoding]::ASCII.GetString($bytes)
+    }
+    $match = [regex]::Match($lineText, '(?m)^Action ended [0-9:]{1,16}: (ShadowPlayerPreflight|LaunchConditions|InstallValidate|InstallInitialize|ProcessComponents|InstallFiles|WriteRegistryValues|CreateShortcuts|RegisterProduct|PublishProduct|InstallFinalize|RemoveExistingProducts)\. Return value 3\.\r?$')
+    if ($match.Success) { return $match.Groups[1].Value }
+    return $null
+}
+
 function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
     if ($Installing) {
         $script:stage = 'install_launch'
@@ -225,16 +275,71 @@ function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
     foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
     $proc = [Diagnostics.Process]::new()
     $proc.StartInfo = $info
+    $packageLock = $null
+    $logPath = $null
     try {
+        if ($Installing) {
+            $script:stage = 'install_hash'
+            # Lock the exact pinned package through the install; never stage another copy.
+            Assert-StagedPackage
+            $packageLock = [IO.File]::Open($script:packageMsi, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            Assert-Condition ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($packageLock)).ToLowerInvariant() -ceq $MsiSha256)
+            $logPath = Join-Path $script:privateTemp 'install-diagnostic.log'
+            $log = [IO.File]::Open($logPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $log.Dispose()
+            Assert-PlainPath $logPath
+            $info.ArgumentList.Add('/L*v')
+            $info.ArgumentList.Add($logPath)
+            # Canonicalize only verified locations in this MSI child process.
+            $info.Environment['LOCALAPPDATA'] = $script:verifiedLocal
+            $info.Environment['APPDATA'] = $script:verifiedRoaming
+            $info.Environment['TEMP'] = $script:privateTemp
+            $info.Environment['TMP'] = $script:privateTemp
+        }
+        if ($Installing) { $script:stage = 'install_launch' }
         Assert-Condition ($proc.Start())
         if ($Installing) { $script:stage = 'install_exit' }
         $stdout = $proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $stderr = $proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        Assert-Condition ($proc.WaitForExit((Get-Remaining 90000)))
+        $remaining = [Math]::Min(90000L, 240000L - $script:clock.ElapsedMilliseconds)
+        if ($remaining -le 0 -or -not $proc.WaitForExit([int]$remaining)) {
+            if ($Installing) { $script:stage = 'install_timeout' }
+            throw 'Verification failed.'
+        }
         Assert-Condition ($stdout.Wait((Get-Remaining 5000)) -and $stderr.Wait((Get-Remaining 5000)))
+        if ($Installing -and $proc.ExitCode -notin @(0, 3010)) {
+            switch ($proc.ExitCode) {
+                1603 {
+                    $script:stage = 'install_1603'
+                    try {
+                        Assert-PrivateDirectory $script:privateTemp $ExpectedSid
+                        $action = Read-FixedMsiFailureAction $logPath
+                        # Only exact, predeclared MSI actions receive a specific stage.
+                        switch -CaseSensitive ($action) {
+                            'ShadowPlayerPreflight' { $script:stage = 'install_preflight' }
+                            'LaunchConditions' { $script:stage = 'install_conditions' }
+                            'InstallValidate' { $script:stage = 'install_validate' }
+                            'InstallInitialize' { $script:stage = 'install_initialize' }
+                            'ProcessComponents' { $script:stage = 'install_components' }
+                            'InstallFiles' { $script:stage = 'install_files' }
+                            'WriteRegistryValues' { $script:stage = 'install_registry' }
+                            'CreateShortcuts' { $script:stage = 'install_shortcuts' }
+                            'RegisterProduct' { $script:stage = 'install_register' }
+                            'PublishProduct' { $script:stage = 'install_publish' }
+                            'InstallFinalize' { $script:stage = 'install_finalize' }
+                            'RemoveExistingProducts' { $script:stage = 'install_remove' }
+                        }
+                    } catch { $script:stage = 'install_1603' }
+                }
+                1619 { $script:stage = 'install_1619' }
+                1625 { $script:stage = 'install_1625' }
+                default { $script:stage = 'install_other' }
+            }
+        }
         Assert-Condition ($proc.ExitCode -in @(0, 3010))
     } finally {
         # Never terminate Windows Installer or another account's processes.
+        if ($null -ne $packageLock) { $packageLock.Dispose() }
         $proc.Dispose()
     }
 }
@@ -455,6 +560,7 @@ public static class StandardProfileMsiRegistration {
     Assert-Condition ([string]::Equals($reportedTemp, $temp, [StringComparison]::OrdinalIgnoreCase))
     Assert-PrivateDirectory $reportedTemp $ExpectedSid
     $script:verifiedLocal = $local
+    $script:verifiedRoaming = $roaming
     $script:privateTemp = $temp
     $script:stage = 'paths_stage'
     $root = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -622,7 +728,7 @@ public static class StandardProfileMsiRegistration {
             Assert-Product $false
         } catch {}
     }
-    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
+    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_timeout', 'install_1603', 'install_1619', 'install_1625', 'install_other', 'install_preflight', 'install_conditions', 'install_validate', 'install_initialize', 'install_components', 'install_files', 'install_registry', 'install_shortcuts', 'install_register', 'install_publish', 'install_finalize', 'install_remove', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
 }

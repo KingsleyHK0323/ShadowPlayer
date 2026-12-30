@@ -6,11 +6,11 @@
 
 - Provide a headless Sway keyboard seat without sending key events and retain actual Winit focus checks. On Windows, verify the event window identity and styles, allow only the specified optional clip-siblings style, and report fixed rejection and style categories. <!-- OpenAI-Codex_docs_be -->
 
-- In the planned fresh-only check, verify the 1.1.1 product identity and all three launch conditions for Windows version, related products and rollback availability. Include a newer synthetic version in refusal cases. <!-- OpenAI-Codex_docs_bg -->
+- In the planned fresh-only check, verify the 1.1.1 product identity and all three launch conditions for Windows version, related products and rollback availability. Include a newer synthetic version in refusal cases. The fresh-only Setup rejects a unique, valid, installed non-current product before checking the older registration or staging files. The full upgrade path retains its existing verification rules. <!-- OpenAI-Codex_docs_bh -->
 
 - For the planned 1.1.0 rollback check, use the new engine destination collision. Require the 1301 record to identify the exact target and correlate it with the forward copy and failure action. Distinguish RollbackInfo from actual rollback execution in bounded logs. <!-- OpenAI-Codex_docs_bg -->
 
-- Check the temporary standard account directory and create its private temp directory with a protected ACL before setting TEMP and TMP in the verified child. Check current-user MSI registration, product identity and the installed engine digest separately. Use fixed stages for install diagnostics. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_bg -->
+- Check the temporary standard account directory and create its private temp directory with a protected ACL before setting TEMP and TMP in the verified child. Check current-user MSI registration, product identity and the installed engine digest separately. Use fixed stages for install diagnostics, including timeout and installer codes 1603, 1619 and 1625. Keep the hosted failure codes on the fixed allowlist. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_bh -->
 
 - Consolidate the three predecessor MSIs in the standalone MSI preflight and avoid duplicate Setup resources. Require consent and verified missing-source recovery for direct MSI use. Standard-account upgrade acceptance remains pending. <!-- OpenAI-Codex_docs_as -->
 

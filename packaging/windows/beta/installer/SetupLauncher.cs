@@ -3,6 +3,7 @@
 // OpenAI-Codex_SourceCode02
 // OpenAI-Codex_SourceCode01
 // OpenAI-Codex_RegistrationAX
+// OpenAI-Codex_FreshBH: Reject unique non-current products before pinned registration checks.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -547,6 +548,19 @@ internal static class SetupLauncher
         }
 
         string registeredProduct = productCode.ToString();
+#if FRESH_ONLY
+        // A non-current product can only be refused. Never stage or install it.
+        if (!string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
+        {
+            Guid relatedProduct;
+            if (!Guid.TryParseExact(registeredProduct, "B", out relatedProduct) || relatedProduct == Guid.Empty
+                || !string.Equals(ReadInstalledProductProperty(registeredProduct, "State"), "5", StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            throw new FreshOnlyRelatedProductException();
+        }
+#endif
         VerifyUninstallRegistrations(registeredProduct);
         CheckPhase(13);
         if (string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
@@ -556,13 +570,7 @@ internal static class SetupLauncher
         }
 
 #if FRESH_ONLY
-        Guid relatedProduct;
-        if (!Guid.TryParseExact(registeredProduct, "B", out relatedProduct) || relatedProduct == Guid.Empty
-            || !string.Equals(ReadInstalledProductProperty(registeredProduct, "State"), "5", StringComparison.Ordinal))
-        {
-            throw new InvalidOperationException(RelatedProductFailureMessage);
-        }
-        throw new FreshOnlyRelatedProductException();
+        throw new InvalidOperationException(RelatedProductFailureMessage);
 #else
         RecoveryMsi legacy = null;
         if (string.Equals(registeredProduct, Legacy100.ProductCode, StringComparison.OrdinalIgnoreCase))
