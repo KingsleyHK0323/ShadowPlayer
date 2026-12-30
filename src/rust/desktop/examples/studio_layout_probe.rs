@@ -1774,6 +1774,14 @@ fn main() {
                             else { key(&ui, "\t"); s.phase = seek(step); None }
                         }
                         CorrectionStep::Opened | CorrectionStep::Reopened | CorrectionStep::FinalOpened => {
+                            // OpenAI-Codex_StudioFocusBD: Wait for the conditional field's real focus.
+                            // Never type or advance until the same strict focus check succeeds.
+                            if !unexpected && current && open && !draft && focus != 5
+                                && studio.get_v_annotation_input_time().is_empty() && n < 10
+                            {
+                                s.phase = seek(step);
+                                None
+                            } else {
                             if unexpected || !current || !open || draft || focus != 5
                                 || !studio.get_v_annotation_input_time().is_empty() {
                                 Some(if unexpected { "correction-open-action" }
@@ -1794,6 +1802,7 @@ fn main() {
                                     CorrectionStep::Reopened => CorrectionStep::SeekCancel,
                                     _ => CorrectionStep::ToCancel,
                                 }); None
+                            }
                             }
                         }
                         CorrectionStep::TypedEscape => {

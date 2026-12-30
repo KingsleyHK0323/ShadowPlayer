@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Authored by: OpenAI-Codex_NativeSwayCIAY
+# OpenAI-Codex_SwayFocusBD: maintain a headless keyboard seat during the native probe.
 # Run the native shell probe only inside the hosted, isolated Sway session.
 set -euo pipefail
 umask 077
@@ -8,7 +9,7 @@ set -o noclobber
 fail() {
   local code=${1:-session}
   case "$code" in
-    session|session-no-result|session-no-status|session-process|session-timeout|session-status|session-socket-inode|session-inspection) ;;
+    session|session-no-result|session-no-status|session-process|session-timeout|session-status|session-socket-inode|session-inspection|session-seat) ;;
     *) code=session ;;
   esac
   printf '%s\n' "SLINT_SHELL_FAIL $code" >&2
@@ -18,9 +19,19 @@ fail() {
 if [[ ${1:-} == --session ]]; then
   [[ $# == 1 && $EUID != 0 && ${SHADOWPLAYER_HEADLESS_SHELL:-} == 1 ]] || fail
   work="$SHADOWPLAYER_SHELL_WORK"
+  seat_pid= seat_write= seat_active=0
   finish() {
     local status=$?
     trap - EXIT
+    if [[ -n $seat_pid ]]; then
+      if [[ $seat_active == 1 ]]; then
+        printf q >&"$seat_write" || { status=1; kill "$seat_pid" 2>/dev/null || :; }
+      else
+        kill "$seat_pid" 2>/dev/null || :
+        status=1
+      fi
+      wait "$seat_pid" || status=1
+    fi
     printf '%s\n' "$status" > "$work/session-status" || status=1
     if [[ -n ${SWAYSOCK:-} && -S "$SWAYSOCK" && -O "$SWAYSOCK" &&
           ${SWAYSOCK%/*} == "$XDG_RUNTIME_DIR" ]]; then
@@ -39,6 +50,14 @@ if [[ ${1:-} == --session ]]; then
   [[ ${GITHUB_WORKSPACE:-} =~ ^/[A-Za-z0-9_./-]+$ && -d "$GITHUB_WORKSPACE" &&
      "$GITHUB_WORKSPACE" == "$(/usr/bin/realpath -e -- "$GITHUB_WORKSPACE" 2>/dev/null)" ]] || fail
   cd -- "$GITHUB_WORKSPACE" 2>/dev/null || fail
+  # Headless Sway has no physical keyboard. Keep a real virtual keyboard seat alive
+  # without sending key events; the probe still checks Winit and Sway focus.
+  probe="$CARGO_TARGET_DIR/release/examples/linux_shell_probe"
+  [[ -x "$probe" && "$probe" == "$(/usr/bin/realpath -e -- "$probe" 2>/dev/null)" ]] || fail session-seat
+  coproc SEAT { exec /usr/bin/timeout --kill-after=2s 190s "$probe" --seat; }
+  seat_pid=$SEAT_PID seat_write=${SEAT[1]} seat_read=${SEAT[0]}
+  IFS= read -r -t 8 -u "$seat_read" seat_line && [[ $seat_line == SHADOWPLAYER_SEAT_READY ]] || fail session-seat
+  seat_active=1
   /usr/bin/python3 -I -B "$GITHUB_WORKSPACE/tests/python/integration/verify_native_sway.py" \
     > "$work/probe-output" 2>&1
   exit 0

@@ -1,5 +1,6 @@
 # OpenAI-Codex_StandardResetAZ
 # OpenAI-Codex_ProfilePathBC
+# OpenAI-Codex_ProfileTempBD
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
 
@@ -88,30 +89,36 @@ function Assert-PrivateWritableDirectory([string]$Path, [string]$Sid) {
     Assert-Condition $canCreate
 }
 
-function Resolve-AccountTemp([string]$Local, [string]$Profile, [string]$Sid) {
-    $temp = Join-Path $Local 'Temp'
-    foreach ($configured in @($env:TEMP, $env:TMP)) {
-        Assert-LocalSyntax $configured
-        Assert-Condition ([string]::Equals([IO.Path]::GetFileName($configured), 'Temp', [StringComparison]::OrdinalIgnoreCase))
-        Assert-Condition ([string]::Equals([IO.Path]::GetPathRoot($configured), [IO.Path]::GetPathRoot($Local), [StringComparison]::OrdinalIgnoreCase))
-        $parent = Resolve-VerifiedLocalPath ([IO.Path]::GetDirectoryName($configured))
-        Assert-Condition ([string]::Equals($parent, $Local, [StringComparison]::OrdinalIgnoreCase))
+function Assert-DedicatedChild([string]$ScriptPath) {
+    # Only the fixed, separately launched child may change its process environment.
+    $launch = [Environment]::GetCommandLineArgs()
+    Assert-Condition ($launch.Length -eq 14)
+    $flags = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File')
+    for ($i = 0; $i -lt $flags.Count; $i++) {
+        Assert-Condition ($launch[$i + 1] -ceq $flags[$i])
     }
+    Assert-Condition ([string]::Equals([IO.Path]::GetFullPath($launch[5]), [IO.Path]::GetFullPath($ScriptPath), [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ($launch[6] -ceq '-ExpectedSid' -and $launch[7] -ceq $ExpectedSid)
+    Assert-Condition ($launch[8] -ceq '-MsiSha256' -and $launch[9] -ceq $MsiSha256)
+    Assert-Condition ($launch[10] -ceq '-EngineSha256' -and $launch[11] -ceq $EngineSha256)
+    Assert-Condition ($launch[12] -ceq '-Commit' -and $launch[13] -ceq $Commit)
+}
+
+function Resolve-AccountTemp([string]$Local, [string]$UserProfile, [string]$Sid) {
+    $temp = Join-Path $Local 'Temp'
+    Assert-LocalSyntax $temp
+    Assert-AccountOwner $UserProfile $Sid
+    Assert-PrivateWritableDirectory $Local $Sid
     if (-not [IO.Directory]::Exists($temp)) {
         Assert-Condition (-not [IO.File]::Exists($temp))
         # Create only under the verified account-owned local directory, without replacing anything.
-        Assert-AccountOwner $Profile $Sid
-        Assert-PrivateWritableDirectory $Local $Sid
         Assert-PlainPath $Local
         Assert-Condition ([StandardProfilePathNative]::CreateDirectoryW($temp, [IntPtr]::Zero))
-        Assert-PrivateWritableDirectory $temp $Sid
     }
     $resolved = Resolve-VerifiedLocalPath $temp
+    Assert-Condition ([string]::Equals($resolved, $temp, [StringComparison]::OrdinalIgnoreCase))
     Assert-Condition ([IO.Directory]::Exists($resolved))
-    foreach ($configured in @($env:TEMP, $env:TMP)) {
-        $actual = Resolve-VerifiedLocalPath $configured
-        Assert-Condition ([string]::Equals($actual, $resolved, [StringComparison]::OrdinalIgnoreCase))
-    }
+    Assert-PrivateWritableDirectory $resolved $Sid
     return $resolved
 }
 
@@ -324,21 +331,28 @@ public static class StandardProfilePathNative {
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool CreateDirectoryW(string path, IntPtr security);
 }' -ErrorAction Stop
-    $profile = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
+    $userProfile = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
     $local = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData))
     $roaming = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData))
-    foreach ($pair in @(@($profile, $env:USERPROFILE), @($local, $env:LOCALAPPDATA), @($roaming, $env:APPDATA))) {
+    foreach ($pair in @(@($userProfile, $env:USERPROFILE), @($local, $env:LOCALAPPDATA), @($roaming, $env:APPDATA))) {
         Assert-LocalSyntax ($pair[1])
         Assert-Condition ([string]::Equals([IO.Path]::GetPathRoot($pair[0]), [IO.Path]::GetPathRoot($pair[1]), [StringComparison]::OrdinalIgnoreCase))
         $configured = Resolve-VerifiedLocalPath ($pair[1])
         Assert-Condition ([string]::Equals($pair[0], $configured, [StringComparison]::OrdinalIgnoreCase))
         Assert-Condition ([IO.Directory]::Exists($pair[0]))
     }
-    Assert-Condition ([string]::Equals([IO.Path]::GetFileName($profile), $account, [StringComparison]::OrdinalIgnoreCase))
-    Assert-Condition ([string]::Equals($local, (Join-Path $profile 'AppData\Local'), [StringComparison]::OrdinalIgnoreCase))
-    Assert-Condition ([string]::Equals($roaming, (Join-Path $profile 'AppData\Roaming'), [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ([string]::Equals([IO.Path]::GetFileName($userProfile), $account, [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ([string]::Equals($local, (Join-Path $userProfile 'AppData\Local'), [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ([string]::Equals($roaming, (Join-Path $userProfile 'AppData\Roaming'), [StringComparison]::OrdinalIgnoreCase))
     $script:stage = 'paths_temp'
-    $temp = Resolve-AccountTemp $local $profile $ExpectedSid
+    Assert-DedicatedChild $PSCommandPath
+    $temp = Resolve-AccountTemp $local $userProfile $ExpectedSid
+    # Ignore inherited temporary paths; change only this verified child process.
+    $env:TEMP = $temp
+    $env:TMP = $temp
+    $reportedTemp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
+    Assert-Condition ([string]::Equals($reportedTemp, $temp, [StringComparison]::OrdinalIgnoreCase))
+    Assert-PlainPath $reportedTemp
     $script:verifiedLocal = $local
     $script:stage = 'paths_stage'
     $root = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -419,7 +433,7 @@ public static class StandardProfilePathNative {
     $script:enginePath = Join-Path $installRoot 'ShadowPlayerEngine.exe'
     $script:stateDir = Join-Path $local 'ShadowPlayer'
     $script:msiexec = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'msiexec.exe'
-    $fixtureRoot = Join-Path $profile ('sp-profile-fixture-' + $suffix)
+    $fixtureRoot = Join-Path $userProfile ('sp-profile-fixture-' + $suffix)
     Assert-Product $false
     $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
     Assert-PlainPath $programs

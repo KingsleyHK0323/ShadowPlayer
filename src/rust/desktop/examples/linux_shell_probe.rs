@@ -228,7 +228,11 @@ mod linux {
         if matches!(probe.phase, Phase::Ready) {
             // Configure decorations once after Winit creates the native window.
             if !probe.decorations_set {
-                probe.decorations_set = ui.window().with_winit_window(|w| w.set_decorations(false)).is_some();
+                probe.decorations_set = ui.window().with_winit_window(|w| {
+                    w.set_decorations(false);
+                    // Request activation once; client() still requires actual Winit focus.
+                    w.focus_window();
+                }).is_some();
                 if !probe.decorations_set {
                     if elapsed >= Duration::from_secs(10) { return Err("raw-handle"); }
                     return Ok(());
@@ -320,7 +324,183 @@ mod linux {
         result
     }
 
+
+    // OpenAI-Codex_SwayFocusBD: provide a real keyboard seat to the isolated headless compositor.
+    // No key events are sent. The compositor still determines and reports window focus.
+    mod seat {
+        use std::ffi::{c_char, c_int, c_void, CStr};
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::ptr::{addr_of, null, null_mut};
+
+        #[repr(C)]
+        struct Interface {
+            name: *const c_char, version: c_int, method_count: c_int, methods: *const Message,
+            event_count: c_int, events: *const Message,
+        }
+        #[repr(C)]
+        struct Message { name: *const c_char, signature: *const c_char, types: *const *const Interface }
+        struct Types<const N: usize>([*const Interface; N]);
+        unsafe impl Sync for Types<2> {}
+        unsafe impl Sync for Types<5> {}
+        unsafe impl Sync for Interface {}
+        unsafe impl Sync for Message {}
+
+        #[link(name = "libwayland-client.so.0", kind = "dylib", modifiers = "+verbatim")]
+        extern "C" {
+            static wl_registry_interface: Interface;
+            static wl_seat_interface: Interface;
+            fn wl_display_connect(name: *const c_char) -> *mut c_void;
+            fn wl_display_disconnect(display: *mut c_void);
+            fn wl_display_roundtrip(display: *mut c_void) -> c_int;
+            fn wl_proxy_marshal_flags(proxy: *mut c_void, opcode: u32, interface: *const Interface,
+                version: u32, flags: u32, ...) -> *mut c_void;
+            fn wl_proxy_add_listener(proxy: *mut c_void, listener: *mut c_void, data: *mut c_void) -> c_int;
+        }
+        #[link(name = "libxkbcommon.so.0", kind = "dylib", modifiers = "+verbatim")]
+        extern "C" {
+            fn xkb_context_new(flags: u32) -> *mut c_void;
+            fn xkb_context_unref(context: *mut c_void);
+            fn xkb_keymap_new_from_names(context: *mut c_void, names: *const Names, flags: u32) -> *mut c_void;
+            fn xkb_keymap_get_as_string(keymap: *mut c_void, format: u32) -> *mut c_char;
+            fn xkb_keymap_unref(keymap: *mut c_void);
+        }
+        #[repr(C)]
+        struct Names {
+            rules: *const c_char, model: *const c_char, layout: *const c_char,
+            variant: *const c_char, options: *const c_char,
+        }
+        extern "C" {
+            fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+            fn free(ptr: *mut c_void);
+        }
+
+        static NULL_TYPES: Types<5> = Types([null(); 5]);
+        static KEY_REQUESTS: [Message; 4] = [
+            Message { name: b"keymap\0".as_ptr().cast(), signature: b"uhu\0".as_ptr().cast(), types: NULL_TYPES.0.as_ptr() },
+            Message { name: b"key\0".as_ptr().cast(), signature: b"uuu\0".as_ptr().cast(), types: NULL_TYPES.0.as_ptr() },
+            Message { name: b"modifiers\0".as_ptr().cast(), signature: b"uuuuu\0".as_ptr().cast(), types: NULL_TYPES.0.as_ptr() },
+            Message { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.0.as_ptr() },
+        ];
+        static KEYBOARD: Interface = Interface {
+            name: b"zwp_virtual_keyboard_v1\0".as_ptr().cast(), version: 1,
+            method_count: 4, methods: KEY_REQUESTS.as_ptr(), event_count: 0, events: null(),
+        };
+        static CREATE_TYPES: Types<2> = Types([unsafe { addr_of!(wl_seat_interface) }, addr_of!(KEYBOARD)]);
+        static MANAGER_REQUESTS: [Message; 2] = [
+            Message { name: b"create_virtual_keyboard\0".as_ptr().cast(), signature: b"on\0".as_ptr().cast(), types: CREATE_TYPES.0.as_ptr() },
+            Message { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.0.as_ptr() },
+        ];
+        static MANAGER: Interface = Interface {
+            name: b"zwp_virtual_keyboard_manager_v1\0".as_ptr().cast(), version: 1,
+            method_count: 2, methods: MANAGER_REQUESTS.as_ptr(), event_count: 0, events: null(),
+        };
+
+        #[derive(Default)]
+        struct Globals { seats: Vec<u32>, managers: Vec<u32>, removed: bool }
+        unsafe extern "C" fn global(data: *mut c_void, _: *mut c_void, name: u32, iface: *const c_char, version: u32) {
+            if iface.is_null() || version == 0 { return; }
+            let globals = &mut *data.cast::<Globals>();
+            let iface = CStr::from_ptr(iface).to_bytes();
+            if iface == b"wl_seat" { globals.seats.push(name); }
+            if iface == b"zwp_virtual_keyboard_manager_v1" { globals.managers.push(name); }
+        }
+        unsafe extern "C" fn removed(data: *mut c_void, _: *mut c_void, _: u32) {
+            (*data.cast::<Globals>()).removed = true;
+        }
+        unsafe extern "C" fn capabilities(_: *mut c_void, _: *mut c_void, _: u32) {}
+        #[repr(C)]
+        struct RegistryListener {
+            global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+            removed: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+        }
+        #[repr(C)]
+        struct SeatListener { capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, u32) }
+
+        unsafe fn keymap_file() -> Option<(std::fs::File, u32)> {
+            let context = xkb_context_new(0);
+            if context.is_null() { return None; }
+            let names = Names { rules: null(), model: null(), layout: b"us\0".as_ptr().cast(),
+                variant: null(), options: null() };
+            let map = xkb_keymap_new_from_names(context, &names, 0);
+            if map.is_null() { xkb_context_unref(context); return None; }
+            let text = xkb_keymap_get_as_string(map, 1);
+            xkb_keymap_unref(map);
+            xkb_context_unref(context);
+            if text.is_null() { return None; }
+            let bytes = CStr::from_ptr(text).to_bytes_with_nul();
+            let size = u32::try_from(bytes.len()).ok().filter(|n| *n > 1 && *n <= 1_048_576);
+            let fd = memfd_create(b"shadowplayer-keymap\0".as_ptr().cast(), 1);
+            let result = if let (Some(size), true) = (size, fd >= 0) {
+                let mut file = std::fs::File::from_raw_fd(fd);
+                if file.write_all(bytes).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+                    Some((file, size))
+                } else { None }
+            } else {
+                if fd >= 0 { drop(std::fs::File::from_raw_fd(fd)); }
+                None
+            };
+            free(text.cast());
+            result
+        }
+
+        unsafe fn serve(display: *mut c_void) -> bool {
+            let registry = wl_proxy_marshal_flags(display, 1, addr_of!(wl_registry_interface), 1, 0, null_mut::<c_void>());
+            if registry.is_null() { return false; }
+            let mut globals = Globals::default();
+            let listener = RegistryListener { global, removed };
+            if wl_proxy_add_listener(registry, (&listener as *const RegistryListener).cast_mut().cast(),
+                (&mut globals as *mut Globals).cast()) != 0 || wl_display_roundtrip(display) < 0 ||
+                globals.removed || globals.seats.len() != 1 || globals.managers.len() != 1 {
+                return false;
+            }
+            let seat = wl_proxy_marshal_flags(registry, 0, addr_of!(wl_seat_interface), 1, 0,
+                globals.seats[0], (*addr_of!(wl_seat_interface)).name, 1u32, null_mut::<c_void>());
+            let manager = wl_proxy_marshal_flags(registry, 0, &MANAGER, 1, 0,
+                globals.managers[0], MANAGER.name, 1u32, null_mut::<c_void>());
+            if seat.is_null() || manager.is_null() { return false; }
+            let seat_listener = SeatListener { capabilities };
+            if wl_proxy_add_listener(seat, (&seat_listener as *const SeatListener).cast_mut().cast(), null_mut()) != 0 {
+                return false;
+            }
+            let keyboard = wl_proxy_marshal_flags(manager, 0, &KEYBOARD, 1, 0, seat, null_mut::<c_void>());
+            if keyboard.is_null() { return false; }
+            let Some((file, size)) = keymap_file() else { return false; };
+            wl_proxy_marshal_flags(keyboard, 0, null(), 1, 0, 1u32, file.as_raw_fd(), size);
+            if wl_display_roundtrip(display) < 0 || globals.removed { return false; }
+            drop(file);
+            println!("SHADOWPLAYER_SEAT_READY");
+            if std::io::stdout().flush().is_err() { return false; }
+            let mut command = [0u8; 1];
+            // Keep the Wayland objects and listeners alive until the supervisor releases the seat.
+            let done = std::io::stdin().read_exact(&mut command).is_ok() && command == [b'q'];
+            std::hint::black_box((&listener, &seat_listener, &globals));
+            done
+        }
+
+        pub fn run() -> bool {
+            if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") ||
+                std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") ||
+                std::env::var("RUNNER_OS").as_deref() != Ok("Linux") ||
+                std::env::var("SHADOWPLAYER_HEADLESS_SHELL").as_deref() != Ok("1") {
+                return false;
+            }
+            unsafe {
+                let display = wl_display_connect(null());
+                if display.is_null() { return false; }
+                let result = serve(display);
+                wl_display_disconnect(display);
+                result
+            }
+        }
+    }
+
     pub fn main() {
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--seat"))
+            && std::env::args_os().nth(2).is_none() {
+            if !seat::run() { std::process::exit(1); }
+            return;
+        }
         let result = config().and_then(|cfg| run(cfg).map(|milli| (cfg, milli)));
         match result {
             Ok((cfg, client)) => {

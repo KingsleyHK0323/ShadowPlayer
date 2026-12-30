@@ -249,7 +249,16 @@ component VideoCorrectionField inherits VerticalLayout {
             accessible-label: root.caption;
         }
     }
-    init => { if (root.available) { input.focus(); } }
+    // OpenAI-Codex_AnnotationFocusBD: Request focus once when the editor becomes available.
+    property <bool> focus-pending: true;
+    function focus-input-on-open() {
+        if (root.focus-pending && root.available) {
+            root.focus-pending = false;
+            input.focus();
+        }
+    }
+    init => { root.focus-input-on-open(); }
+    changed available => { root.focus-input-on-open(); }
 }
 
 component VideoRow inherits Rectangle {
@@ -1808,15 +1817,17 @@ export component VideoLearning inherits Rectangle {
                                 "實際操作時間（毫秒或 H:MM:SS）", "实际操作时间（毫秒或 H:MM:SS）");
                             value <=> root.correction-input-time;
                             available: root.evidence-current && root.can-correct && !root.busy && !Desk.confirming;
+                            // OpenAI-Codex_AnnotationFocusBD: Capture actual focus even if it preceded the change handler.
                             init => {
+                                if (self.keyboard-focused) { root.track-correction-focus(5, true); }
                                 if (root.correction-visible && self.available) {
-                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + editor-layout.y + self.y, self.height);
                                 }
                             }
                             changed keyboard-focused => {
                                 root.track-correction-focus(5, self.keyboard-focused);
                                 if (self.keyboard-focused && root.correction-visible) {
-                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
+                                    video-content.reveal-annotation(review-section.y + annotation-editor.y + editor-layout.y + self.y, self.height);
                                 }
                             }
                         }
