@@ -3,6 +3,7 @@
 //! OpenAI-Codex_SceneCueSamplerZ
 //! OpenAI-Codex_AreaSampleAI
 //! OpenAI-Codex_CenterSampleAN
+//! OpenAI-Codex_TraceReducerAZ
 
 use super::video_features::{CenterTrace, FrameFeature, PatchCues, Rect, RegionCue};
 
@@ -116,7 +117,7 @@ impl ReviewSampler {
                         && self.last.as_ref().and_then(|last| last.trace).map_or(n == 3, |previous| {
                             let dx = i64::from(t.dx_px) - i64::from(previous.dx_px);
                             let dy = i64::from(t.dy_px) - i64::from(previous.dy_px);
-                            dx.abs() <= i64::from(rect.w / 16) * 2
+                            previous.anchor == t.anchor && dx.abs() <= i64::from(rect.w / 16) * 2
                                 && dy.abs() <= i64::from(rect.h / 16) * 2
                         })
                 });
@@ -391,7 +392,7 @@ mod tests {
 
     // OpenAI-Codex_CenterSampleAN: Trace data follows the selected frame only.
     fn trace(first_ms: u64, at_ms: u64, frames: u32, dx_px: i32, dy_px: i32) -> CenterTrace {
-        CenterTrace { first_ms, at_ms, frames, dx_px, dy_px }
+        CenterTrace { anchor: 4, first_ms, at_ms, frames, dx_px, dy_px }
     }
 
     #[test]
@@ -576,6 +577,57 @@ mod tests {
             assert_eq!(sampler.finish_with_trace().unwrap().4, [None, None, None]);
         }
     }
+    // OpenAI-Codex_TraceReducerAZ: Anchor changes stop even on frames outside review bins.
+    #[test]
+    fn trace_anchor_is_constant_across_all_decoded_frames() {
+        let crop = rect();
+        let first = CenterTrace { anchor: 0, ..trace(10, 30, 3, 0, 0) };
+        assert!(first.valid_for(crop, 30, 10));
+        let next = CenterTrace { anchor: 0, ..trace(10, 40, 4, 20, 0) };
+        assert!(next.valid_for(crop, 40, 10));
+        let switched = CenterTrace { anchor: 4, ..next };
+        assert!(switched.valid_for(crop, 40, 10));
+        for bad in [
+            Some(switched),
+            None,
+            Some(CenterTrace { anchor: 9, ..next }),
+            Some(CenterTrace { anchor: 255, ..next }),
+            Some(CenterTrace { dx_px: -20, ..next }), // Outside the origin's search bounds.
+            Some(CenterTrace { dx_px: 30, ..next }), // More than two cells in one step.
+        ] {
+            for budget in [2, 48] {
+                let mut sampler = ReviewSampler::new(0, 100, budget).unwrap();
+                let mut legacy = ReviewSampler::new(0, 100, budget).unwrap();
+                for (at, center) in [
+                    (10, None), (20, None), (30, Some(first)), (40, bad),
+                    (50, Some(CenterTrace { anchor: 0, ..trace(10, 50, 5, 0, 0) })),
+                ] {
+                    let f = frame(at, 1);
+                    let cue = (at > 10).then_some(RegionCue {
+                        dx_px: 4, dy_px: 0, change_milli: 2, elapsed_ms: 10,
+                    });
+                    assert!(legacy.push_with_cue(f.clone(), cue));
+                    assert!(sampler.push_with_trace(f, cue, PatchCues::default(), center, crop));
+                    if at == 30 { assert_eq!(sampler.last.as_ref().unwrap().trace, Some(first)); }
+                    if at >= 40 {
+                        assert!(sampler.trace_stopped);
+                        assert!(sampler.last.as_ref().unwrap().trace.is_none());
+                    }
+                }
+                let (count, frames, cues, patches, traces) = sampler.finish_with_trace().unwrap();
+                let (old_count, old_frames, old_cues) = legacy.finish_with_cues().unwrap();
+                assert_eq!((count, &frames, &cues), (old_count, &old_frames, &old_cues));
+                assert_eq!(patches, vec![PatchCues::default(); frames.len()]);
+                if budget == 2 {
+                    assert_eq!(frames.iter().map(|f| f.at_ms).collect::<Vec<_>>(), [10, 50]);
+                    assert_eq!(traces, [None, None]);
+                } else {
+                    assert_eq!(traces, [None, None, Some(first), None, None]);
+                }
+            }
+        }
+    }
+
     // Independent reference for the original frame-only selection policy.
     fn reference(frames: &[FrameFeature], start: u64, end: u64, budget: usize) -> Vec<FrameFeature> {
         if frames.len() <= budget { return frames.to_vec(); }

@@ -8,6 +8,7 @@ OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
 OpenAI-Codex_ArchiveEvidenceAC
 OpenAI-Codex_ReviewNamesAE
+OpenAI-Codex_EvidenceTimingAZ
 """
 
 from copy import deepcopy
@@ -117,6 +118,42 @@ def select(data, **overrides):
 
 
 class VideoReviewProjectionTests(unittest.TestCase):
+    def test_current_timing_requires_live_verification_and_latest_review(self):
+        data = timing_fixture([("A", 1000, 900, "bind1", "confirm", "local_user")])
+        book, state = data[:2]
+        languages = (
+            ("en-US", "100 ms earlier", "100 ms later", "simultaneous", "Saved review only"),
+            ("en-GB", "100 ms earlier", "100 ms later", "simultaneous", "Saved review only"),
+            ("zh-HK", "早 100 毫秒", "晚 100 毫秒", "同時", "僅為已儲存覆核"),
+            ("zh-TW", "早 100 毫秒", "晚 100 毫秒", "同時", "僅為已儲存檢視"),
+            ("zh-CN", "早 100 毫秒", "晚 100 毫秒", "同时", "仅为已保存审核"),
+        )
+        for language, earlier, later, same, saved in languages:
+            with self.subTest(language=language):
+                self.assertIn(saved, select(data, language=language)["description"])
+                self.assertIn(saved, select(data, language=language, locally_verified=1)["description"])
+                self.assertIn(earlier, select(data, language=language, locally_verified=True)["description"])
+        for input_ms, wording in ((1000, "simultaneous"), (1100, "100 ms later")):
+            book.review("p0", "local_user", "correct", 1000, InputLink("bind2", "obj1", input_ms, "card1"))
+            state["book"] = json.loads(book.to_json())
+            self.assertIn(wording, select(data, locally_verified=True)["description"])
+        book.review("p0", "local_user", "reject", 1000)
+        state["book"] = json.loads(book.to_json())
+        self.assertNotIn("This session's verified", select(data, locally_verified=True)["description"])
+        book.review("p0", "imported", "confirm", 1000)
+        state["book"] = json.loads(book.to_json())
+        self.assertIn("Saved review only", select(data, locally_verified=True)["description"])
+
+    def test_current_timing_does_not_use_pending_or_inactive_scope(self):
+        pending = timing_fixture([("A", 1000, 1000, "bind1", None, "local_user")])
+        self.assertNotIn("This session's verified", select(pending, locally_verified=True)["description"])
+        data = timing_fixture([("old", 1000, 1000, "bind1", "confirm", "local_user")])
+        text = select(data, locally_verified=True)["description"]
+        self.assertNotIn("This session's verified", text)
+        self.assertIn("Saved review only", text)
+
+
+
     def test_wide_window_is_exact_and_reports_frame_input_and_signed_offset(self):
         data = fixture()
         _book, state, features, _a, _b, knowledge = data

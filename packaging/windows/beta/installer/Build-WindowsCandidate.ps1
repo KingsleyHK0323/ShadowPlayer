@@ -2,6 +2,7 @@
 # OpenAI-Codex
 # OpenAI-Codex_SourceCode01
 # OpenAI-Codex_SourceCode05
+# OpenAI-Codex_BuildRecoveryAZ
 [CmdletBinding(DefaultParameterSetName = 'Upgrade')]
 param(
     [Parameter(Mandatory = $true)][string]$PayloadRoot,
@@ -55,6 +56,75 @@ if ((Test-PathWithin -Parent $payloadFullPath -Child $outputFullPath) -or (Test-
 }
 if (Test-PathWithin -Parent $payloadFullPath -Child $manifest.FullPath) { throw 'ManifestPath must remain external to PayloadRoot.' }
 
+# OpenAI-Codex_BuildRecoveryAZ: Inspect embedded resources without loading or executing the assembly.
+function Get-PreflightRecoveryOffsets {
+    param([string]$Path, [object[]]$Pins)
+    if ($Pins.Count -ne 3) { throw 'Exactly three recovery pins are required.' }
+    $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $total = 0L
+    foreach ($pin in $Pins) {
+        if ($pin.Length -le 0 -or $pin.Length -gt 32MB -or $pin.Sha256 -cnotmatch '^[0-9a-f]{64}$') {
+            throw 'Invalid recovery resource pin.'
+        }
+        $expected.Add([string]$pin.ResourceName, $pin)
+        $total += [long]$pin.Length
+    }
+    if ($total -ne 84037632L) { throw 'Unexpected recovery resource total.' }
+    $stream = [IO.File]::OpenRead($Path)
+    $pe = $null
+    $binary = $null
+    try {
+        $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        $cor = $pe.PEHeaders.CorHeader
+        if ($null -eq $cor -or -not $pe.HasMetadata) { throw 'Preflight must be a managed PE.' }
+        $directory = $cor.ResourcesDirectory
+        [int]$base = 0
+        if ($directory.Size -lt 4 -or -not $pe.PEHeaders.TryGetDirectoryOffset($directory, [ref]$base) -or
+            $base -lt 0 -or ([long]$base + [long]$directory.Size) -gt $stream.Length) {
+            throw 'Invalid managed resource directory.'
+        }
+        $metadata = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $ranges = [Collections.Generic.List[object]]::new()
+        $offsets = [long[]]::new(3)
+        $binary = [IO.BinaryReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        foreach ($handle in $metadata.ManifestResources) {
+            $resource = $metadata.GetManifestResource($handle)
+            $name = $metadata.GetString($resource.Name)
+            if (-not $resource.Implementation.IsNil -or -not $expected.ContainsKey($name) -or -not $seen.Add($name) -or
+                $resource.Offset -gt [long]($directory.Size - 4)) { throw 'Unexpected or invalid preflight resource.' }
+            $pin = $expected[$name]
+            $relative = [long]$resource.Offset
+            $endRelative = $relative + 4L + [long]$pin.Length
+            if ($endRelative -gt $directory.Size) { throw 'Recovery resource exceeds its directory.' }
+            $prefix = [long]$base + $relative
+            $end = [long]$base + $endRelative
+            foreach ($range in $ranges) {
+                if ($prefix -lt $range.End -and $range.Start -lt $end) { throw 'Recovery resources overlap.' }
+            }
+            [void]$ranges.Add([pscustomobject]@{ Start = $prefix; End = $end })
+            [void]$stream.Seek($prefix, [IO.SeekOrigin]::Begin)
+            if ([long]$binary.ReadUInt32() -ne [long]$pin.Length) { throw 'Recovery resource length differs from its pin.' }
+            $bytes = $binary.ReadBytes([int]$pin.Length)
+            if ($bytes.Length -ne $pin.Length -or
+                [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne [string]$pin.Sha256) {
+                throw 'Recovery resource SHA-256 differs from its pin.'
+            }
+            for ($index = 0; $index -lt $Pins.Count; $index++) {
+                if ([string]$Pins[$index].ResourceName -ceq $name) { $offsets[$index] = $prefix + 4L }
+            }
+        }
+        if ($seen.Count -ne 3 -or @($offsets | Where-Object { $_ -le 0 }).Count -ne 0) {
+            throw 'Preflight is missing a recovery resource.'
+        }
+        return [pscustomobject]@{ Offsets = $offsets }
+    }
+    finally {
+        if ($null -ne $binary) { $binary.Dispose() }
+        if ($null -ne $pe) { $pe.Dispose() }
+        $stream.Dispose()
+    }
+}
 # OpenAI-Codex_BaselineIdentity: Resolve only the authored, pinned legacy executable.
 function Get-LegacyMsiRow {
     param([object[]]$Rows, [string]$Column, [string]$Value)
@@ -372,7 +442,15 @@ try {
     $preflightPath = Join-Path $workRoot 'ShadowPlayerPreflight.exe'
     [IO.File]::WriteAllText($preflightSourcePath, $preflightSource, [Text.UTF8Encoding]::new($false))
     $preflightDefines = if ($isFreshOnly) { '/define:MSI_PREFLIGHT,FRESH_ONLY' } else { '/define:MSI_PREFLIGHT' }
-    & $compiler /nologo /target:winexe /main:ShadowPlayerMsiPreflight /platform:x64 /optimize+ /warnaserror+ $preflightDefines "/out:$preflightPath" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $preflightSourcePath | Out-Null
+    $recoveryCompilerResources = @()
+    if (-not $isFreshOnly) {
+        $recoveryCompilerResources = @(
+            for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
+                '/resource:{0},{1}' -f $recoveryStages[$recoveryIndex], $recoveryPins[$recoveryIndex].ResourceName
+            }
+        )
+    }
+    & $compiler /nologo /target:winexe /main:ShadowPlayerMsiPreflight /platform:x64 /optimize+ /warnaserror+ $preflightDefines "/out:$preflightPath" @recoveryCompilerResources /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $preflightSourcePath | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $preflightPath -PathType Leaf)) { throw 'The MSI preflight compiler failed.' }
     $preflightSha = Get-Sha256Hex -Path $preflightPath
 
@@ -537,7 +615,9 @@ try {
     Add-MsiRow -Installer $installer -Database $database -Table 'EventMapping' -Columns @('Dialog_','Control_','Event','Attribute') -Values @('ProgressDlg','ProgressBar','SetProgress','Progress')
 
     Add-MsiStream -Installer $installer -Database $database -Name $cabinetName -Path $cabinetPath
-    Add-MsiRow -Installer $installer -Database $database -Table 'CustomAction' -Columns @('Action','Type','Source') -Values @('ShadowPlayerPreflight',2,'ShadowPlayerPreflight')
+    # OpenAI-Codex_BuildRecoveryAZ: Pass only the explicit backup acknowledgement to the preflight.
+    $preflightTarget = if ($isFreshOnly) { $null } else { '--backup-ack=[SPBACKUPACK]' }
+    Add-MsiRow -Installer $installer -Database $database -Table 'CustomAction' -Columns @('Action','Type','Source','Target') -Values @('ShadowPlayerPreflight',2,'ShadowPlayerPreflight',$preflightTarget)
     $binaryView = $database.OpenView('INSERT INTO `Binary` (`Name`, `Data`) VALUES (?, ?)')
     $binaryRecord = $installer.CreateRecord(2)
     try {
@@ -580,6 +660,14 @@ try {
         $launcherValues.Add('@@LEGACY101_PACKAGE_CODE@@', $recoveryPackageCodes[1])
         $launcherValues.Add('@@LEGACY110_PACKAGE_CODE@@', $recoveryPackageCodes[2])
         Add-LegacyExecutableValues -Values $launcherValues -Executables $recoveryExecutables
+        $recoveryOffsets = (Get-PreflightRecoveryOffsets -Path $preflightPath -Pins $recoveryPins).Offsets
+        $preflightBytes = [IO.FileInfo]::new($preflightPath).Length
+        $invariant = [Globalization.CultureInfo]::InvariantCulture
+        $launcherValues.Add('@@RECOVERY_PREFLIGHT_SHA256@@', $preflightSha)
+        $launcherValues.Add('@@RECOVERY_PREFLIGHT_BYTES@@', $preflightBytes.ToString($invariant))
+        $launcherValues.Add('@@LEGACY100_RESOURCE_OFFSET@@', $recoveryOffsets[0].ToString($invariant))
+        $launcherValues.Add('@@LEGACY101_RESOURCE_OFFSET@@', $recoveryOffsets[1].ToString($invariant))
+        $launcherValues.Add('@@LEGACY110_RESOURCE_OFFSET@@', $recoveryOffsets[2].ToString($invariant))
     }
     $generatedSource = $source
     foreach ($entry in $launcherValues.GetEnumerator()) {
@@ -592,14 +680,9 @@ try {
     $generatedPath = Join-Path $workRoot 'SetupLauncher.generated.cs'
     [IO.File]::WriteAllText($generatedPath, $generatedSource, [Text.UTF8Encoding]::new($false))
     $stubPath = Join-Path $workRoot 'SetupLauncher.stub.exe'
-    $recoveryCompilerResources = @(
-        for ($recoveryIndex = 0; $recoveryIndex -lt $recoveryPins.Count; $recoveryIndex++) {
-            '/resource:{0},{1}' -f $recoveryStages[$recoveryIndex], $recoveryPins[$recoveryIndex].ResourceName
-        }
-    )
     $compilerModeArgs = @()
     if ($isFreshOnly) { $compilerModeArgs += '/define:FRESH_ONLY' }
-    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ @compilerModeArgs "/out:$stubPath" @recoveryCompilerResources /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
+    & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ @compilerModeArgs "/out:$stubPath" /reference:System.dll /reference:System.Core.dll /reference:System.Security.dll /reference:System.Windows.Forms.dll $generatedPath | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stubPath -PathType Leaf)) { throw ".NET Framework C# compiler failed with exit code $LASTEXITCODE." }
 
     $setupPath = Join-Path $stagedOutput $setupFileName

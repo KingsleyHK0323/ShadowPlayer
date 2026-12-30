@@ -76,6 +76,28 @@ export component SettingsHeading inherits Text {
     wrap: word-wrap;
 }
 
+// OpenAI-Codex_LanguageMarkerAZ: Keep selection visible independently of keyboard focus.
+component LanguageChoice inherits SettingsAction {
+    Rectangle {
+        x: 8px;
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: #a8bbc5;
+        background: transparent;
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: #eef5fa;
+            visible: root.selected;
+        }
+    }
+}
 export component LanguageChoices inherits Rectangle {
     // OpenAI-Codex_FirstScreenAN: Arrange the same five choices in reading order.
     property <int> choice-columns: root.width >= 800px ? 3 : root.width >= 440px ? 2 : 1;
@@ -95,7 +117,7 @@ export component LanguageChoices inherits Rectangle {
         }
         root.chosen();
     }
-    SettingsAction {
+    LanguageChoice {
         x: 0px;
         y: 0px;
         width: root.choice-width;
@@ -105,7 +127,7 @@ export component LanguageChoices inherits Rectangle {
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(0); }
     }
-    SettingsAction {
+    LanguageChoice {
         x: root.choice-columns >= 2 ? root.choice-width + 5px : 0px;
         y: root.choice-columns >= 2 ? 0px : 49px;
         width: root.choice-width;
@@ -115,7 +137,7 @@ export component LanguageChoices inherits Rectangle {
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(1); }
     }
-    SettingsAction {
+    LanguageChoice {
         x: root.choice-columns == 3 ? 2 * (root.choice-width + 5px) : 0px;
         y: root.choice-columns == 3 ? 0px : root.choice-columns == 2 ? 49px : 98px;
         width: root.choice-width;
@@ -125,7 +147,7 @@ export component LanguageChoices inherits Rectangle {
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(2); }
     }
-    SettingsAction {
+    LanguageChoice {
         x: root.choice-columns == 3 ? 0px : root.choice-columns == 2 ? root.choice-width + 5px : 0px;
         y: root.choice-columns >= 2 ? 49px : 147px;
         width: root.choice-width;
@@ -135,7 +157,7 @@ export component LanguageChoices inherits Rectangle {
         available: !Desk.busy && !Desk.confirming;
         activated => { root.choose(3); }
     }
-    SettingsAction {
+    LanguageChoice {
         x: root.choice-columns == 3 ? root.choice-width + 5px : 0px;
         y: root.choice-columns == 3 ? 49px : root.choice-columns == 2 ? 98px : 196px;
         width: root.choice-width;

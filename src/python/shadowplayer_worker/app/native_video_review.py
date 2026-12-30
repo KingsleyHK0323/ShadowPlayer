@@ -8,6 +8,7 @@ OpenAI-Codex_PredictionReview
 OpenAI-Codex_PredictionBudget
 OpenAI-Codex_ArchiveEvidenceAC
 OpenAI-Codex_ReviewNamesAE
+OpenAI-Codex_EvidenceTimingAZ
 """
 
 from __future__ import annotations
@@ -282,6 +283,48 @@ _TIMING = (
 )
 
 
+# OpenAI-Codex_EvidenceTimingAZ: Timing describes a reviewed timestamp, not visual causality.
+_CURRENT_TIMING = (
+    ("This session's verified, human-reviewed input time is {ms} ms earlier than this frame (visual attribution unverified).",
+     "This session's verified, human-reviewed input time is {ms} ms later than this frame (visual attribution unverified).",
+     "This session's verified, human-reviewed input time is simultaneous with this frame (visual attribution unverified)."),
+    ("This session's verified, human-reviewed input time is {ms} ms earlier than this frame (visual attribution unverified).",
+     "This session's verified, human-reviewed input time is {ms} ms later than this frame (visual attribution unverified).",
+     "This session's verified, human-reviewed input time is simultaneous with this frame (visual attribution unverified)."),
+    ("本次核對的人工覆核輸入時間比此畫面早 {ms} 毫秒（未核實畫面歸屬）。",
+     "本次核對的人工覆核輸入時間比此畫面晚 {ms} 毫秒（未核實畫面歸屬）。",
+     "本次核對的人工覆核輸入時間與此畫面同時（未核實畫面歸屬）。"),
+    ("本次核對的人工檢視輸入時間比此畫面早 {ms} 毫秒（未核實畫面歸屬）。",
+     "本次核對的人工檢視輸入時間比此畫面晚 {ms} 毫秒（未核實畫面歸屬）。",
+     "本次核對的人工檢視輸入時間與此畫面同時（未核實畫面歸屬）。"),
+    ("本次核对的人工审核输入时间比此画面早 {ms} 毫秒（未核实画面归属）。",
+     "本次核对的人工审核输入时间比此画面晚 {ms} 毫秒（未核实画面归属）。",
+     "本次核对的人工审核输入时间与此画面同时（未核实画面归属）。"),
+)
+_SAVED_REVIEW = (
+    "Saved review only; current association not verified.",
+    "Saved review only; current association not verified.",
+    "僅為已儲存覆核；未核實本次關聯。",
+    "僅為已儲存檢視；未核實本次關聯。",
+    "仅为已保存审核；未核实本次关联。",
+)
+
+
+def _confirmed_timing_line(book, proposal, history, link, frame_ms, language, verified):
+    if not history or history[-1].decision not in ("confirm", "correct"):
+        return None
+    index = _LANGUAGES.index(language)
+    latest = history[-1]
+    if verified is not True or latest.reviewer_id != "local_user":
+        return _SAVED_REVIEW[index]
+    truths = [t for t in book.confirmed_truths()
+              if t.proposal_id == proposal.id and t.evidence_id == proposal.evidence_id
+              and t.review_sequence == latest.sequence and t.link == link]
+    if len(truths) != 1:
+        return _SAVED_REVIEW[index]
+    delta = link.input_ms - frame_ms
+    direction = 0 if delta < 0 else 1 if delta > 0 else 2
+    return _CURRENT_TIMING[index][direction].format(ms=abs(delta))
 def _timing_counts(book, state, features, clip, scope, selected_link):
     """Compare recorded local reviews, never sync anchors or predicted inputs."""
     if selected_link.binding_id is None:
@@ -452,10 +495,12 @@ def _append_predictions(description, full, compact):
 
 
 def selected_evidence(*, book, state, features, clip, proposal, knowledge,
-                      language, game_id, revision) -> dict:
+                      language, game_id, revision, locally_verified=False) -> dict:
     """Build a bounded display and a comparison receipt for one selected proposal.
 
     The caller must re-read the same game and revision before using the receipt.
+    Set locally_verified only after checking the live game, revision, source,
+    authorization, scope, masks and evidence in the host session.
     The repository supplies the verified game association and authorization.
     """
     try:
@@ -506,6 +551,10 @@ def selected_evidence(*, book, state, features, clip, proposal, knowledge,
                        and area["authorization_id"] == scope.authorization_id
                        and _rect(area["rect"]) == scope.rect and masks == f.masks
                        and start <= link.input_ms < end)
+        # A saved area is not proof of a live authorization.
+        confirmed_line = _confirmed_timing_line(
+            book, proposal, history, link, f.frame.at_ms, language, locally_verified is True and can_correct)
+        description = _append_timing(description, confirmed_line)
         # Only the selected current scope can contribute historical comparisons.
         counts = (_timing_counts(book, state, features, clip, scope, link)
                   if can_correct else None)

@@ -952,3 +952,152 @@ class RegistrationClassificationTests(unittest.TestCase):
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
         )
         self.assertEqual(result.returncode, 0, "Synthetic classifier case failed")
+
+
+    # OpenAI-Codex_RecoveryAssertionsAZ: Inspect all four compiler configurations.
+    def setup_mode(self, *, msi_preflight, fresh_only):
+        symbols = {"MSI_PREFLIGHT": msi_preflight, "FRESH_ONLY": fresh_only}
+        active, stack, output = True, [], []
+        for line in self.setup.splitlines():
+            directive = re.fullmatch(r"\s*#(if|else|endif|elif)\b(.*)", line)
+            if not directive:
+                if active:
+                    output.append(line)
+                continue
+            kind, expression = directive.group(1), directive.group(2).strip()
+            if kind == "if":
+                terms = expression.split("&&")
+                values = []
+                for term in terms:
+                    term = term.strip()
+                    negated = term.startswith("!")
+                    name = term[1:] if negated else term
+                    self.assertIn(name, symbols, expression)
+                    values.append(not symbols[name] if negated else symbols[name])
+                condition = all(values)
+                stack.append((active, condition, False))
+                active = active and condition
+            elif kind == "else":
+                self.assertEqual(expression, "")
+                self.assertTrue(stack)
+                parent, condition, seen_else = stack.pop()
+                self.assertFalse(seen_else)
+                stack.append((parent, condition, True))
+                active = parent and not condition
+            elif kind == "endif":
+                self.assertEqual(expression, "")
+                self.assertTrue(stack)
+                active, _, _ = stack.pop()
+            else:
+                self.fail("Unsupported preprocessor branch: " + expression)
+        self.assertFalse(stack)
+        return "\n".join(output)
+
+    def test_recovery_preflight_compiler_modes_and_consent(self):
+        for msi_preflight in (False, True):
+            for fresh_only in (False, True):
+                with self.subTest(msi_preflight=msi_preflight, fresh_only=fresh_only):
+                    source = self.setup_mode(msi_preflight=msi_preflight, fresh_only=fresh_only)
+                    if fresh_only:
+                        for name in ("Legacy100", "Legacy101", "Legacy110",
+                                     "RestoreLegacyInstallerSourceIfNeeded", "OpenRegisteredLegacySource",
+                                     "OpenRecoveryMsiResource", "ReadPinnedPreflightResource", "--backup-ack="):
+                            self.assertNotIn(name, source)
+                        if msi_preflight:
+                            self.assertIn("args.Length != 0 || SelectRecoveryMsi() != null", source)
+                        else:
+                            self.assertIn("FreshOnlyRelatedProductException", source)
+                    else:
+                        for name in ("Legacy100", "Legacy101", "Legacy110",
+                                     "RestoreLegacyInstallerSourceIfNeeded", "OpenRegisteredLegacySource",
+                                     "OpenRecoveryMsiResource"):
+                            self.assertIn(name, source)
+                        if msi_preflight:
+                            entry = source[source.index("internal static int RunMsiPreflight("):
+                                           source.index("private static bool IsWindows10OrLater()")]
+                            self.assert_order(entry, 'args.Length != 1',
+                                              'args[0] != "--backup-ack="',
+                                              'args[0] != "--backup-ack=1"',
+                                              "SelectRecoveryMsi()", "if (legacy != null)",
+                                              'if (args[0] != "--backup-ack=1") { return 1; }',
+                                              "RestoreLegacyInstallerSourceIfNeeded(legacy, null)")
+                            self.assertIn("return 0;", entry)
+                            self.assertIn("Assembly.GetExecutingAssembly().GetManifestResourceStream(legacy.ResourceName)", source)
+                            self.assertNotIn("ReadPinnedPreflightResource", source)
+                        else:
+                            self.assertIn("return ReadPinnedPreflightResource(legacy, currentMsiPath);", source)
+                            self.assertNotIn("GetManifestResourceStream(legacy.ResourceName)", source)
+        self.assert_order(self.build, "$preflightTarget = if ($isFreshOnly) { $null } else { '--backup-ack=[SPBACKUPACK]' }",
+                          "@('ShadowPlayerPreflight',2,'ShadowPlayerPreflight',$preflightTarget)")
+        self.assertEqual(self.build.count("@('ShadowPlayerPreflight',2,'ShadowPlayerPreflight',$preflightTarget)"), 1)
+        for evidence in ("$expectedPreflightTarget = if ($FreshOnly) { '' } else { '--backup-ack=[SPBACKUPACK]' }",
+                         "[int]$customActions[0].Type -ne 2",
+                         "[string]$customActions[0].Target -cne $expectedPreflightTarget",
+                         "$customActions.Count -ne 1", "$binaryRows.Count -ne 1",
+                         "$binaryRows[0].Name -cne 'ShadowPlayerPreflight'"):
+            self.assertIn(evidence, self.validation)
+
+    def test_recovery_source_is_stable_for_setup_and_direct_msi(self):
+        for msi_preflight in (False, True):
+            with self.subTest(msi_preflight=msi_preflight):
+                source = self.setup_mode(msi_preflight=msi_preflight, fresh_only=False)
+                start = source.index("private static FileStream RestoreLegacyInstallerSourceIfNeeded(")
+                restore = source[start:source.index("private static FileStream OpenRegisteredLegacySource(", start)]
+                self.assert_order(restore, "OpenRegisteredLegacySource(legacy)", "SelectRecoveryMsi() != legacy",
+                                  "OpenRecoveryMsiResource(legacy, currentMsiPath)", "StoreVerifiedMsiSource(",
+                                  "OpenVerifiedMsiSource(", "SelectRecoveryMsi() != legacy",
+                                  "MsiSourceListAddSourceExW(", "VerifyRegisteredSource(legacy, sourceDirectory)",
+                                  "return sourceLock;")
+                if msi_preflight:
+                    self.assertIn("if (existing != null) { return existing; }", restore)
+                else:
+                    self.assertNotIn("return existing;", restore)
+                    self.assertIn("if (existing != null) { existing.Dispose(); }", restore)
+                    self.assert_order(source, "stableMsiSourceLock = OpenVerifiedMsiSource(",
+                                      "legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded(legacy, stableMsiPath)",
+                                      "WriteHostedSourceEvidence(legacy, legacyMsiSourceLock)")
+                start = source.index("private static FileStream OpenRegisteredLegacySource(")
+                registered = source[start:source.index("private static Stream OpenRecoveryMsiResource(", start)]
+                self.assert_order(registered, "MsiSourceListEnumSourcesW(", "DriveType.Fixed",
+                                  "VerifyRegisteredSource(legacy, sourceDirectory)", "EnsureNoReparseAncestors(path)",
+                                  "catch (FileNotFoundException) { return null; }",
+                                  "catch (DirectoryNotFoundException) { return null; }",
+                                  "OpenVerifiedMsiSource(path, legacy.Length, legacy.Sha256")
+                self.assertNotIn("catch (Exception)", registered)
+
+    def test_recovery_resources_are_pinned_once_in_preflight(self):
+        # OpenAI-Codex_RecoveryAssertionsAZ: Verify data-only PE and MSI boundaries.
+        self.assert_order(self.build, "$recoveryCompilerResources = @()", "if (-not $isFreshOnly)",
+                          "'/resource:{0},{1}'", "@recoveryCompilerResources", "$preflightSha =")
+        self.assert_order(self.build, "$launcherValues = [ordered]@{", "if (-not $isFreshOnly)",
+                          "Get-PreflightRecoveryOffsets", "@@RECOVERY_PREFLIGHT_SHA256@@",
+                          "@@RECOVERY_PREFLIGHT_BYTES@@", "@@LEGACY100_RESOURCE_OFFSET@@",
+                          "@@LEGACY101_RESOURCE_OFFSET@@", "@@LEGACY110_RESOURCE_OFFSET@@",
+                          "$generatedSource = $source")
+        launcher_compile = self.build[self.build.index("$stubPath ="):self.build.index("$stubPath =") + 700]
+        self.assertNotIn("/resource:", launcher_compile)
+        source = self.setup_mode(msi_preflight=False, fresh_only=False)
+        for key in ("RECOVERY_PREFLIGHT_SHA256", "RECOVERY_PREFLIGHT_BYTES",
+                    "LEGACY100_RESOURCE_OFFSET", "LEGACY101_RESOURCE_OFFSET", "LEGACY110_RESOURCE_OFFSET"):
+            self.assertEqual(source.count('"' + "@@" + key + "@@" + '"'), 1)
+        start = source.index("private static Stream ReadPinnedPreflightResource(")
+        reader = source[start:source.index("private static void VerifyRegisteredSource(", start)]
+        for evidence in ("MsiOpenDatabaseW(currentMsiPath, IntPtr.Zero",
+                         "MsiRecordDataSize(record, 1)", "MsiRecordReadStream(",
+                         "RecoveryPreflightSha256", "legacy.Sha256", "offset - 4",
+                         "MsiCloseHandle("):
+            self.assertIn(evidence, reader)
+        self.assertNotIn("Assembly.Load", reader)
+        self.assertNotIn("Process.Start", reader)
+        for script in (self.build, self.validation):
+            for evidence in ("System.Reflection.PortableExecutable.PEReader",
+                             "System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader",
+                             "ManifestResources", "Implementation.IsNil", "TryGetDirectoryOffset"):
+                self.assertIn(evidence, script)
+            self.assertNotIn("Assembly]::Load", script)
+        self.assertIn("84037632L", self.build)
+        self.assertIn("Recovery resources overlap".lower(), self.build.lower())
+        self.assertIn("Managed recovery resource ranges overlap", self.validation)
+        self.assert_order(self.validation, "Assert-SetupEmbeddedMsi -SetupPath",
+                          "Assert-ManagedRecoveryResources -Path $setupPath",
+                          "Binary.ShadowPlayerPreflight", "Assert-ManagedRecoveryResources -Path $preflightFile -Pins $recoveryPins")

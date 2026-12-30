@@ -14,6 +14,7 @@ OpenAI-Codex_StorageRowsAI
 """
 # OpenAI-Codex_RecheckServiceAH
 # OpenAI-Codex_UnlinkedInventoryAI
+# OpenAI-Codex_EvidenceTimingAZ
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -1125,16 +1126,20 @@ class NativeVideo:
         matches = [(i, p) for i, p in enumerate(proposals) if p.id == proposal_id]
         _need(clip is not None and len(matches) == 1, "changed")
         index, proposal = matches[0]
-        projection = selected_evidence(book=book, state=state, features=features, clip=clip,
-                                       proposal=proposal, knowledge=knowledge, language=language,
-                                       game_id=self._game_id, revision=revision)
         matches = [f for f in features if f.evidence_id == proposal.evidence_id]
         _need(len(matches) == 1, "changed")
         feature = matches[0]
         local = self._moment_verified(self._game_id, book, clip, feature) and self._review_bound(repository, clip)
+        live = local and self._live(self._game_id, clip)
+        # OpenAI-Codex_EvidenceTimingAZ: Bind the display to the same live checks as review.
+        projection = selected_evidence(book=book, state=state, features=features, clip=clip,
+                                       proposal=proposal, knowledge=knowledge, language=language,
+                                       game_id=self._game_id, revision=revision,
+                                       locally_verified=live and revision == self._revision)
         # Imported evidence may be displayed without granting a local review capability.
         projection["can_confirm"] = projection["can_confirm"] and local
-        projection["can_correct"] = projection["can_correct"] and local and self._live(self._game_id, clip)
+        projection["can_correct"] = projection["can_correct"] and live
+
         return index, proposal, feature, book, projection
 
     def _selected_projection(self, state, knowledge, language, revision):

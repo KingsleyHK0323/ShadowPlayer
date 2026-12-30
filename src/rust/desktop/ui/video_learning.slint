@@ -465,6 +465,32 @@ export component VideoLearning inherits Rectangle {
     property <bool> preview-active: (root.preview-state == 1) || (root.preview-state == 2) || (root.preview-state == 3);
     // request(name, argument) is an intent; the host validates every operation.
     callback request(string, string);
+    // OpenAI-Codex_TraceChoiceAZ: Keep the choice local to the current authorized crop.
+    property <int> trace-start: 4;
+    property <bool> trace-open: false;
+    property <bool> trace-eligible: root.panel-active && root.verified && root.draft-current &&
+        root.can-analyze && !root.busy && !Desk.busy && !Desk.confirming &&
+        root.region-authorized && !root.area-edited && !root.mask-draft &&
+        root.clip-index >= 0 && root.clip-index < root.clips.length &&
+        !root.can-discard-draft && !root.review-pending && root.review-stage == 0;
+    pure function trace-name(index: int) -> string {
+        if (index == 0) { return Desk.tx("Top left", "Top left", "左上", "左上", "左上"); }
+        if (index == 1) { return Desk.tx("Top", "Top", "上方", "上方", "上方"); }
+        if (index == 2) { return Desk.tx("Top right", "Top right", "右上", "右上", "右上"); }
+        if (index == 3) { return Desk.tx("Left", "Left", "左方", "左方", "左方"); }
+        if (index == 5) { return Desk.tx("Right", "Right", "右方", "右方", "右方"); }
+        if (index == 6) { return Desk.tx("Bottom left", "Bottom left", "左下", "左下", "左下"); }
+        if (index == 7) { return Desk.tx("Bottom", "Bottom", "下方", "下方", "下方"); }
+        if (index == 8) { return Desk.tx("Bottom right", "Bottom right", "右下", "右下", "右下"); }
+        return Desk.tx("Center", "Centre", "中央", "中央", "中央");
+    }
+    function reset-trace-start() {
+        root.trace-start = 4;
+        root.trace-open = false;
+    }
+    changed clips => { root.reset-trace-start(); }
+    changed masks => { root.reset-trace-start(); }
+    changed area-edited => { if (root.area-edited) { root.reset-trace-start(); } }
     property <int> section: 0;
     // Review tickets and stages belong to the host.
     in property <int> review-stage: 0;
@@ -524,6 +550,36 @@ export component VideoLearning inherits Rectangle {
     property <bool> evidence-pending: false;
     property <bool> correction-open: false;
     // OpenAI-Codex_VideoFocusAX: Read-only observations of the current editor.
+    // OpenAI-Codex_TraceChoiceAZ: Observe actual focus without changing navigation.
+    property <int> annotation-navigation-target: 0;
+    property <bool> annotation-navigation-surface: root.panel-active && root.draft-current &&
+        root.review-stage == 0 && !root.can-discard-draft;
+    property <bool> annotation-moment-ready: root.annotation-navigation-surface && root.section == 1 &&
+        root.moments.length > 0 && root.can-select-moment && !root.can-discard-draft && !root.review-pending;
+    property <bool> annotation-add-ready: root.annotation-navigation-surface && root.section == 1 &&
+        !root.correction-open && root.observation-index < 0 && root.evidence-index < 0 &&
+        root.evidence-description == "" && !root.evidence-pending && !root.evidence-submitted &&
+        root.verified && root.can-edit && root.can-compose && !root.busy && !Desk.confirming &&
+        root.clip-index >= 0 && root.clip-index < root.clips.length && root.annotation-time != "";
+    out property <bool> annotation-review-open: root.panel-active && root.section == 1;
+    out property <int> annotation-navigation-focus: !root.annotation-navigation-surface ? 0 :
+        root.annotation-navigation-target == 1 ? 1 :
+        root.annotation-navigation-target == 2 && root.annotation-moment-ready ? 2 :
+        root.annotation-navigation-target == 3 && root.annotation-add-ready ? 3 : 0;
+    function track-annotation-navigation(target: int, focused: bool) {
+        if (focused && root.annotation-navigation-surface) { root.annotation-navigation-target = target; }
+        else if (root.annotation-navigation-target == target) { root.annotation-navigation-target = 0; }
+    }
+    changed annotation-navigation-surface => {
+        if (!root.annotation-navigation-surface) { root.annotation-navigation-target = 0; }
+    }
+    changed annotation-moment-ready => {
+        if (!root.annotation-moment-ready) { root.track-annotation-navigation(2, false); }
+    }
+    changed annotation-add-ready => {
+        if (!root.annotation-add-ready) { root.track-annotation-navigation(3, false); }
+    }
+    changed moments => { root.track-annotation-navigation(2, false); }
     property <int> correction-focus-target: 0;
     property <int> correction-row-focus: -1;
     property <bool> correction-links-edited: false;
@@ -540,6 +596,7 @@ export component VideoLearning inherits Rectangle {
     }
     changed section => {
         if (root.section != 1) {
+            if (root.annotation-navigation-target != 1) { root.annotation-navigation-target = 0; }
             root.correction-open = false;
             root.correction-input-time = "";
             root.correction-focus-target = 0;
@@ -824,7 +881,7 @@ export component VideoLearning inherits Rectangle {
             root.cancel-review();
         }
     }
-    changed panel-active => { if (!root.panel-active) { root.invalidate-recovery(); root.reset-evidence-view(); } }
+    changed panel-active => { if (!root.panel-active) { root.reset-trace-start(); root.invalidate-recovery(); root.reset-evidence-view(); } }
     changed verified => { if (!root.verified) { root.invalidate-recovery(); root.reset-evidence-view(); } }
     changed can-discard-draft => { if (root.can-discard-draft) { root.invalidate-recovery(); } }
     changed review-invalid => { if (root.review-invalid) { root.cancel-stale-recovery(); } }
@@ -855,6 +912,7 @@ export component VideoLearning inherits Rectangle {
         }
     }
     changed area-revision => {
+        root.reset-trace-start();
         root.reset-evidence-view();
         root.area-edited = false;
         if (root.mask-add-count >= 0) {
@@ -868,6 +926,7 @@ export component VideoLearning inherits Rectangle {
         }
     }
     changed game-id => {
+        root.reset-trace-start();
         root.clear-sync-review();
         root.reset-evidence-view();
         root.area-edited = true;
@@ -876,6 +935,7 @@ export component VideoLearning inherits Rectangle {
         root.invalidate-recovery();
     }
     changed draft-owner => {
+        root.reset-trace-start();
         root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
@@ -883,23 +943,26 @@ export component VideoLearning inherits Rectangle {
         root.invalidate-recovery();
     }
     changed video-path => {
+        root.reset-trace-start();
         root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
         if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
     }
     changed region-authorized => {
+        root.reset-trace-start();
         if (!root.region-authorized) { root.reset-evidence-view(); }
         if (!root.region-authorized) {
             root.area-edited = true;
             if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; }
         }
     }
-    changed region-left => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
-    changed region-top => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
-    changed region-right => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
-    changed region-bottom => { if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-left => { root.reset-trace-start(); if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-top => { root.reset-trace-start(); if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-right => { root.reset-trace-start(); if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
+    changed region-bottom => { root.reset-trace-start(); if (root.review-stage != 0 || root.review-pending) { root.review-invalid = true; } }
     changed clip-index => {
+        root.reset-trace-start();
         root.reset-evidence-view();
         root.area-edited = true;
         root.trust-import = false;
@@ -998,6 +1061,7 @@ export component VideoLearning inherits Rectangle {
                         invoke => { root.open-section(0); }
                     }
                     VideoButton {
+                        changed keyboard-focused => { root.track-annotation-navigation(1, self.keyboard-focused && self.available); }
                         caption: Desk.tx("Review", "Review", "審閱", "檢視", "审阅");
                         primary: root.section == 1;
                         section-description: root.section == 1
@@ -1277,20 +1341,54 @@ export component VideoLearning inherits Rectangle {
                             "逐帧分析，只保留代表画面供审阅。建议是推测，并非实际按键记录，请自行核对。");
                         wrap: word-wrap;
                     }
-                    // OpenAI-Codex_TraceHelpAN: Explain the limits of local texture tracking.
+                    // OpenAI-Codex_TraceChoiceAZ: Explain the limits of local texture tracking.
                     VideoCopy {
-                        text: Desk.tx("Center the character or object in the selected crop on the first frame. Reliable tracking may estimate texture displacement. Unreliable tracking shows no continuous estimate. Tracking does not identify the subject.",
-                            "Centre the character or object in the selected crop on the first frame. Reliable tracking may estimate texture displacement. Unreliable tracking shows no continuous estimate. Tracking does not identify the subject.",
-                            "首幀請將角色或物件置於所選裁切的正中央。可靠追蹤時才可能估算紋理位移。追蹤不可靠時不顯示連續估算。追蹤不會識別身分。",
-                            "第一影格請將角色或物件置於所選裁切的正中央。可靠追蹤時才可能估算紋理位移。追蹤不可靠時不顯示連續估算。追蹤不會識別身分。",
-                            "首帧请将角色或物体置于所选裁剪的正中央。可靠跟踪时才可能估算纹理位移。跟踪不可靠时不显示连续估算。跟踪不会识别身份。");
+                        text: Desk.tx("Tracking estimates texture displacement from the selected first-frame point. Unreliable tracking shows no continuous estimate. It does not identify the subject.",
+                            "Tracking estimates texture displacement from the selected first-frame point. Unreliable tracking shows no continuous estimate. It does not identify the subject.",
+                            "從所選首幀起點估算紋理位移。追蹤不可靠時不顯示連續估算，亦不識別身分。",
+                            "從所選第一影格起點估算紋理位移。追蹤不可靠時不顯示連續估算，亦不識別身分。",
+                            "从所选首帧起点估算纹理位移。跟踪不可靠时不显示连续估算，也不识别身份。");
                         wrap: word-wrap;
+                    }
+                    // OpenAI-Codex_TraceChoiceAZ: The point applies only to the next analysis.
+                    VideoButton {
+                        caption: Desk.tx("Trace start", "Trace start", "追蹤起點", "追蹤起點", "跟踪起点") + " · " + root.trace-name(root.trace-start);
+                        available: root.trace-eligible;
+                        invoke => { if (root.trace-eligible) { root.trace-open = !root.trace-open; } }
+                    }
+                    if root.trace-open && root.trace-eligible : VerticalLayout {
+                        spacing: 4px;
+                        VideoCopy {
+                            text: Desk.tx("Choose a point in the authorized crop on the first frame, not the current preview. The next analysis estimates texture motion from this point without identifying the subject or expanding access.",
+                                "Choose a point in the authorised crop on the first frame, not the current preview. The next analysis estimates texture motion from this point without identifying the subject or expanding access.",
+                                "在已授權裁切的首幀選擇起點，並非目前預覽。下次分析會由此估算紋理位移，不識別身分或擴大授權。",
+                                "在已授權裁切的第一影格選擇起點，並非目前預覽。下次分析會由此估算紋理位移，不識別身分或擴大授權。",
+                                "在已授权裁剪的首帧选择起点，并非当前预览。下次分析会从这里估算纹理位移，不识别身份或扩大授权。");
+                        }
+                        for trace-row in 3 : HorizontalLayout {
+                            spacing: 4px;
+                            for trace-column in 3 : VideoButton {
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                caption: root.trace-name(trace-row * 3 + trace-column);
+                                primary: root.trace-start == trace-row * 3 + trace-column;
+                                section-description: root.trace-start == trace-row * 3 + trace-column
+                                    ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
+                                available: root.trace-eligible;
+                                invoke => {
+                                    if (root.trace-eligible) { root.trace-start = trace-row * 3 + trace-column; }
+                                }
+                            }
+                        }
                     }
                     VideoButton {
                         caption: Desk.tx("Start analysis", "Start analysis", "開始分析", "開始分析", "开始分析");
                         primary: true;
-                        available: root.verified && root.can-analyze && !root.busy && root.region-authorized && !root.area-edited && !root.mask-draft && root.clip-index >= 0;
-                        invoke => { root.send("analyze", ""); }
+                        available: root.trace-eligible;
+                        invoke => {
+                            if (root.trace-eligible) { root.send("analyze", root.trace-start == 4 ? "" : "\{root.trace-start}"); }
+                        }
                     }
                 }
                 if root.section == 1 : review-section := VerticalLayout {
@@ -1533,6 +1631,9 @@ export component VideoLearning inherits Rectangle {
                                     height: self.preferred-height;
                                     spacing: 4px;
                                     for moment[index] in root.moments : VideoButton {
+                                        changed keyboard-focused => {
+                                            if (index == 0) { root.track-annotation-navigation(2, self.keyboard-focused && self.available); }
+                                        }
                                         caption: "\{moment.title} ms · " + moment.status;
                                         primary: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title;
                                         section-description: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title
@@ -1588,11 +1689,11 @@ export component VideoLearning inherits Rectangle {
                                     "尚未显示完全匹配的遮罩画面。请查看上方本地预览；若无法显示，请重新选择保留画面。");
                             }
                             VideoCopy {
-                                text: Desk.tx("Use Local preview above for the masked frame. Central displacement is a local estimate within the image, not a person or object identity.",
-                                    "Use Local preview above for the masked frame. Central displacement is a local estimate within the image, not a person or object identity.",
-                                    "請在上方本機預覽查看遮罩影格。中央位移是畫面內的局部估計，不能識別人物或物件。",
-                                    "請在上方本機預覽查看遮罩影格。中央位移是畫面內的局部估計，不能識別人物或物件。",
-                                    "请在上方本地预览查看遮罩画面。中央位移是画面内的局部估计，不能识别人物或对象。");
+                                text: Desk.tx("Use Local preview above for the masked frame. Displacement is estimated locally from the selected starting point and cannot identify people or objects.",
+                                    "Use Local preview above for the masked frame. Displacement is estimated locally from the selected starting point and cannot identify people or objects.",
+                                    "請在上方本機預覽查看遮罩影格。位移由所選起點作局部估算，不能識別人物或物件。",
+                                    "請在上方本機預覽查看遮罩影格。位移由所選起點作局部估算，不能識別人物或物件。",
+                                    "请在上方本地预览查看遮罩画面。位移从所选起点局部估算，不能识别人物或对象。");
                             }
                             if root.region-authorized && root.moments.length > 0 : VideoButton {
                                 caption: root.manual-frame-open ?
@@ -1673,6 +1774,7 @@ export component VideoLearning inherits Rectangle {
                             reveal-request => {
                                 video-content.reveal-annotation(review-section.y + annotation-editor.y + self.y, self.height);
                             }
+                            changed keyboard-focused => { root.track-annotation-navigation(3, self.keyboard-focused && self.available); }
                             caption: Desk.tx("Add new annotation", "Add new annotation", "新增標註", "新增標註", "新增标注");
                             available: root.observation-index < 0 && root.evidence-index < 0 && root.evidence-description == "" && !root.evidence-pending && root.verified &&
                                 root.can-edit && root.can-compose && !root.busy && !Desk.confirming && root.clip-index >= 0 && root.clip-index < root.clips.length && root.annotation-time != "";

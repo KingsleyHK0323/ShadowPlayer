@@ -1,0 +1,402 @@
+# OpenAI-Codex_StandardResetAZ
+# Hosted-only child verification for a newly created standard account.
+param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Set-StrictMode -Version 3.0
+$script:stage = 'arguments'
+$script:engine = $null
+$script:owned = $false
+$script:clock = [Diagnostics.Stopwatch]::StartNew()
+$script:product = '{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}'
+$script:upgrade = '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}'
+$script:encoding = [Text.UTF8Encoding]::new($false, $true)
+$script:nextId = 0
+$script:installer = $null
+$script:enginePath = $null
+$script:msiexec = $null
+
+function Assert-Condition([bool]$Condition) {
+    if (-not $Condition) { throw 'Verification failed.' }
+}
+
+function Assert-PlainPath([string]$Path) {
+    Assert-Condition ([IO.Path]::IsPathFullyQualified($Path))
+    Assert-Condition ([string]::Equals([IO.Path]::GetFullPath($Path), $Path, [StringComparison]::OrdinalIgnoreCase))
+    $current = $Path
+    while ($current) {
+        $attributes = [IO.File]::GetAttributes($current)
+        Assert-Condition (($attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)
+        $parent = [IO.Directory]::GetParent($current)
+        if ($null -eq $parent) { break }
+        $current = $parent.FullName
+    }
+}
+
+function Get-FileDigest([string]$Path) {
+    Assert-PlainPath $Path
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant() }
+    finally { $stream.Dispose() }
+}
+
+function Get-Remaining([int]$Limit) {
+    $remaining = [Math]::Min([long]$Limit, 240000L - $script:clock.ElapsedMilliseconds)
+    Assert-Condition ($remaining -gt 0)
+    return [int]$remaining
+}
+
+function Read-BoundedLine([IO.Stream]$Stream, [int]$Limit, [int]$Timeout) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $bytes = [Collections.Generic.List[byte]]::new()
+    $one = [byte[]]::new(1)
+    while ($bytes.Count -lt $Limit) {
+        $left = [Math]::Min((Get-Remaining $Timeout), $Timeout - [int]$watch.ElapsedMilliseconds)
+        Assert-Condition ($left -gt 0)
+        $read = $Stream.ReadAsync($one, 0, 1)
+        Assert-Condition ($read.Wait($left))
+        Assert-Condition ($read.GetAwaiter().GetResult() -eq 1)
+        if ($one[0] -eq 10) {
+            if ($bytes.Count -gt 0 -and $bytes[$bytes.Count - 1] -eq 13) {
+                $bytes.RemoveAt($bytes.Count - 1)
+            }
+            return $script:encoding.GetString($bytes.ToArray())
+        }
+        $bytes.Add($one[0])
+    }
+    throw 'Frame limit exceeded.'
+}
+
+function Assert-Keys($Value, [string[]]$Keys) {
+    Assert-Condition ($Value -is [Collections.IDictionary] -and $Value.Count -eq $Keys.Count)
+    foreach ($key in $Keys) { Assert-Condition (@($Value.Keys) -ccontains $key) }
+}
+
+function Write-NewFixture([string]$Path, [string]$Text) {
+    Assert-PlainPath ([IO.Path]::GetDirectoryName($Path))
+    $data = $script:encoding.GetBytes($Text)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($data, 0, $data.Length); $stream.Flush() }
+    finally { $stream.Dispose() }
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant()
+}
+
+function Invoke-Msi([string[]]$Arguments) {
+    $null = Get-Remaining 90000
+    $info = [Diagnostics.ProcessStartInfo]::new($script:msiexec)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $info
+    try {
+        Assert-Condition ($proc.Start())
+        $stdout = $proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stderr = $proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        Assert-Condition ($proc.WaitForExit((Get-Remaining 90000)))
+        Assert-Condition ($stdout.Wait((Get-Remaining 5000)) -and $stderr.Wait((Get-Remaining 5000)))
+        Assert-Condition ($proc.ExitCode -in @(0, 3010))
+    } finally {
+        # Never terminate Windows Installer or another account's processes.
+        $proc.Dispose()
+    }
+}
+
+function Assert-Related([bool]$Installed) {
+    $count = 0
+    foreach ($code in $script:installer.RelatedProducts($script:upgrade)) {
+        $count++
+        Assert-Condition ($Installed -and $count -eq 1 -and [string]$code -ceq $script:product)
+    }
+    Assert-Condition ($count -eq [int]$Installed)
+}
+
+function Assert-Product([bool]$Installed) {
+    Assert-Related $Installed
+    $state = [int]$script:installer.ProductState($script:product)
+    if (-not $Installed) { Assert-Condition ($state -eq -1); return }
+    Assert-Condition ($state -eq 5)
+    Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'InstalledProductName') -ceq 'ShadowPlayer')
+    Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'VersionString') -ceq '1.1.1')
+    Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'Publisher') -ceq 'KingsleyHK0323')
+    Assert-Condition ((Get-FileDigest $script:enginePath) -ceq $EngineSha256)
+}
+
+function Start-Engine {
+    $null = Get-Remaining 15000
+    Assert-Product $true
+    $info = [Diagnostics.ProcessStartInfo]::new($script:enginePath)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardInputEncoding = $script:encoding
+    $info.StandardOutputEncoding = $script:encoding
+    $info.ArgumentList.Add('--native-engine')
+    $proc = [Diagnostics.Process]::new()
+    $proc.StartInfo = $info
+    Assert-Condition ($proc.Start())
+    $script:engine = $proc
+    $script:engineError = $proc.StandardError.BaseStream.ReadAsync([byte[]]::new(1), 0, 1)
+    $script:nextId = 0
+}
+
+function Invoke-Engine([string]$Operation, [hashtable]$Parameters, [bool]$Refused = $false) {
+    $script:nextId++
+    $request = @{ id = $script:nextId; op = $Operation; params = $Parameters }
+    $script:engine.StandardInput.WriteLine(($request | ConvertTo-Json -Compress -Depth 8))
+    $script:engine.StandardInput.Flush()
+    $line = Read-BoundedLine $script:engine.StandardOutput.BaseStream 8192 15000
+    $reply = ConvertFrom-Json -InputObject $line -AsHashtable -Depth 16
+    Assert-Condition ($reply -is [Collections.IDictionary] -and ($reply.id -is [int] -or $reply.id -is [long]) -and $reply.id -eq $script:nextId)
+    if ($Refused) {
+        Assert-Keys $reply @('id', 'ok', 'error')
+        Assert-Condition ($reply.ok -is [bool] -and -not $reply.ok -and $reply.error -is [string] -and $reply.error -ceq 'delegate_error')
+        return
+    }
+    Assert-Keys $reply @('id', 'ok', 'result')
+    Assert-Condition ($reply.ok -is [bool] -and $reply.ok -and $reply.result -is [Collections.IDictionary])
+    return $reply.result
+}
+
+function Assert-ProfileView($View, [bool]$Reset) {
+    Assert-Keys $View @('reset', 'accepted', 'updates', 'lang', 'remember', 'stamp')
+    foreach ($key in @('reset', 'accepted', 'updates', 'remember')) {
+        Assert-Condition ($View[$key] -is [bool])
+    }
+    Assert-Condition ($View.reset -eq $Reset -and -not $View.accepted -and -not $View.updates -and -not $View.remember)
+    Assert-Condition (($View.lang -is [int] -or $View.lang -is [long]) -and $View.lang -eq 0)
+    Assert-Condition ($View.stamp -is [string] -and $View.stamp -cmatch '\A[0-9a-f]{64}\z')
+}
+
+function Stop-Engine {
+    $result = Invoke-Engine 'stop' @{}
+    Assert-Keys $result @()
+    $script:engine.StandardInput.Close()
+    Assert-Condition ($script:engine.WaitForExit((Get-Remaining 15000)))
+    Assert-Condition ($script:engine.ExitCode -eq 0)
+    Assert-Condition ($script:engineError.Wait((Get-Remaining 5000)) -and $script:engineError.GetAwaiter().GetResult() -eq 0)
+    $extra = [byte[]]::new(1)
+    $read = $script:engine.StandardOutput.BaseStream.ReadAsync($extra, 0, 1)
+    Assert-Condition ($read.Wait((Get-Remaining 5000)) -and $read.GetAwaiter().GetResult() -eq 0)
+    $script:engine.Dispose()
+    $script:engine = $null
+}
+
+function Assert-Fixtures {
+    Assert-Condition ((Get-FileDigest $script:workspaceFile) -ceq $script:workspaceHash)
+    Assert-Condition ((Get-FileDigest $script:exportFile) -ceq $script:exportHash)
+}
+
+function Assert-OriginalState {
+    Assert-PlainPath $script:stateDir
+    Assert-Condition ((Get-FileDigest $script:preferences) -ceq $script:preferencesHash)
+    Assert-Condition ((Get-FileDigest $script:notice) -ceq $script:noticeHash)
+    $entries = [IO.Directory]::GetFileSystemEntries($script:stateDir)
+    Assert-Condition ($entries.Length -eq 2)
+    Assert-Fixtures
+}
+
+function Assert-ResetState {
+    Assert-PlainPath $script:stateDir
+    $entries = [IO.Directory]::GetFileSystemEntries($script:stateDir)
+    Assert-Condition ($entries.Length -eq 1 -and [IO.Path]::GetFileName($entries[0]) -ceq 'upgrade-reset-1.1.1.json')
+    $expected = [Text.Encoding]::ASCII.GetBytes('{"schema":"shadowplayer-upgrade-reset/1","version":"1.1.1"}')
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expected)).ToLowerInvariant()
+    Assert-Condition ((Get-FileDigest $entries[0]) -ceq $digest)
+    Assert-Fixtures
+}
+
+try {
+    Assert-Condition ($PSVersionTable.PSVersion.Major -eq 7 -and [Environment]::Is64BitProcess)
+    Assert-Condition ($args.Count -eq 0 -and $ExpectedSid -cmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z')
+    Assert-Condition ($MsiSha256 -cmatch '\A[0-9a-f]{64}\z' -and $EngineSha256 -cmatch '\A[0-9a-f]{64}\z' -and $Commit -cmatch '\A[0-9a-f]{40}\z')
+    $script:stage = 'identity'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    Assert-Condition ($identity.User.Value -ceq $ExpectedSid -and $identity.ImpersonationLevel -eq [Security.Principal.TokenImpersonationLevel]::None)
+    Assert-Condition (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+    $groups = @($identity.Groups | ForEach-Object { $_.Value })
+    Assert-Condition ($groups -ccontains 'S-1-5-32-545' -and $groups -cnotcontains 'S-1-5-32-544' -and $groups -cnotcontains 'S-1-5-32-547')
+    $name = $identity.Name
+    Assert-Condition ($name -cmatch '\A([^\\]+)\\(SPQA([0-9a-f]{12}))\z')
+    $computer = $Matches[1]
+    $account = $Matches[2]
+    $suffix = $Matches[3]
+    Assert-Condition ([string]::Equals($computer, $env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase))
+    $script:stage = 'paths'
+    $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    $roaming = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+    foreach ($pair in @(@($profile, $env:USERPROFILE), @($local, $env:LOCALAPPDATA), @($roaming, $env:APPDATA))) {
+        Assert-Condition ([string]::Equals($pair[0], $pair[1], [StringComparison]::OrdinalIgnoreCase))
+        Assert-PlainPath $pair[0]
+    }
+    Assert-Condition ([string]::Equals([IO.Path]::GetFileName($profile), $account, [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ([string]::Equals($local, (Join-Path $profile 'AppData\Local'), [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ([string]::Equals($roaming, (Join-Path $profile 'AppData\Roaming'), [StringComparison]::OrdinalIgnoreCase))
+    $temp = Join-Path $local 'Temp'
+    Assert-PlainPath $temp
+    Assert-Condition ([string]::Equals($env:TEMP, $temp, [StringComparison]::OrdinalIgnoreCase) -and [string]::Equals($env:TMP, $temp, [StringComparison]::OrdinalIgnoreCase))
+    $root = [IO.Path]::GetFullPath($PSScriptRoot)
+    Assert-Condition ($root -cmatch ('\A[A-Za-z]:\\a\\_temp\\sp-profile-' + $suffix + '\z'))
+    Assert-PlainPath $root
+    Assert-Condition ([IO.Path]::GetFullPath($PSCommandPath) -ceq (Join-Path $root 'Test-StandardProfile.ps1'))
+    $acl = Get-Acl -LiteralPath $root
+    Assert-Condition ($acl.AreAccessRulesProtected)
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-Condition ($rules.Count -eq 3)
+    $allowedSids = @($ExpectedSid, 'S-1-5-18', 'S-1-5-32-544')
+    foreach ($sid in $allowedSids) {
+        $matching = @($rules | Where-Object { $_.IdentityReference.Value -ceq $sid })
+        Assert-Condition ($matching.Count -eq 1 -and $matching[0].AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
+        $rights = $matching[0].FileSystemRights
+        if ($sid -ceq $ExpectedSid) {
+            $danger = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+            Assert-Condition (($rights -band $danger) -eq 0)
+            $rx = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+            Assert-Condition (($rights -band $rx) -eq $rx)
+        } else {
+            $full = [Security.AccessControl.FileSystemRights]::FullControl
+            Assert-Condition (($rights -band $full) -eq $full)
+        }
+    }
+    $msi = Join-Path $root 'ShadowPlayer_1.1.1_x64_en-US.msi'
+    $entries = [IO.Directory]::GetFileSystemEntries($root)
+    Assert-Condition ($entries.Length -eq 2)
+    foreach ($entry in $entries) {
+        Assert-PlainPath $entry
+        Assert-Condition ($entry -ceq $msi -or $entry -ceq $PSCommandPath)
+        Assert-Condition (-not [IO.Directory]::Exists($entry))
+    }
+    Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
+    $script:stage = 'handshake'
+    $stdin = [Console]::OpenStandardInput()
+    Assert-Condition ((Read-BoundedLine $stdin 160 10000) -ceq ('SPQA1|' + $Commit + '|' + $ExpectedSid))
+    $script:stage = 'package'
+    $database = $null
+    $query = $null
+    $record = $null
+    $com = New-Object -ComObject WindowsInstaller.Installer
+    try {
+        $database = $com.OpenDatabase($msi, 0)
+        $query = $database.OpenView('SELECT * FROM Property')
+        [void]$query.Execute()
+        $props = @{}
+        for ($i = 0; $i -lt 2048; $i++) {
+            $record = $query.Fetch()
+            if ($null -eq $record) { break }
+            $key = [string]$record.StringData(1)
+            if ($key -cin @('ALLUSERS', 'MSIINSTALLPERUSER')) {
+                Assert-Condition ([string]::IsNullOrEmpty([string]$record.StringData(2)))
+            }
+            if ($key -cin @('ProductCode', 'ProductVersion', 'UpgradeCode', 'ProductName', 'Manufacturer')) {
+                Assert-Condition (-not $props.ContainsKey($key))
+                $props[$key] = [string]$record.StringData(2)
+            }
+        }
+        Assert-Condition ($i -lt 2048)
+        Assert-Condition ($props.Count -eq 5 -and $props.ProductCode -ceq $script:product -and $props.ProductVersion -ceq '1.1.1' -and $props.UpgradeCode -ceq '{4A5315AC-1648-50E0-A775-EA9B27AE5C70}' -and $props.ProductName -ceq 'ShadowPlayer' -and $props.Manufacturer -ceq 'KingsleyHK0323')
+    } finally {
+        if ($null -ne $record) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($record) }
+        if ($null -ne $query) {
+            try { [void]$query.Close() }
+            finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($query) }
+        }
+        if ($null -ne $database) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database) }
+    }
+    $script:installer = $com
+    $installRoot = Join-Path $local 'Programs\ShadowPlayer'
+    $script:enginePath = Join-Path $installRoot 'ShadowPlayerEngine.exe'
+    $script:stateDir = Join-Path $local 'ShadowPlayer'
+    $script:msiexec = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'msiexec.exe'
+    $fixtureRoot = Join-Path $profile ('sp-profile-fixture-' + $suffix)
+    Assert-Product $false
+    $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+    Assert-PlainPath $programs
+    $shortcutRoot = Join-Path $programs 'ShadowPlayer'
+    Assert-Condition (-not [IO.Directory]::Exists($shortcutRoot) -and -not [IO.File]::Exists($shortcutRoot))
+    Assert-Condition (-not [IO.Directory]::Exists($installRoot) -and -not [IO.File]::Exists($installRoot))
+    Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
+    Assert-Condition (-not [IO.Directory]::Exists($fixtureRoot) -and -not [IO.File]::Exists($fixtureRoot))
+    Assert-PlainPath $script:msiexec
+    $script:stage = 'install'
+    Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
+    Invoke-Msi @('/i', $msi, '/qn', '/norestart', 'REBOOT=ReallySuppress')
+    Assert-Product $true
+    $script:owned = $true
+    $script:stage = 'fixtures'
+    # Create only new, account-owned synthetic files. Never remove them manually.
+    Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
+    [void](New-Item -ItemType Directory -Path $script:stateDir -ErrorAction Stop)
+    [void](New-Item -ItemType Directory -Path $fixtureRoot -ErrorAction Stop)
+    $script:preferences = Join-Path $script:stateDir 'app-preferences.json'
+    $script:notice = Join-Path $script:stateDir 'notice-acceptance.json'
+    $script:workspaceFile = Join-Path $fixtureRoot 'workspace.json'
+    $script:exportFile = Join-Path $fixtureRoot 'export.json'
+    $script:preferencesHash = Write-NewFixture $script:preferences '{"schema":"shadowplayer-app-preferences/1","storage_consent":false,"update_check_permission":false}'
+    $script:noticeHash = Write-NewFixture $script:notice '{"version":"2026-12-16-r1"}'
+    $script:workspaceHash = Write-NewFixture $script:workspaceFile '{"synthetic":"workspace"}'
+    $script:exportHash = Write-NewFixture $script:exportFile '{"synthetic":"export"}'
+    Assert-OriginalState
+    $script:stage = 'cancel'
+    Start-Engine
+    $view = Invoke-Engine 'profile_check' @{}
+    Assert-ProfileView $view $true
+    $initialStamp = $view.stamp
+    Invoke-Engine 'profile_reset' @{ confirmed = $false } $true
+    Assert-OriginalState
+    $script:stage = 'stale'
+    Invoke-Engine 'profile_reset' @{ confirmed = $true } $true
+    Assert-OriginalState
+    $script:stage = 'reset'
+    $view = Invoke-Engine 'profile_check' @{}
+    Assert-ProfileView $view $true
+    Assert-Condition ($view.stamp -ceq $initialStamp)
+    $view = Invoke-Engine 'profile_reset' @{ confirmed = $true }
+    Assert-ProfileView $view $false
+    Assert-ResetState
+    Stop-Engine
+    $script:stage = 'reopen'
+    Start-Engine
+    $view = Invoke-Engine 'profile_check' @{}
+    Assert-ProfileView $view $false
+    Assert-ResetState
+    Stop-Engine
+    $script:stage = 'uninstall'
+    Assert-Product $true
+    # An uncertain uninstall must never be retried automatically.
+    $script:owned = $false
+    Invoke-Msi @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
+    Assert-Product $false
+    Assert-Condition (-not [IO.File]::Exists($script:enginePath))
+    Assert-ResetState
+    [Console]::Out.WriteLine('STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1')
+    exit 0
+} catch {
+    # Report only a fixed stage; keep the first failure if cleanup also fails.
+    $failedStage = $script:stage
+    if ($null -ne $script:engine) {
+        try {
+            if (-not $script:engine.HasExited) {
+                $script:engine.Kill()
+                [void]$script:engine.WaitForExit(2000)
+            }
+            $script:engine.Dispose()
+        } catch {}
+    }
+    if ($script:owned) {
+        try {
+            Assert-Product $true
+            Invoke-Msi @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
+            Assert-Product $false
+        } catch {}
+    }
+    if ($failedStage -cnotmatch '\A[a-z0-9_]{1,40}\z') { $failedStage = 'internal' }
+    [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
+    exit 1
+}

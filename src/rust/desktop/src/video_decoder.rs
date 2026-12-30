@@ -10,11 +10,12 @@
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
 //! OpenAI-Codex_TimestampAP
+//! OpenAI-Codex_TraceOriginAZ
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
 
-use super::video_features::{FeatureExtractor, FeatureFrame, Rect, RegionScope, MAX_PIXELS};
+use super::video_features::{trace_anchor_position, FeatureExtractor, FeatureFrame, Rect, RegionScope, MAX_PIXELS};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -99,14 +100,21 @@ fn analysis_scope(request: &DecodeRequest, scope: RegionScope) -> VideoResult<Re
     Ok(scope)
 }
 
+// OpenAI-Codex_TraceOriginAZ: Validate the origin before starting any decoder.
+fn analysis_origin(request: &DecodeRequest, scope: RegionScope, anchor: u8) -> VideoResult<(RegionScope, u8)> {
+    let scope = analysis_scope(request, scope)?;
+    trace_anchor_position(anchor).ok_or("invalid_request")?;
+    Ok((scope, anchor))
+}
+
 /// Keep scoped analysis separate from the legacy and preview extraction paths.
-fn extract_frame(extractor: &mut FeatureExtractor, request: &DecodeRequest, scope: Option<RegionScope>,
+fn extract_frame(extractor: &mut FeatureExtractor, request: &DecodeRequest, scope: Option<(RegionScope, u8)>,
     at_ms: u64, rgb: Vec<u8>, source: (u32, u32)) -> VideoResult<FeatureFrame>
 {
     match scope {
-        Some(scope) => {
-            let scope = analysis_scope(request, scope)?;
-            extractor.push_scoped(at_ms, rgb, source, request.rect, &request.masks, false, scope)
+        Some((scope, anchor)) => {
+            let (scope, anchor) = analysis_origin(request, scope, anchor)?;
+            extractor.push_scoped_at(at_ms, rgb, source, request.rect, &request.masks, false, scope, anchor)
         }
         None => extractor.push(at_ms, rgb, source, request.rect, &request.masks,
             request.previews && at_ms >= request.start_ms),
@@ -137,13 +145,18 @@ impl VideoDecoder {
 
     /// Analyze only the explicitly authorized clip; previews cannot carry cues.
     pub fn start_scoped(tools: VerifiedTools, request: DecodeRequest, scope: RegionScope) -> VideoResult<Self> {
-        let scope = analysis_scope(&request, scope)?;
+        Self::start_scoped_at(tools, request, scope, 4)
+    }
+
+    /// Analyze from the selected row-major origin within the authorized crop.
+    pub fn start_scoped_at(tools: VerifiedTools, request: DecodeRequest, scope: RegionScope, anchor: u8) -> VideoResult<Self> {
+        let scope = analysis_origin(&request, scope, anchor)?;
         let decode_start_ms = request.start_ms;
         Self::start_inner(tools, request, decode_start_ms, Some(scope))
     }
 
     fn start_inner(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64,
-        scope: Option<RegionScope>) -> VideoResult<Self> {
+        scope: Option<(RegionScope, u8)>) -> VideoResult<Self> {
         if request.start_ms >= request.end_ms || request.end_ms > MAX_TIMELINE_MS
             || request.end_ms - request.start_ms > MAX_DURATION_MS
             || request.timeout < Duration::from_secs(1) || request.timeout > Duration::from_secs(300)
@@ -1744,7 +1757,7 @@ fn video_origin(program: &Path, root: &Path, file: &File, format: &str, stream: 
     Ok(origin)
 }
 
-fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, scope: Option<RegionScope>, control: Arc<Control>,
+fn decode(tools: VerifiedTools, request: DecodeRequest, decode_start_ms: u64, scope: Option<(RegionScope, u8)>, control: Arc<Control>,
     sender: mpsc::SyncSender<FeatureFrame>) -> VideoResult<()>
 {
     control.ready()?;
@@ -2017,6 +2030,9 @@ mod tests {
         assert_eq!(analysis_scope(&request, scope), Ok(scope));
         assert_eq!(analysis_scope(&request, RegionScope { session: 0, ..scope }), Err("invalid_request"));
         assert_eq!(analysis_scope(&request, RegionScope { authorization: 0, ..scope }), Err("invalid_request"));
+        // OpenAI-Codex_TraceOriginAZ: Reject invalid origins before decoding.
+        for anchor in 0..=8 { assert_eq!(analysis_origin(&request, scope, anchor), Ok((scope, anchor))); }
+        for anchor in [9, u8::MAX] { assert_eq!(analysis_origin(&request, scope, anchor), Err("invalid_request")); }
         fn local(dx: i32) -> Vec<u8> {
             fn shade(x: i32, y: i32, salt: u32) -> u8 {
                 let mut n = (x as u32).wrapping_add((y as u32).wrapping_mul(16))
@@ -2041,7 +2057,7 @@ mod tests {
         let mut scoped = FeatureExtractor::default();
         let mut legacy = FeatureExtractor::default();
         for (at, dx) in [(10, 0), (110, 1)] {
-            let a = extract_frame(&mut scoped, &request, Some(scope), at, local(dx), (160, 160)).unwrap();
+            let a = extract_frame(&mut scoped, &request, Some((scope, 4)), at, local(dx), (160, 160)).unwrap();
             let b = extract_frame(&mut legacy, &request, None, at, local(dx), (160, 160)).unwrap();
             assert_eq!(a.feature, b.feature);
             assert!(a.preview.is_none() && b.preview.is_none() && b.region_cue.is_none());
@@ -2053,7 +2069,7 @@ mod tests {
         }
         request.previews = true;
         assert_eq!(analysis_scope(&request, scope), Err("invalid_request"));
-        assert!(extract_frame(&mut scoped, &request, Some(scope), 120, local(0), (160, 160)).is_err());
+        assert!(extract_frame(&mut scoped, &request, Some((scope, 4)), 120, local(0), (160, 160)).is_err());
         let mut preview = FeatureExtractor::default();
         let frame = extract_frame(&mut preview, &request, None, 10, local(0), (160, 160)).unwrap();
         assert!(frame.preview.is_some() && frame.region_cue.is_none());

@@ -1,6 +1,7 @@
 //! Bounded, conservative local motion estimates from masked cell averages.
 //! OpenAI-Codex_SceneCueZ
 //! OpenAI-Codex_AreaCueAI
+//! OpenAI-Codex_TraceOriginAZ
 
 use super::{PatchCue, PatchCues, Rect, RegionCue, RegionScope};
 
@@ -79,7 +80,7 @@ type Point = (i32, i32);
  enum TraceState {
      #[default]
      Fresh,
-     Tracking { first_ms: u64, last_ms: u64, frames: u32, pos: Point, origin: [u8; 16] },
+     Tracking { anchor: u8, first_ms: u64, last_ms: u64, frames: u32, pos: Point, origin: [u8; 16] },
      Stopped,
  }
 
@@ -103,21 +104,21 @@ type Point = (i32, i32);
  impl TraceState {
      fn stop(&mut self) { *self = Self::Stopped; }
 
-     fn advance(&mut self, old: Option<(&Grid, u64)>, grid: &Grid, at: u64, rect: Rect)
+     fn advance(&mut self, old: Option<(&Grid, u64)>, grid: &Grid, at: u64, rect: Rect, anchor: u8)
          -> Option<super::CenterTrace>
      {
          let state = std::mem::replace(self, Self::Stopped);
          match state {
              Self::Fresh => {
-                 let pos = (6, 6);
+                 let pos = super::trace_anchor_position(anchor)?;
                  if !complete_search(grid, pos) || !texture(grid, &search_points(pos)) { return None; }
                  let origin = patch_values(grid, pos)?;
-                 *self = Self::Tracking { first_ms: at, last_ms: at, frames: 1, pos, origin };
+                 *self = Self::Tracking { anchor, first_ms: at, last_ms: at, frames: 1, pos, origin };
                  None
              }
-             Self::Tracking { first_ms, last_ms, frames, pos, origin } => {
+             Self::Tracking { anchor: old_anchor, first_ms, last_ms, frames, pos, origin } => {
                  let (previous, previous_ms) = old?;
-                 if previous_ms != last_ms || !(1..=250).contains(&at.checked_sub(last_ms)?)
+                 if anchor != old_anchor || previous_ms != last_ms || !(1..=250).contains(&at.checked_sub(last_ms)?)
                      || frames >= 18000 || !stable_background(previous, grid)
                      || !complete_search(previous, pos) || !complete_search(grid, pos)
                  { return None; }
@@ -137,12 +138,13 @@ type Point = (i32, i32);
                      || current.iter().zip(origin).map(|(a,b)| u32::from(a.abs_diff(b))).sum::<u32>() > 80
                  { return None; }
                  let frames = frames.checked_add(1)?;
-                 let dx = i64::from(next.0 - 6).checked_mul(i64::from(grid.cell_w))?;
-                 let dy = i64::from(next.1 - 6).checked_mul(i64::from(grid.cell_h))?;
-                 let trace = super::CenterTrace { first_ms, at_ms: at, frames,
+                 let (origin_x, origin_y) = super::trace_anchor_position(anchor)?;
+                 let dx = i64::from(next.0 - origin_x).checked_mul(i64::from(grid.cell_w))?;
+                 let dy = i64::from(next.1 - origin_y).checked_mul(i64::from(grid.cell_h))?;
+                 let trace = super::CenterTrace { anchor, first_ms, at_ms: at, frames,
                      dx_px: i32::try_from(dx).ok()?, dy_px: i32::try_from(dy).ok()? };
                  if frames >= 3 && !trace.valid_for(rect, at, first_ms) { return None; }
-                 *self = Self::Tracking { first_ms, last_ms: at, frames, pos: next, origin };
+                 *self = Self::Tracking { anchor, first_ms, last_ms: at, frames, pos: next, origin };
                  (frames >= 3).then_some(trace)
              }
              Self::Stopped => None,
@@ -356,11 +358,11 @@ impl RegionState {
     pub(super) fn clear(&mut self) { self.previous = None; self.trace = TraceState::Fresh; }
 
     pub(super) fn push(&mut self, builder: GridBuilder, at_ms: u64, source: (u32, u32),
-        rect: Rect, masks: &[Rect], scope: RegionScope, trace_enabled: bool) -> (Option<RegionCue>, PatchCues, Option<super::CenterTrace>)
+        rect: Rect, masks: &[Rect], scope: RegionScope, trace_enabled: bool, anchor: u8) -> (Option<RegionCue>, PatchCues, Option<super::CenterTrace>)
     {
         let grid = builder.finish(rect, masks);
         let trace = if trace_enabled {
-            self.trace.advance(self.previous.as_ref().map(|s| (&s.grid, s.at_ms)), &grid, at_ms, rect)
+            self.trace.advance(self.previous.as_ref().map(|s| (&s.grid, s.at_ms)), &grid, at_ms, rect, anchor)
         } else { self.trace.stop(); None };
         let mut cue = None;
         let mut patches = PatchCues::default();
@@ -421,6 +423,95 @@ mod tests {
         -> super::super::FeatureFrame
     {
         extractor.push_scoped(at, rgb, (160, 160), RECT, masks, false, scope).unwrap()
+    }
+
+    // OpenAI-Codex_TraceOriginAZ: Generate the same texture at each explicit origin.
+    fn local_at(origin: (i32, i32), dx: i32, dy: i32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(160 * 160 * 3);
+        for py in 0..160 {
+            for px in 0..160 {
+                let (x, y) = (px / 10, py / 10);
+                let v = if (origin.0 + dx..origin.0 + dx + 4).contains(&x)
+                    && (origin.1 + dy..origin.1 + dy + 4).contains(&y)
+                { shade(x - dx, y - dy, 337) } else { shade(x, y, 17) };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        rgb
+    }
+
+    #[test]
+    fn all_nine_origins_track_only_the_selected_texture() {
+        let origins = [(3, 3), (6, 3), (9, 3), (3, 6), (6, 6), (9, 6), (3, 9), (6, 9), (9, 9)];
+        for (anchor, origin) in origins.into_iter().enumerate() {
+            let (dx, dy) = (if origin.0 == 9 { -1 } else { 1 }, if origin.1 == 9 { -1 } else { 1 });
+            let mut e = FeatureExtractor::default();
+            for index in 0..3 {
+                let frame = e.push_scoped_at(index * 100, local_at(origin, dx * index as i32, dy * index as i32),
+                    (160, 160), RECT, &[], false, SCOPE, anchor as u8).unwrap();
+                if index < 2 { assert!(frame.center_trace.is_none()); }
+                else {
+                    let trace = frame.center_trace.unwrap();
+                    assert_eq!((trace.anchor, trace.first_ms, trace.at_ms, trace.frames), (anchor as u8, 0, 200, 3));
+                    assert_eq!((trace.dx_px, trace.dy_px), (20 * dx, 20 * dy));
+                    assert!(trace.valid_for(RECT, 200, 0));
+                }
+            }
+            let mask = [Rect { x: origin.0 as u32 * 10, y: origin.1 as u32 * 10, w: 1, h: 1 }];
+            let mut masked = FeatureExtractor::default();
+            for at in [0, 100, 200] {
+                assert!(masked.push_scoped_at(at, local_at(origin, 0, 0), (160, 160), RECT,
+                    &mask, false, SCOPE, anchor as u8).unwrap().center_trace.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn origin_changes_and_invalid_origins_never_restart_trace() {
+        for invalid in [9, u8::MAX] {
+            let mut e = FeatureExtractor::default();
+            assert!(e.push_scoped_at(0, local(0, 0), (160, 160), RECT, &[], false, SCOPE, invalid).is_err());
+            for at in [0, 100, 200] {
+                assert!(push(&mut e, at, local(0, 0), &[], SCOPE).center_trace.is_none());
+            }
+        }
+        let mut e = FeatureExtractor::default();
+        let mut legacy_origin = FeatureExtractor::default();
+        for (at, anchor) in [(0, 4), (100, 4), (200, 3), (300, 4), (400, 4)] {
+            let a = e.push_scoped_at(at, local(0, 0), (160, 160), RECT, &[], false, SCOPE, anchor).unwrap();
+            let b = push(&mut legacy_origin, at, local(0, 0), &[], SCOPE);
+            assert_eq!(a.feature, b.feature);
+            assert_eq!(a.region_cue, b.region_cue);
+            assert_eq!(a.patches, b.patches);
+            assert!(a.center_trace.is_none());
+        }
+        let mut fresh = FeatureExtractor::default();
+        for at in [0, 100, 200] {
+            let frame = fresh.push_scoped_at(at, local_at((3, 6), 0, 0), (160, 160), RECT,
+                &[], false, SCOPE, 3).unwrap();
+            if at == 200 { assert_eq!(frame.center_trace.unwrap().anchor, 3); }
+            else { assert!(frame.center_trace.is_none()); }
+        }
+    }
+
+    #[test]
+    fn origin_contract_checks_bounds_and_time() {
+        let t = super::super::CenterTrace { anchor: 0, first_ms: 100, at_ms: 300, frames: 3, dx_px: -10, dy_px: 0 };
+        assert!(t.valid_for(RECT, 300, 100));
+        for bad in [
+            super::super::CenterTrace { anchor: 9, ..t },
+            super::super::CenterTrace { dx_px: -20, ..t },
+            super::super::CenterTrace { dx_px: 50, ..t },
+            super::super::CenterTrace { dx_px: 1, ..t },
+            super::super::CenterTrace { at_ms: 99, ..t },
+            super::super::CenterTrace { at_ms: 601, ..t },
+            super::super::CenterTrace { frames: 2, ..t },
+        ] {
+            assert!(!bad.valid_for(RECT, bad.at_ms, 100));
+        }
+        let last = super::super::CenterTrace { anchor: 8, dx_px: 10, ..t };
+        assert!(last.valid_for(RECT, 300, 100));
+        assert!(!super::super::CenterTrace { dx_px: 20, ..last }.valid_for(RECT, 300, 100));
     }
 
     // OpenAI-Codex_CenterTraceAN: A stopped trace cannot reattach within the scope.
@@ -520,7 +611,7 @@ mod tests {
         for at in [0, 100, 200] {
             assert!(push(&mut e, at, vec![80; 160 * 160 * 3], &[], SCOPE).center_trace.is_none());
         }
-        let t = super::super::CenterTrace { first_ms: 0, at_ms: 200, frames: 3, dx_px: 10, dy_px: 0 };
+        let t = super::super::CenterTrace { anchor: 4, first_ms: 0, at_ms: 200, frames: 3, dx_px: 10, dy_px: 0 };
         assert!(t.valid_for(RECT, 200, 0));
         assert!(!super::super::CenterTrace { dx_px: 1, ..t }.valid_for(RECT, 200, 0));
         assert!(!super::super::CenterTrace { dx_px: 50, ..t }.valid_for(RECT, 200, 0));

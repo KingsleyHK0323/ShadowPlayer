@@ -106,10 +106,32 @@ def _map_linux_axis_codes(axis_codes) -> tuple[dict[int, int], dict[int, int]]:
     return axis_numbers, hat_axes
 
 
+# OpenAI-Codex_LinuxIdentityBA: These values identify a connection node, not a device serial.
+def valid_linux_identity(value) -> bool:
+    """Validate the private Linux node identity carried in memory."""
+    return (type(value) is list and len(value) == 4
+            and all(type(part) is int and 0 < part <= 2**63 - 1 for part in value))
+
+
+def _linux_identity(info):
+    if not stat.S_ISCHR(info.st_mode):
+        raise OSError("Selected joystick node is not a character device")
+    value = [info.st_dev, info.st_ino, info.st_rdev, info.st_ctime_ns]
+    if not valid_linux_identity(value):
+        raise OSError("Selected joystick identity is unavailable")
+    return value
+
+
+def _linux_node_identity(slot):
+    if type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS:
+        raise ValueError("Invalid Linux joystick slot selection")
+    return _linux_identity(os.lstat(f"/dev/input/js{slot}"))
+
+
 class _LinuxJoystickDevice:
     """Read one explicitly selected standard Linux joystick node without names."""
 
-    def __init__(self, slot: int) -> None:
+    def __init__(self, slot: int, *, identified=False, expected=None) -> None:
         if type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS:
             raise ValueError("Linux joystick slot must be between 0 and 15")
         if sys.platform != "linux":
@@ -120,6 +142,8 @@ class _LinuxJoystickDevice:
 
         self._fcntl = fcntl
         self._fd = None
+        self._slot = slot
+        self._identity = None
         self._buffer = bytearray()
         self._axes = [32767] * 6
         self._axis_available = [False] * 6
@@ -129,12 +153,18 @@ class _LinuxJoystickDevice:
         self._hat_y = 0
         self._observed_hat = set()
         try:
+            if identified:
+                if expected is not None and not valid_linux_identity(expected):
+                    raise ValueError("Invalid Linux joystick identity")
+                self._identity = _linux_node_identity(slot)
+                if expected is not None and self._identity != expected:
+                    raise OSError("Selected joystick identity changed")
             flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
-            fd = os.open(f"/dev/input/js{slot}", flags)
-            if not stat.S_ISCHR(os.fstat(fd).st_mode):
-                os.close(fd)
+            self._fd = os.open(f"/dev/input/js{slot}", flags)
+            if not stat.S_ISCHR(os.fstat(self._fd).st_mode):
                 raise OSError("Selected joystick node is not a character device")
-            self._fd = fd
+            if identified:
+                self.verified_identity()
             self._axis_count = self._ioctl_count(_JSIOCGAXES)
             self._button_count = self._ioctl_count(_JSIOCGBUTTONS)
             if self._axis_count > _MAX_LINUX_AXES or self._button_count > _MAX_LINUX_BUTTONS:
@@ -149,6 +179,16 @@ class _LinuxJoystickDevice:
         except Exception:
             self.close()
             raise
+
+    # OpenAI-Codex_LinuxIdentityBA: Recheck both the selected name and the open descriptor.
+    def verified_identity(self):
+        if self._fd is None or self._identity is None:
+            raise OSError("Selected joystick identity is unavailable")
+        opened = _linux_identity(os.fstat(self._fd))
+        current = _linux_node_identity(self._slot)
+        if self._buffer or opened != self._identity or current != self._identity:
+            raise OSError("Selected joystick identity changed")
+        return list(opened)
 
     def _ioctl_count(self, request: int) -> int:
         result = bytearray(1)
@@ -234,6 +274,9 @@ class LinuxJoystickApi:
     def open_slot(self, slot: int) -> _LinuxJoystickDevice:
         return _LinuxJoystickDevice(slot)
 
+    def open_identified_slot(self, slot: int, expected) -> _LinuxJoystickDevice:
+        return _LinuxJoystickDevice(slot, identified=True, expected=expected)
+
 
 class LinuxJoystickBackend:
     """Poll only selected joystick slots while the owned canvas remains focused."""
@@ -296,6 +339,57 @@ class LinuxJoystickBackend:
                 readings[slot] = None
                 statuses[slot] = f"unavailable ({type(error).__name__})"
         return readings, statuses
+
+    # OpenAI-Codex_LinuxIdentityBA: No legacy polling fallback for identified requests.
+    def poll_identified(self, expected, *, enabled: bool, focused: bool):
+        if type(enabled) is not bool or type(focused) is not bool:
+            raise ValueError("Linux joystick permission state is invalid")
+        if not enabled or not focused:
+            self.close()
+            return {}, {}, {}
+        if type(expected) is not dict or any(
+            type(slot) is not int or not 0 <= slot < MAX_WINMM_SLOTS
+            or (identity is not None and not valid_linux_identity(identity))
+            for slot, identity in expected.items()
+        ):
+            raise ValueError("Invalid Linux joystick binding")
+        requested = {slot: None if identity is None else list(identity)
+                     for slot, identity in expected.items()}
+        for slot in tuple(self._devices):
+            if slot not in requested:
+                self._close_slot(slot)
+        readings, statuses, observed = {}, {}, {}
+        for slot, identity in sorted(requested.items()):
+            try:
+                device = self._devices.get(slot)
+                if device is None:
+                    opener = getattr(self._get_api(), "open_identified_slot", None)
+                    if not callable(opener):
+                        raise TypeError("Linux joystick identity API is unavailable")
+                    device = opener(slot, identity)
+                    if not callable(getattr(device, "close", None)):
+                        raise TypeError("Linux joystick API returned an invalid slot")
+                    self._devices[slot] = device
+                before = device.verified_identity()
+                if not valid_linux_identity(before) or (identity is not None and before != identity):
+                    raise OSError("Selected joystick identity changed")
+                reading = device.poll()
+                after = device.verified_identity()
+                if not valid_linux_identity(after) or after != before:
+                    raise OSError("Selected joystick identity changed")
+                if reading is None:
+                    self._close_slot(slot)
+                    readings[slot], statuses[slot] = None, "disconnected"
+                    continue
+                if type(reading) is not JoystickReading:
+                    raise TypeError("Linux joystick API returned an invalid reading")
+                readings[slot], statuses[slot], observed[slot] = reading, "connected", list(after)
+                if getattr(device, "axis_limit_reached", False) is True:
+                    statuses[slot] = "connected (six-axis limit; extra axes unavailable)"
+            except (OSError, RuntimeError, TypeError, ValueError, AttributeError) as error:
+                self._close_slot(slot)
+                readings[slot], statuses[slot] = None, f"unavailable ({type(error).__name__})"
+        return readings, statuses, observed
 
     def _close_slot(self, slot: int) -> None:
         device = self._devices.pop(slot, None)

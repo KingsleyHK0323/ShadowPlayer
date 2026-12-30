@@ -1,4 +1,6 @@
-"""Synthetic checks for Linux input adapters. OpenAI-Codex_LinuxInputs."""
+"""Synthetic checks for Linux input adapters. OpenAI-Codex_LinuxInputs.
+OpenAI-Codex_LinuxIdentityBA
+"""
 
 from __future__ import annotations
 
@@ -92,6 +94,32 @@ def synthetic_native_joystick(axis_codes):
         yield fake_os, queue_events
 
 
+# OpenAI-Codex_LinuxIdentityBA: Synthetic node and descriptor identities only.
+@contextmanager
+def synthetic_identified_joystick():
+    identity = (11, 22, 33, 44)
+    state = {"node": identity, "fd": identity, "mode": stat.S_IFCHR | 0o660}
+
+    def info(identity, mode):
+        return SimpleNamespace(st_mode=mode, st_dev=identity[0], st_ino=identity[1],
+                               st_rdev=identity[2], st_ctime_ns=identity[3])
+
+    with synthetic_native_joystick(bytes((0x00,))) as (fake_os, queue):
+        def lstat(path):
+            if path != "/dev/input/js2":
+                raise AssertionError("Unexpected synthetic node")
+            return info(state["node"], state["mode"])
+
+        def fstat(fd):
+            if fd != 31:
+                raise AssertionError("Unexpected synthetic descriptor")
+            return info(state["fd"], stat.S_IFCHR | 0o660)
+
+        fake_os.lstat = Mock(side_effect=lstat)
+        fake_os.fstat.side_effect = fstat
+        yield fake_os, queue, state, list(identity)
+
+
 class FakePointerStream:
     def __init__(self, events=(), *, subscribed_sources=None) -> None:
         self.events = deque(events)
@@ -126,6 +154,101 @@ class FakePointerApi:
 
 
 class LinuxJoystickBackendTests(unittest.TestCase):
+    def test_linux_identity_requires_four_positive_json_integers(self):
+        valid = [11, 22, 33, 44]
+        self.assertTrue(linux_inputs.valid_linux_identity(valid))
+        self.assertTrue(linux_inputs.valid_linux_identity([1, 1, 1, 2**63 - 1]))
+        for invalid in (None, tuple(valid), [], valid[:3], valid + [1], [True, 2, 3, 4],
+                        [0, 2, 3, 4], [-1, 2, 3, 4], [2**63, 2, 3, 4], [1.0, 2, 3, 4]):
+            with self.subTest(identity=invalid):
+                self.assertFalse(linux_inputs.valid_linux_identity(invalid))
+        api = Mock()
+        backend = LinuxJoystickBackend(api=api)
+        for expected in ({True: None}, {16: None}, {2: [True, 2, 3, 4]}, [(2, valid)]):
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                backend.poll_identified(expected, enabled=True, focused=True)
+        api.open_identified_slot.assert_not_called()
+
+    def test_identified_read_rechecks_node_and_descriptor(self):
+        with synthetic_identified_joystick() as (fake_os, queue, state, identity):
+            backend = LinuxJoystickBackend()
+            queue((32767, 0x82, 0))
+            readings, status, observed = backend.poll_identified({2: None}, enabled=True, focused=True)
+            self.assertTrue(readings[2].axis_available[0])
+            self.assertEqual(status, {2: "connected"})
+            self.assertEqual(observed, {2: identity})
+            self.assertIsNot(observed[2], identity)
+            self.assertEqual(backend.poll_identified({2: identity}, enabled=False, focused=True), ({}, {}, {}))
+            fake_os.close.assert_called_once_with(31)
+            state["node"] = state["fd"] = (11, 23, 33, 45)
+            fake_os.open.reset_mock()
+            readings, status, observed = backend.poll_identified({2: identity}, enabled=True, focused=True)
+            self.assertEqual(readings, {2: None})
+            self.assertEqual(status, {2: "unavailable (OSError)"})
+            self.assertEqual(observed, {})
+            fake_os.open.assert_not_called()
+            # Only an explicit new expectation may bind the replacement.
+            readings, status, observed = backend.poll_identified({2: None}, enabled=True, focused=True)
+            self.assertIsInstance(readings[2], input_devices.JoystickReading)
+            self.assertEqual(observed, {2: [11, 23, 33, 45]})
+            backend.close()
+
+    def test_identified_open_and_read_races_fail_closed(self):
+        with synthetic_identified_joystick() as (fake_os, _queue, state, identity):
+            state["fd"] = (11, 99, 33, 44)
+            backend = LinuxJoystickBackend()
+            readings, status, observed = backend.poll_identified({2: identity}, enabled=True, focused=True)
+            self.assertEqual(readings, {2: None})
+            self.assertEqual(status, {2: "unavailable (OSError)"})
+            self.assertEqual(observed, {})
+            fake_os.read.assert_not_called()
+            fake_os.close.assert_called_once_with(31)
+        with synthetic_identified_joystick() as (fake_os, queue, state, identity):
+            queue((123, 0x82, 0))
+            read = fake_os.read.side_effect
+
+            def replace_during_read(fd, size):
+                data = read(fd, size)
+                state["node"] = (11, 99, 33, 45)
+                return data
+
+            fake_os.read.side_effect = replace_during_read
+            backend = LinuxJoystickBackend()
+            readings, status, observed = backend.poll_identified({2: identity}, enabled=True, focused=True)
+            self.assertEqual(readings, {2: None})
+            self.assertEqual(status, {2: "unavailable (OSError)"})
+            self.assertEqual(observed, {})
+            fake_os.close.assert_called_once_with(31)
+        with synthetic_identified_joystick() as (fake_os, _queue, state, identity):
+            state["mode"] = stat.S_IFLNK
+            readings, status, observed = LinuxJoystickBackend().poll_identified(
+                {2: identity}, enabled=True, focused=True,
+            )
+            self.assertEqual(readings, {2: None})
+            self.assertEqual(observed, {})
+            fake_os.open.assert_not_called()
+
+    def test_identified_partial_event_and_missing_api_never_fall_back(self):
+        with synthetic_identified_joystick() as (fake_os, queue, _state, identity):
+            queue((123, 0x82, 0))
+            read = fake_os.read.side_effect
+            fake_os.read.side_effect = lambda fd, size: read(fd, size)[:1]
+            readings, status, observed = LinuxJoystickBackend().poll_identified(
+                {2: identity}, enabled=True, focused=True,
+            )
+            self.assertEqual(readings, {2: None})
+            self.assertEqual(status, {2: "unavailable (OSError)"})
+            self.assertEqual(observed, {})
+            fake_os.close.assert_called_once_with(31)
+        api = SimpleNamespace(open_slot=Mock())
+        readings, status, observed = LinuxJoystickBackend(api=api).poll_identified(
+            {2: None}, enabled=True, focused=True,
+        )
+        self.assertEqual(readings, {2: None})
+        self.assertEqual(status, {2: "unavailable (TypeError)"})
+        self.assertEqual(observed, {})
+        api.open_slot.assert_not_called()
+
     def test_opens_only_selected_slots_and_closes_on_revoke(self):
         api = FakeJoystickApi()
         backend = LinuxJoystickBackend(api=api)

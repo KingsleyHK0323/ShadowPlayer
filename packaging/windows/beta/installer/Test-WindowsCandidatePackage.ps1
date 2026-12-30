@@ -142,32 +142,99 @@ function Assert-SetupEmbeddedMsi {
     if ((Get-Sha256Hex -Path $TemporaryPath) -cne $ExpectedMsiSha256) { throw 'Setup executable embedded bytes do not equal the standalone MSI.' }
 }
 
-function Assert-SetupEmbeddedLegacyMsis {
-    param([Parameter(Mandatory = $true)][string]$SetupPath)
-    $setupBytes = [IO.File]::ReadAllBytes($SetupPath)
-    $assembly = [Reflection.Assembly]::Load([byte[]]$setupBytes)
-    if (-not [string]::IsNullOrEmpty([string]$assembly.Location)) { throw 'Setup metadata must be inspected from the verified package bytes.' }
-    $resourceNames = @($assembly.GetManifestResourceNames())
-    if ($FreshOnly) {
-        if ($resourceNames.Count -ne 0) { throw 'Fresh-only Setup must contain no recovery resources.' }
-        return
-    }
-    if ($recoveryPins.Count -ne 3 -or $resourceNames.Count -ne $recoveryPins.Count) { throw 'Setup must contain exactly the three pinned recovery MSI resources.' }
-    foreach ($pin in $recoveryPins) {
-        $matches = @($resourceNames | Where-Object { [string]$_ -ceq $pin.ResourceName })
-        if ($matches.Count -ne 1) { throw "Setup recovery MSI resource for $($pin.Version) is missing or duplicated." }
-        $legacyStream = $assembly.GetManifestResourceStream($pin.ResourceName)
-        if ($null -eq $legacyStream) { throw "Setup recovery MSI resource for $($pin.Version) cannot be opened." }
-        try {
-            if (-not $legacyStream.CanSeek -or [long]$legacyStream.Length -ne $pin.Length) {
-                throw "Setup recovery MSI resource length is invalid for $($pin.Version)."
-            }
-            $legacyHasher = [Security.Cryptography.SHA256]::Create()
-            try { $legacySha = [Convert]::ToHexString($legacyHasher.ComputeHash($legacyStream)).ToLowerInvariant() }
-            finally { $legacyHasher.Dispose() }
-            if ($legacySha -cne $pin.Sha256) { throw "Setup recovery MSI resource SHA-256 is invalid for $($pin.Version)." }
+# OpenAI-Codex_CheckRecoveryAZ: Inspect managed resources as PE data without loading code.
+function Assert-ManagedRecoveryResources {
+    param([Parameter(Mandatory = $true)][string]$Path, [object[]]$Pins = @())
+    $stream = [IO.File]::OpenRead($Path)
+    $pe = $null
+    $data = $null
+    $hasher = $null
+    try {
+        $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        if (-not $pe.HasMetadata -or $null -eq $pe.PEHeaders.CorHeader) {
+            throw 'Recovery resource container must be a managed PE.'
         }
-        finally { $legacyStream.Dispose() }
+        $metadata = [System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
+        $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($pin in $Pins) {
+            if ([string]$pin.ResourceName -cnotmatch '^[A-Za-z0-9.]+$' -or
+                [long]$pin.Length -le 0 -or [string]$pin.Sha256 -cnotmatch '^[0-9a-f]{64}$') {
+                throw 'Invalid recovery resource pin.'
+            }
+            $expected.Add([string]$pin.ResourceName, $pin)
+        }
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $ranges = [Collections.Generic.List[object]]::new()
+        $directory = $pe.PEHeaders.CorHeader.ResourcesDirectory
+        [int]$baseOffset = 0
+        if ($expected.Count -gt 0) {
+            if ($directory.RelativeVirtualAddress -le 0 -or $directory.Size -lt 4 -or
+                -not $pe.PEHeaders.TryGetDirectoryOffset($directory, [ref]$baseOffset)) {
+                throw 'Managed resource directory is missing or unmapped.'
+            }
+            $sections = @($pe.PEHeaders.SectionHeaders | Where-Object {
+                [long]$directory.RelativeVirtualAddress -ge [long]$_.VirtualAddress -and
+                ([long]$directory.RelativeVirtualAddress - [long]$_.VirtualAddress) -lt [long]$_.SizeOfRawData
+            })
+            if ($sections.Count -ne 1) { throw 'Managed resource directory has an ambiguous section.' }
+            $section = $sections[0]
+            $sectionDelta = [long]$directory.RelativeVirtualAddress - [long]$section.VirtualAddress
+            if ([long]$directory.Size -gt ([long]$section.SizeOfRawData - $sectionDelta) -or
+                [long]$baseOffset -ne ([long]$section.PointerToRawData + $sectionDelta) -or
+                $baseOffset -lt 0 -or [long]$directory.Size -gt ($stream.Length - [long]$baseOffset)) {
+                throw 'Managed resource directory exceeds its file section.'
+            }
+            $data = [IO.File]::OpenRead($Path)
+            $hasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+        }
+        foreach ($handle in $metadata.ManifestResources) {
+            $resource = $metadata.GetManifestResource($handle)
+            $name = $metadata.GetString($resource.Name)
+            if (-not $resource.Implementation.IsNil -or -not $seen.Add($name) -or -not $expected.ContainsKey($name)) {
+                throw 'Unexpected, linked, or duplicate managed resource.'
+            }
+            $pin = $expected[$name]
+            [long]$offset = $resource.Offset
+            if ($offset -lt 0 -or $offset -gt ([long]$directory.Size - 4)) {
+                throw 'Managed resource length prefix is outside the directory.'
+            }
+            $data.Position = [long]$baseOffset + $offset
+            $prefix = [byte[]]::new(4)
+            $read = 0
+            while ($read -lt 4) {
+                $n = $data.Read($prefix, $read, 4 - $read)
+                if ($n -le 0) { throw 'Managed resource length prefix is truncated.' }
+                $read += $n
+            }
+            [long]$length = [BitConverter]::ToUInt32($prefix, 0)
+            if ($length -ne [long]$pin.Length -or $length -gt ([long]$directory.Size - $offset - 4)) {
+                throw 'Managed recovery resource length does not match its pin.'
+            }
+            [long]$end = $offset + 4 + $length
+            foreach ($range in $ranges) {
+                if ($offset -lt $range.End -and $end -gt $range.Start) {
+                    throw 'Managed recovery resource ranges overlap.'
+                }
+            }
+            $ranges.Add([pscustomobject]@{ Start = $offset; End = $end })
+            $buffer = [byte[]]::new(65536)
+            $remaining = $length
+            while ($remaining -gt 0) {
+                $count = $data.Read($buffer, 0, [int][Math]::Min([long]$buffer.Length, $remaining))
+                if ($count -le 0) { throw 'Managed recovery resource is truncated.' }
+                $hasher.AppendData($buffer, 0, $count)
+                $remaining -= $count
+            }
+            $sha = [Convert]::ToHexString($hasher.GetHashAndReset()).ToLowerInvariant()
+            if ($sha -cne [string]$pin.Sha256) { throw 'Managed recovery resource SHA-256 does not match its pin.' }
+        }
+        if ($seen.Count -ne $expected.Count) { throw 'Managed recovery resources are missing.' }
+    }
+    finally {
+        if ($null -ne $hasher) { $hasher.Dispose() }
+        if ($null -ne $data) { $data.Dispose() }
+        if ($null -ne $pe) { $pe.Dispose() }
+        $stream.Dispose()
     }
 }
 
@@ -216,7 +283,7 @@ try {
     $embeddedMsi = Join-Path $tempWork 'embedded.msi'
     Assert-SetupEmbeddedMsi -SetupPath $setupPath -MsiPath $msiPath -ExpectedMsiSha256 $msiSha -TemporaryPath $embeddedMsi
     Assert-CandidatePeIdentity -Path $setupPath -Description 'ShadowPlayer Setup'
-    Assert-SetupEmbeddedLegacyMsis -SetupPath $setupPath
+    Assert-ManagedRecoveryResources -Path $setupPath
 
     $installer = New-WindowsInstallerCom
     $database = $installer.OpenDatabase($msiPath, 0)
@@ -254,9 +321,11 @@ try {
     if (-not ($tables -ccontains 'CustomAction') -or -not ($tables -ccontains 'Binary')) { throw 'MSI preflight tables are missing.' }
     $customActions = @(Read-MsiRows -Database $database -Table 'CustomAction' -Columns @('Action','Type','Source','Target'))
     $binaryRows = @(Read-MsiRows -Database $database -Table 'Binary' -Columns @('Name'))
+    # OpenAI-Codex_CheckRecoveryAZ: Only the full preflight receives the consent property.
+    $expectedPreflightTarget = if ($FreshOnly) { '' } else { '--backup-ack=[SPBACKUPACK]' }
     if ($customActions.Count -ne 1 -or [string]$customActions[0].Action -cne 'ShadowPlayerPreflight' -or
         [int]$customActions[0].Type -ne 2 -or [string]$customActions[0].Source -cne 'ShadowPlayerPreflight' -or
-        [string]$customActions[0].Target -cne '' -or $binaryRows.Count -ne 1 -or
+        [string]$customActions[0].Target -cne $expectedPreflightTarget -or $binaryRows.Count -ne 1 -or
         [string]$binaryRows[0].Name -cne 'ShadowPlayerPreflight') { throw 'Unexpected MSI custom action or binary.' }
     $preflightFile = Join-Path $tempWork 'verified-preflight.exe'
     Export-MsiStream -Installer $installer -Database $database -Name 'Binary.ShadowPlayerPreflight' -Destination $preflightFile
@@ -266,6 +335,8 @@ try {
         throw 'MSI preflight binary digest does not match its build identity.'
     }
     Assert-CandidatePeIdentity -Path $preflightFile -Description 'ShadowPlayer Setup'
+    if (-not $FreshOnly -and $recoveryPins.Count -ne 3) { throw 'Exactly three recovery MSI pins are required.' }
+    Assert-ManagedRecoveryResources -Path $preflightFile -Pins $recoveryPins
     $errorDialogRows = @(Read-MsiRows -Database $database -Table 'Dialog' -Columns @('Dialog','Width','Height','Attributes','Control_First','Control_Default','Control_Cancel') | Where-Object { [string]$_.Dialog -ceq 'ErrorDialog' })
     if ($errorDialogRows.Count -ne 1 -or [int]$errorDialogRows[0].Width -ne 450 -or [int]$errorDialogRows[0].Height -ne 150 -or
         [int]$errorDialogRows[0].Attributes -ne 65539 -or [string]$errorDialogRows[0].Control_First -cne 'ErrorText' -or

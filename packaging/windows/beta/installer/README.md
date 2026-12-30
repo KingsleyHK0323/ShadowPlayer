@@ -12,6 +12,12 @@ The 1.1.1 candidate installer must include the native ShadowPlayer.exe, ShadowPl
 
 The intended full build adds the pinned published 1.1.0 MSI through -Previous110MsiPath alongside -PreviousMsiPath and -PreviousSnapshotMsiPath for the archived original 1.0.0 and 1.0.1 MSIs. Verify the real published 1.1.0 EXE and MSI identities in acceptance. The separate -FreshOnly build excludes all predecessor inputs and recovery resources.
 
+For the 1.1.1 candidate, the full standalone MSI contains one copy of each of the three verified predecessor MSIs and runs the single preflight. Setup embeds this same MSI without duplicate recovery resources and holds a lock during verification and handoff. FreshOnly contains no predecessor resources. <!-- OpenAI-Codex_docs_as -->
+
+Direct MSI recovery requires user consent, a single verified known version and a genuinely missing ordinary source. It repairs and rechecks that source. It cannot hold a lock for the entire Windows Installer transaction. Reject unknown or altered inputs. Recovery does not modify user workspaces or the system installer cache. <!-- OpenAI-Codex_docs_as -->
+
+Earlier hosted cases reported successful source-present upgrades through both formats and source-missing upgrades through Setup. Source-missing direct MSI cases stopped at preflight. The candidate targets this difference. Standard-account acceptance for the new candidate remains pending. <!-- OpenAI-Codex_docs_as -->
+
 Stop for unverified 0.0.1, another account, ambiguous identity, or an unrecognized or unknown version. No package may scan drives or remove unrecognized data. The user can cancel, and must back up before installation. If retention is declined, the intended first-use cleanup after successful installation is limited to recognized current-account ShadowPlayer-owned data. It creates no automatic backup on success and excludes user-selected workspaces, exports, other accounts and installer caches. Acceptance is pending. <!-- OpenAI-Codex_snapshot111_docs -->
 
 

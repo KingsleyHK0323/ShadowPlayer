@@ -94,6 +94,9 @@ export global Studio {
     in-out property <bool> v-correction-open: false;
     in-out property <bool> v-correction-has-draft: false;
     in-out property <int> v-correction-focus: 0;
+    // OpenAI-Codex_AnnotationBridgeAZ: Observe actual annotation navigation without moving focus.
+    in-out property <bool> v-annotation-review-open: false;
+    in-out property <int> v-annotation-navigation-focus: 0;
     in-out property <string> v-video-path : "";
     in-out property <string> v-clip-start : "";
     in-out property <string> v-clip-end : "";
@@ -238,7 +241,18 @@ export component StudioPanel inherits Rectangle {
     property <bool> video-opened: false;
     property <bool> knowledge-eligible: Studio.tab == 1 && root.has-root && root.has-knowledge-context && !Studio.m-reviewing;
     property <bool> video-eligible: Studio.tab == 2 && root.has-root && root.has-game && Studio.v-game-selected && !Studio.m-reviewing;
+    // Reset observations when the panel is inactive or reconstructed.
+    property <bool> video-panel-active: Desk.page == 5 && Studio.tab == 2 && root.has-root
+        && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
+    changed video-panel-active => {
+        if (!root.video-panel-active) {
+            Studio.v-annotation-review-open = false;
+            Studio.v-annotation-navigation-focus = 0;
+        }
+    }
     init => {
+        Studio.v-annotation-review-open = false;
+        Studio.v-annotation-navigation-focus = 0;
         if (root.knowledge-eligible) { root.knowledge-opened = true; }
         if (root.video-eligible) { root.video-opened = true; }
     }
@@ -700,6 +714,12 @@ export component StudioPanel inherits Rectangle {
                 changed correction-visible => { Studio.v-correction-open = self.correction-visible; }
                 changed correction-has-draft => { Studio.v-correction-has-draft = self.correction-has-draft; }
                 changed correction-focus => { Studio.v-correction-focus = self.correction-focus; }
+                changed annotation-review-open => {
+                    Studio.v-annotation-review-open = root.video-panel-active && self.annotation-review-open;
+                }
+                changed annotation-navigation-focus => {
+                    Studio.v-annotation-navigation-focus = root.video-panel-active ? self.annotation-navigation-focus : 0;
+                }
                 width: parent.width;
                 height: parent.height;
                 visible: Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
@@ -752,7 +772,7 @@ export component StudioPanel inherits Rectangle {
                 evidence-description: Studio.v-evidence-description;
                 can-confirm: Studio.v-can-confirm;
                 can-correct: Studio.v-can-correct;
-                panel-active: Desk.page == 5 && Studio.tab == 2 && root.has-root && Studio.v-game-selected && !Studio.m-reviewing && !root.records-review-active;
+                panel-active: root.video-panel-active;
                 video-path <=> Studio.v-video-path;
                 clip-start <=> Studio.v-clip-start;
                 clip-end <=> Studio.v-clip-end;

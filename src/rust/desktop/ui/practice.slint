@@ -18,6 +18,14 @@ component DeskButton inherits FocusScope {
     accessible-role: button;
     accessible-label: root.label;
     property <bool> focused: root.has-focus;
+    // OpenAI-Codex_KeyboardTargetsAZ: Observe only the existing button focus.
+    in property <int> onboarding-id: 0;
+    in property <bool> onboarding-eligible: false;
+    property <bool> onboarding-active: root.onboarding-id != 0 && root.onboarding-eligible
+        && root.available && root.focused;
+    changed onboarding-active => {
+        Desk.report-onboarding-focus(root.onboarding-id, root.onboarding-active);
+    }
     Rectangle {
         background: !root.available ? #182128 : hit.pressed ? #31515a : hit.has-hover ? #223b43 : root.primary ? #8eeaf1 : #182229;
         border-width: root.has-focus ? 2px : 1px;
@@ -288,6 +296,19 @@ component RoundStatistics inherits Rectangle {
 export component PracticePage inherits Rectangle {
     background: #0c1014;
     property <bool> teaching: Desk.page == 2;
+    // Clear a target when its conditional button is removed or becomes unavailable.
+    property <bool> onboarding-start-ready: root.teaching && !Desk.running && !Desk.paused
+        && !Desk.busy && !Desk.confirming && root.selected(0) && !root.input-setup-needed;
+    property <bool> onboarding-train-ready: root.teaching && !Desk.running && !Desk.paused
+        && Desk.training-ready && !root.selected-draft && !Desk.busy && !Desk.confirming;
+    property <bool> onboarding-open-ready: root.teaching && Desk.trained && !Desk.running && !Desk.paused
+        && !Desk.busy && !Desk.confirming;
+    property <bool> onboarding-imitate-ready: Desk.page == 3 && !root.teaching && !Desk.running && !Desk.paused
+        && Desk.trained && !root.selected-draft && !Desk.busy && !Desk.confirming;
+    changed onboarding-start-ready => { if (!root.onboarding-start-ready) { Desk.report-onboarding-focus(2, false); } }
+    changed onboarding-train-ready => { if (!root.onboarding-train-ready) { Desk.report-onboarding-focus(3, false); } }
+    changed onboarding-open-ready => { if (!root.onboarding-open-ready) { Desk.report-onboarding-focus(4, false); } }
+    changed onboarding-imitate-ready => { if (!root.onboarding-imitate-ready) { Desk.report-onboarding-focus(5, false); } }
     property <bool> inputs-open: false;
     property <int> active-device: -1;
     property <int> axis: -1;
@@ -792,6 +813,8 @@ export component PracticePage inherits Rectangle {
             vertical-stretch: 0;
             spacing: 6px;
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
+                onboarding-id: 2;
+                onboarding-eligible: root.onboarding-start-ready;
                 primary: !Desk.training-ready;
                 label: root.compact-setup
                     ? Desk.tx("Start teaching", "Start teaching", "開始示範", "開始示範", "开始示范")
@@ -805,17 +828,23 @@ export component PracticePage inherits Rectangle {
                 }
             }
             if root.teaching && !Desk.running && !Desk.paused : DeskButton {
+                onboarding-id: 3;
+                onboarding-eligible: root.onboarding-train-ready;
                 label: Desk.tx("Train", "Train", "訓練", "訓練", "训练");
                 primary: Desk.training-ready;
                 available: Desk.training-ready && !root.selected-draft && !Desk.busy && !Desk.confirming;
                 invoke => { root.release-input(); Desk.action("train", ""); }
             }
             if root.teaching && Desk.trained && !Desk.running && !Desk.paused : DeskButton {
+                onboarding-id: 4;
+                onboarding-eligible: root.onboarding-open-ready;
                 label: Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿");
                 available: !Desk.busy && !Desk.confirming;
                 invoke => { root.release-input(); Desk.action("page", "3"); }
             }
             if !root.teaching && !Desk.running && !Desk.paused && Desk.trained : DeskButton {
+                onboarding-id: 5;
+                onboarding-eligible: root.onboarding-imitate-ready;
                 primary: true;
                 label: Desk.tx("Start imitation", "Start imitation", "開始模仿", "開始模仿", "开始模仿");
                 available: !root.selected-draft && !Desk.busy && !Desk.confirming;

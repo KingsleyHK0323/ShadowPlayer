@@ -8,6 +8,7 @@ OpenAI-Codex_direction_matrix_qa
 OpenAI-Codex_DeviceOverlapV
 OpenAI-Codex_SharedButtonW
 OpenAI-Codex_WinInputAQ
+OpenAI-Codex_HostIdentityBA
 """
 
 from dataclasses import replace
@@ -49,6 +50,87 @@ def poll_params(selected=1 << 4, bindings=None, focused=True):
 
 
 class NativeDevicesTests(unittest.TestCase):
+    @patch.object(native.sys, "platform", "linux")
+    def test_identified_linux_shared_slots_and_failed_samples_are_atomic(self):
+        identity = [11, 22, 33, 44]
+        changed = [11, 23, 33, 44]
+
+        class IdentifiedBackend(FakeBackend):
+            def poll_identified(self, expected, *, enabled, focused):
+                self.calls.append((expected.copy(), enabled, focused))
+                return self.readings, self.statuses, self.observed
+
+        backend = IdentifiedBackend({2: reading(), 3: JoystickReading((32767,) * 6, 0)},
+                                    {2: "connected", 3: "connected"})
+        backend.observed = {2: identity, 3: changed}
+        devices = NativeDevices(backend=backend)
+        params = {**poll_params((1 << 4) | (1 << 5) | (1 << 6),
+                               [[4, 2, 0], [5, 2, 1], [6, 3, 2]]),
+                  "identities": [[4, None], [5, identity], [6, changed]]}
+        result = devices.handle("devices_poll", params)
+        self.assertEqual(backend.calls, [({2: identity, 3: changed}, True, True)])
+        self.assertEqual(result["identities"], [[4, identity], [5, identity], [6, changed]])
+        self.assertEqual(result["states"], [[4, "connected"], [5, "connected"], [6, "connected"]])
+        self.assertIsNotNone(result["value"])
+        # A backend that reports a different or malformed identity cannot supply a value.
+        for bad in (changed, [11, 22, 33, True], [11, 22, 33, 0], None,
+                    [1, 2, 2, 0, 0, 65535, 0, 65535, *([-1, -1] * 4)]):
+            with self.subTest(bad=bad):
+                backend.observed = {2: bad, 3: changed}
+                devices = NativeDevices(backend=backend)
+                result = devices.handle("devices_poll", params)
+                self.assertIsNone(result["value"])
+                self.assertEqual(result["identities"], [])
+                self.assertEqual(result["states"][:2], [[4, "unavailable"], [5, "unavailable"]])
+        self.assertGreater(backend.closes, 0)
+
+    @patch.object(native.sys, "platform", "win32")
+    def test_identified_test_and_poll_use_the_same_identity_and_release(self):
+        identity = [1, 2, 2, 0, 0, 65535, 0, 65535, *([-1, -1] * 4)]
+        changed = identity.copy()
+        changed[1] = 3
+
+        class IdentifiedBackend(FakeBackend):
+            def poll_identified(self, expected, *, enabled, focused):
+                self.calls.append((expected.copy(), enabled, focused))
+                return self.readings, self.statuses, {2: self.identity}
+
+        backend = IdentifiedBackend({2: reading()}, {2: "connected"})
+        backend.identity = identity
+        devices = NativeDevices(backend=backend)
+        test = {"index": 4, "slot": 2, "axis": 0, "focused": True,
+                "identities": [[4, identity]]}
+        result = devices.handle("devices_test", test)
+        self.assertEqual(result, {"value": -1.0, "states": [[4, "connected"]],
+                                  "identities": [[4, identity]]})
+        self.assertEqual(backend.closes, 1)
+        self.assertFalse(devices._polling)
+        backend.identity = changed
+        devices = NativeDevices(backend=backend)
+        result = devices.handle("devices_test", test)
+        self.assertEqual(result, {"value": None, "states": [[4, "unavailable"]], "identities": []})
+        self.assertEqual(backend.calls, [({2: identity}, True, True)] * 2)
+        before = len(backend.calls)
+        for entries in ([], [[5, identity]], [[4, identity], [4, identity]],
+                        [[4, [True] * 16]], [[4, [1, 2, 3, 4]]]):
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                devices.handle("devices_test", {**test, "identities": entries})
+        with self.assertRaises(ValueError):
+            devices.handle("devices_test", {**test, "focused": False})
+        self.assertEqual(len(backend.calls), before)
+
+    @patch.object(native.sys, "platform", "linux")
+    def test_identified_unfocused_and_non_controller_never_read(self):
+        backend = FakeBackend()
+        devices = NativeDevices(backend=backend)
+        params = {**poll_params(focused=False), "identities": [[4, None]]}
+        self.assertEqual(devices.handle("devices_poll", params),
+                         {"value": None, "states": [], "identities": []})
+        self.assertEqual(devices.handle("devices_poll", {
+            **poll_params(15, []), "identities": [],
+        }), {"value": None, "states": [], "identities": []})
+        self.assertEqual(backend.calls, [])
+    @patch.object(native.sys, "platform", "win32")
     def test_private_product_expectations_are_strict_and_never_partially_accepted(self):
         identity = [1, 2, 2, 0, 0, 65535, 0, 65535, *([-1, -1] * 4)]
 

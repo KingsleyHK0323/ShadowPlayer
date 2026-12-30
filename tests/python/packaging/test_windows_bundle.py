@@ -1490,7 +1490,24 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("SHADOWPLAYER_SETUP_SOURCE_READY=LEGACY110", launcher)
         self.assertIn("28753920", pins)
         self.assertIn("a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9", pins)
-        self.assertIn("Assert-SetupEmbeddedLegacyMsis", validation)
+        # OpenAI-Codex_RecoveryAssertionsAZ: Verify the shared preflight resource boundary.
+        self.assertIn("Assert-ManagedRecoveryResources -Path $setupPath", validation)
+        self.assertIn("Assert-ManagedRecoveryResources -Path $preflightFile -Pins $recoveryPins", validation)
+        self.assertIn("Get-PreflightRecoveryOffsets", build)
+        self.assertIn("--backup-ack=[SPBACKUPACK]", build)
+        self.assertIn("--backup-ack=[SPBACKUPACK]", validation)
+        for source in (build, validation):
+            for evidence in ("System.Reflection.PortableExecutable.PEReader",
+                             "System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader",
+                             "ManifestResources", "Implementation.IsNil", "TryGetDirectoryOffset"):
+                self.assertIn(evidence, source)
+            self.assertNotIn("Assembly]::Load", source)
+        for key in ("RECOVERY_PREFLIGHT_SHA256", "RECOVERY_PREFLIGHT_BYTES",
+                    "LEGACY100_RESOURCE_OFFSET", "LEGACY101_RESOURCE_OFFSET", "LEGACY110_RESOURCE_OFFSET"):
+            self.assertEqual(launcher.count('"@@' + key + '@@"'), 1)
+        self.assertIn("@recoveryCompilerResources", build)
+        self.assertNotIn("@recoveryCompilerResources", build[build.index("$stubPath ="):])
+        self.assertNotIn("Assert-SetupEmbeddedLegacyMsis", validation)
         self.assertIn("Get-ShadowPlayerRecoveryMsiPins", validation)
 
     def test_fresh_installer_workflow_uses_a_distinct_verified_artifact(self):

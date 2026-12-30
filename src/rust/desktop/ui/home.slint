@@ -12,6 +12,14 @@ export component DeskButton inherits Rectangle {
     callback activated();
     // Expose actual keyboard focus for read-only inspection.
     out property <bool> keyboard-focused: focus_scope.has-focus;
+    // OpenAI-Codex_KeyboardTargetsAZ: Observe the existing focus scope.
+    in property <int> onboarding-id: 0;
+    in property <bool> onboarding-eligible: false;
+    property <bool> onboarding-active: root.onboarding-id != 0 && root.onboarding-eligible
+        && root.enabled && root.keyboard-focused;
+    changed onboarding-active => {
+        Desk.report-onboarding-focus(root.onboarding-id, root.onboarding-active);
+    }
     property <string> down-key: "";
     changed enabled => { if (!root.enabled) { root.down-key = ""; } }
     min-height: 44px;
@@ -91,6 +99,7 @@ component HomeStep inherits Rectangle {
     in property <string> secondary-destination;
     in property <bool> available: true;
     in property <bool> primary: false;
+    in property <int> onboarding-id: 0;
     property <bool> stacked: self.width < 430px;
     background: #141c22;
     border-width: 1px;
@@ -108,6 +117,8 @@ component HomeStep inherits Rectangle {
         wrap: word-wrap;
     }
     open-button := DeskButton {
+        onboarding-id: root.onboarding-id;
+        onboarding-eligible: Desk.page == 0 && root.available;
         x: root.stacked ? 12px : parent.width - 188px;
         y: root.stacked ? step-heading.y + step-heading.preferred-height + 6px : (root.width < 900px ? 6px : 8px);
         width: root.stacked ? min(220px, parent.width - 24px) : 176px;
@@ -143,6 +154,10 @@ export component HomePage inherits Rectangle {
     background: #0c1014;
     // The keyboard is one bit in the existing multi-select device mask.
     property <bool> keyboard-selected: Desk.selected-devices - 2 * floor(Desk.selected-devices / 2) == 1;
+    property <bool> onboarding-home-ready: Desk.page == 0 && !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
+    changed onboarding-home-ready => {
+        if (!root.onboarding-home-ready) { Desk.report-onboarding-focus(1, false); }
+    }
     preferred-height: content.preferred-height + 24px;
     // OpenAI-Codex_HomeFitAK: Tighten only narrow home spacing to keep the guide visible.
     content := VerticalLayout {
@@ -172,6 +187,7 @@ export component HomePage inherits Rectangle {
             wrap: word-wrap;
         }
         HomeStep {
+            onboarding-id: 1;
             heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
             description: root.keyboard-selected
                 ? Desk.tx("Start in Teach. Alternate Left and Right, then Stop.", "Start in Teach. Alternate Left and Right, then Stop.", "在示範頁開始，輪流按左右鍵，再停止。", "在示範頁開始，輪流按左右鍵，再停止。", "在示范页开始，轮流按左右键，再停止。")

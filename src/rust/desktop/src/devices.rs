@@ -7,6 +7,7 @@
 //! OpenAI-Codex_DeviceOverlapV
 //! OpenAI-Codex_SharedButtonW
 //! OpenAI-Codex_WinInputAQ
+//! OpenAI-Codex_ControllerIdentityBA
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -254,10 +255,19 @@ fn applied_model(bindings: &[Option<Binding>; 14]) -> Vec<i32> {
 }
 
 #[derive(Clone, Copy)]
+struct TestRequest {
+    index: usize,
+    selected: i32,
+    page: i32,
+    binding: Binding,
+    expected: Option<DeviceIdentity>,
+}
+
+#[derive(Clone, Copy)]
 enum Request {
     Warm,
     Poll(i32),
-    Test(usize),
+    Test(TestRequest),
 }
 
 struct Deferred {
@@ -278,7 +288,7 @@ pub struct Devices {
     retiring: Option<JoinHandle<bool>>,
     cleanup_uncertain: bool,
     bindings: [Option<Binding>; 14],
-    identities: [Option<WinIdentity>; 14],
+    identities: [Option<DeviceIdentity>; 14],
     rebind: [bool; 14],
     active_selected: i32,
     drafts: [bool; 14],
@@ -352,40 +362,107 @@ fn read_conflict(result: &serde_json::Value, selected: i32) -> bool {
         && result.get("value").is_some_and(serde_json::Value::is_null)
 }
 
-// OpenAI-Codex_WinInputAQ: private non-serial product and capability data.
-type WinIdentity = [i32; 16];
+// OpenAI-Codex_ControllerIdentityBA: These identities never leave the local session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityPlatform { Windows, Linux }
 
-fn win_identity(value: &serde_json::Value) -> Option<WinIdentity> {
-    let items = value.as_array()?;
-    if items.len() != 16 { return None; }
-    let mut out = [0; 16];
-    for (dst, item) in out.iter_mut().zip(items) {
-        *dst = i32::try_from(item.as_i64()?).ok()?;
-    }
-    if !(1..=65535).contains(&out[0]) || !(1..=65535).contains(&out[1])
-        || !(0..=32).contains(&out[2]) || !(0..=1).contains(&out[3]) { return None; }
-    if !out[4..].chunks_exact(2).all(|p| (p[0] == -1 && p[1] == -1) || (0 <= p[0] && p[0] < p[1] && p[1] <= 65535)) {
-        return None;
-    }
-    Some(out)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceIdentity {
+    Windows([i64; 16]),
+    Linux([i64; 4]),
 }
 
-// Require the complete ordered reply before retaining any identity or input.
-fn verified_win_poll(
-    result: &serde_json::Value, selected: i32, expected: &[Option<WinIdentity>; 14],
-    bindings: &[Option<Binding>; 14],
-) -> Option<(serde_json::Value, Vec<(usize, WinIdentity)>)> {
-    let object = result.as_object()?;
-    if object.len() != 3 { return None; }
+fn identity_platform() -> Option<IdentityPlatform> {
+    if cfg!(target_os = "windows") { Some(IdentityPlatform::Windows) }
+    else if cfg!(target_os = "linux") { Some(IdentityPlatform::Linux) }
+    else { None }
+}
+
+impl DeviceIdentity {
+    fn platform(self) -> IdentityPlatform {
+        match self { Self::Windows(_) => IdentityPlatform::Windows, Self::Linux(_) => IdentityPlatform::Linux }
+    }
+
+    fn wire(self) -> serde_json::Value {
+        match self { Self::Windows(v) => json!(v), Self::Linux(v) => json!(v) }
+    }
+
+    fn parse(value: &serde_json::Value, platform: IdentityPlatform) -> Option<Self> {
+        let items = value.as_array()?;
+        match platform {
+            IdentityPlatform::Windows => {
+                if items.len() != 16 { return None; }
+                let mut out = [0_i64; 16];
+                for (dst, item) in out.iter_mut().zip(items) { *dst = item.as_i64()?; }
+                if !(1..=65535).contains(&out[0]) || !(1..=65535).contains(&out[1])
+                    || !(0..=32).contains(&out[2]) || !(0..=1).contains(&out[3])
+                    || !out[4..].chunks_exact(2).all(|p|
+                        (p[0] == -1 && p[1] == -1) || (0 <= p[0] && p[0] < p[1] && p[1] <= 65535))
+                { return None; }
+                Some(Self::Windows(out))
+            }
+            IdentityPlatform::Linux => {
+                if items.len() != 4 { return None; }
+                let mut out = [0_i64; 4];
+                for (dst, item) in out.iter_mut().zip(items) {
+                    *dst = item.as_i64()?;
+                    if *dst <= 0 { return None; }
+                }
+                Some(Self::Linux(out))
+            }
+        }
+    }
+}
+
+// Resolve every selected binding on the same slot before making a request.
+fn slot_identity(index: usize, selected: i32, bindings: &[Option<Binding>; 14],
+    identities: &[Option<DeviceIdentity>; 14], platform: IdentityPlatform) -> Option<Option<DeviceIdentity>>
+{
+    if !(4..14).contains(&index) || selected < 0 || selected & !DEVICE_MASK != 0
+        || selected & (1_i32 << index) == 0 { return None; }
+    let slot = bindings[index]?.slot;
+    let mut expected = None;
+    for i in 4..14 {
+        if selected & (1_i32 << i) == 0 || bindings[i].is_none_or(|b| b.slot != slot) { continue; }
+        if let Some(identity) = identities[i] {
+            if identity.platform() != platform || expected.is_some_and(|old| old != identity) { return None; }
+            expected = Some(identity);
+        }
+    }
+    Some(expected)
+}
+
+fn resolved_identities(selected: i32, bindings: &[Option<Binding>; 14],
+    identities: &[Option<DeviceIdentity>; 14], platform: IdentityPlatform) -> Option<[Option<DeviceIdentity>; 14]>
+{
+    let mut resolved = [None; 14];
+    for i in 4..14 {
+        if selected & (1_i32 << i) != 0 {
+            resolved[i] = slot_identity(i, selected, bindings, identities, platform)?;
+        }
+    }
+    Some(resolved)
+}
+
+// Accept the complete ordered identity reply before using either values or conflicts.
+fn verified_identified(
+    result: &serde_json::Value, selected: i32, expected: &[Option<DeviceIdentity>; 14],
+    bindings: &[Option<Binding>; 14], platform: IdentityPlatform,
+) -> Option<(serde_json::Value, Vec<(usize, DeviceIdentity)>)> {
+    if result.as_object()?.len() != 3 || selected & !CONTROLLER_MASK != 0 { return None; }
     let entries = result.get("identities")?.as_array()?;
+    let states = result.get("states")?.as_array()?;
     let indices: Vec<_> = (4..14).filter(|i| selected & (1 << i) != 0).collect();
-    if indices.is_empty() || entries.len() != indices.len() || selected & !DEVICE_MASK != 0 { return None; }
-    let mut identities: Vec<(usize, WinIdentity)> = Vec::new();
-    for (entry, index) in entries.iter().zip(indices) {
+    if indices.is_empty() || entries.len() != indices.len() || states.len() != indices.len() { return None; }
+    let mut identities: Vec<(usize, DeviceIdentity)> = Vec::new();
+    for ((entry, state), index) in entries.iter().zip(states).zip(indices) {
         let pair = entry.as_array()?;
-        if pair.len() != 2 || pair[0].as_u64()? != index as u64 { return None; }
-        let identity = win_identity(&pair[1])?;
-        if expected[index].is_some_and(|old| old != identity) { return None; }
+        let state = state.as_array()?;
+        if pair.len() != 2 || state.len() != 2 || pair[0].as_u64()? != index as u64
+            || state[0].as_u64()? != index as u64 { return None; }
+        let identity = DeviceIdentity::parse(&pair[1], platform)?;
+        let prior = slot_identity(index, selected, bindings, expected, platform)?;
+        if prior.is_some_and(|old| old != identity) { return None; }
         let slot = bindings[index]?.slot;
         if identities.iter().any(|(i, old)| bindings[*i].is_some_and(|b| b.slot == slot) && *old != identity) {
             return None;
@@ -394,9 +471,9 @@ fn verified_win_poll(
     }
     let mut sample = result.clone();
     sample.as_object_mut()?.remove("identities");
-    match read_states(&sample, selected & CONTROLLER_MASK, true)? {
-        true if read_conflict(&sample, selected & CONTROLLER_MASK) => (),
-        false if read_value(&sample, selected & CONTROLLER_MASK).is_some() => (),
+    match read_states(&sample, selected, true)? {
+        true if read_conflict(&sample, selected) => (),
+        false if read_value(&sample, selected).is_some() => (),
         _ => return None,
     }
     Some((sample, identities))
@@ -472,10 +549,8 @@ impl Devices {
     }
 
     fn fail_poll(&mut self, expired: bool) {
-        if cfg!(target_os = "windows") {
-            for i in 4..14 {
-                if self.active_selected & (1 << i) != 0 { self.rebind[i] = true; }
-            }
+        for i in 4..14 {
+            if self.active_selected & (1 << i) != 0 { self.rebind[i] = true; }
         }
         self.retire();
         self.blocked = true;
@@ -484,17 +559,39 @@ impl Devices {
     }
 
     fn rebind_selected(&self, selected: i32) -> bool {
-        cfg!(target_os = "windows") && (4..14).any(|i| selected & (1 << i) != 0 && self.rebind[i])
+        (4..14).any(|i| selected & (1 << i) != 0 && self.rebind[i])
     }
 
-    fn poll_params(&self, selected: i32, bindings: Vec<serde_json::Value>) -> serde_json::Value {
-        let mut params = json!({"selected": selected, "bindings": bindings, "focused": true});
-        if cfg!(target_os = "windows") {
-            let identities: Vec<_> = (4..14).filter(|i| selected & (1 << i) != 0)
-                .map(|i| json!([i, self.identities[i]])).collect();
-            params["identities"] = json!(identities);
+    fn poll_params(&self, selected: i32, bindings: Vec<serde_json::Value>) -> Option<serde_json::Value> {
+        let platform = identity_platform()?;
+        let expected = resolved_identities(selected, &self.bindings, &self.identities, platform)?;
+        let identities: Vec<_> = (4..14).filter(|i| selected & (1 << i) != 0)
+            .map(|i| json!([i, expected[i].map(DeviceIdentity::wire)])).collect();
+        Some(json!({"selected": selected, "bindings": bindings, "focused": true, "identities": identities}))
+    }
+
+    fn test_current(&self, test: TestRequest, selected: i32, page: i32, allowed: bool) -> bool {
+        let Some(platform) = identity_platform() else { return false; };
+        allowed && selected == test.selected && page == test.page
+            && self.bindings[test.index] == Some(test.binding)
+            && !self.drafts[test.index] && !self.rebind[test.index]
+            && slot_identity(test.index, selected, &self.bindings, &self.identities, platform) == Some(test.expected)
+    }
+
+    fn test_params(&self, index: usize, selected: i32, page: i32) -> Option<(serde_json::Value, TestRequest)> {
+        let binding = self.bindings.get(index).copied().flatten()?;
+        let expected = slot_identity(index, selected, &self.bindings, &self.identities, identity_platform()?)?;
+        let mut params = binding.test_value(index);
+        params["identities"] = json!([[index, expected.map(DeviceIdentity::wire)]]);
+        Some((params, TestRequest { index, selected, page, binding, expected }))
+    }
+
+    fn rebind_slot(&mut self, selected: i32, slot: u8) {
+        for i in 4..14 {
+            if selected & (1 << i) != 0 && self.bindings[i].is_some_and(|b| b.slot == slot) {
+                self.rebind[i] = true;
+            }
         }
-        params
     }
 
     fn collect_retired(&mut self) -> bool {
@@ -637,12 +734,16 @@ impl Devices {
                     Some(i) if desk.get_selected_devices() & (1_i32 << i) == 0 => self.notice = Notice::Invalid,
                     Some(i) if i < 4 => self.notice = Notice::Canvas,
                     Some(i) => {
-                        if let Some(binding) = self.bindings[i] {
-                            self.notice = if self.submit("devices_test", binding.test_value(i), Request::Test(i)) {
-                                Notice::Busy
-                            } else { Notice::Unavailable };
-                        } else {
+                        if self.bindings[i].is_none() {
                             self.notice = Notice::Bind;
+                        } else {
+                            let selected = desk.get_selected_devices() & DEVICE_MASK;
+                            self.notice = match self.test_params(i, selected, desk.get_page()) {
+                                Some((params, test)) => if self.submit("devices_test", params, Request::Test(test)) {
+                                    Notice::Busy
+                                } else { Notice::Unavailable },
+                                None => Notice::Rebind,
+                            };
                         }
                     }
                     None => self.notice = Notice::Invalid,
@@ -694,16 +795,19 @@ impl Devices {
             {
                 let now = Instant::now();
                 let timely = fresh_at(pending.started, now);
-                // An unverified or late worker cannot establish a replacement binding.
-                let result = if cfg!(target_os = "windows") {
-                    if let Request::Poll(selected) = pending.kind {
+                // A late or unverified reply cannot establish a replacement binding.
+                let result = match pending.kind {
+                    Request::Poll(selected) => {
                         if !active || !timely || selected != (desk.get_selected_devices() & DEVICE_MASK) {
                             self.fail_poll(!timely);
                             self.render(ui);
                             return;
                         }
-                        match reply.result.as_ref().ok().and_then(|v|
-                            verified_win_poll(v, selected, &self.identities, &self.bindings)) {
+                        let verified = identity_platform().and_then(|platform| {
+                            reply.result.as_ref().ok().and_then(|v|
+                                verified_identified(v, selected & CONTROLLER_MASK, &self.identities, &self.bindings, platform))
+                        });
+                        match verified {
                             Some((sample, identities)) => {
                                 for (index, identity) in identities { self.identities[index] = Some(identity); }
                                 Some(sample)
@@ -714,11 +818,42 @@ impl Devices {
                                 return;
                             }
                         }
-                    } else { reply.result.as_ref().ok().cloned() }
-                } else { reply.result.as_ref().ok().cloned() };
+                    }
+                    Request::Test(test) => {
+                        let allowed = desk.get_consented() && !desk.get_running() && !desk.get_paused();
+                        if !timely || !self.test_current(test, desk.get_selected_devices() & DEVICE_MASK, desk.get_page(), allowed) {
+                            self.notice = if !timely { Notice::Expired } else { Notice::Invalid };
+                            self.retire();
+                            self.render(ui);
+                            return;
+                        }
+                        let mut expected = [None; 14];
+                        expected[test.index] = test.expected;
+                        let verified = identity_platform().and_then(|platform| {
+                            reply.result.as_ref().ok().and_then(|v|
+                                verified_identified(v, 1_i32 << test.index, &expected, &self.bindings, platform))
+                        });
+                        match verified {
+                            Some((sample, identities)) => {
+                                for (index, identity) in identities { self.identities[index] = Some(identity); }
+                                Some(sample)
+                            }
+                            None => {
+                                if test.expected.is_some() {
+                                    self.rebind_slot(test.selected, test.binding.slot);
+                                    self.notice = Notice::Rebind;
+                                } else { self.notice = Notice::Unavailable; }
+                                self.retire();
+                                self.render(ui);
+                                return;
+                            }
+                        }
+                    }
+                    Request::Warm => reply.result.as_ref().ok().cloned(),
+                };
                 let value = result.as_ref().and_then(|result| match pending.kind {
                     Request::Poll(selected) => read_value(result, selected & CONTROLLER_MASK),
-                    Request::Test(index) => read_value(result, 1_i32 << index),
+                    Request::Test(test) => read_value(result, 1_i32 << test.index),
                     Request::Warm => None,
                 });
                 match pending.kind {
@@ -729,7 +864,8 @@ impl Devices {
                         let deferred = self.deferred.take();
                         let allowed = deferred.as_ref().is_some_and(|d| match d.kind {
                             Request::Poll(selected) => active && selected == (desk.get_selected_devices() & DEVICE_MASK),
-                            Request::Test(_) => desk.get_consented() && !desk.get_running() && !desk.get_paused(),
+                            Request::Test(test) => self.test_current(test, desk.get_selected_devices() & DEVICE_MASK,
+                                desk.get_page(), desk.get_consented() && !desk.get_running() && !desk.get_paused()),
                             Request::Warm => false,
                         });
                         if ready && allowed {
@@ -746,11 +882,10 @@ impl Devices {
                             self.render(ui);
                         }
                     }
-                    Request::Test(index) => {
-                        self.notice = if !timely { Notice::Expired }
-                            else if reply.result.as_ref().ok().is_some_and(|v| read_conflict(v, 1_i32 << index)) {
-                                Notice::Conflict
-                            } else { value.map(Notice::Tested).unwrap_or(Notice::Unavailable) };
+                    Request::Test(test) => {
+                        self.notice = if result.as_ref().is_some_and(|v| read_conflict(v, 1_i32 << test.index)) {
+                            Notice::Conflict
+                        } else { value.map(Notice::Tested).unwrap_or(Notice::Unavailable) };
                         self.retire();
                     }
                     Request::Poll(selected) if active && timely && value.is_some()
@@ -807,8 +942,9 @@ impl Devices {
                     let bindings: Vec<_> = indices.iter().map(|i| {
                         self.bindings[*i].unwrap().poll_value(*i)
                     }).collect();
-                    let params = self.poll_params(selected, bindings);
-                    if self.submit("devices_poll", params, Request::Poll(selected)) {
+                    let submitted = self.poll_params(selected, bindings)
+                        .is_some_and(|params| self.submit("devices_poll", params, Request::Poll(selected)));
+                    if submitted {
                         self.last_poll = Some(Instant::now());
                     } else {
                         self.fail_poll(false);
@@ -825,6 +961,8 @@ impl Devices {
         selected >= 0 && selected & !DEVICE_MASK == 0
             && !selected_bindings_overlap(&self.bindings, selected)
             && !self.rebind_selected(selected)
+            && (selected & CONTROLLER_MASK == 0 || identity_platform().and_then(|platform|
+                resolved_identities(selected, &self.bindings, &self.identities, platform)).is_some())
             && (0..14).all(|i| selected & (1_i32 << i) == 0 || !self.drafts[i])
             && (4..14).all(|i| selected & (1_i32 << i) == 0 || self.bindings[i].is_some())
     }
@@ -920,11 +1058,16 @@ impl Drop for Devices {
 mod control_map_tests {
     // OpenAI-Codex_DeviceImport: Import the calibration and applied-model test targets.
     use super::{
-        applied_model, read_conflict, read_value, Binding, Calibration, Control, Deferred, Devices, Pending, Request,
+        applied_model, read_conflict, read_value, Binding, Calibration, Control, Deferred, Devices, Pending, Request, TestRequest,
         INPUT_AGE, START_LIMIT,
     };
     use serde_json::json;
     use std::time::Instant;
+
+    fn test_request() -> TestRequest {
+        TestRequest { index: 4, selected: 1 << 4, page: 2,
+            binding: Binding::parse("4,0,0").unwrap().1, expected: None }
+    }
 
     #[test]
     fn controller_results_require_every_selected_source_and_preserve_zero() {
@@ -1016,9 +1159,9 @@ mod control_map_tests {
         assert!(!devices.blocks_controls());
         assert!(!devices.polling_failed_at(1 << 4, now + START_LIMIT));
         assert!(devices.polling_failed_at(1 << 4, now + START_LIMIT + std::time::Duration::from_millis(1)));
-        devices.deferred = Some(Deferred { op: "devices_test", params: json!({}), kind: Request::Test(4) });
+        devices.deferred = Some(Deferred { op: "devices_test", params: json!({}), kind: Request::Test(test_request()) });
         assert!(devices.blocks_controls());
-        devices.pending = Some(Pending { id: 2, started: now, kind: Request::Test(4) });
+        devices.pending = Some(Pending { id: 2, started: now, kind: Request::Test(test_request()) });
         assert!(devices.blocks_controls());
         devices.pending = Some(Pending { id: 3, started: now, kind: Request::Poll(1 << 4) });
         assert!(!devices.blocks_controls());
@@ -1305,38 +1448,114 @@ mod control_map_tests {
         assert_eq!(read_value(&json!({"value": null, "states": states}), controllers), None);
     }
 
+    // OpenAI-Codex_ControllerIdentityBA: Both platforms use the same complete-reply gate.
     #[test]
-    fn private_winmm_poll_requires_complete_matching_product_evidence() {
-        let identity = [1, 2, 2, 0, 0, 65535, 0, 65535, -1, -1, -1, -1, -1, -1, -1, -1];
-        let binding = Binding { slot: 2, control: Control::Axis(0, None) };
-        let mut bindings = [None; 14];
-        bindings[4] = Some(binding);
-        bindings[5] = Some(Binding { slot: 2, control: Control::Axis(1, None) });
+    fn identified_replies_require_matching_platform_slot_and_all_sources() {
+        use super::{resolved_identities, slot_identity, verified_identified, DeviceIdentity, IdentityPlatform};
+        let windows = [1, 2, 2, 0, 0, 65535, 0, 65535, -1, -1, -1, -1, -1, -1, -1, -1];
+        for (platform, identity, changed) in [
+            (IdentityPlatform::Windows, DeviceIdentity::Windows(windows),
+                DeviceIdentity::Windows({ let mut v = windows; v[1] = 3; v })),
+            (IdentityPlatform::Linux, DeviceIdentity::Linux([1, 2, 3, 4]), DeviceIdentity::Linux([1, 2, 3, 5])),
+        ] {
+            let mut bindings = [None; 14];
+            bindings[4] = Some(Binding::parse("4,2,0").unwrap().1);
+            bindings[5] = Some(Binding::parse("5,2,1").unwrap().1);
+            let selected = (1 << 4) | (1 << 5);
+            let mut prior = [None; 14];
+            prior[4] = Some(identity);
+            assert_eq!(slot_identity(5, selected, &bindings, &prior, platform), Some(Some(identity)));
+            let resolved = resolved_identities(selected, &bindings, &prior, platform).unwrap();
+            assert_eq!(resolved[4], resolved[5]);
+            let good = json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                "identities": [[4, identity.wire()], [5, identity.wire()]]});
+            assert!(verified_identified(&good, selected, &resolved, &bindings, platform).is_some());
+            for bad in [
+                json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]]}),
+                json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                    "identities": [[5, identity.wire()], [4, identity.wire()]]}),
+                json!({"value": 0.25, "states": [[5, "connected"], [4, "connected"]],
+                    "identities": [[4, identity.wire()], [5, identity.wire()]]}),
+                json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                    "identities": [[4, identity.wire()], [5, changed.wire()]]}),
+                json!({"value": 0.25, "states": [[4, "connected"], [5, "unavailable"]],
+                    "identities": [[4, identity.wire()], [5, identity.wire()]]}),
+                json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
+                    "identities": [[4, identity.wire()], [5, [true]]]}),
+            ] {
+                assert!(verified_identified(&bad, selected, &resolved, &bindings, platform).is_none());
+            }
+            let conflict = json!({"value": null, "states": [[4, "direction_conflict"], [5, "connected"]],
+                "identities": [[4, identity.wire()], [5, identity.wire()]]});
+            let (sample, _) = verified_identified(&conflict, selected, &resolved, &bindings, platform).unwrap();
+            assert!(read_conflict(&sample, selected));
+            assert_eq!(read_value(&sample, selected), None);
+            prior[5] = Some(changed);
+            assert_eq!(slot_identity(4, selected, &bindings, &prior, platform), None);
+            assert!(resolved_identities(selected, &bindings, &prior, platform).is_none());
+        }
+    }
+
+    #[test]
+    fn identity_shapes_are_strict_and_platform_specific() {
+        use super::{DeviceIdentity, IdentityPlatform};
+        let win = json!([1, 2, 2, 0, 0, 65535, 0, 65535, -1, -1, -1, -1, -1, -1, -1, -1]);
+        assert!(DeviceIdentity::parse(&win, IdentityPlatform::Windows).is_some());
+        assert!(DeviceIdentity::parse(&win, IdentityPlatform::Linux).is_none());
+        for bad in [json!([0, 1, 2, 3]), json!([1, 2, 3]), json!([1, 2, 3, 0]),
+            json!([1, 2, 3, -1]), json!([1, 2, 3, true]), json!([1, 2, 3, 4.0]),
+            json!([1, 2, 3, 9223372036854775808_u64])] {
+            assert!(DeviceIdentity::parse(&bad, IdentityPlatform::Linux).is_none());
+        }
+        assert!(DeviceIdentity::parse(&json!([1, 2, 3, i64::MAX]), IdentityPlatform::Linux).is_some());
+    }
+
+    #[test]
+    fn explicit_test_binds_the_current_slot_but_never_supplies_teach_input() {
+        use super::{identity_platform, DeviceIdentity, IdentityPlatform};
+        let platform = identity_platform().unwrap();
+        let identity = match platform {
+            IdentityPlatform::Windows => DeviceIdentity::Windows(
+                [1, 2, 2, 0, 0, 65535, 0, 65535, -1, -1, -1, -1, -1, -1, -1, -1]),
+            IdentityPlatform::Linux => DeviceIdentity::Linux([1, 2, 3, 4]),
+        };
+        let mut devices = Devices::default();
+        devices.bindings[4] = Some(Binding::parse("4,2,0").unwrap().1);
+        devices.bindings[5] = Some(Binding::parse("5,2,1").unwrap().1);
+        devices.identities[5] = Some(identity);
+        let selected = (1 << 4) | (1 << 5);
+        let (params, test) = devices.test_params(4, selected, 2).unwrap();
+        assert_eq!(params["identities"], json!([[4, identity.wire()]]));
+        assert!(devices.test_current(test, selected, 2, true));
+        assert!(!devices.test_current(test, 1 << 4, 2, true));
+        assert!(!devices.test_current(test, selected, 3, true));
+        assert!(!devices.test_current(test, selected, 2, false));
+        devices.drafts[4] = true;
+        assert!(!devices.test_current(test, selected, 2, true));
+        devices.drafts[4] = false;
+        devices.rebind[4] = true;
+        assert!(!devices.test_current(test, selected, 2, true));
+        devices.rebind[4] = false;
+        devices.bindings[4] = Some(Binding::parse("4,3,0").unwrap().1);
+        assert!(!devices.test_current(test, selected, 2, true));
+        assert!(devices.input.is_none() && devices.observed_at.is_none());
+        assert_eq!(devices.identities[5], Some(identity));
+        // A single test reply must match its locked slot and cannot create a live observation.
         let mut expected = [None; 14];
         expected[4] = Some(identity);
-        let selected = (1 << 4) | (1 << 5);
-        let sample = json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
-            "identities": [[4, identity], [5, identity]]});
-        assert!(super::verified_win_poll(&sample, selected, &expected, &bindings).is_some());
-        let mut changed = identity;
-        changed[1] = 3;
-        for bad in [
-            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
-                "identities": [[4, changed], [5, changed]]}),
-            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
-                "identities": [[5, identity], [4, identity]]}),
-            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
-                "identities": [[4, identity], [5, changed]]}),
-            json!({"value": 0.25, "states": [[4, "connected"], [5, "connected"]],
-                "identities": [[4, identity], [5, [true]]]}),
-            json!({"value": 0.25, "states": [[4, "connected"], [5, "unavailable"]],
-                "identities": [[4, identity], [5, identity]]}),
-        ] {
-            assert!(super::verified_win_poll(&bad, selected, &expected, &bindings).is_none());
-        }
-        let conflict = json!({"value": null, "states": [[4, "direction_conflict"], [5, "connected"]],
-            "identities": [[4, identity], [5, identity]]});
-        assert!(super::verified_win_poll(&conflict, selected, &expected, &bindings).is_some());
+        let good = json!({"value": 0.0, "states": [[4, "connected"]], "identities": [[4, identity.wire()]]});
+        assert!(super::verified_identified(&good, 1 << 4, &expected, &devices.bindings, platform).is_some());
+        let missing = json!({"value": 0.0, "states": [[4, "connected"]], "identities": []});
+        assert!(super::verified_identified(&missing, 1 << 4, &expected, &devices.bindings, platform).is_none());
+        devices.bindings[4] = Some(test.binding);
+        devices.rebind_slot(selected, 2);
+        assert!(devices.rebind[4] && devices.rebind[5]);
+        assert!(!devices.bindings_ready(selected));
+        assert!(devices.apply_binding(4, test.binding, selected));
+        assert_eq!(devices.identities[4], None);
+        assert_eq!(devices.identities[5], Some(identity));
+        assert!(devices.rebind[5]);
+        assert!(devices.input.is_none() && devices.observed_at.is_none());
     }
 
     #[test]
@@ -1344,9 +1563,9 @@ mod control_map_tests {
         let mut devices = Devices::default();
         let binding = Binding { slot: 2, control: Control::Axis(0, None) };
         assert!(devices.apply_binding(4, binding, 1 << 4));
-        devices.identities[4] = Some([1; 16]);
+        devices.identities[4] = Some(super::DeviceIdentity::Linux([1; 4]));
         devices.rebind[4] = true;
-        assert!(!devices.bindings_ready(1 << 4) || !cfg!(target_os = "windows"));
+        assert!(!devices.bindings_ready(1 << 4));
         assert!(devices.apply_binding(4, binding, 1 << 4));
         assert!(!devices.rebind[4]);
         assert_eq!(devices.identities[4], None);

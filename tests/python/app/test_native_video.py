@@ -16,6 +16,7 @@ OpenAI-Codex_UnlinkedInventoryAI
 """
 # OpenAI-Codex_RecheckServiceAH
 # OpenAI-Codex_TimeMapAK
+# OpenAI-Codex_EvidenceTimingAZ
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -871,6 +872,27 @@ class NativeVideoTests(unittest.TestCase):
             "confirm": first["token"], "trusted_sha256": first["trusted_sha256"]})
         self.assertEqual(result["status_code"], "saved")
         self.assertEqual(truths(self.repo.read(GAME, "video")[1]), expected)
+
+    def test_review_timing_receipt_requires_current_local_evidence(self):
+        self.authorize()
+        job = self.call("analyze", edits=AREA)["job"]
+        self.call("ingest", payload=batch(job, [frame(100), frame(200)]))
+        self.assertEqual(self.call("save-annotation", edits={
+            "annotation_time": "100", "annotation_input_time": "90", "annotation_value": json.dumps(LINK)
+        })["status_code"], "saved")
+        selected = self.select_evidence()
+        self.assertIn("10 ms earlier", selected["description"])
+        revision, state = self.repo.read(GAME, "video")
+        knowledge = self.video._knowledge(self.repo, GAME)
+        for method in ("_moment_verified", "_review_bound", "_live"):
+            with self.subTest(method=method), patch.object(self.video, method, return_value=False):
+                _, _, _, _, projection = self.video._project_observation(
+                    state, knowledge, "en-US", revision, selected["proposal_id"], self.repo)
+                self.assertNotIn("10 ms earlier", projection["description"])
+                self.assertIn("Saved review only", projection["description"])
+                self.assertNotEqual(projection["receipt"], selected["receipt"])
+        self.assertEqual(self.repo.read(GAME, "video"), (revision, state))
+
 
     def test_host_correction_uses_only_the_verified_frame_time_and_explicit_link(self):
         self.authorize()

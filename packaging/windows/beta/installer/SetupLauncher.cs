@@ -23,7 +23,7 @@ using System.Windows.Forms;
 #if MSI_PREFLIGHT
 internal static class ShadowPlayerMsiPreflight
 {
-    private static int Main() { return SetupLauncher.RunMsiPreflight(); }
+    private static int Main(string[] args) { return SetupLauncher.RunMsiPreflight(args); }
 }
 #endif
 
@@ -293,7 +293,7 @@ internal static class SetupLauncher
                 CurrentMsiSourceFailureMessage);
 #if !FRESH_ONLY
             CheckPhase(72);
-            legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded(legacy);
+            legacyMsiSourceLock = RestoreLegacyInstallerSourceIfNeeded(legacy, stableMsiPath);
 #endif
             if (silent)
             {
@@ -432,22 +432,30 @@ internal static class SetupLauncher
     }
 
 #if MSI_PREFLIGHT
-    internal static int RunMsiPreflight()
+    internal static int RunMsiPreflight(string[] args)
     {
         try
         {
 #if FRESH_ONLY
-            if (SelectRecoveryMsi() != null) { return 1; }
+            if (args.Length != 0 || SelectRecoveryMsi() != null) { return 1; }
 #else
+            if (args.Length != 1 || (args[0] != "--backup-ack=" && args[0] != "--backup-ack=1")) { return 1; }
             RecoveryMsi legacy = SelectRecoveryMsi();
-            if (legacy != null) { VerifyDirectMsiSource(legacy); }
+            if (legacy != null)
+            {
+                // OpenAI-Codex_RestoreSourceAZ: This flag records consent, not an authentication credential.
+                if (args[0] != "--backup-ack=1") { return 1; }
+                using (FileStream source = RestoreLegacyInstallerSourceIfNeeded(legacy, null))
+                {
+                    if (source == null) { return 1; }
+                }
+            }
 #endif
             return 0;
         }
         catch (Exception) { return 1; }
     }
 #endif
-
     private static bool IsWindows10OrLater()
     {
         var version = new RtlOsVersionInfo();
@@ -977,6 +985,7 @@ internal static class SetupLauncher
             CheckPhase(46);
             using (var stream = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
+                RequireSingleSourceFile(stream);
                 EnsureNoReparseAncestors(executable);
                 CheckPhase(47);
                 if (stream.Length != expectedLength
@@ -990,31 +999,7 @@ internal static class SetupLauncher
     }
 #endif
 
-#if !FRESH_ONLY
-    // Direct MSI launches cannot restore missing sources. Fail before the MSI transaction starts.
-    private static void VerifyDirectMsiSource(RecoveryMsi legacy)
-    {
-        var directory = new StringBuilder(32768);
-        uint length = (uint)directory.Capacity;
-        uint result = MsiSourceListEnumSourcesW(legacy.ProductCode, null, UserUnmanagedContext,
-            MsiSourceTypeNetwork | MsiSourceListProduct, 0, directory, ref length);
-        if (result != MsiErrorSuccess || length >= (uint)directory.Capacity ||
-            length != (uint)directory.Length || !Path.IsPathRooted(directory.ToString()))
-        {
-            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-        }
-        string sourceDirectory = Path.GetFullPath(directory.ToString().TrimEnd('\\'));
-        string drive = Path.GetPathRoot(sourceDirectory);
-        if (drive == null || drive.Length != 3 || drive[1] != ':' ||
-            new DriveInfo(drive).DriveType != DriveType.Fixed)
-        {
-            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
-        }
-        VerifyRegisteredSource(legacy, sourceDirectory);
-        using (FileStream source = OpenVerifiedMsiSource(Path.Combine(sourceDirectory, legacy.FileName),
-            legacy.Length, legacy.Sha256, LegacyMsiSourceFailureMessage)) { }
-    }
-#endif
+    // OpenAI-Codex_RestoreSourceAZ: Direct MSI uses its pinned preflight resources.
 
     private static void WriteHostedSourceEvidence(RecoveryMsi legacy, FileStream sourceLock)
     {
@@ -1065,19 +1050,28 @@ internal static class SetupLauncher
         }
     }
 
-    private static FileStream RestoreLegacyInstallerSourceIfNeeded(RecoveryMsi legacy)
+#if !FRESH_ONLY
+    private static FileStream RestoreLegacyInstallerSourceIfNeeded(RecoveryMsi legacy, string currentMsiPath)
     {
-        if (legacy == null)
-        {
-            return null;
-        }
-
+        if (legacy == null) { return null; }
         try
         {
-            string sourcePath;
-            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(legacy.ResourceName))
+            // Open only the exact registered local source. Access errors and mismatches are fatal.
+            CheckPhase(75);
+            FileStream existing = OpenRegisteredLegacySource(legacy);
+#if MSI_PREFLIGHT
+            if (existing != null) { return existing; }
+#else
+            // OpenAI-Codex_RestoreSourceAZ: Setup always locks the stable restored source.
+            if (existing != null) { existing.Dispose(); }
+#endif
+            if (SelectRecoveryMsi() != legacy)
             {
-                CheckPhase(75);
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            string sourcePath;
+            using (Stream resource = OpenRecoveryMsiResource(legacy, currentMsiPath))
+            {
                 sourcePath = StoreVerifiedMsiSource(
                     resource, legacy.FileName, legacy.Sha256, legacy.Length, LegacyMsiSourceFailureMessage);
             }
@@ -1089,9 +1083,7 @@ internal static class SetupLauncher
             {
                 EnsureNoReparseAncestors(sourcePath);
                 CheckPhase(77);
-                RecoveryMsi rechecked = SelectRecoveryMsi();
-                CheckPhase(77);
-                if (rechecked != legacy)
+                if (SelectRecoveryMsi() != legacy)
                 {
                     throw new InvalidOperationException(RelatedProductFailureMessage);
                 }
@@ -1105,6 +1097,7 @@ internal static class SetupLauncher
                 {
                     throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
                 }
+
                 CheckPhase(79);
                 VerifyRegisteredSource(legacy, sourceDirectory);
                 EnsureNoReparseAncestors(sourcePath);
@@ -1117,11 +1110,191 @@ internal static class SetupLauncher
                 throw;
             }
         }
-        catch
+        catch (Exception)
         {
             throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
         }
     }
+
+    private static FileStream OpenRegisteredLegacySource(RecoveryMsi legacy)
+    {
+        var directory = new StringBuilder(32768);
+        uint length = (uint)directory.Capacity;
+        uint result = MsiSourceListEnumSourcesW(legacy.ProductCode, null, UserUnmanagedContext,
+            MsiSourceTypeNetwork | MsiSourceListProduct, 0, directory, ref length);
+        CheckResult(result);
+        if (result != MsiErrorSuccess || length >= (uint)directory.Capacity
+            || length != (uint)directory.Length || !Path.IsPathRooted(directory.ToString()))
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        string registered = directory.ToString().TrimEnd('\\');
+        string sourceDirectory = Path.GetFullPath(registered);
+        string drive = Path.GetPathRoot(sourceDirectory);
+        if (!string.Equals(registered, sourceDirectory, StringComparison.OrdinalIgnoreCase)
+            || drive == null || drive.Length != 3 || drive[1] != ':'
+            || new DriveInfo(drive).DriveType != DriveType.Fixed)
+        {
+            throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+        }
+        VerifyRegisteredSource(legacy, sourceDirectory);
+        string path = Path.Combine(sourceDirectory, legacy.FileName);
+        EnsureNoReparseAncestors(path);
+        try
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+            {
+                throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
+            }
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+
+        return OpenVerifiedMsiSource(path, legacy.Length, legacy.Sha256, LegacyMsiSourceFailureMessage);
+    }
+
+    private static Stream OpenRecoveryMsiResource(RecoveryMsi legacy, string currentMsiPath)
+    {
+#if MSI_PREFLIGHT
+        return Assembly.GetExecutingAssembly().GetManifestResourceStream(legacy.ResourceName);
+#else
+        return ReadPinnedPreflightResource(legacy, currentMsiPath);
+#endif
+    }
+
+#if !MSI_PREFLIGHT
+    // OpenAI-Codex_RestoreSourceAZ: Read the pinned PE as data, never load or execute it.
+    private const string RecoveryPreflightSha256 = "@@RECOVERY_PREFLIGHT_SHA256@@";
+    private const string RecoveryPreflightBytes = "@@RECOVERY_PREFLIGHT_BYTES@@";
+    private const string Legacy100Offset = "@@LEGACY100_RESOURCE_OFFSET@@";
+    private const string Legacy101Offset = "@@LEGACY101_RESOURCE_OFFSET@@";
+    private const string Legacy110Offset = "@@LEGACY110_RESOURCE_OFFSET@@";
+
+    [DllImport("msi.dll", EntryPoint = "MsiOpenDatabaseW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiOpenDatabaseW(string path, IntPtr persist, out uint database);
+
+    [DllImport("msi.dll", EntryPoint = "MsiDatabaseOpenViewW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiDatabaseOpenViewW(uint database, string query, out uint view);
+
+    [DllImport("msi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiViewExecute(uint view, uint record);
+
+    [DllImport("msi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiViewFetch(uint view, out uint record);
+
+    [DllImport("msi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiRecordDataSize(uint record, uint field);
+
+    [DllImport("msi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiRecordReadStream(uint record, uint field, [Out] byte[] buffer, ref uint count);
+
+    [DllImport("msi.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern uint MsiCloseHandle(uint handle);
+
+    private static Stream ReadPinnedPreflightResource(RecoveryMsi legacy, string currentMsiPath)
+    {
+        long size;
+        long offset;
+        string offsetText = object.ReferenceEquals(legacy, Legacy100) ? Legacy100Offset
+            : object.ReferenceEquals(legacy, Legacy101) ? Legacy101Offset
+            : object.ReferenceEquals(legacy, Legacy110) ? Legacy110Offset : null;
+        if (string.IsNullOrEmpty(currentMsiPath) || offsetText == null
+            || !long.TryParse(RecoveryPreflightBytes, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out size)
+            || !long.TryParse(offsetText, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out offset)
+            || size <= 0 || size > 268435456L || legacy.Length <= 0 || legacy.Length > 67108864L
+            || offset < 4 || offset > size || legacy.Length > size - offset
+            || !System.Text.RegularExpressions.Regex.IsMatch(RecoveryPreflightSha256, @"\A[0-9a-f]{64}\z"))
+        {
+            throw new InvalidDataException(LegacyMsiSourceFailureMessage);
+        }
+
+        uint database = 0, view = 0, record = 0, extra = 0;
+        byte[] selected = new byte[checked((int)legacy.Length + 4)];
+        try
+        {
+            CheckPhase(80);
+            uint result = MsiOpenDatabaseW(currentMsiPath, IntPtr.Zero, out database);
+            CheckResult(result);
+            if (result != MsiErrorSuccess || database == 0) { throw new InvalidDataException(); }
+            result = MsiDatabaseOpenViewW(database,
+                "SELECT `Data` FROM `Binary` WHERE `Name`='ShadowPlayerPreflight'", out view);
+            CheckResult(result);
+            if (result != MsiErrorSuccess || view == 0) { throw new InvalidDataException(); }
+            result = MsiViewExecute(view, 0);
+            CheckResult(result);
+            if (result != MsiErrorSuccess) { throw new InvalidDataException(); }
+            result = MsiViewFetch(view, out record);
+            CheckResult(result);
+            if (result != MsiErrorSuccess || record == 0 || MsiRecordDataSize(record, 1) != (uint)size)
+            {
+                throw new InvalidDataException();
+            }
+
+            byte[] buffer = new byte[65536];
+            long position = 0;
+            long start = offset - 4;
+            long end = offset + legacy.Length;
+            using (var sha = SHA256.Create())
+            {
+                while (position < size)
+                {
+                    uint count = (uint)Math.Min((long)buffer.Length, size - position);
+                    result = MsiRecordReadStream(record, 1, buffer, ref count);
+                    CheckResult(result);
+                    if (result != MsiErrorSuccess || count == 0 || count > buffer.Length
+                        || count > size - position) { throw new InvalidDataException(); }
+                    sha.TransformBlock(buffer, 0, (int)count, buffer, 0);
+                    long copyStart = Math.Max(position, start);
+                    long copyEnd = Math.Min(position + count, end);
+                    if (copyEnd > copyStart)
+                    {
+                        Buffer.BlockCopy(buffer, (int)(copyStart - position), selected,
+                            (int)(copyStart - start), (int)(copyEnd - copyStart));
+                    }
+                    position += count;
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                if (!string.Equals(ToLowerHex(sha.Hash, 0, sha.Hash.Length),
+                    RecoveryPreflightSha256, StringComparison.Ordinal)) { throw new InvalidDataException(); }
+            }
+            uint eof = 1;
+            result = MsiRecordReadStream(record, 1, buffer, ref eof);
+            CheckResult(result);
+            if (result != MsiErrorSuccess || eof != 0 || BitConverter.ToUInt32(selected, 0) != legacy.Length)
+            {
+                throw new InvalidDataException();
+            }
+            result = MsiViewFetch(view, out extra);
+            CheckResult(result);
+            if (result != MsiErrorNoMoreItems || extra != 0) { throw new InvalidDataException(); }
+            var stream = new MemoryStream(selected, 4, (int)legacy.Length, false);
+            if (!string.Equals(HashStream(stream), legacy.Sha256, StringComparison.Ordinal))
+            {
+                stream.Dispose();
+                throw new InvalidDataException();
+            }
+            return stream;
+        }
+        finally
+        {
+            if (extra != 0) { MsiCloseHandle(extra); }
+            if (record != 0) { MsiCloseHandle(record); }
+            if (view != 0) { MsiCloseHandle(view); }
+            if (database != 0) { MsiCloseHandle(database); }
+        }
+    }
+#endif
+#endif
 
     private static void VerifyRegisteredSource(RecoveryMsi legacy, string sourceDirectory)
     {
@@ -1253,6 +1426,39 @@ internal static class SetupLauncher
         }
     }
 
+    // OpenAI-Codex_RestoreSourceAZ: Reject linked or non-file sources on the opened handle.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SourceFileInformation
+    {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle, out SourceFileInformation information);
+
+    private static void RequireSingleSourceFile(FileStream stream)
+    {
+        SourceFileInformation information;
+        if (!GetFileInformationByHandle(stream.SafeFileHandle, out information)
+            || information.NumberOfLinks != 1
+            || (information.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+        {
+            throw new InvalidDataException(LegacyMsiSourceFailureMessage);
+        }
+    }
+
     private static FileStream OpenVerifiedMsiSource(string path, long expectedLength,
                                                      string expectedHash, string failureMessage)
     {
@@ -1266,12 +1472,14 @@ internal static class SetupLauncher
             }
             EnsureNoReparseAncestors(path);
             source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            RequireSingleSourceFile(source);
             if (source.Length != expectedLength
                 || !string.Equals(HashStream(source), expectedHash, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidDataException(failureMessage);
             }
             EnsureNoReparseAncestors(path);
+            RequireSingleSourceFile(source);
             source.Position = 0;
             return source;
         }

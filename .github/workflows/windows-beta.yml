@@ -70,6 +70,7 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
     outputs:
       artifact_name: ${{ steps.package.outputs.artifact_name }}
+      profile_engine_sha256: ${{ steps.staged_native.outputs.engine_sha256 }}
       msi_sha256: ${{ steps.package.outputs.msi_sha256 }}
       setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
       manifest_sha256: ${{ steps.package.outputs.manifest_sha256 }}
@@ -785,6 +786,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $payload -PathType Container)) { throw 'The staged onedir payload is missing.' }
 
       - name: Verify staged native notice and desktop binaries
+        id: staged_native
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -812,6 +814,11 @@ jobs:
           foreach ($path in @($sourceNotice.FullName, $stagedNotice.FullName)) {
             if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:SHADOWPLAYER_NATIVE_NOTICES_SHA256) { throw 'Staged native notice hash mismatch.' }
           }
+
+          # OpenAI-Codex_StandardJobAZ: bind the verified staged engine to the build.
+          $engineHash = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($engineHash -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid staged engine digest.' }
+          "engine_sha256=$engineHash" >> $env:GITHUB_OUTPUT
 
       - name: Build and validate the independent fresh-only installers
         id: fresh_package
@@ -2530,3 +2537,197 @@ jobs:
             -ArtifactDirectory $env:ARTIFACT_DIRECTORY -Kind $env:CANDIDATE_KIND -Scenario fresh `
             -MsiSha256 $env:MSI_SHA256 -SetupSha256 $env:SETUP_SHA256
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+  # OpenAI-Codex_StandardJobAZ
+  standard-profile:
+    name: Standard account profile recovery
+    needs: build
+    if: ${{ always() && !cancelled() && github.event_name == 'push' && github.repository == 'KingsleyHK0323/ShadowPlayer' && !github.event.repository.private && github.ref == 'refs/heads/Source_Code' && needs.build.outputs.fresh_package_result == 'success' && needs.build.outputs.fresh_upload_result == 'success' && needs.build.outputs.fresh_source_sha == github.sha && needs.build.outputs.fresh_artifact_name == format('shadowplayer-windows-fresh-only-{0}-{1}', github.run_id, github.run_attempt) }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the exact standard profile build commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify standard profile build identity
+        shell: pwsh
+        env:
+          PROFILE_COMMIT: ${{ needs.build.outputs.fresh_source_sha }}
+          PROFILE_ENGINE_SHA256: ${{ needs.build.outputs.profile_engine_sha256 }}
+          PROFILE_MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
+          PROFILE_SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
+          PROFILE_ARTIFACT: ${{ needs.build.outputs.fresh_artifact_name }}
+          PROFILE_DIRECTORY: ${{ runner.temp }}/standard-profile-package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or
+                $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or $env:RUNNER_OS -cne 'Windows' -or
+                $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cnotin @('win25','win25-vs2026') -or $env:GITHUB_JOB -cne 'standard-profile' -or
+                $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or $env:PROFILE_COMMIT -cne $env:GITHUB_SHA -or
+                $env:GITHUB_RUN_ID -cnotmatch '\A[1-9][0-9]{0,19}\z' -or $env:GITHUB_RUN_ATTEMPT -cnotmatch '\A[1-9][0-9]{0,7}\z' -or
+                $env:PROFILE_ARTIFACT -cne "shadowplayer-windows-fresh-only-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -or
+                $env:PROFILE_ENGINE_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+                $env:PROFILE_MSI_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or $env:PROFILE_SETUP_SHA256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+                [IO.Path]::GetFullPath($env:PROFILE_DIRECTORY) -ine [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'standard-profile-package')) -or
+                (Test-Path -LiteralPath $env:PROFILE_DIRECTORY)) { throw 'identity' }
+            $checkout = (& git rev-parse HEAD 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $checkout -cne $env:GITHUB_SHA) { throw 'checkout' }
+          } catch {
+            Write-Output 'STANDARD_PROFILE_WORKFLOW_FAIL identity'
+            exit 1
+          }
+
+      - name: Download the same-run fresh-only package
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: ${{ needs.build.outputs.fresh_artifact_name }}
+          path: ${{ runner.temp }}/standard-profile-package
+
+      - name: Verify standard profile package
+        shell: pwsh
+        env:
+          PROFILE_DIRECTORY: ${{ runner.temp }}/standard-profile-package
+          PROFILE_MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
+          PROFILE_SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $directory = Get-Item -LiteralPath $env:PROFILE_DIRECTORY -Force
+            if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'directory' }
+            $expected = [string[]]@('ShadowPlayer_1.1.1_x64_en-US.msi', 'ShadowPlayer_1.1.1_x64-setup.exe', 'SHA256SUMS.txt')
+            $files = @(Get-ChildItem -LiteralPath $directory.FullName -Force)
+            if ($files.Count -ne 3 -or @($files | Where-Object { $_.PSIsContainer -or $_.Length -le 0 -or
+                ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count) { throw 'files' }
+            $names = [string[]]@($files | ForEach-Object { $_.Name })
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            [Array]::Sort($expected, [StringComparer]::Ordinal)
+            if (($names -join '|') -cne ($expected -join '|')) { throw 'names' }
+            $msi = (Get-FileHash -LiteralPath (Join-Path $directory.FullName 'ShadowPlayer_1.1.1_x64_en-US.msi') -Algorithm SHA256).Hash.ToLowerInvariant()
+            $setup = (Get-FileHash -LiteralPath (Join-Path $directory.FullName 'ShadowPlayer_1.1.1_x64-setup.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($msi -cne $env:PROFILE_MSI_SHA256 -or $setup -cne $env:PROFILE_SETUP_SHA256) { throw 'hashes' }
+            $lf = [string][char]10
+            $sums = [IO.File]::ReadAllText((Join-Path $directory.FullName 'SHA256SUMS.txt'), [Text.UTF8Encoding]::new($false, $true)).Replace([string]([char]13 + [char]10), $lf)
+            if ($sums -cne "$msi  ShadowPlayer_1.1.1_x64_en-US.msi$lf$setup  ShadowPlayer_1.1.1_x64-setup.exe$lf") { throw 'sums' }
+          } catch {
+            Write-Output 'STANDARD_PROFILE_WORKFLOW_FAIL package'
+            exit 1
+          }
+
+      - name: Parse the fixed standard profile scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $root = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+            $top = (& git rev-parse --show-toplevel 2>$null)
+            if ($LASTEXITCODE -ne 0 -or [IO.Path]::GetFullPath($top).TrimEnd('\') -ine $root) { throw 'root' }
+            foreach ($relative in @('tests/windows/Invoke-StandardProfileTest.ps1', 'tests/windows/Test-StandardProfile.ps1')) {
+              $code = if ($relative -ceq 'tests/windows/Invoke-StandardProfileTest.ps1') { 'parent' } else { 'child' }
+              try {
+                $path = [IO.Path]::GetFullPath((Join-Path $root $relative))
+              foreach ($entry in @($root, (Join-Path $root 'tests'), (Join-Path $root 'tests/windows'), $path)) {
+                $item = Get-Item -LiteralPath $entry -Force -ErrorAction SilentlyContinue
+                if ($null -eq $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'input' }
+              }
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'input' }
+              $tracked = (& git rev-parse "HEAD:$relative" 2>$null)
+              if ($LASTEXITCODE -ne 0 -or $tracked -cnotmatch '\A[0-9a-f]{40}\z') { throw 'tracked' }
+              $actual = (& git hash-object "--path=$relative" -- $path 2>$null)
+              if ($LASTEXITCODE -ne 0 -or $actual -cne $tracked) { throw 'content' }
+              $tokens = $null
+              $errors = $null
+              try {
+                $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+              } catch {
+                Write-Output "STANDARD_PROFILE_PARSE_FAIL $code 0"
+                exit 1
+              }
+              if ($null -ne $errors -and $errors.Length -gt 0) {
+                $line = [int]$errors[0].Extent.StartLineNumber
+                Write-Output "STANDARD_PROFILE_PARSE_FAIL $code $line"
+                exit 1
+              }
+              } catch {
+                Write-Output "STANDARD_PROFILE_PARSE_FAIL $code 0"
+                exit 1
+              }
+            }
+          } catch {
+            Write-Output 'STANDARD_PROFILE_WORKFLOW_FAIL script-input'
+            exit 1
+          }
+
+      - name: Verify standard account cancellation and confirmed reset
+        shell: pwsh
+        env:
+          SP_STANDARD_PROFILE_QA: '1'
+          SP_PROFILE_MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
+          SP_PROFILE_ENGINE_SHA256: ${{ needs.build.outputs.profile_engine_sha256 }}
+          SP_PROFILE_COMMIT: ${{ needs.build.outputs.fresh_source_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'process'
+          $process = $null
+          $started = $false
+          try {
+            $pwsh = Join-Path $PSHOME 'pwsh.exe'
+            $expected = [IO.Path]::GetFullPath((Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe'))
+            $parent = [IO.Path]::GetFullPath((Join-Path $env:GITHUB_WORKSPACE 'tests/windows/Invoke-StandardProfileTest.ps1'))
+            if (-not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -cne 'Core' -or
+                [IO.Path]::GetFullPath($pwsh) -ine $expected -or -not (Test-Path -LiteralPath $pwsh -PathType Leaf)) { throw 'pwsh' }
+            # OpenAI-Codex_StandardJobAZ: capture only bounded protocol streams in memory.
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $pwsh
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+            $start.StandardErrorEncoding = [Text.UTF8Encoding]::new($false, $true)
+            foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $parent)) {
+              $start.ArgumentList.Add($argument)
+            }
+            $process = [Diagnostics.Process]::new()
+            $process.StartInfo = $start
+            if (-not $process.Start()) { throw 'start' }
+            $started = $true
+            $outBuffer = [char[]]::new(257)
+            $errBuffer = [char[]]::new(257)
+            $outTask = $process.StandardOutput.ReadBlockAsync($outBuffer, 0, $outBuffer.Length)
+            $errTask = $process.StandardError.ReadBlockAsync($errBuffer, 0, $errBuffer.Length)
+            if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), 780000) -or
+                -not $process.WaitForExit(5000)) { $stage = 'timeout'; throw 'timeout' }
+            if ($errTask.Result -ne 0) { $stage = 'stderr'; throw 'stderr' }
+            $stage = 'protocol'
+            if ($outTask.Result -ge $outBuffer.Length) { throw 'output-bound' }
+            $stdout = [string]::new($outBuffer, 0, $outTask.Result)
+            $success = [regex]::IsMatch($stdout, '\ASTANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1(?:\r?\n)?\z')
+            $failure = [regex]::Match($stdout, '\ASTANDARD_PROFILE_FAIL (?<code>parent_(?:gate|source|account|stage|child|protocol|recheck|process|disable)|child_(?:arguments|identity|paths|handshake|package|install|fixtures|cancel|stale|reset|reopen|uninstall|internal))(?:\r?\n)?\z')
+            if ($process.ExitCode -eq 0 -and $success) {
+              Write-Output 'STANDARD_PROFILE_WORKFLOW_OK'
+            } elseif ($process.ExitCode -eq 1 -and $failure.Success) {
+              Write-Output "STANDARD_PROFILE_WORKFLOW_FAIL $($failure.Groups['code'].Value)"
+              exit 1
+            } else {
+              if ($process.ExitCode -notin @(0, 1)) { $stage = 'process' }
+              throw 'protocol'
+            }
+          } catch {
+            Write-Output "STANDARD_PROFILE_WORKFLOW_FAIL $stage"
+            exit 1
+          } finally {
+            if ($null -ne $process) {
+              if ($started) {
+                try { if (-not $process.HasExited) { $process.Kill($true); $null = $process.WaitForExit(5000) } } catch {}
+              }
+              $process.Dispose()
+            }
+          }

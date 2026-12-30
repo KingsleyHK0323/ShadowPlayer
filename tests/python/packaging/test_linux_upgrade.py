@@ -84,8 +84,16 @@ class LinuxUpgradeGuardTests(unittest.TestCase):
     def test_noninteractive_consent_is_scoped_to_hosted_repository(self):
         hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                   "GITHUB_REPOSITORY": "KingsleyHK0323/ShadowPlayer", "SHADOWPLAYER_UPGRADE_CONSENT": "yes"}
-        with patch.dict(guard.os.environ, hosted, clear=True):
-            self.assertTrue(guard.confirm_upgrade())
+        # OpenAI-Codex_ConsentWarningAZ: Hosted decisions must emit the exact warning once.
+        for consent, expected in (("yes", True), ("no", False)):
+            with self.subTest(consent=consent), \
+                    patch.dict(guard.os.environ, {**hosted, "SHADOWPLAYER_UPGRADE_CONSENT": consent}, clear=True), \
+                    patch("builtins.open", side_effect=AssertionError("Unexpected terminal access")) as terminal, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertIs(guard.confirm_upgrade(), expected)
+                self.assertEqual(stderr.getvalue(), "ShadowPlayer 1.1.1 will replace the verified installation. "
+                                 "Back up your learning data first. Continue? [yes/NO] \n")
+                terminal.assert_not_called()
         for key, value in (("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
                            ("GITHUB_REPOSITORY", "other/repository"),
                            ("SHADOWPLAYER_UPGRADE_CONSENT", "maybe")):

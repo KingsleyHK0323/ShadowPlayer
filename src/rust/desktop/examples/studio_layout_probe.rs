@@ -58,7 +58,8 @@ fn cases() -> VecDeque<Case> {
     result
 }
 
-// OpenAI-Codex_AnnotationProbeAY: Report only fixed categories, never catalog contents.
+// OpenAI-Codex_AnnotationProbeAY
+OpenAI-Codex_AnnotationSeekAZ: Report only fixed categories, never catalog contents.
 fn annotation_link_failure(ui: &DeskWindow) -> Option<&'static str> {
     let studio = ui.global::<Studio>();
     let desk = ui.global::<Desk>();
@@ -595,7 +596,7 @@ enum Phase {
     TabToEntry(Case, u8), CheckMigrationOpen(Case, u64),
     TabToMigrationPreview(Case, u8), CheckEntryTarget(Case), CheckRestoreFocus(Case), CheckRestoreTarget(Case),
     SeekLanguage(Case, u8), TabToReview(Case, u8), CheckReview(Case, u64),
-    TabToAnnotation(Case, u8), CheckMoment(Case), TabToSave(Case, u8), CheckAnnotation(Case),
+    TabToAnnotation(Case, u8), CheckMoment(Case), TabToSave(Case, u8), SaveReady(Case), CheckAnnotation(Case),
     Correction(Case, CorrectionStep, u8),
     TabToTarget(Case, u8), CheckTarget(Case), CheckAreaCancel(Case),
 }
@@ -1208,7 +1209,7 @@ fn main() {
             | Phase::TabToMigrationPreview(c, _) | Phase::CheckEntryTarget(c)
             | Phase::CheckRestoreFocus(c) | Phase::CheckRestoreTarget(c)
             | Phase::SeekLanguage(c, _) | Phase::TabToReview(c, _) | Phase::CheckReview(c, _)
-            | Phase::TabToAnnotation(c, _) | Phase::CheckMoment(c) | Phase::TabToSave(c, _) | Phase::CheckAnnotation(c)
+            | Phase::TabToAnnotation(c, _) | Phase::CheckMoment(c) | Phase::TabToSave(c, _) | Phase::SaveReady(c) | Phase::CheckAnnotation(c)
             | Phase::Correction(c, _, _)
             | Phase::TabToTarget(c, _) | Phase::CheckTarget(c) | Phase::CheckAreaCancel(c) => c,
         };
@@ -1218,8 +1219,11 @@ fn main() {
             (Phase::TabToEntry(_, 13), 0) | (Phase::Inspect(_), 1 | 2 | 4 | 6)
             | (Phase::CheckConfirm(_), 3 | 7) | (Phase::CheckMigrationOpen(_, _), 5)
             | (Phase::TabToTarget(_, 26), 8) | (Phase::TabToTarget(_, 21), 9)
-            | (Phase::CheckAreaCancel(_), 10) | (Phase::TabToSave(_, 7), 11));
-        let capture_failure = if evidence_point && case.view == 11 && annotation_link_failure(&ui).is_some() {
+            | (Phase::CheckAreaCancel(_), 10) | (Phase::SaveReady(_), 11));
+        let capture_failure = if matches!(phase, Phase::SaveReady(_)) &&
+            (!ui.global::<Studio>().get_v_annotation_review_open() || ui.global::<Studio>().get_v_annotation_navigation_focus() != 3) {
+            Some("annotation-save-action")
+        } else if evidence_point && case.view == 11 && annotation_link_failure(&ui).is_some() {
             annotation_link_failure(&ui)
         } else if evidence_point && case.view == 11 && ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
             Some("annotation-evidence-time")
@@ -1529,16 +1533,23 @@ fn main() {
                     else { key(&ui, "\t"); s.phase = Phase::SeekLanguage(case, n + 1); None }
                 }
                 Phase::TabToReview(_, n) => {
+                    // OpenAI-Codex_AnnotationSeekAZ: Observe the actual Review tab before activation.
+                    let studio = ui.global::<Studio>();
                     if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else if n == 14 {
-                        match inspect(&ui, case, scale) {
-                            Err(code) => Some(code),
-                            Ok(hash) => {
-                                key(&ui, "\n");
-                                s.phase = Phase::CheckReview(case, hash);
-                                None
+                    else if studio.get_v_annotation_navigation_focus() == 1 {
+                        if studio.get_v_annotation_review_open() { Some("review-not-open") }
+                        else {
+                            match inspect(&ui, case, scale) {
+                                Err(code) => Some(code),
+                                Ok(hash) => {
+                                    key(&ui, "\n");
+                                    s.phase = Phase::CheckReview(case, hash);
+                                    None
+                                }
                             }
                         }
+                    } else if n >= 32 || ui.get_language_trigger_focused() {
+                        Some("review-not-open")
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToReview(case, n + 1);
@@ -1547,6 +1558,7 @@ fn main() {
                 }
                 Phase::CheckReview(_, before) => {
                     if !actions.borrow().is_empty() { Some("unexpected-review-action") }
+                    else if !ui.global::<Studio>().get_v_annotation_review_open() { Some("review-not-open") }
                     else {
                         match inspect(&ui, case, scale) {
                             Err(code) => Some(code),
@@ -1567,12 +1579,16 @@ fn main() {
                     }
                 }
                 Phase::TabToAnnotation(_, n) => {
+                    let studio = ui.global::<Studio>();
+                    let focus = studio.get_v_annotation_navigation_focus();
                     if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else if n == 4 {
-                        // Select the single retained row through the window's keyboard focus chain.
+                    else if !studio.get_v_annotation_review_open() { Some("review-not-open") }
+                    else if focus == 2 {
                         key(&ui, "\n");
                         s.phase = Phase::CheckMoment(case);
                         None
+                    } else if n >= 12 || focus == 1 || focus == 3 {
+                        Some("annotation-moment-action")
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToAnnotation(case, n + 1);
@@ -1583,7 +1599,8 @@ fn main() {
                     let events = std::mem::take(&mut *actions.borrow_mut());
                     let studio = ui.global::<Studio>();
                     let moments = studio.get_v_moments();
-                    if events.len() != 1 || events[0] != "video-select-moment:0" {
+                    if !studio.get_v_annotation_review_open() { Some("review-not-open") }
+                    else if events.len() != 1 || events[0] != "video-select-moment:0" {
                         Some("annotation-moment-action")
                     } else if let Some(code) = annotation_link_failure(&ui) {
                         Some(code)
@@ -1602,75 +1619,42 @@ fn main() {
                     }
                 }
                 Phase::TabToSave(_, n) => {
-                    // The selected catalog row and Clear linked names add two focus stops.
-                    if !actions.borrow().is_empty() {
-                        Some("annotation-tab-action")
-                    } else if let Some(code) = annotation_link_failure(&ui) {
-                        Some(code)
-                    } else if ui.global::<Studio>().get_v_annotation_time().as_str() != "1200" {
-                        Some("annotation-tab-time")
-                    } else if n == 7 {
-                        // Check the rendered target before sending the one existing Enter.
-                        if let Err(code) = annotation_target_visible(&ui, case, scale) {
-                            Some(code)
-                        } else {
-                            key(&ui, "\n");
-                            s.phase = Phase::CheckAnnotation(case);
-                            None
-                        }
+                    let studio = ui.global::<Studio>();
+                    let focus = studio.get_v_annotation_navigation_focus();
+                    if !actions.borrow().is_empty() { Some("annotation-tab-action") }
+                    else if !studio.get_v_annotation_review_open() { Some("review-not-open") }
+                    else if let Some(code) = annotation_link_failure(&ui) { Some(code) }
+                    else if studio.get_v_annotation_time().as_str() != "1200" { Some("annotation-tab-time") }
+                    else if focus == 3 {
+                        s.phase = Phase::SaveReady(case);
+                        None
+                    } else if n >= 16 || focus == 1 || focus == 2 {
+                        Some("annotation-save-action")
                     } else {
                         key(&ui, "\t");
                         s.phase = Phase::TabToSave(case, n + 1);
                         None
                     }
                 }
-                Phase::TabToTarget(_, n) => {
-                    // From the language trigger, traverse only. No intermediate control is activated.
-                    let target_tab = match case.view { 8 => 26, 9 => 21, 10 => 27, _ => unreachable!() };
-                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
-                    else if n == target_tab {
-                        key(&ui, "\n");
-                        s.phase = Phase::CheckTarget(case);
-                        None
-                    } else {
-                        key(&ui, "\t");
-                        s.phase = Phase::TabToTarget(case, n + 1);
-                        None
-                    }
-                }
-                Phase::CheckTarget(_) => {
-                    let events = std::mem::take(&mut *actions.borrow_mut());
-                    let expected = match case.view {
-                        8 => "rates", 9 => "video-batch-add", 10 => "video-review-area", _ => unreachable!(),
-                    };
-                    if events.len() != 1 || events[0] != expected {
-                        Some("control-focus")
-                    } else if case.view == 10 {
-                        // Simulate the host's review response. No permission or files are involved.
-                        let studio = ui.global::<Studio>();
-                        studio.set_v_review_kind("area".into());
-                        studio.set_v_review_token(TOKEN.into());
-                        studio.set_v_review_detail("Synthetic rectangle and one mask".into());
-                        studio.set_v_review_stage(1);
-                        s.phase = Phase::CheckAreaCancel(case);
-                        None
-                    } else {
-                        s.count += 1;
-                        s.phase = Phase::Configure;
-                        None
-                    }
-                }
-                Phase::CheckAreaCancel(_) => {
-                    if !actions.borrow().is_empty() { Some("unexpected-key-action") }
+                Phase::SaveReady(_) => {
+                    let studio = ui.global::<Studio>();
+                    if !actions.borrow().is_empty() { Some("annotation-tab-action") }
+                    else if !studio.get_v_annotation_review_open()
+                        || studio.get_v_annotation_navigation_focus() != 3 {
+                        Some("annotation-save-action")
+                    } else if let Some(code) = annotation_link_failure(&ui) { Some(code) }
+                    else if studio.get_v_annotation_time().as_str() != "1200" { Some("annotation-tab-time") }
+                    else if let Err(code) = annotation_target_visible(&ui, case, scale) { Some(code) }
                     else {
-                        key(&ui, "\u{1b}");
-                        s.phase = Phase::CheckCancel(case);
+                        key(&ui, "\n");
+                        s.phase = Phase::CheckAnnotation(case);
                         None
                     }
                 }
                 Phase::CheckAnnotation(_) => {
                     let events = std::mem::take(&mut *actions.borrow_mut());
-                    if events.len() != 1 || events[0] != "video-save-annotation" {
+                    if !ui.global::<Studio>().get_v_annotation_review_open() { Some("review-not-open") }
+                    else if events.len() != 1 || events[0] != "video-save-annotation" {
                         Some("annotation-save-action")
                     } else if let Some(code) = annotation_link_failure(&ui) {
                         Some(code)
@@ -1868,7 +1852,7 @@ fn main() {
             Phase::TabToEntry(c, 13) if c.view == 0)
             || matches!(s.phase, Phase::TabToTarget(c, 26) if c.view == 8)
             || matches!(s.phase, Phase::TabToTarget(c, 21) if c.view == 9)
-            || matches!(s.phase, Phase::TabToSave(c, 7) if c.view == 11);
+            || matches!(s.phase, Phase::SaveReady(c) if c.view == 11);
         // Allow the focus and local editor state to settle between correction steps.
         let correction_settling = matches!((phase, s.phase),
             (Phase::Correction(_, a, _), Phase::Correction(_, b, _)) if a != b);
@@ -1882,7 +1866,7 @@ fn main() {
             | (Phase::CheckEntryTarget(_), Phase::FormInspect(_))
             | (Phase::CheckRestoreFocus(_), Phase::CheckRestoreTarget(_))
             | (Phase::TabToReview(_, _), Phase::CheckReview(_, _))
-            | (Phase::TabToAnnotation(_, _), Phase::CheckMoment(_)) | (Phase::CheckMoment(_), Phase::TabToSave(_, _)) | (Phase::TabToSave(_, _), Phase::CheckAnnotation(_))
+            | (Phase::TabToAnnotation(_, _), Phase::CheckMoment(_)) | (Phase::CheckMoment(_), Phase::TabToSave(_, _)) | (Phase::TabToSave(_, _), Phase::SaveReady(_)) | (Phase::SaveReady(_), Phase::CheckAnnotation(_))
             | (Phase::TabToTarget(_, _), Phase::CheckTarget(_))
             | (Phase::CheckTarget(_), Phase::CheckAreaCancel(_))
             | (Phase::CheckAreaCancel(_), Phase::CheckCancel(_))

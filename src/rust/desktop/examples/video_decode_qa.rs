@@ -7,6 +7,7 @@
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
 //! OpenAI-Codex_TimingProbeAP
+//! OpenAI-Codex_TraceOriginAZ
 //!
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
@@ -521,6 +522,57 @@ fn verify_motion(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
     Ok(())
 }
 
+// OpenAI-Codex_TraceOriginAZ: The crop uses the original 160×160 fixture coordinates.
+// Its 5×10 cells place origin 3 at source (60, 60), inside the moving texture.
+const ANCHOR_RECT: Rect = Rect { x: 45, y: 0, w: 80, h: 160 };
+
+fn anchor_frames(file: &Path, root: &Path, hashes: Hashes, hash: [u8; 32],
+    start: u64, end: u64, masks: Vec<Rect>) -> QaResult<Vec<FeatureFrame>>
+{
+    let mut req = request(file, hash, start, end, false, masks);
+    req.rect = ANCHOR_RECT;
+    let scope = video_features::RegionScope { session: 1, authorization: 2 };
+    let decoder = VideoDecoder::start_scoped_at(tools(root, hashes), req, scope, 3)
+        .map_err(|_| "motion")?;
+    completed(collect(decoder, false).map_err(|_| "motion")?).map_err(|_| "motion")
+}
+
+fn anchor_times(frames: &[FeatureFrame], expected: &[u64]) -> bool {
+    frames.len() == expected.len() && frames.iter().zip(expected).all(|(frame, at)| {
+        frame.feature.valid() && frame.feature.at_ms == *at && frame.preview.is_none()
+            && frame.patches.valid_for(ANCHOR_RECT)
+    })
+}
+
+fn verify_anchor(file: &Path, root: &Path, hashes: Hashes, hash: [u8; 32]) -> QaResult<()> {
+    let frames = anchor_frames(file, root, hashes, hash, 0, 400, vec![])?;
+    if !anchor_times(&frames, &[0, 100, 200, 300]) || !no_motion_history(&frames[0])
+        || frames[0].center_trace.is_some() || frames[1].center_trace.is_some()
+    { return Err("motion"); }
+    for (index, at, count) in [(2, 200, 3), (3, 300, 4)] {
+        let Some(trace) = frames[index].center_trace else { return Err("motion"); };
+        if !trace.valid_for(ANCHOR_RECT, at, 0) || trace.anchor != 3 || trace.frames != count
+            || trace.dx_px != 20 || trace.dy_px != 0
+        { return Err("motion"); }
+    }
+
+    // Fully masked feature cells remain zero; no preview or trace is exposed.
+    let mask = Rect { x: 60, y: 60, w: 20, h: 40 };
+    let masked = anchor_frames(file, root, hashes, hash, 0, 400, vec![mask])?;
+    if !anchor_times(&masked, &[0, 100, 200, 300]) || !no_motion_history(&masked[0])
+        || masked.iter().any(|frame| frame.center_trace.is_some()
+            || frame.feature.luma[3 * 8 + 2] != 0 || frame.feature.luma[4 * 8 + 2] != 0)
+    { return Err("motion"); }
+
+    let clip = anchor_frames(file, root, hashes, hash, 100, 300, vec![])?;
+    if !anchor_times(&clip, &[100, 200]) || !no_motion_history(&clip[0])
+        || clip.iter().any(|frame| frame.center_trace.is_some())
+        || clip[0].feature.luma != frames[1].feature.luma
+        || clip[1].feature.luma != frames[2].feature.luma
+    { return Err("motion"); }
+    Ok(())
+}
+
 // OpenAI-Codex_CenterDecodeAN: Verify the hosted center texture without retaining pixels.
 fn verify_center(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
     let file = fixtures.join("synthetic-center.mkv");
@@ -553,7 +605,7 @@ fn verify_center(fixtures: &Path, root: &Path, hashes: Hashes) -> QaResult<()> {
         || clip[0].feature.luma != frames[1].feature.luma
         || clip[1].feature.luma != frames[2].feature.luma
     { return Err("motion"); }
-    Ok(())
+    verify_anchor(&file, root, hashes, hash)
 }
 
 // OpenAI-Codex_TimingProbeAP: Verify actual presentation times in the hosted

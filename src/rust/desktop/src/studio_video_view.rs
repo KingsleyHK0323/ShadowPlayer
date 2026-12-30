@@ -6,6 +6,7 @@
 //! OpenAI-Codex_AreaHostAI
 //! OpenAI-Codex_MomentHostX
 //! OpenAI-Codex_TraceViewAN
+//! OpenAI-Codex_TraceHostAZ
 //! OpenAI-Codex_InventoryHostY
 //! Strict local video view and Slint projection.
 //! OpenAI-Codex_VideoHost52
@@ -94,6 +95,23 @@ pub(super) enum LocalCue {
     Trace(Option<super::video_features::RegionCue>, super::video_features::PatchCues, super::video_features::CenterTrace),
 }
 
+// OpenAI-Codex_TraceHostAZ: Match the trace origin to the selector's localized names.
+fn trace_direction(lang: i32, anchor: u8) -> Option<slint::SharedString> {
+    let (us, gb, zh) = match anchor {
+        0 => ("Top left", "Top left", "左上"),
+        1 => ("Top", "Top", "上方"),
+        2 => ("Top right", "Top right", "右上"),
+        3 => ("Left", "Left", "左方"),
+        4 => ("Center", "Centre", "中央"),
+        5 => ("Right", "Right", "右方"),
+        6 => ("Bottom left", "Bottom left", "左下"),
+        7 => ("Bottom", "Bottom", "下方"),
+        8 => ("Bottom right", "Bottom right", "右下"),
+        _ => return None,
+    };
+    Some(crate::messages::tr(lang, us, gb, zh, zh, zh))
+}
+
 impl Moment {
     pub fn valid_for(&self, start: u64, end: u64) -> bool {
         let window = (self.frame_ms.saturating_sub(1000).max(start),
@@ -180,15 +198,23 @@ impl Moment {
             if t.at_ms == self.frame_ms && (3..=18000).contains(&t.frames)
                 && elapsed.is_some_and(|d| (steps..=steps * 250).contains(&d))
             {
-                let title = crate::messages::tr(lang, "Center texture movement estimate", "Center texture movement estimate",
-                    "中央紋理移動估計", "中央紋理移動估算", "中央纹理移动估计");
-                let frames = crate::messages::tr(lang, "frames", "frames", "幀", "格", "帧");
-                let axes = crate::messages::tr(lang, "right/down positive", "right/down positive",
-                    "向右／下為正", "向右／下為正", "向右／下为正");
-                trace_text = format!(" · {title} · {}→{} ms · {} {frames} · dx {:+} / dy {:+} {unit} ({axes}) · {disclaimer}",
-                    t.first_ms, t.at_ms, t.frames, t.dx_px, t.dy_px);
+                // OpenAI-Codex_TraceHostAZ: Render the verified origin, never the current selector.
+                if let (Some((grid_x, grid_y)), Some(direction)) = (
+                    super::video_features::trace_anchor_position(t.anchor), trace_direction(lang, t.anchor),
+                ) {
+                    let title = crate::messages::tr(lang, "Texture movement estimate", "Texture movement estimate",
+                        "紋理移動估計", "紋理移動估算", "纹理移动估计");
+                    let origin = crate::messages::tr(lang, "Start grid (0-based)", "Start grid (0-based)",
+                        "起點格子（從 0 起）", "起點格子（由 0 起）", "起点格子（从 0 起）");
+                    let frames = crate::messages::tr(lang, "frames", "frames", "幀", "格", "帧");
+                    let axes = crate::messages::tr(lang, "right/down positive", "right/down positive",
+                        "向右／下為正", "向右／下為正", "向右／下为正");
+                    trace_text = format!(" · {title} · {direction} · {origin}: ({grid_x}, {grid_y}) · {}→{} ms · {} {frames} · dx {:+} / dy {:+} {unit} ({axes}) · {disclaimer}",
+                        t.first_ms, t.at_ms, t.frames, t.dx_px, t.dy_px);
+                }
             }
         }
+
         VideoEntry { title: self.frame_ms.to_string().into(),
             detail: format!("{label}: {} / 1000 · {movement}{local}{patch_text}{trace_text}", self.change_milli).into(),
             status: format!("{window}: {}–{} ms", self.start_ms, self.end_ms - 1).into() }
@@ -1161,32 +1187,73 @@ mod scene_cue_rows {
         let moment = Moment { frame_ms: 500, start_ms: 0, end_ms: 1000, change_milli: 25, dx: None, dy: None };
         let motion = RegionCue { dx_px: 8, dy_px: -8, change_milli: 125, elapsed_ms: 40 };
         let patches = PatchCues([Some(PatchCue { grid_x: 2, grid_y: 3, motion }), None]);
-        let trace = CenterTrace { first_ms: 400, at_ms: 500, frames: 3, dx_px: 0, dy_px: -8 };
+        let trace = CenterTrace { anchor: 4, first_ms: 400, at_ms: 500, frames: 3, dx_px: 0, dy_px: -8 };
         for (lang, title, axes) in [
-            (0, "Center texture movement estimate", "right/down positive"),
-            (1, "Center texture movement estimate", "right/down positive"),
-            (2, "中央紋理移動估計", "向右／下為正"),
-            (3, "中央紋理移動估算", "向右／下為正"),
-            (4, "中央纹理移动估计", "向右／下为正"),
+            (0, "Texture movement estimate", "right/down positive"),
+            (1, "Texture movement estimate", "right/down positive"),
+            (2, "紋理移動估計", "向右／下為正"),
+            (3, "紋理移動估算", "向右／下為正"),
+            (4, "纹理移动估计", "向右／下为正"),
         ] {
             let base = moment.row(lang, LocalCue::Patches(Some(motion), patches));
             let row = moment.row(lang, LocalCue::Trace(Some(motion), patches, trace));
             assert_eq!(base.title, row.title);
             assert_eq!(base.status, row.status);
             assert!(row.detail.as_str().starts_with(base.detail.as_str()));
-            for text in [title, axes, "400→500 ms", "3", "+0", "-8"] {
+            for text in [title, axes, "(6, 6)", "400→500 ms", "3", "+0", "-8"] {
                 assert!(row.detail.as_str().contains(text));
             }
             let unknown = moment.row(lang, LocalCue::Trace(None, patches, trace));
             assert!(unknown.detail.as_str().contains(title));
             assert!(unknown.detail.as_str().contains("(2, 3)"));
         }
+        let corner = CenterTrace { anchor: 0, ..trace };
+        assert!(moment.row(0, LocalCue::Trace(None, PatchCues::default(), corner)).detail.as_str().contains("(3, 3)"));
+        let invalid = CenterTrace { anchor: 9, ..trace };
+        assert_eq!(moment.row(0, LocalCue::Trace(None, PatchCues::default(), invalid)).detail,
+            moment.row(0, LocalCue::Patches(None, PatchCues::default())).detail);
         let zero = CenterTrace { dx_px: 0, dy_px: 0, ..trace };
         assert!(moment.row(0, LocalCue::Trace(None, PatchCues::default(), zero)).detail.as_str().contains("dx +0 / dy +0"));
         for bad in [CenterTrace { at_ms: 499, ..trace }, CenterTrace { frames: 2, ..trace },
             CenterTrace { first_ms: 501, ..trace }, CenterTrace { first_ms: 499, ..trace }] {
             assert_eq!(moment.row(0, LocalCue::Trace(Some(motion), patches, bad)).detail,
                 moment.row(0, LocalCue::Patches(Some(motion), patches)).detail);
+        }
+    }
+
+    #[test]
+    fn trace_directions_match_selector_and_keep_grid_and_displacement() {
+        let moment = Moment { frame_ms: 500, start_ms: 0, end_ms: 1000, change_milli: 25, dx: None, dy: None };
+        let trace = CenterTrace { anchor: 4, first_ms: 400, at_ms: 500, frames: 3, dx_px: 10, dy_px: -8 };
+        let labels = [
+            ("Top left", "Top left", "左上", 3, 3),
+            ("Top", "Top", "上方", 6, 3),
+            ("Top right", "Top right", "右上", 9, 3),
+            ("Left", "Left", "左方", 3, 6),
+            ("Center", "Centre", "中央", 6, 6),
+            ("Right", "Right", "右方", 9, 6),
+            ("Bottom left", "Bottom left", "左下", 3, 9),
+            ("Bottom", "Bottom", "下方", 6, 9),
+            ("Bottom right", "Bottom right", "右下", 9, 9),
+        ];
+        for (anchor, (us, gb, zh, x, y)) in labels.into_iter().enumerate() {
+            for (lang, direction, grid) in [
+                (0, us, "Start grid (0-based)"), (1, gb, "Start grid (0-based)"),
+                (2, zh, "起點格子（從 0 起）"), (3, zh, "起點格子（由 0 起）"),
+                (4, zh, "起点格子（从 0 起）"),
+            ] {
+                let t = CenterTrace { anchor: anchor as u8, ..trace };
+                let row = moment.row(lang, LocalCue::Trace(None, PatchCues::default(), t));
+                let detail = row.detail.as_str();
+                assert!(detail.contains(&format!("{direction} · {grid}: ({x}, {y})")));
+                assert!(detail.contains("400→500 ms"));
+                assert!(detail.contains("dx +10 / dy -8"));
+            }
+        }
+        for anchor in [9, 255] {
+            let invalid = CenterTrace { anchor, ..trace };
+            assert_eq!(moment.row(0, LocalCue::Trace(None, PatchCues::default(), invalid)).detail,
+                moment.row(0, LocalCue::Patches(None, PatchCues::default())).detail);
         }
     }
 

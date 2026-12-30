@@ -12,6 +12,7 @@
 //! OpenAI-Codex_FirstExportAO
 //! OpenAI-Codex_ZipJourneyAI
 //! OpenAI-Codex_editor_wire_v
+//! OpenAI-Codex_KeyboardJourneyAZ
 
 #[path = "../src/cadence.rs"]
 mod cadence;
@@ -46,7 +47,7 @@ mod video_journey;
 
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Timer, TimerMode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -63,6 +64,7 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Profile,
+    OpenTeach,
     TeachPage,
     TeachReady,
     ProbeReady,
@@ -86,8 +88,10 @@ enum Phase {
     ResumeHold,
     ResumeInput,
     StopTeach,
+    TrainButton,
     Training,
     TrainingLanguage,
+    OpenImitate,
     ImitatePage,
     ImitateStart,
     Imitating,
@@ -110,7 +114,7 @@ impl Phase {
     fn code(self) -> &'static str {
         match self {
             Self::Profile => "profile",
-            Self::TeachPage | Self::TeachReady => "teach_start",
+            Self::OpenTeach | Self::TeachPage | Self::TeachReady => "teach_start",
             Self::ProbeReady | Self::ConflictPaused | Self::ConflictReleased
             | Self::ConflictResume | Self::ConflictIdle | Self::BlurPaused | Self::BlurFocus
             | Self::BlurReleased | Self::BlurResume | Self::BlurIdle | Self::ProbeLeft
@@ -118,9 +122,9 @@ impl Phase {
             Self::Left | Self::Release => "teach_input",
             Self::Paused | Self::PauseHold | Self::Resume | Self::ResumeHold
             | Self::ResumeInput => "pause",
-            Self::StopTeach | Self::Training => "training",
+            Self::StopTeach | Self::TrainButton | Self::Training => "training",
             Self::TrainingLanguage => "training_language",
-            Self::ImitatePage | Self::ImitateStart | Self::Imitating | Self::StopImitate => "imitate",
+            Self::OpenImitate | Self::ImitatePage | Self::ImitateStart | Self::Imitating | Self::StopImitate => "imitate",
             Self::Workspace | Self::ExportPrompt | Self::CancelExport
             | Self::ExportAgain | Self::Exporting => "export",
             Self::ExportLanguage => "export_language",
@@ -534,6 +538,9 @@ struct Journey {
     held: Option<&'static str>,
     conflict_right: bool,
     blur_tabs: u8,
+    focus_tabs: u8,
+    focus_wait: u8,
+    focus_stable: u8,
     language_check: Option<LanguageCheck>,
 }
 
@@ -543,12 +550,44 @@ impl Journey {
         Self { mode, phase: Phase::Profile, started: now, entered: now, zip,
             count: 0, probe_samples: 0, x: 0.0, failure: None, completed: false, load_confirmed: false,
             load_cancelled: false, preview_detail: None,
-            held: None, conflict_right: false, blur_tabs: 0, language_check: None }
+            held: None, conflict_right: false, blur_tabs: 0, focus_tabs: 0, focus_wait: 0,
+            focus_stable: 0, language_check: None }
     }
 
     fn go(&mut self, phase: Phase) {
         self.phase = phase;
         self.entered = Instant::now();
+        self.focus_tabs = 0;
+        self.focus_wait = 0;
+        self.focus_stable = 0;
+    }
+
+    // Observe only the five published focus identities. Never activate an
+    // unobserved control, and leave time for each Tab to reach the UI.
+    fn onboarding_enter(&mut self, ui: &DeskWindow, focus: &Cell<i32>, target: i32) -> bool {
+        if self.entered.elapsed() < Duration::from_millis(100) { return false; }
+        if self.focus_wait > 0 {
+            self.focus_wait -= 1;
+            self.focus_stable = 0;
+            return false;
+        }
+        if focus.get() == target {
+            self.focus_stable = self.focus_stable.saturating_add(1);
+            if self.focus_stable < 3 { return false; }
+            // Clear before dispatch so a synchronous new focus is retained.
+            focus.set(0);
+            tap_key(ui, "\n");
+            return true;
+        }
+        self.focus_stable = 0;
+        if self.focus_tabs >= 96 {
+            self.fail(ui, self.phase.code());
+            return false;
+        }
+        self.focus_tabs += 1;
+        self.focus_wait = 4;
+        tap_key(ui, "\t");
+        false
     }
 
     fn hold_key(&mut self, ui: &DeskWindow, key: &'static str) {
@@ -601,7 +640,7 @@ impl Journey {
         }
     }
 
-    fn step(&mut self, ui: &DeskWindow) {
+    fn step(&mut self, ui: &DeskWindow, focus: &Cell<i32>) {
         if self.phase == Phase::Exiting { return; }
         if self.started.elapsed() > Duration::from_secs(120) || self.entered.elapsed() > self.phase.timeout() {
             let code = if self.phase == Phase::Profile { profile_wait_code(ui) } else { self.phase.code() };
@@ -621,28 +660,32 @@ impl Journey {
                 if desk.get_consented() || desk.get_reset_required() || desk.get_trained() || desk.get_samples() != 0
                     || desk.get_remember_preferences() || desk.get_check_updates()
                 { self.fail(ui, "profile_state"); return; }
-                self.go(if self.mode == Mode::Teach { Phase::TeachPage } else { Phase::LoadPrompt });
+                self.go(if self.mode == Mode::Teach { Phase::OpenTeach } else { Phase::LoadPrompt });
                 action(ui, "accept", r#"{"remember":false,"lang":0}"#);
             }
+            Phase::OpenTeach => {
+                if !desk.get_consented() || desk.get_busy() || desk.get_confirming() { return; }
+                if desk.get_error() || desk.get_page() != 0 || desk.get_running()
+                    || desk.get_paused() || desk.get_samples() != 0 || desk.get_trained()
+                    || desk.get_remember_preferences() || desk.get_check_updates()
+                { self.fail(ui, "teach_start"); return; }
+                if self.onboarding_enter(ui, focus, 1) { self.go(Phase::TeachPage); }
+            }
             Phase::TeachPage => {
-                if !desk.get_consented() || desk.get_busy() { return; }
-                if desk.get_remember_preferences() || desk.get_check_updates() || desk.get_trained() {
-                    self.fail(ui, "consent_state"); return;
-                }
-                if desk.get_page() != 2 { action(ui, "page", "2"); return; }
+                if desk.get_busy() || desk.get_confirming() || desk.get_page() != 2 { return; }
+                if !desk.get_consented() || desk.get_error() || desk.get_remember_preferences()
+                    || desk.get_check_updates() || desk.get_trained() || desk.get_running()
+                    || desk.get_paused() || desk.get_samples() != 0
+                { self.fail(ui, "consent_state"); return; }
                 if desk.get_selected_devices() & 1 == 0 {
                     self.fail(ui, "keyboard_selection"); return;
                 }
-                action(ui, "teach", "");
-                if !desk.get_running() || desk.get_paused() || desk.get_samples() != 0 || !desk.get_teach_pending() {
-                    self.fail(ui, "teach_start"); return;
-                }
-                self.go(Phase::ProbeReady);
+                if self.onboarding_enter(ui, focus, 2) { self.go(Phase::ProbeReady); }
             }
             Phase::ProbeReady => {
                 if self.entered.elapsed() < Duration::from_millis(150) { return; }
                 if desk.get_page() != 2 || !desk.get_running() || desk.get_paused()
-                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_error()
+                    || desk.get_samples() != 0 || desk.get_trained() || desk.get_error() || !desk.get_teach_pending()
                 { self.fail(ui, "readiness_start"); return; }
                 // Dispatch both presses in this callback, before any practice tick.
                 self.go(Phase::ConflictPaused);
@@ -876,8 +919,14 @@ impl Journey {
                 if desk.get_samples() < 12 || desk.get_trained() {
                     self.fail(ui, "sample_count"); return;
                 }
-                self.go(Phase::Training);
-                action(ui, "train", "");
+                self.go(Phase::TrainButton);
+            }
+            Phase::TrainButton => {
+                if desk.get_busy() || desk.get_confirming() { return; }
+                if desk.get_error() || desk.get_page() != 2 || desk.get_running() || desk.get_paused()
+                    || desk.get_samples() < 12 || desk.get_trained() || !desk.get_training_ready()
+                { self.fail(ui, "training"); return; }
+                if self.onboarding_enter(ui, focus, 3) { self.go(Phase::Training); }
             }
             Phase::Training => {
                 if desk.get_trained() && !desk.get_busy()
@@ -894,8 +943,7 @@ impl Journey {
                     Ok(true) => {
                         self.language_check = None;
                         if self.phase == Phase::TrainingLanguage {
-                            self.go(Phase::ImitatePage);
-                            action(ui, "page", "3");
+                            self.go(Phase::OpenImitate);
                         } else {
                             self.finish(ui);
                         }
@@ -903,10 +951,24 @@ impl Journey {
                     Err(code) => self.fail(ui, code),
                 }
             }
+            Phase::OpenImitate => {
+                if desk.get_busy() || desk.get_confirming() { return; }
+                if desk.get_error() || desk.get_page() != 2 || !desk.get_trained()
+                    || desk.get_running() || desk.get_paused()
+                { self.fail(ui, "imitate"); return; }
+                if self.onboarding_enter(ui, focus, 4) { self.go(Phase::ImitatePage); }
+            }
             Phase::ImitatePage => {
                 if desk.get_page() != 3 || desk.get_busy() || !desk.get_trained() { return; }
-                self.go(Phase::ImitateStart);
-                action(ui, "imitate", "");
+                if self.mode == Mode::Teach {
+                    if desk.get_confirming() { return; }
+                    if desk.get_error() || desk.get_running() || desk.get_paused()
+                    { self.fail(ui, "imitate"); return; }
+                    if self.onboarding_enter(ui, focus, 5) { self.go(Phase::ImitateStart); }
+                } else {
+                    self.go(Phase::ImitateStart);
+                    action(ui, "imitate", "");
+                }
             }
             Phase::ImitateStart => {
                 if desk.get_running() && !desk.get_paused() {
@@ -1104,7 +1166,15 @@ fn main() {
     let timer = Rc::new(Timer::default());
     let hook_journey = Rc::clone(&journey);
     let hook_timer = Rc::clone(&timer);
+    let focus = Rc::new(Cell::new(0));
     let result = shell::run_with_hook(false, move |ui: &DeskWindow| {
+        // Keep focus callbacks independent of the borrowed journey state.
+        let focus_callback = Rc::clone(&focus);
+        ui.global::<Desk>().on_onboarding_focus(move |id, focused| {
+            if !(1..=5).contains(&id) { return; }
+            if focused { focus_callback.set(id); }
+            else if focus_callback.get() == id { focus_callback.set(0); }
+        });
         let weak_ui = ui.as_weak();
         let weak_timer = Rc::downgrade(&hook_timer);
         hook_timer.start(TimerMode::Repeated, Duration::from_millis(20), move || {
@@ -1113,7 +1183,7 @@ fn main() {
                 return;
             };
             let mut journey = hook_journey.borrow_mut();
-            journey.step(&ui);
+            journey.step(&ui, &focus);
             if journey.phase == Phase::Exiting {
                 if let Some(timer) = weak_timer.upgrade() { timer.stop(); }
             }

@@ -7,6 +7,7 @@ OpenAI-Codex_SourceCode02
 OpenAI-Codex_DeviceOverlapV
 OpenAI-Codex_SharedButtonW
 OpenAI-Codex_WinInputAQ
+OpenAI-Codex_HostIdentityBA
 """
 
 from __future__ import annotations
@@ -26,6 +27,15 @@ from shadowplayer_worker.devices.input_devices import (
     valid_winmm_identity,
 )
 
+
+# OpenAI-Codex_HostIdentityBA: Select the platform validator without importing Linux on Windows.
+def _identity_validator():
+    if sys.platform == "win32":
+        return valid_winmm_identity
+    if sys.platform.startswith("linux"):
+        from shadowplayer_worker.devices.linux_inputs import valid_linux_identity
+        return valid_linux_identity
+    raise ValueError("invalid_device_request")
 
 def _integer(value, low, high):
     if type(value) is not int or not low <= value <= high:
@@ -114,6 +124,7 @@ class NativeDevices:
                 close()
 
     def _read(self, bindings, identities=None):
+        valid_identity = _identity_validator() if identities is not None else None
         backend = self._get_backend()
         observed = {}
         if identities is None:
@@ -121,7 +132,7 @@ class NativeDevices:
                 tuple(binding.slot for _, binding in bindings), enabled=True, focused=True,
             )
         else:
-            # OpenAI-Codex_WinInputAQ: merge expectations for controls on the same slot.
+            # OpenAI-Codex_HostIdentityBA: merge expectations before reading a shared slot.
             slots = {}
             for index, binding in bindings:
                 expected = identities[index]
@@ -130,14 +141,25 @@ class NativeDevices:
                     raise ValueError("invalid_device_request")
                 slots[binding.slot] = previous if expected is None else expected
             readings, statuses, observed = backend.poll_identified(slots, enabled=True, focused=True)
+            if any(type(mapping) is not dict or any(
+                    type(slot) is not int or slot not in slots for slot in mapping)
+                    for mapping in (readings, statuses, observed)):
+                raise ValueError("invalid_device_request")
+            # Do not accept a connected reading without a valid, matching observation.
+            observed = {slot: identity for slot, identity in observed.items()
+                        if valid_identity(identity) and
+                        (slots[slot] is None or slots[slot] == identity)}
         states = []
         values = []
         for index, binding in bindings:
             reading = readings.get(binding.slot)
             status = statuses.get(binding.slot)
-            if not isinstance(reading, JoystickReading) or type(status) is not str or not (
-                status == "connected" or status.startswith("connected (")
-            ):
+            if (identities is not None and binding.slot not in observed
+                    or not isinstance(reading, JoystickReading) or type(status) is not str or not (
+                        status == "connected" or
+                        (status == "connected (six-axis limit; extra axes unavailable)" if identities is not None
+                         else status.startswith("connected ("))
+                    )):
                 states.append([index, "unavailable"])
                 continue
             if binding.axis is not None:
@@ -171,10 +193,12 @@ class NativeDevices:
                 value = combine_controls(combine_controls(parts) for _, parts in values)
         result = {"value": value, "states": states}
         if identities is not None:
+            complete = all(binding.slot in observed for _, binding in bindings)
             result["identities"] = ([[index, observed[binding.slot]] for index, binding in bindings]
-                                    if all(binding.slot in observed for _, binding in bindings) else [])
+                                    if complete else [])
+            if not complete:
+                self.close()
         return result
-
     def _poll(self, params):
         identified = type(params) is dict and "identities" in params
         _keys(params, "selected", "bindings", "focused", *(("identities",) if identified else ()))
@@ -209,7 +233,7 @@ class NativeDevices:
                 if type(entry) is not list or len(entry) != 2:
                     raise ValueError("invalid_device_request")
                 index = _integer(entry[0], 4, len(SUPPORTED_SOURCES) - 1)
-                if index not in seen or index in identities or (entry[1] is not None and not valid_winmm_identity(entry[1])):
+                if index not in seen or index in identities or (entry[1] is not None and not _identity_validator()(entry[1])):
                     raise ValueError("invalid_device_request")
                 identities[index] = entry[1]
             if list(identities) != sorted(seen):
@@ -231,6 +255,19 @@ class NativeDevices:
     def _test(self, params):
         if type(params) is not dict:
             raise ValueError("invalid_device_request")
+        identified = "identities" in params
+        identities = None
+        if identified:
+            entries = params["identities"]
+            if type(entries) is not list or len(entries) != 1 or type(entries[0]) is not list or len(entries[0]) != 2:
+                raise ValueError("invalid_device_request")
+            index, expected = entries[0]
+            if type(index) is not int or index != params.get("index"):
+                raise ValueError("invalid_device_request")
+            if expected is not None and not _identity_validator()(expected):
+                raise ValueError("invalid_device_request")
+            identities = {index: expected}
+            params = {key: value for key, value in params.items() if key != "identities"}
         calibration = None
         if "axis" in params:
             if "calibration" in params:
@@ -254,7 +291,7 @@ class NativeDevices:
             raise ValueError("invalid_device_request")
         binding = _binding(params["index"], params["slot"], *control, calibration=calibration)
         try:
-            return self._read([binding])
+            return self._read([binding], identities)
         finally:
             self.close()
 

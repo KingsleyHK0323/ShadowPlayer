@@ -1,4 +1,6 @@
 #Requires -Version 7.2
+# OpenAI-Codex_ReturningHomeAZ: classify hosted window and rollback failures without exposing identities.
+# OpenAI-Codex_ReturningHomeAZ: verify the selected persistent source after a missing-source MSI upgrade.
 # OpenAI-Codex
 # OpenAI-Codex_Provider35: Verify Setup-based upgrades and persisted MSI sources without exposing paths.
 # OpenAI-Codex_SourceCode01: Verify both published upgrade baselines for Snapshot v1.1.0.
@@ -1776,6 +1778,11 @@ function Test-InstalledReturningHome {
     )
 
     $script:homeCheckReason = 'prepare'
+    $script:homeWindowFlags = 0
+    $script:homeWindowCount = 0
+    $script:homeMainPresent = $false
+    $script:homeExtraClasses = 0
+    $script:homeExtraFlags = 0
     Assert-NoReparseAncestors -Path $ExecutablePath
     if ((Get-Sha256Hex -Path $ExecutablePath) -cne $ExpectedSha256) {
         throw 'The installed GUI no longer matches the verified payload.'
@@ -1826,6 +1833,52 @@ function Test-InstalledReturningHome {
             if ($process.HasExited) { $script:homeCheckReason = 'process-exited'; throw 'The installed GUI exited before the main window was verified.' }
             $windows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
             $matchingWindows = @($windows | Where-Object { $_.Title -ceq 'ShadowPlayer' })
+            $script:homeWindowFlags = 0
+            $script:homeWindowCount = [int][Math]::Min($windows.Count, 9)
+            $script:homeMainPresent = $false
+            $script:homeExtraClasses = 0
+            $script:homeExtraFlags = 0
+            if ($windows.Count -gt 1) {
+                $mainCandidate = $null
+                if ($matchingWindows.Count -eq 1 -and $matchingWindows[0].Visible -and
+                    -not $matchingWindows[0].HasOwner -and $matchingWindows[0].ClassKind -eq 3 -and
+                    -not $matchingWindows[0].Minimized -and $matchingWindows[0].Width -gt 0 -and
+                    $matchingWindows[0].Height -gt 0) {
+                    $mainCandidate = $matchingWindows[0]
+                    $script:homeMainPresent = $true
+                }
+                # OpenAI-Codex_ReturningHomeAZ: aggregate only fixed Win32 categories.
+                # Bits: visible, owned, dialog, tooltip, other class, unknown class,
+                # no area, empty title, other title, minimized, visibility changed.
+                foreach ($window in $windows) {
+                    if ($window.Visible) { $script:homeWindowFlags = $script:homeWindowFlags -bor 1 }
+                    else { $script:homeWindowFlags = $script:homeWindowFlags -bor 1024 }
+                    if ($window.HasOwner) { $script:homeWindowFlags = $script:homeWindowFlags -bor 2 }
+                    switch ($window.ClassKind) {
+                        1 { $script:homeWindowFlags = $script:homeWindowFlags -bor 4 }
+                        2 { $script:homeWindowFlags = $script:homeWindowFlags -bor 8 }
+                        3 { $script:homeWindowFlags = $script:homeWindowFlags -bor 16 }
+                        default { $script:homeWindowFlags = $script:homeWindowFlags -bor 32 }
+                    }
+                    if ($window.Width -le 0 -or $window.Height -le 0) { $script:homeWindowFlags = $script:homeWindowFlags -bor 64 }
+                    if ([string]::IsNullOrEmpty($window.Title)) { $script:homeWindowFlags = $script:homeWindowFlags -bor 128 }
+                    elseif ($window.Title -cne 'ShadowPlayer') { $script:homeWindowFlags = $script:homeWindowFlags -bor 256 }
+                    if ($window.Minimized) { $script:homeWindowFlags = $script:homeWindowFlags -bor 512 }
+                    # Exclude only the unique metadata-matching main candidate from diagnostics.
+                    # This does not change the required total window count or the capture gate.
+                    if ($null -ne $mainCandidate -and $window.Handle -eq $mainCandidate.Handle) { continue }
+                    if ($window.DiagnosticClass -in @(1,2,4,8,16,32,64,128,256,512)) {
+                        $script:homeExtraClasses = $script:homeExtraClasses -bor $window.DiagnosticClass
+                    } else { $script:homeExtraClasses = $script:homeExtraClasses -bor 1 }
+                    if ($window.HasOwner) { $script:homeExtraFlags = $script:homeExtraFlags -bor 1 }
+                    if ($null -ne $mainCandidate -and $window.OwnerHandle -ne [IntPtr]::Zero -and
+                        $window.OwnerHandle -eq $mainCandidate.Handle) { $script:homeExtraFlags = $script:homeExtraFlags -bor 2 }
+                    if ([string]::IsNullOrEmpty($window.Title)) { $script:homeExtraFlags = $script:homeExtraFlags -bor 4 }
+                    if ($window.Width -le 0 -or $window.Height -le 0) { $script:homeExtraFlags = $script:homeExtraFlags -bor 8 }
+                    if ($window.Visible) { $script:homeExtraFlags = $script:homeExtraFlags -bor 16 }
+                    if ($window.Minimized) { $script:homeExtraFlags = $script:homeExtraFlags -bor 32 }
+                }
+            }
             if ($matchingWindows.Count -gt 1) {
                 $script:homeCheckReason = 'multiple-matching'
                 throw 'The installed main window was ambiguous.'
@@ -1834,6 +1887,9 @@ function Test-InstalledReturningHome {
             if ($windows.Count -eq 0) { $script:homeCheckReason = 'no-window' }
             elseif ($windows.Count -ne 1) { $script:homeCheckReason = 'multiple-windows' }
             elseif ($matchingWindows.Count -ne 1) { $script:homeCheckReason = 'other-title' }
+            elseif (-not $matchingWindows[0].Visible) { $script:homeCheckReason = 'visibility-changed' }
+            elseif ($matchingWindows[0].HasOwner) { $script:homeCheckReason = 'owned-window' }
+            elseif ($matchingWindows[0].ClassKind -ne 3) { $script:homeCheckReason = 'window-class' }
             elseif ($matchingWindows[0].Minimized) { $script:homeCheckReason = 'minimized' }
             elseif ($matchingWindows[0].Width -le 0 -or $matchingWindows[0].Height -le 0) { $script:homeCheckReason = 'no-size' }
             else {
@@ -1906,6 +1962,7 @@ function Test-InstalledReturningHome {
             $idleWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
             if ($idleWindows.Count -ne 1 -or $idleWindows[0].Handle -ne $homeHandle -or
                 $idleWindows[0].Title -cne 'ShadowPlayer' -or $idleWindows[0].Minimized -or
+                -not $idleWindows[0].Visible -or $idleWindows[0].HasOwner -or $idleWindows[0].ClassKind -ne 3 -or
                 $null -eq [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($homeHandle, $processId, 'ShadowPlayer', 1500) -or
                 -not [ShadowPlayerFirstRunUi.NativeWindow]::IsResponsive($homeHandle, $processId, 3000)) {
                 throw 'The verified installed home window changed during idle sampling.'
@@ -1945,6 +2002,7 @@ function Test-InstalledReturningHome {
         $confirmedWindows = @([ShadowPlayerFirstRunUi.NativeWindow]::GetVisibleOwnedWindows($processId))
         if ($confirmedWindows.Count -ne 1 -or $confirmedWindows[0].Handle -ne $homeHandle -or
             $confirmedWindows[0].Title -cne 'ShadowPlayer' -or $confirmedWindows[0].Minimized -or
+            -not $confirmedWindows[0].Visible -or $confirmedWindows[0].HasOwner -or $confirmedWindows[0].ClassKind -ne 3 -or
             $null -eq [ShadowPlayerFirstRunUi.NativeClientProof]::Capture($homeHandle, $processId, 'ShadowPlayer', 1500)) {
             throw 'The verified installed main window did not accept its close request.'
         }
@@ -2018,7 +2076,7 @@ function Test-HostedSetupSourceEvidence {
 }
 
 function Get-InstallerReturnCode {
-    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory, [switch]$TrackFreshRefusal, [switch]$CaptureSetupCheck)
+    param([Parameter(Mandatory = $true)][string]$Executable, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory, [switch]$TrackFreshRefusal, [switch]$CaptureSetupCheck, [switch]$TrackRollback)
     if ($CaptureSetupCheck) {
         if ($Arguments.Count -ne 1 -or $Arguments[0] -cne '--ci-silent') { throw 'Invalid setup check request.' }
         if (-not [ShadowPlayerBeta.SetupCheckSink]::VerifySynthetic()) { throw 'setup check parser self-check failed' }
@@ -2039,6 +2097,11 @@ function Get-InstallerReturnCode {
     try {
         if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process start' }
         if (-not $process.Start()) { throw 'process start failed' }
+        if ($TrackRollback) {
+            $script:rollbackProof.ChildStarted = $true
+            if ($script:rollbackProof.Attempt -ceq 'rollback') { [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=setup-started') }
+            else { [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=modified-setup-started') }
+        }
         if ($TrackFreshRefusal) { $script:freshRefusalPhase = 'fixture process wait' }
         [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $setupSink = $null
@@ -2052,6 +2115,16 @@ function Get-InstallerReturnCode {
             try { $process.Kill($true) } catch { }
 
             throw 'process timed out after 180 seconds'
+        }
+        if ($TrackRollback) {
+            $script:rollbackProof.ExitCode = [int]$process.ExitCode
+            $script:rollbackProof.SetupReturned = $true
+            # Only fixed stages and allowlisted exit codes may reach the hosted console.
+            $exitCategory = if ($script:rollbackProof.ExitCode -in @(0,2,1602,1603,3010)) {
+                $script:rollbackProof.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture)
+            } else { 'other' }
+            if ($script:rollbackProof.Attempt -ceq 'rollback') { [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=setup-returned exit=' + $exitCategory) }
+            else { [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=modified-setup-returned exit=' + $exitCategory) }
         }
         if ($CaptureSetupCheck) {
             if (-not $setupRead.Wait(5000)) { throw 'setup check output timed out' }
@@ -2846,6 +2919,10 @@ namespace ShadowPlayerFirstRunUi {
         public int Height { get; set; }
         public bool Visible { get; set; }
         public bool Minimized { get; set; }
+        public bool HasOwner { get; set; }
+        public int ClassKind { get; set; }
+        public IntPtr OwnerHandle { get; set; }
+        public int DiagnosticClass { get; set; }
     }
 
     public static class NativeWindow {
@@ -2906,6 +2983,31 @@ namespace ShadowPlayerFirstRunUi {
         private const uint WmClose = 0x0010;
         private const uint SmtoAbortIfHung = 0x0002;
 
+        // OpenAI-Codex_ReturningHomeAZ: return fixed categories without exposing class names.
+        // Diagnostic bits: unknown, IME, MSCTF, tooltip, dialog, console, CIC, winit, window class, other.
+        private static int GetClassKind(IntPtr hWnd, out int diagnosticClass) {
+            diagnosticClass = 1;
+            var name = new StringBuilder(256);
+            int length = GetClassName(hWnd, name, name.Capacity);
+            if (length <= 0) return 0;
+            string value = name.ToString();
+            if (length < name.Capacity - 1) {
+                if (String.Equals(value, "IME", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 2;
+                else if (String.Equals(value, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 4;
+                else if (String.Equals(value, "tooltips_class32", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 8;
+                else if (String.Equals(value, "#32770", StringComparison.Ordinal)) diagnosticClass = 16;
+                else if (String.Equals(value, "ConsoleWindowClass", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 32;
+                else if (String.Equals(value, "CicMarshalWnd", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 64;
+                else if (String.Equals(value, "winit", StringComparison.OrdinalIgnoreCase) ||
+                         String.Equals(value, "WinitWindowClass", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 128;
+                else if (String.Equals(value, "Window Class", StringComparison.OrdinalIgnoreCase)) diagnosticClass = 256;
+                else diagnosticClass = 512;
+            }
+            if (String.Equals(value, "#32770", StringComparison.Ordinal)) return 1;
+            if (String.Equals(value, "tooltips_class32", StringComparison.OrdinalIgnoreCase)) return 2;
+            return 3;
+        }
+
         public static WindowSnapshot[] GetVisibleOwnedWindows(uint targetProcessId) {
             var results = new List<WindowSnapshot>();
             EnumWindowsCallback callback = delegate(IntPtr hWnd, IntPtr lParam) {
@@ -2918,14 +3020,21 @@ namespace ShadowPlayerFirstRunUi {
                 GetWindowText(hWnd, title, title.Capacity);
                 RECT rect;
                 bool hasRect = GetWindowRect(hWnd, out rect);
+                IntPtr owner = GetWindow(hWnd, 4);
+                int diagnosticClass;
+                int classKind = GetClassKind(hWnd, out diagnosticClass);
                 results.Add(new WindowSnapshot {
                     Handle = hWnd,
                     ProcessId = processId,
                     Title = title.ToString(),
                     Width = hasRect ? rect.Right - rect.Left : 0,
                     Height = hasRect ? rect.Bottom - rect.Top : 0,
-                    Visible = true,
-                    Minimized = IsIconic(hWnd)
+                    Visible = IsWindowVisible(hWnd),
+                    Minimized = IsIconic(hWnd),
+                    HasOwner = owner != IntPtr.Zero,
+                    OwnerHandle = owner,
+                    ClassKind = classKind,
+                    DiagnosticClass = diagnosticClass
                 });
                 return true;
             };
@@ -4011,6 +4120,16 @@ $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGui
 $previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
 $script:homeCheckReason = $null
+$script:homeWindowFlags = 0
+$script:homeWindowCount = 0
+$script:homeMainPresent = $false
+$script:homeExtraClasses = 0
+$script:homeExtraFlags = 0
+$script:rollbackProof = @{
+    Stage = 'preflight'; Attempt = 'rollback'; LeaseOpened = $false; ChildStarted = $false
+    SetupReturned = $false; ExitCode = $null; RollbackVerified = $false
+    RestoreStarted = $false; RestoreCompleted = $false
+}
 $consentRefusalDiagnostic = $null
 $cleanupFailure = $null
 $failureStage = $null
@@ -4035,6 +4154,7 @@ $missingSourceCopy = $null
 $missingSourceArchive = $null
 
 try {
+    if ($isRollbackScenario) { $script:rollbackProof.Stage = 'baseline-install' }
     if ($isUpgradeScenario) {
         $baselineInstallPath = $previousMsiCanonicalPath
         $baselineWorkingDirectory = $runnerTemp
@@ -4200,6 +4320,7 @@ try {
     if ($isRollbackScenario) {
         # OpenAI-Codex_SourceCode03: a read lease on the test-owned executable can force an
         # installer failure without changing either MSI or adding a product test hook.
+        $script:rollbackProof.Stage = 'baseline-proof'
         $currentStep = 'rollback baseline payload and cache check'
         $oldPayload = @(Get-InstalledPayloadMapFromMsi -MsiPath $previousMsiCanonicalPath -TemporaryRoot $runnerTemp)
         Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $oldPayload
@@ -4215,16 +4336,22 @@ try {
         }
         $priorNames = @($priorLogs | ForEach-Object { $_.Name })
         Assert-NoReparseAncestors -Path $guiPath
+        $script:rollbackProof.Stage = 'lease-open'
+        [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=lease-opening')
         $lease = [IO.File]::Open($guiPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $script:rollbackProof.LeaseOpened = $true
         try {
+            [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=lease-opened')
+            $script:rollbackProof.Stage = 'setup-attempt'
             $currentStep = 'candidate Setup rollback attempt'
-            $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp
+            $installReturnCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp -TrackRollback
             if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
         }
         finally { $lease.Dispose() }
         if ($installReturnCode -ne 1603 -or $installedByThisTest) {
             throw 'The locked baseline did not produce a failed candidate installation.'
         }
+        $script:rollbackProof.Stage = 'rollback-evidence'
         $currentStep = 'rollback evidence check'
         Assert-NoReparseAncestors -Path $logRoot
         $newLogs = @(Get-ChildItem -LiteralPath $logRoot -Filter 'Setup-*.msi.log' -File -Force | Where-Object { $_.Name -cnotin $priorNames })
@@ -4244,6 +4371,9 @@ try {
             $diagnostic -notmatch '^firstFailureAction=(?!NOT_FOUND)[A-Za-z][A-Za-z0-9_]*;') {
             throw 'The failed candidate did not prove a Windows Installer rollback.'
         }
+        $script:rollbackProof.RollbackVerified = $true
+        [Console]::WriteLine('SHADOWPLAYER_ROLLBACK_STAGE=evidence-verified')
+        $script:rollbackProof.Stage = 'restored-proof'
         $currentStep = 'restored baseline identity and payload check'
         Assert-GuardedProductAbsent -ProductCode $productCode
         Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
@@ -4256,11 +4386,13 @@ try {
         Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $oldPayload
         Assert-Shortcut -ShortcutPath $shortcutPath -ExpectedTarget $guiPath -ExpectedDescription 'ShadowPlayer'
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        $script:rollbackProof.Stage = 'restored-self-check'
         $currentStep = 'restored baseline executable self-check'
         $selfCheckExitCode = Get-InstallerReturnCode -Executable $guiPath -Arguments @('--self-check') -WorkingDirectory $runnerTemp
         if ($selfCheckExitCode -ne 0) { throw 'The restored baseline self-check failed.' }
         Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
         # OpenAI-Codex_RejectModifiedBaseline: this runs only after a proven hosted rollback.
+        $script:rollbackProof.Stage = 'modified-fixture'
         $currentStep = 'modified baseline refusal fixture'
         Assert-HostedCandidateTestEnvironment
         if ($Scenario -cne 'v110-rollback' -or $Kind -cne 'exe' -or $baselineVersion -cne '1.1.0' -or
@@ -4366,9 +4498,15 @@ try {
                 $replacementProof.Sha256 -ceq $originalProof.Sha256) {
                 throw 'The synthetic non-executable replacement was not verified.'
             }
+            $script:rollbackProof.Stage = 'modified-setup'
+            $script:rollbackProof.Attempt = 'modified'
+            $script:rollbackProof.LeaseOpened = $false
+            $script:rollbackProof.ChildStarted = $false
+            $script:rollbackProof.SetupReturned = $false
+            $script:rollbackProof.ExitCode = $null
             $currentStep = 'modified baseline Setup refusal'
             if ((Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant()) { throw 'The hosted candidate Setup changed.' }
-            $refusalCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp
+            $refusalCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent','--backup-confirmed') -WorkingDirectory $runnerTemp -TrackRollback
             if ($refusalCode -ne 2) {
                 if ((Get-ProductState -ProductCode $productCode) -ne -1) { $installedByThisTest = $true }
                 throw 'The modified baseline was not refused with SetupFailure before MSI execution.'
@@ -4387,6 +4525,7 @@ try {
         }
         finally {
             if ($originalMoved) {
+                $script:rollbackProof.RestoreStarted = $true
                 # Move only the exact zero-filled file created above. Never overwrite an unknown occupant.
                 if (Test-Path -LiteralPath $guiPath) {
                     if ([string]::IsNullOrEmpty($replacementIdentity)) { throw 'Unknown executable occupant; the original remains isolated.' }
@@ -4408,8 +4547,10 @@ try {
                 $restored = Get-HostedBaselineFileProof -Path $guiPath
                 if ($restored.Identity -cne $originalProof.Identity -or $restored.Length -ne $originalProof.Length -or
                     $restored.Sha256 -cne $originalProof.Sha256) { throw 'The restored original failed its byte proof.' }
+                $script:rollbackProof.RestoreCompleted = $true
             }
         }
+        $script:rollbackProof.Stage = 'modified-restored-proof'
         $currentStep = 'modified baseline restored state check'
         $backupAfter = Get-HostedBaselineFileProof -Path $backup
         if ($backupAfter.Identity -cne $backupProof.Identity -or $backupAfter.Sha256 -cne $originalProof.Sha256) {
@@ -4605,7 +4746,21 @@ try {
     }
 
     $currentStep = 'unexpected persisted legacy MSI source check'
+    if ($isMissingSourceScenario -and $Kind -ceq 'msi') {
+        # The registered isolated source must remain missing even after preflight recovery.
+        Assert-NoReparseAncestors -Path $missingSourceCopy.Path
+        if (Test-Path -LiteralPath $missingSourceCopy.Path) { throw 'The isolated baseline source reappeared.' }
+        Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive -FileName $baseline.MsiName `
+            -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+    }
     foreach ($publishedBaseline in $publishedBaselines.Values) {
+        if ($isMissingSourceScenario -and $Kind -ceq 'msi' -and $publishedBaseline.ProductCode -ceq $baseline.ProductCode) {
+            # Only the selected baseline may be recovered into the fixed source cache.
+            $recoveredSource = Get-PersistedInstallerSourceDirectory -Sha256 $baseline.MsiSha256
+            Assert-InstallerSourcePackage -SourceDirectory $recoveredSource -FileName $baseline.MsiName `
+                -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+            continue
+        }
         if ($isUpgradeScenario -and $publishedBaseline.ProductCode -ceq $baseline.ProductCode -and
             ($Kind -eq 'exe' -or ($is110Scenario -and $isSetupUpgradeScenario))) {
             if ($is110Scenario -and $isSetupUpgradeScenario) {
@@ -4796,10 +4951,40 @@ catch {
     }
     if ($failureStage -ceq 'installed returning-visitor main window check' -and
         $script:homeCheckReason -cin @('prepare','process-exited','no-window','multiple-matching',
-            'multiple-windows','other-title','minimized','no-size','not-responsive','capture-error',
+            'multiple-windows','other-title','visibility-changed','owned-window','window-class','minimized','no-size','not-responsive','capture-error',
             'capture-identity','capture-size','capture-dc','capture-bitmap','capture-select','capture-print',
             'capture-pixels','capture-changed','repeat-pending','repeat-window-changed')) {
         $failure += " Home check reason=$script:homeCheckReason."
+        if ($script:homeCheckReason -cin @('multiple-windows','multiple-matching') -and
+            $script:homeWindowFlags -is [int] -and $script:homeWindowFlags -ge 0 -and $script:homeWindowFlags -le 2047) {
+            $failure += ' Window flags=' + $script:homeWindowFlags.ToString('X3', [Globalization.CultureInfo]::InvariantCulture) + '.'
+            # OpenAI-Codex_ReturningHomeAZ: count 9 means nine or more; main is metadata-only.
+            # Extra flags: owner, main owner, empty title, no area, visible, minimized.
+            if ($script:homeWindowCount -is [int] -and $script:homeWindowCount -ge 0 -and $script:homeWindowCount -le 9 -and
+                $script:homeMainPresent -is [bool] -and
+                $script:homeExtraClasses -is [int] -and $script:homeExtraClasses -ge 0 -and $script:homeExtraClasses -le 1023 -and
+                $script:homeExtraFlags -is [int] -and $script:homeExtraFlags -ge 0 -and $script:homeExtraFlags -le 63) {
+                $mainBit = if ($script:homeMainPresent) { 1 } else { 0 }
+                $invariant = [Globalization.CultureInfo]::InvariantCulture
+                $failure += ' Window count=' + $script:homeWindowCount.ToString($invariant) + ' main=' + $mainBit.ToString($invariant) +
+                    ' extra-classes=' + $script:homeExtraClasses.ToString('X3', $invariant) + ' extra-flags=' + $script:homeExtraFlags.ToString('X2', $invariant) + '.'
+            }
+        }
+    }
+    # OpenAI-Codex_ReturningHomeAZ: report only fixed rollback stages and typed state.
+    if ($isRollbackScenario -and $script:rollbackProof.Stage -cin @('preflight','baseline-install','baseline-proof',
+        'lease-open','setup-attempt','rollback-evidence','restored-proof','restored-self-check','modified-fixture',
+        'modified-setup','modified-restored-proof') -and $script:rollbackProof.Attempt -cin @('rollback','modified')) {
+        $proof = $script:rollbackProof
+        $failure += " Rollback stage=$($proof.Stage) attempt=$($proof.Attempt)"
+        foreach ($key in @('LeaseOpened','ChildStarted','SetupReturned','RollbackVerified','RestoreStarted','RestoreCompleted')) {
+            $value = if ($proof[$key] -eq $true) { 1 } else { 0 }
+            $failure += " $key=$value"
+        }
+        if ($proof.ExitCode -is [int]) {
+            $failure += ' exit=' + $proof.ExitCode.ToString([Globalization.CultureInfo]::InvariantCulture)
+        }
+        $failure += '.'
     }
     if ($failureStage -ceq 'unconfirmed upgrade refusal' -and $null -ne $consentRefusalDiagnostic) {
         $invariant = [Globalization.CultureInfo]::InvariantCulture
@@ -4861,6 +5046,16 @@ finally {
                     [string]::IsNullOrWhiteSpace($missingSourceArchive)) { throw 'The pinned baseline input or archive changed.' }
                 Assert-InstallerSourcePackage -SourceDirectory $missingSourceArchive -FileName $baseline.MsiName `
                     -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+                if ($Kind -ceq 'msi') {
+                    Assert-NoReparseAncestors -Path $missingSourceCopy.Path
+                    if (Test-Path -LiteralPath $missingSourceCopy.Path) { throw 'The isolated baseline source reappeared.' }
+                    $recoveredSource = Get-PersistedInstallerSourceDirectory -Sha256 $baseline.MsiSha256
+                    Assert-InstallerSourcePackage -SourceDirectory $recoveredSource -FileName $baseline.MsiName `
+                        -ExpectedSha256 $baseline.MsiSha256 -ExpectedLength $baseline.MsiLength
+                    foreach ($otherBaseline in $publishedBaselines.Values) {
+                        if ($otherBaseline.ProductCode -cne $baseline.ProductCode) { Assert-LegacyInstallerSourceAbsent -Baseline $otherBaseline }
+                    }
+                }
             }
         }
         catch {

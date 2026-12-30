@@ -368,6 +368,8 @@ jobs:
           } finally { $env:SLINT_SCALE_FACTOR = $previousScale }
 
       - name: Verify layout at each Linux scale
+        # OpenAI-Codex_NativeIsolationAZ
+        id: linux_layout
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         env:
@@ -444,7 +446,7 @@ jobs:
           timeout --signal=TERM --kill-after=5s 215s bash .github/desktop/run_native_sway.sh
 
       - name: Verify Studio layout at each Linux scale
-        if: ${{ runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.linux_layout.outcome == 'success' }}
         shell: bash
         env:
           SLINT_BACKEND: winit-software
@@ -501,6 +503,19 @@ jobs:
                    "form-language-unchanged",
                    # OpenAI-Codex_AnnotationCodesAU
                    "annotation-scale", "annotation-size", "annotation-snapshot", "annotation-visible",
+                   # OpenAI-Codex_NativeIsolationAZ: fixed annotation and correction failures.
+                   "annotation-authorization", "annotation-catalog", "annotation-compose", "annotation-context",
+                   "annotation-evidence-time", "annotation-moment-action", "annotation-moment-row", "annotation-moment-time",
+                   "annotation-owner", "annotation-save-action", "annotation-save-time", "annotation-selection",
+                   "annotation-tab-action", "annotation-tab-time", "correction-backtab", "correction-cancel-action",
+                   "correction-cancel-evidence", "correction-cancel-focus", "correction-cancel-state", "correction-cancel-time",
+                   "correction-draft", "correction-escape-action", "correction-escape-draft", "correction-escape-evidence",
+                   "correction-escape-focus", "correction-escape-time", "correction-open-action", "correction-open-draft",
+                   "correction-open-evidence", "correction-open-focus", "correction-open-state", "correction-open-time",
+                   "correction-row-action", "correction-row-focus", "correction-row-state", "correction-row-unexpected",
+                   "correction-save-action", "correction-save-evidence", "correction-save-focus", "correction-save-pending-action",
+                   "correction-save-state", "correction-save-time", "correction-tab", "correction-trigger-action",
+                   "correction-trigger-evidence", "correction-trigger-focus", "correction-trigger-state",
                    # OpenAI-Codex_ShortCodesAM
                    "short-area", "short-draft-resize", "short-files-action",
                    "short-files-backup", "short-files-close", "short-files-destination",
@@ -607,6 +622,19 @@ jobs:
                    "form-language-unchanged",
                    # OpenAI-Codex_AnnotationCodesAU
                    "annotation-scale", "annotation-size", "annotation-snapshot", "annotation-visible",
+                   # OpenAI-Codex_NativeIsolationAZ: fixed annotation and correction failures.
+                   "annotation-authorization", "annotation-catalog", "annotation-compose", "annotation-context",
+                   "annotation-evidence-time", "annotation-moment-action", "annotation-moment-row", "annotation-moment-time",
+                   "annotation-owner", "annotation-save-action", "annotation-save-time", "annotation-selection",
+                   "annotation-tab-action", "annotation-tab-time", "correction-backtab", "correction-cancel-action",
+                   "correction-cancel-evidence", "correction-cancel-focus", "correction-cancel-state", "correction-cancel-time",
+                   "correction-draft", "correction-escape-action", "correction-escape-draft", "correction-escape-evidence",
+                   "correction-escape-focus", "correction-escape-time", "correction-open-action", "correction-open-draft",
+                   "correction-open-evidence", "correction-open-focus", "correction-open-state", "correction-open-time",
+                   "correction-row-action", "correction-row-focus", "correction-row-state", "correction-row-unexpected",
+                   "correction-save-action", "correction-save-evidence", "correction-save-focus", "correction-save-pending-action",
+                   "correction-save-state", "correction-save-time", "correction-tab", "correction-trigger-action",
+                   "correction-trigger-evidence", "correction-trigger-focus", "correction-trigger-state",
                    # OpenAI-Codex_ShortCodesAM
                    "short-area", "short-draft-resize", "short-files-action",
                    "short-files-backup", "short-files-close", "short-files-destination",

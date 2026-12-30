@@ -2,6 +2,15 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Consolidate the three predecessor MSIs in the standalone MSI preflight and avoid duplicate Setup resources. Require consent and verified missing-source recovery for direct MSI use. Standard-account upgrade acceptance remains pending. <!-- OpenAI-Codex_docs_as -->
+
+- Specify standard-user permission for the candidate preference reset. Add a disposable Windows hosted standard-account scenario for cancellation, stale confirmation, renewed review, reset, reopening and removal with synthetic workspace and export preservation.
+- Cross-check the selected controller slot during manual probes and Teach using Windows in-memory product and capability data or the current Linux connection node. Require rebinding when identity cannot be verified or changes. These checks do not establish a unique physical serial number. <!-- OpenAI-Codex_docs_as -->
+
+- Offer nine trace starts in the authorized first-frame crop, with the center as default. Keep tracking local and stop on unreliable evidence.
+- Show timing for current verified, locally confirmed or corrected annotations. Keep older reviews available without treating annotation times as measured inputs.
+- Separate language selection from keyboard focus and define a hosted Tab/Enter first journey through Teach, training and imitation. <!-- OpenAI-Codex_docs_as -->
+
 - Define a separate hosted headless Sway probe for six Slint pages, focus, window size and content visibility on Winit Wayland and XWayland at 125% and 150%. Keep the existing Tk XWayland check separate.
 - Limit duplicate manual video annotation checks to the same evidence and complete input mapping. New authorization creates new evidence, so old receipts cannot be reused. <!-- OpenAI-Codex_docs_as -->
 

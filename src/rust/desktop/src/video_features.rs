@@ -5,6 +5,7 @@
 //! OpenAI-Codex_SceneCueTestAA
 //! OpenAI-Codex_AreaCueAI
 //! OpenAI-Codex_PreviewTypeAO
+//! OpenAI-Codex_TraceOriginAZ
 
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +176,14 @@ pub struct MaskedPreview {
 /// Local texture displacement from the first authorized frame. Never serialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CenterTrace {
+    /// Row-major origin in the authorized crop, from 0 through 8.
+    pub anchor: u8,
     pub first_ms: u64, pub at_ms: u64, pub frames: u32, pub dx_px: i32, pub dy_px: i32,
+}
+
+// OpenAI-Codex_TraceOriginAZ: The 4×4 texture starts at one of nine grid positions.
+pub(super) fn trace_anchor_position(anchor: u8) -> Option<(i32, i32)> {
+    (anchor < 9).then(|| (3 + i32::from(anchor % 3) * 3, 3 + i32::from(anchor / 3) * 3))
 }
 
 impl CenterTrace {
@@ -184,12 +192,13 @@ impl CenterTrace {
         if rect.w < 64 || rect.h < 64 || self.at_ms != at_ms || self.first_ms != first_ms
             || !(3..=18000).contains(&self.frames) || cw == 0 || ch == 0 { return false; }
         let Some(elapsed) = self.at_ms.checked_sub(self.first_ms) else { return false; };
+        let Some((origin_x, origin_y)) = trace_anchor_position(self.anchor) else { return false; };
         let steps = u64::from(self.frames - 1);
         if elapsed < steps || elapsed > steps * 250 { return false; }
         let (dx, dy) = (i64::from(self.dx_px), i64::from(self.dy_px));
         if dx % cw != 0 || dy % ch != 0 { return false; }
         let (x, y) = (dx / cw, dy / ch);
-        (2..=10).contains(&(6 + x)) && (2..=10).contains(&(6 + y))
+        (2..=10).contains(&(i64::from(origin_x) + x)) && (2..=10).contains(&(i64::from(origin_y) + y))
             && x.unsigned_abs() <= steps * 2 && y.unsigned_abs() <= steps * 2
     }
 }
@@ -284,7 +293,7 @@ impl FeatureExtractor {
     pub fn push(&mut self, at_ms: u64, rgb: Vec<u8>, source: (u32, u32),
         rect: Rect, masks: &[Rect], preview: bool) -> Result<FeatureFrame, &'static str>
     {
-        self.push_inner(at_ms, rgb, source, rect, masks, preview, None)
+        self.push_inner(at_ms, rgb, source, rect, masks, preview, None, 4)
     }
 
     /// The host must supply fresh epochs for the currently authorized clip and
@@ -292,11 +301,23 @@ impl FeatureExtractor {
     pub fn push_scoped(&mut self, at_ms: u64, rgb: Vec<u8>, source: (u32, u32),
         rect: Rect, masks: &[Rect], preview: bool, scope: RegionScope) -> Result<FeatureFrame, &'static str>
     {
-        self.push_inner(at_ms, rgb, source, rect, masks, preview, Some(scope))
+        self.push_scoped_at(at_ms, rgb, source, rect, masks, preview, scope, 4)
+    }
+
+    /// Select the initial texture only within the authorized crop. A change ends tracing.
+    pub fn push_scoped_at(&mut self, at_ms: u64, rgb: Vec<u8>, source: (u32, u32),
+        rect: Rect, masks: &[Rect], preview: bool, scope: RegionScope, anchor: u8) -> Result<FeatureFrame, &'static str>
+    {
+        if trace_anchor_position(anchor).is_none() {
+            self.trace_blocked = true;
+            self.clear_observations();
+            return Err("invalid_frame");
+        }
+        self.push_inner(at_ms, rgb, source, rect, masks, preview, Some(scope), anchor)
     }
 
     fn push_inner(&mut self, at_ms: u64, mut rgb: Vec<u8>, source: (u32, u32),
-        rect: Rect, masks: &[Rect], preview: bool, scope: Option<RegionScope>) -> Result<FeatureFrame, &'static str>
+        rect: Rect, masks: &[Rect], preview: bool, scope: Option<RegionScope>, anchor: u8) -> Result<FeatureFrame, &'static str>
     {
         if preview || scope.is_none() { self.trace_blocked = true; }
         if scope.is_some_and(|s| s.session == 0 || s.authorization == 0) {
@@ -394,7 +415,7 @@ impl FeatureExtractor {
             Some(MaskedPreview { width, height, rgb: pixels })
         } else { None };
         let (region_cue, patches, center_trace) = match (region_grid, scope) {
-            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope, preview.is_none() && !self.trace_blocked),
+            (Some(grid), Some(scope)) => self.region.push(grid, at_ms, source, rect, masks, scope, preview.is_none() && !self.trace_blocked, anchor),
             _ => { self.region.clear(); (None, PatchCues::default(), None) }
         };
         self.previous = Some(luma);

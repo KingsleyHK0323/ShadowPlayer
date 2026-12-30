@@ -6,7 +6,7 @@ OpenAI-Codex_NativeSwayQAAY
 import contextlib
 import importlib.util
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import unittest
 from unittest import mock
 
@@ -113,7 +113,8 @@ class NativeSwayContractTests(unittest.TestCase):
         env.update(WAYLAND_DISPLAY="wayland-1", DISPLAY=":4", WAYLAND_SOCKET="9",
                    XAUTHORITY="synthetic", SLINT_SCALE_FACTOR="2", WINIT_X11_SCALE_FACTOR="2",
                    GITHUB_ACTIONS="wrong", RUNNER_ENVIRONMENT="wrong", RUNNER_OS="wrong",
-                   SHADOWPLAYER_HEADLESS_SHELL="wrong", SWAYSOCK="synthetic")
+                   SHADOWPLAYER_HEADLESS_SHELL="wrong", SWAYSOCK="synthetic",
+                   DBUS_SESSION_BUS_ADDRESS="foreign", DBUS_SYSTEM_BUS_ADDRESS="foreign")
         with mock.patch.dict(verify.os.environ, env, clear=True):
             wayland = verify.child_env("wayland", ":4")
             x11 = verify.child_env("xwayland", ":4")
@@ -121,7 +122,8 @@ class NativeSwayContractTests(unittest.TestCase):
         self.assertNotIn("WAYLAND_DISPLAY", x11)
         self.assertEqual(x11["DISPLAY"], ":4")
         for child in (wayland, x11):
-            for key in ("WAYLAND_SOCKET", "XAUTHORITY", "SLINT_SCALE_FACTOR", "WINIT_X11_SCALE_FACTOR", "SWAYSOCK"):
+            for key in ("WAYLAND_SOCKET", "XAUTHORITY", "SLINT_SCALE_FACTOR", "WINIT_X11_SCALE_FACTOR", "SWAYSOCK",
+                        "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"):
                 self.assertNotIn(key, child)
             self.assertEqual({key: child[key] for key in (
                 "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "SHADOWPLAYER_HEADLESS_SHELL"
@@ -165,6 +167,81 @@ class NativeSwayContractTests(unittest.TestCase):
             self.refused("probe_output", verify.probe_result, raw, 1, "wayland", 125, (1536, 864))
         self.refused("probe_output", verify.probe_result, b"SLINT_SHELL_FAIL timeout\n", 2,
                      "wayland", 125, (1536, 864))
+
+    def test_probe_bus_address_and_environment_are_isolated(self):
+        self.assertEqual(verify.probe_bus_address(PurePosixPath("/hosted/work/probe-bus-123/bus")),
+                         "unix:path=/hosted/work/probe-bus-123/bus")
+        for path in ("/a/../bus", "/a&b/bus", "/a b/bus", "/" + "a" * 108):
+            self.refused("bus_path", verify.probe_bus_address, PurePosixPath(path))
+        original = {"HOME": "synthetic"}
+        with mock.patch.object(verify, "child_env", return_value=original):
+            env = verify.probe_environment("wayland", ":4", "unix:path=/synthetic/bus")
+        self.assertEqual(original, {"HOME": "synthetic"})
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/synthetic/bus")
+        with mock.patch.object(verify, "child_env", return_value={"DBUS_SESSION_BUS_ADDRESS": "foreign"}):
+            self.refused("bus_environment", verify.probe_environment, "wayland", ":4", "synthetic")
+
+    def test_probe_daemon_reaps_on_exception_and_timeout(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = [verify.subprocess.TimeoutExpired("synthetic", 2), 0]
+        with mock.patch.object(verify.os, "set_blocking", create=True), \
+             mock.patch.object(verify.os, "read", side_effect=BlockingIOError), \
+             mock.patch.object(verify.subprocess, "Popen", return_value=child) as start:
+            with self.assertRaisesRegex(ValueError, "synthetic"):
+                with verify.probe_daemon(Path("config"), Path("private")) as process:
+                    self.assertIs(process, child)
+                    raise ValueError("synthetic")
+        child.terminate.assert_called_once()
+        child.kill.assert_called_once()
+        child.stderr.close.assert_called_once()
+        self.assertEqual(child.wait.call_count, 2)
+        self.assertEqual(start.call_args.kwargs["env"], {"LANG": "C", "LC_ALL": "C"})
+        self.assertFalse(start.call_args.kwargs["shell"])
+        with mock.patch.object(verify.subprocess, "Popen", side_effect=OSError("private")):
+            with self.assertRaises(verify.Failure) as caught:
+                with verify.probe_daemon(Path("config"), Path("private")):
+                    self.fail("unexpected start")
+            self.assertEqual(caught.exception.code, "bus_start")
+
+    def test_probe_bus_rejects_timeout_and_wrong_peer(self):
+        child, path, sock = mock.Mock(), mock.Mock(), mock.Mock()
+        child.pid, child.poll.return_value = 42, None
+        with mock.patch.object(verify, "check_bus_stderr"), \
+             mock.patch.object(verify.time, "monotonic", return_value=10):
+            self.refused("bus_start", verify.wait_probe_bus, child, path, 9)
+        path.lstat.return_value = mock.Mock(st_mode=verify.stat.S_IFSOCK | 0o600, st_uid=7)
+        with mock.patch.object(verify, "check_bus_stderr"), \
+             mock.patch.object(verify.os, "getuid", return_value=7, create=True), \
+             mock.patch.object(verify, "peer_socket", return_value=(sock, 43)), \
+             mock.patch.object(verify, "process_identity") as identity:
+            self.refused("bus_peer", verify.wait_probe_bus, child, path, verify.time.monotonic() + 5)
+        sock.close.assert_called_once()
+        identity.assert_not_called()
+
+    def test_bus_stderr_is_never_accepted(self):
+        child = mock.Mock()
+        with mock.patch.object(verify.os, "read", return_value=b"private /path"):
+            self.refused("bus_stderr", verify.check_bus_stderr, child)
+        with mock.patch.object(verify.os, "read", side_effect=BlockingIOError):
+            verify.check_bus_stderr(child)
+
+    def test_stderr_has_only_fixed_case_categories(self):
+        for backend, scale, case in (("wayland", 125, "wl125"), ("xwayland", 150, "xl150")):
+            for prefix, category in ((b"Failed to connect to D-Bus: /private", "dbus"),
+                                     (b"AT-SPI: private", "accessibility"), (b"Vulkan /private", "graphics"),
+                                     (b"XKB: private", "xkb"), (b"Wayland: private", "wayland"),
+                                     (b"Fontconfig /private", "font"), (b"error while loading shared libraries", "loader"),
+                                     (b"thread 'main' panicked at /private", "panic"),
+                                     (b"failed to bind /private", "binding"), (b"error: private", "runtime"),
+                                     (b"secret /private dbus", "other")):
+                code = verify.stderr_code(prefix, backend, scale)
+                self.assertEqual(code, "stderr-" + case + "-" + category)
+                self.assertIn(code, verify._CODES)
+                self.assertLessEqual(len(code), 60)
+        self.assertEqual(verify.stderr_code(b"x" * verify._STDERR_LIMIT + b"\ndbus", "wayland", 125),
+                         "stderr-wl125-other")
+        self.assertEqual(verify.stderr_code(b"private", "unknown", 1), "probe_stderr")
 
     def test_no_partial_or_untrusted_console_output(self):
         capture = io.StringIO()

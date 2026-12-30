@@ -7,6 +7,7 @@ its probe children. OpenAI-Codex_NativeSwayQAAY
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import os
 import re
 import select
@@ -16,6 +17,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -85,11 +87,11 @@ def process_identity(pid, name, parent=None):
         raise Failure("process_identity") from None
 
 
-def peer_socket(path, code):
+def peer_socket(path, code, timeout=2):
     owned_socket(path, code)
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.settimeout(2)
+        sock.settimeout(timeout)
         sock.connect(str(path))
         pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         require(uid == os.getuid() and pid > 1, code)
@@ -440,6 +442,144 @@ def verify_x11_pid(actual, expected):
     require(type(actual) is int and type(expected) is int and actual == expected, "x11_identity")
 
 
+# OpenAI-Codex_SwayBusAZ: Own a private bus for each GUI probe, never for other children.
+def probe_bus_address(path):
+    value = str(path)
+    require(re.fullmatch(r"/[A-Za-z0-9_./-]+", value) is not None
+            and ".." not in path.parts and len(os.fsencode(value)) <= 107, "bus_path")
+    return "unix:path=" + value
+
+
+def wait_probe_bus(process, path, deadline):
+    end = min(deadline, time.monotonic() + 5)
+    while True:
+        check_bus_stderr(process)
+        require(process.poll() is None and time.monotonic() < end, "bus_start")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            time.sleep(remaining(end, 0.02))
+            continue
+        require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(), "bus_peer")
+        sock, pid = peer_socket(path, "bus_peer", remaining(end, 2))
+        try:
+            require(pid == process.pid and process.poll() is None, "bus_peer")
+            process_identity(pid, "dbus-daemon", os.getpid())
+        finally:
+            sock.close()
+        return info
+
+
+def check_bus_stderr(process):
+    try:
+        chunk = os.read(process.stderr.fileno(), 512)
+    except BlockingIOError:
+        return
+    require(not chunk, "bus_stderr")
+
+
+def stop_probe_daemon(process):
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise Failure("bus_cleanup") from None
+
+
+@contextmanager
+def probe_daemon(config, private):
+    try:
+        process = subprocess.Popen(
+            ["/usr/bin/dbus-daemon", "--nofork", "--nopidfile", "--nosyslog",
+             "--config-file=" + str(config)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env={"LANG": "C", "LC_ALL": "C"}, cwd=private, shell=False, close_fds=True)
+    except OSError:
+        raise Failure("bus_start") from None
+    nonblocking = False
+    try:
+        os.set_blocking(process.stderr.fileno(), False)
+        nonblocking = True
+        yield process
+        check_bus_stderr(process)
+        require(process.poll() is None, "bus_lost")
+    finally:
+        try:
+            stop_probe_daemon(process)
+            if nonblocking:
+                check_bus_stderr(process)
+        finally:
+            process.stderr.close()
+
+
+def remove_probe_bus_files(private, directory_info, config_info, socket_info, work):
+    directory(str(private), "bus_cleanup", parent=work, private=True)
+    require(os.path.samestat(private.lstat(), directory_info), "bus_cleanup")
+    try:
+        for path, expected, kind in ((private / "session.conf", config_info, stat.S_ISREG),
+                                     (private / "bus", socket_info, stat.S_ISSOCK)):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            require(expected is not None and os.path.samestat(info, expected)
+                    and kind(info.st_mode) and info.st_uid == os.getuid(), "bus_cleanup")
+            path.unlink()
+        private.rmdir()
+    except OSError:
+        raise Failure("bus_cleanup") from None
+
+
+@contextmanager
+def private_probe_bus(work, deadline):
+    directory(str(work), "bus_path", private=True)
+    probe_bus_address(work / "probe-bus-12345678" / "bus")
+    daemon = Path("/usr/bin/dbus-daemon")
+    directory(str(daemon.parent), "bus_daemon")
+    try:
+        info = daemon.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                and bool(info.st_mode & 0o111), "bus_daemon")
+        private = Path(tempfile.mkdtemp(prefix="probe-bus-", dir=work))
+    except OSError:
+        raise Failure("bus_start") from None
+    directory_info = private.lstat()
+    config_info = socket_info = None
+    try:
+        directory(str(private), "bus_path", parent=work, private=True)
+        address = probe_bus_address(private / "bus")
+        config = private / "session.conf"
+        # No service directories, includes, TCP listeners, or host bus addresses.
+        xml = (
+            '<busconfig><type>session</type><listen>' + address + '</listen><auth>EXTERNAL</auth>'
+            '<policy context="default"><deny user="*"/>'
+            '<allow user="' + str(os.getuid()) + '"/>'
+            '<allow own="*"/><allow send_destination="*"/>'
+            '<allow receive_sender="*"/></policy></busconfig>\n'
+        )
+        fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            config_info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(config_info.st_mode) and config_info.st_uid == os.getuid()
+                    and config_info.st_nlink == 1 and not config_info.st_mode & 0o077, "bus_path")
+            stream.write(xml.encode("ascii"))
+        require(not os.path.lexists(private / "bus"), "bus_peer")
+        remaining(deadline, _PROBE_SECONDS)
+        with probe_daemon(config, private) as process:
+            socket_info = wait_probe_bus(process, private / "bus", deadline)
+            yield address, process
+    finally:
+        remove_probe_bus_files(private, directory_info, config_info, socket_info, work)
+
+
 def child_env(backend, display):
     keys = ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
             "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_SESSION_TYPE", "WLR_BACKENDS",
@@ -453,6 +593,48 @@ def child_env(backend, display):
         env["WAYLAND_DISPLAY"] = os.environ["WAYLAND_DISPLAY"]
     else:
         env["DISPLAY"] = display
+    return env
+
+
+# OpenAI-Codex_SwayBusAZ: Classify only anchored, bounded stderr prefixes.
+_STDERR_LIMIT = 8192
+_STDERR_PREFIXES = (
+    ("dbus", (b"dbus", b"d-bus", b"zbus::", b"failed to connect to the d-bus",
+              b"failed to connect to d-bus", b"error connecting to d-bus")),
+    ("accessibility", (b"at-spi", b"atspi", b"accessibility")),
+    ("graphics", (b"vulkan", b"egl", b"wgpu", b"glx", b"graphics",
+                  b"failed to initialize graphics", b"failed to initialize vulkan")),
+    ("xkb", (b"xkb", b"failed to load xkb")),
+    ("wayland", (b"wayland", b"wl_", b"failed to connect to wayland")),
+    ("font", (b"fontconfig", b"font", b"failed to load font")),
+    ("loader", (b"error while loading shared libraries", b"library not found",
+                b"failed to load shared library")),
+    ("panic", (b"thread 'main' panicked at", b"panic:", b"panicked at")),
+    ("binding", (b"failed to bind", b"binding error", b"bind error")),
+    ("runtime", (b"slint", b"winit", b"error:", b"failed to create")),
+)
+_CASE_NAMES = {("wayland", 125): "wl125", ("xwayland", 125): "xl125",
+               ("wayland", 150): "wl150", ("xwayland", 150): "xl150"}
+_STDERR_CODES = frozenset("stderr-" + case + "-" + category
+                          for case in _CASE_NAMES.values()
+                          for category in (*[name for name, _ in _STDERR_PREFIXES], "other"))
+
+
+def stderr_code(raw, backend, scale):
+    case = _CASE_NAMES.get((backend, scale))
+    if case is None:
+        return "probe_stderr"
+    lines = tuple(line.lstrip(bytes((32, 9))).lower() for line in raw[:_STDERR_LIMIT].splitlines())
+    for category, prefixes in _STDERR_PREFIXES:
+        if any(line.startswith(prefixes) for line in lines):
+            return "stderr-" + case + "-" + category
+    return "stderr-" + case + "-other"
+
+
+def probe_environment(backend, display, address):
+    env = dict(child_env(backend, display))
+    require(not any(key.startswith("DBUS_") for key in env), "bus_environment")
+    env["DBUS_SESSION_BUS_ADDRESS"] = address
     return env
 
 
@@ -525,16 +707,23 @@ def wait_empty(sway, backend, pid, rect, visibility, deadline):
 
 def run_probe(sway, sway_pid, display, executable, backend, scale, factor, logical, deadline):
     end = min(deadline, time.monotonic() + _PROBE_SECONDS)
+    with private_probe_bus(sway.parent.parent, end) as (address, process):
+        return run_probe_with_bus(sway, sway_pid, display, executable, backend, scale, factor,
+                                  logical, end, address, process)
+
+
+def run_probe_with_bus(sway, sway_pid, display, executable, backend, scale, factor, logical, deadline, address, process):
+    end = min(deadline, time.monotonic() + _PROBE_SECONDS)
     rect = check_output(sway, factor, logical, end)
     require(not views(ipc(sway, "get_tree", end)), "session_not_empty")
     try:
         child = subprocess.Popen([str(executable), "--backend", backend, "--scale", str(scale)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 shell=False, env=child_env(backend, display), close_fds=True,
+                                 shell=False, env=probe_environment(backend, display, address), close_fds=True,
                                  cwd=str(sway.parent.parent))
     except OSError:
         raise Failure("probe_start") from None
-    output = bytearray()
+    output, errors = bytearray(), bytearray()
     visibility, last_x11 = Visibility(), None
     try:
         for stream in (child.stdout, child.stderr):
@@ -542,6 +731,8 @@ def run_probe(sway, sway_pid, display, executable, backend, scale, factor, logic
         streams = {child.stdout: True, child.stderr: False}
         while True:
             remaining(end, _PROBE_SECONDS)
+            check_bus_stderr(process)
+            require(process.poll() is None, "bus_lost")
             if not streams:
                 time.sleep(min(0.05, remaining(end, _PROBE_SECONDS)))
             for stream in select.select(list(streams), [], [], 0.05)[0] if streams else ():
@@ -549,10 +740,18 @@ def run_probe(sway, sway_pid, display, executable, backend, scale, factor, logic
                 if not chunk:
                     del streams[stream]
                 elif not streams[stream]:
-                    raise Failure("probe_stderr")
+                    errors.extend(chunk[:_STDERR_LIMIT - len(errors)])
+                    if len(errors) == _STDERR_LIMIT:
+                        raise Failure(stderr_code(errors, backend, scale))
                 else:
                     output.extend(chunk)
                     require(len(output) <= _PROBE_LIMIT, "probe_output")
+            # A probe that wrote stderr cannot pass visibility checks. Drain its
+            # bounded pipes before reporting the fixed diagnostic.
+            if errors:
+                if child.poll() is not None and not streams:
+                    break
+                continue
             if child.poll() is not None:
                 if not streams:
                     break
@@ -585,6 +784,8 @@ def run_probe(sway, sway_pid, display, executable, backend, scale, factor, logic
                 verify_x11_pid(owner, child.pid)
                 last_x11 = time.monotonic()
             visibility.observe(key, time.monotonic())
+        if errors:
+            raise Failure(stderr_code(errors, backend, scale))
         result = probe_result(bytes(output), child.returncode, backend, scale, logical)
         visibility.finish(time.monotonic())
         check_output(sway, factor, logical, end)
@@ -630,7 +831,8 @@ timeout sway_timeout sway_unavailable sway_reply output_command output_identity 
 tree_shape foreign_view view_shell view_pid view_geometry view_identity xid_identity
 x11_connection x11_reply x11_version x11_identity x11_unavailable x11_timeout probe_output
 probe_start probe_stderr probe_identity session_not_empty view_changed probe_visibility
-""".split()) | frozenset("rust-" + code for code in _RUST_CODES)
+bus_path bus_peer bus_start bus_cleanup bus_lost bus_environment bus_daemon bus_stderr
+""".split()) | frozenset("rust-" + code for code in _RUST_CODES) | _STDERR_CODES
 
 
 if __name__ == "__main__":

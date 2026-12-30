@@ -136,6 +136,28 @@ export global Desk {
     in-out property <int> visual-bottom: 0;
     in-out property <[string]> visual-items: [];
     callback action(string, string);
+    // OpenAI-Codex_KeyboardTargetsAZ: Observe focus without retaining an event history.
+    callback onboarding-focus(int, bool);
+    property <int> onboarding-focused-id: 0;
+    public function report-onboarding-focus(id: int, focused: bool) {
+        if (id < 1 || id > 5) { return; }
+        if (focused) {
+            let target-page = id == 1 ? 0 : (id == 5 ? 3 : 2);
+            if (page != target-page || onboarding-focused-id == id) { return; }
+            if (onboarding-focused-id != 0) { onboarding-focus(onboarding-focused-id, false); }
+            onboarding-focused-id = id;
+            onboarding-focus(id, true);
+        } else if (onboarding-focused-id == id) {
+            onboarding-focused-id = 0;
+            onboarding-focus(id, false);
+        }
+    }
+    changed page => {
+        if (onboarding-focused-id != 0) {
+            let target-page = onboarding-focused-id == 1 ? 0 : (onboarding-focused-id == 5 ? 3 : 2);
+            if (page != target-page) { report-onboarding-focus(onboarding-focused-id, false); }
+        }
+    }
 
     // OpenAI-Codex_ZipProofAL: Shared readiness only; the host still validates the request.
     public pure function zip-action-ready(mode: int, path: string, pending-game: bool) -> bool {
