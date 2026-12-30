@@ -2,6 +2,7 @@
 # OpenAI-Codex_ProfilePathBC
 # OpenAI-Codex_ProfileTempBD
 # OpenAI-Codex_ProfileBE
+# OpenAI-Codex_ProfileBG
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
 
@@ -204,11 +205,21 @@ function Write-NewFixture([string]$Path, [string]$Text) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant()
 }
 
-function Invoke-Msi([string[]]$Arguments) {
+function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
+    if ($Installing) {
+        $script:stage = 'install_launch'
+        Assert-Condition ($Arguments.Count -eq 5 -and $Arguments[0] -ceq '/i' -and $Arguments[1] -ceq $script:packageMsi)
+    } else {
+        Assert-Condition ($Arguments.Count -eq 5 -and $Arguments[0] -ceq '/x' -and $Arguments[1] -ceq $script:product)
+    }
+    Assert-Condition ($Arguments[2] -ceq '/qn' -and $Arguments[3] -ceq '/norestart' -and $Arguments[4] -ceq 'REBOOT=ReallySuppress')
+    Assert-PlainPath $script:msiexec
+    Assert-PrivateDirectory $script:privateTemp $ExpectedSid
     $null = Get-Remaining 90000
     $info = [Diagnostics.ProcessStartInfo]::new($script:msiexec)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
+    $info.WorkingDirectory = $script:privateTemp
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
@@ -216,6 +227,7 @@ function Invoke-Msi([string[]]$Arguments) {
     $proc.StartInfo = $info
     try {
         Assert-Condition ($proc.Start())
+        if ($Installing) { $script:stage = 'install_exit' }
         $stdout = $proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $stderr = $proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         Assert-Condition ($proc.WaitForExit((Get-Remaining 90000)))
@@ -236,15 +248,29 @@ function Assert-Related([bool]$Installed) {
     Assert-Condition ($count -eq [int]$Installed)
 }
 
-function Assert-Product([bool]$Installed) {
+function Assert-ProductRegistration([bool]$Installed) {
     Assert-Related $Installed
     $state = [int]$script:installer.ProductState($script:product)
-    if (-not $Installed) { Assert-Condition ($state -eq -1); return }
-    Assert-Condition ($state -eq 5)
+    $userState = [StandardProfileMsiRegistration]::Query($script:product, 'State')
+    if (-not $Installed) { Assert-Condition ($state -eq -1 -and $null -eq $userState); return }
+    Assert-Condition ($state -eq 5 -and $userState -ceq '5')
+    Assert-Condition ([StandardProfileMsiRegistration]::Query($script:product, 'InstalledProductName') -ceq 'ShadowPlayer')
+    Assert-Condition ([StandardProfileMsiRegistration]::Query($script:product, 'VersionString') -ceq '1.1.1')
+    Assert-Condition ([StandardProfileMsiRegistration]::Query($script:product, 'Publisher') -ceq 'KingsleyHK0323')
     Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'InstalledProductName') -ceq 'ShadowPlayer')
     Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'VersionString') -ceq '1.1.1')
     Assert-Condition ([string]$script:installer.ProductInfo($script:product, 'Publisher') -ceq 'KingsleyHK0323')
-    Assert-Condition ((Get-FileDigest $script:enginePath) -ceq $EngineSha256)
+}
+
+function Assert-InstalledEngine {
+    $resolved = Resolve-VerifiedLocalPath $script:enginePath
+    Assert-Condition ([string]::Equals($resolved, $script:enginePath, [StringComparison]::OrdinalIgnoreCase))
+    Assert-Condition ((Get-FileDigest $resolved) -ceq $EngineSha256)
+}
+
+function Assert-Product([bool]$Installed) {
+    Assert-ProductRegistration $Installed
+    if ($Installed) { Assert-InstalledEngine }
 }
 
 function Start-Engine {
@@ -384,6 +410,25 @@ public static class StandardProfilePathNative {
             pinned.Free();
         }
     }
+}
+public static class StandardProfileMsiRegistration {
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("msi.dll", EntryPoint = "MsiGetProductInfoExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetProductInfo(string productCode, string userSid, uint context,
+        string property, StringBuilder value, ref uint length);
+    public static string Query(string productCode, string property) {
+        if (productCode != "{47DD1F1D-A22F-4F54-B5A1-E988830FD13F}" ||
+            (property != "State" && property != "InstalledProductName" &&
+             property != "VersionString" && property != "Publisher"))
+            throw new InvalidOperationException();
+        var value = new StringBuilder(32768);
+        uint length = (uint)value.Capacity;
+        uint result = GetProductInfo(productCode, null, 2, property, value, ref length);
+        if (result == 1605) return null;
+        if (result != 0 || length >= value.Capacity || length != value.Length)
+            throw new InvalidOperationException();
+        return value.ToString();
+    }
 }' -ErrorAction Stop
     $userProfile = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
     $local = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData))
@@ -410,6 +455,7 @@ public static class StandardProfilePathNative {
     Assert-Condition ([string]::Equals($reportedTemp, $temp, [StringComparison]::OrdinalIgnoreCase))
     Assert-PrivateDirectory $reportedTemp $ExpectedSid
     $script:verifiedLocal = $local
+    $script:privateTemp = $temp
     $script:stage = 'paths_stage'
     $root = [IO.Path]::GetFullPath($PSScriptRoot)
     Assert-Condition ($root -cmatch ('\A[A-Za-z]:\\a\\_temp\\sp-profile-' + $suffix + '\z'))
@@ -449,6 +495,7 @@ public static class StandardProfilePathNative {
     }
     $script:stage = 'paths_digest'
     Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
+    $script:packageMsi = $msi
     $script:stage = 'handshake'
     $stdin = [Console]::OpenStandardInput()
     Assert-Condition ((Read-BoundedLine $stdin 160 10000) -ceq ('SPQA1|' + $Commit + '|' + $ExpectedSid))
@@ -490,7 +537,9 @@ public static class StandardProfilePathNative {
     $script:stateDir = Join-Path $local 'ShadowPlayer'
     $script:msiexec = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'msiexec.exe'
     $fixtureRoot = Join-Path $userProfile ('sp-profile-fixture-' + $suffix)
+    $script:stage = 'install_product'
     Assert-Product $false
+    $script:stage = 'install_path'
     $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
     Assert-PlainPath $programs
     $shortcutRoot = Join-Path $programs 'ShadowPlayer'
@@ -498,11 +547,13 @@ public static class StandardProfilePathNative {
     Assert-Condition (-not [IO.Directory]::Exists($installRoot) -and -not [IO.File]::Exists($installRoot))
     Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
     Assert-Condition (-not [IO.Directory]::Exists($fixtureRoot) -and -not [IO.File]::Exists($fixtureRoot))
-    Assert-PlainPath $script:msiexec
-    $script:stage = 'install'
+    $script:stage = 'install_hash'
     Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
-    Invoke-Msi @('/i', $msi, '/qn', '/norestart', 'REBOOT=ReallySuppress')
-    Assert-Product $true
+    Invoke-Msi -Arguments @('/i', $msi, '/qn', '/norestart', 'REBOOT=ReallySuppress') -Installing $true
+    $script:stage = 'install_product'
+    Assert-ProductRegistration $true
+    $script:stage = 'install_path'
+    Assert-InstalledEngine
     $script:owned = $true
     $script:stage = 'fixtures'
     # Create only new, account-owned synthetic files. Never remove them manually.
@@ -546,7 +597,7 @@ public static class StandardProfilePathNative {
     Assert-Product $true
     # An uncertain uninstall must never be retried automatically.
     $script:owned = $false
-    Invoke-Msi @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
+    Invoke-Msi -Arguments @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
     Assert-Product $false
     Assert-Condition (-not [IO.File]::Exists($script:enginePath))
     Assert-ResetState
@@ -567,11 +618,11 @@ public static class StandardProfilePathNative {
     if ($script:owned) {
         try {
             Assert-Product $true
-            Invoke-Msi @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
+            Invoke-Msi -Arguments @('/x', $script:product, '/qn', '/norestart', 'REBOOT=ReallySuppress')
             Assert-Product $false
         } catch {}
     }
-    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
+    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
 }

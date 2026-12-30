@@ -1,4 +1,6 @@
 #Requires -Version 7.2
+# OpenAI-Codex_WindowsGateBG: Merge fresh-only and rollback acceptance changes.
+# OpenAI-Codex_FreshBG: Verify all fresh-only launch conditions and the current product identity.
 # OpenAI-Codex_WindowsGateBE: Merge home-window and rollback evidence checks.
 # OpenAI-Codex_HomeBE: Accept only the verified winit style variants.
 # OpenAI-Codex_WindowsGateBD: Merge home-window and rollback evidence checks.
@@ -2232,7 +2234,7 @@ function New-SyntheticRelatedMsi {
         [Parameter(Mandatory = $true)][string]$Directory,
         [Parameter(Mandatory = $true)][string]$Version
     )
-    if ($Version -cnotin @('1.0.0','1.0.9','1.1.0','1.1.1')) { throw 'Invalid synthetic fixture version.' }
+    if ($Version -cnotin @('1.0.0','1.0.9','1.1.0','1.1.1','1.1.2')) { throw 'Invalid synthetic fixture version.' }
     $nonce = [Guid]::NewGuid().ToString('N')
     $product = [Guid]::NewGuid().ToString('B').ToUpperInvariant()
     $package = [Guid]::NewGuid().ToString('B').ToUpperInvariant()
@@ -2417,14 +2419,19 @@ function Assert-FreshOnlyMsiContract {
         $upgrade = @(Read-MsiRows -Database $database -Table 'Upgrade' -Columns @('UpgradeCode','VersionMin','VersionMax','Attributes','Remove','ActionProperty'))
         $conditions = @(Read-MsiRows -Database $database -Table 'LaunchCondition' -Columns @('Condition','Description'))
         $sequence = @(Read-MsiRows -Database $database -Table 'InstallExecuteSequence' -Columns @('Action'))
-        if ($properties['SecureCustomProperties'] -cne 'SPOLDER;SPNEWER' -or $upgrade.Count -ne 2 -or
+        if ($properties['ProductCode'] -cne $script:expectedProductCode -or $properties['ProductVersion'] -cne $expectedVersion -or
+            $properties['SecureCustomProperties'] -cne 'SPOLDER;SPNEWER' -or $upgrade.Count -ne 2 -or
             @($upgrade | Where-Object { $_.UpgradeCode -ceq $script:expectedUpgradeCode -and $_.ActionProperty -ceq 'SPOLDER' -and
-                $null -eq $_.VersionMin -and $_.VersionMax -ceq '1.1.0' -and $_.Attributes -ceq '2' -and $null -eq $_.Remove }).Count -ne 1 -or
+                $null -eq $_.VersionMin -and $_.VersionMax -ceq $expectedVersion -and $_.Attributes -ceq '2' -and $null -eq $_.Remove }).Count -ne 1 -or
             @($upgrade | Where-Object { $_.UpgradeCode -ceq $script:expectedUpgradeCode -and $_.ActionProperty -ceq 'SPNEWER' -and
-                $_.VersionMin -ceq '1.1.0' -and $null -eq $_.VersionMax -and $_.Attributes -ceq '258' -and $null -eq $_.Remove }).Count -ne 1 -or
-            $conditions.Count -ne 2 -or
-            @($conditions | Where-Object { $_.Condition -ceq 'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)' }).Count -ne 1 -or
-            @($conditions | Where-Object { $_.Condition -ceq 'Installed OR (NOT SPOLDER AND NOT SPNEWER)' }).Count -ne 1 -or
+                $_.VersionMin -ceq $expectedVersion -and $null -eq $_.VersionMax -and $_.Attributes -ceq '258' -and $null -eq $_.Remove }).Count -ne 1 -or
+            $conditions.Count -ne 3 -or
+            @($conditions | Where-Object { $_.Condition -ceq 'VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)' -and
+                $_.Description -ceq 'ShadowPlayer Snapshot v1.1.1 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.' }).Count -ne 1 -or
+            @($conditions | Where-Object { $_.Condition -ceq 'Installed OR (NOT SPOLDER AND NOT SPNEWER)' -and
+                $_.Description -ceq 'This fresh-only package cannot change another ShadowPlayer installation. Use the verified upgrade package.' }).Count -ne 1 -or
+            @($conditions | Where-Object { $_.Condition -ceq 'Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)' -and
+                $_.Description -ceq 'Windows Installer rollback must be enabled before installing or upgrading ShadowPlayer.' }).Count -ne 1 -or
             @($sequence | Where-Object { $_.Action -ceq 'RemoveExistingProducts' }).Count -ne 0) {
             throw 'The supplied MSI is not the fresh-only artifact.'
         }
@@ -2481,7 +2488,7 @@ function Test-FreshOnlyRelatedProductRefusal {
     if (Test-Path -LiteralPath $directory) { throw 'Synthetic fixture directory already exists.' }
     [void][IO.Directory]::CreateDirectory($directory)
     Assert-NoReparseAncestors -Path $directory
-    foreach ($version in @('1.0.0','1.0.9','1.1.0','1.1.1')) {
+    foreach ($version in @('1.0.0','1.0.9','1.1.0','1.1.1','1.1.2')) {
         $script:freshRefusalPhase = 'fixture creation'
         $script:freshRefusalVersion = $version
         $script:freshRefusalState = 'unavailable'
@@ -4614,18 +4621,36 @@ function Get-HostedRollbackCollisionProof {
                 elseif ($copyState -ne 'MATCHED') { $copyState = 'IDENTITY' }
                 continue
             }
-            $errorMatch = [regex]::Match($line.Trim(), '^(?:Product:\s*[^\r\n]*?--\s*)?(?:DEBUG:\s*)?Error\s+(?<code>1303|1304|1306|1310|1321)(?:\.|:|\s)', $ignoreCase)
-            $noteMatch = [regex]::Match($line.Trim(), '^Note:\s*1:\s*(?<code>1303|1304|1306|1310|1321)(?=\s|$)', $ignoreCase)
+            # OpenAI-Codex_RollbackBG: Classify MSI records without exposing their text.
+            $errorMatch = [regex]::Match($line.Trim(), '^(?:Product:\s*[^\r\n]*?--\s*)?(?:DEBUG:\s*)?Error\s+(?<code>[0-9]{4})(?:\.|:|\s)', $ignoreCase)
+            $noteMatch = [regex]::Match($line.Trim(), '^Note:\s*1:\s*(?<code>[0-9]{4})(?=\s|$)', $ignoreCase)
             if ($errorMatch.Success -or $noteMatch.Success) {
+                $kind = if ($noteMatch.Success) { 'NOTE' } else { 'ERROR' }
+                $code = if ($noteMatch.Success) { $noteMatch.Groups['code'].Value } else { $errorMatch.Groups['code'].Value }
+                # Database and missing-file errors cannot prove the destination collision.
+                $collisionCode = $code -in @('1301','1303','1304','1306','1310','1321')
+                $fixedCode = if ($collisionCode -or $code -in @('2203','2318','2321')) { $code } else { 'OTHER' }
+                if (-not $collisionCode) {
+                    if ($errorState -eq 'NO_ERROR' -or
+                        ($errorState -eq 'OTHER_CODE' -and $errorCode -eq 'OTHER' -and $fixedCode -ne 'OTHER')) {
+                        $errorState = 'OTHER_CODE'
+                        $errorKind = $kind
+                        $errorCode = $fixedCode
+                    }
+                    continue
+                }
                 $targetMatches = $false
                 if ($noteMatch.Success) {
-                    # MSI record fields must name the exact destination, not a substring.
-                    foreach ($field in [regex]::Matches($line.Trim(), '\s+(?<index>[23]):\s*(?<value>.*?)(?=\s+[3-9]:|$)', $ignoreCase)) {
-                        $value = $field.Groups['value'].Value.Trim()
+                    # Error 1310 uses field 3 for the destination; the other file messages use field 2.
+                    $targetField = if ($code -eq '1310') { '3' } else { '2' }
+                    $fields = [regex]::Matches($line.Trim(), '\s+(?<index>[2-9]):\s*(?<value>.*?)(?=\s+[3-9]:|$)', $ignoreCase)
+                    $matchingFields = @($fields | Where-Object { $_.Groups['index'].Value -eq $targetField })
+                    if ($matchingFields.Count -eq 1) {
+                        $value = $matchingFields[0].Groups['value'].Value.Trim()
                         if ($value.Length -ge 2 -and $value[0] -eq '"' -and $value[$value.Length - 1] -eq '"') {
                             $value = $value.Substring(1, $value.Length - 2)
                         }
-                        if ([StringComparer]::OrdinalIgnoreCase.Equals($value, $TargetPath)) { $targetMatches = $true }
+                        $targetMatches = [StringComparer]::OrdinalIgnoreCase.Equals($value, $TargetPath)
                     }
                 }
                 else {
@@ -4633,17 +4658,25 @@ function Get-HostedRollbackCollisionProof {
                     if ($targetMatch.Success) {
                         $beforeTarget = $line.Substring(0, $targetMatch.Index).TrimEnd()
                         $afterTarget = $line.Substring($targetMatch.Index + $targetMatch.Length).Trim()
-                        $targetMatches = $beforeTarget -match ':\s*"?$' -and
+                        $colonTarget = $code -in @('1303','1304','1310','1321') -and $beforeTarget -match ':\s*"?$' -and
                             $afterTarget -match '^"?(?:\.\s+(?:System error|Verify|The system|Error)\b|\.\s*$|$)'
+                        $quotedConflict = $code -eq '1301' -and $beforeTarget.EndsWith("Cannot create the file '", [StringComparison]::OrdinalIgnoreCase) -and
+                            $afterTarget.StartsWith([string][char]39) -and
+                            $afterTarget.Substring(1) -match '^\.\s+A directory with this name already exists\b'
+                        $quotedInUse = $code -eq '1306' -and $beforeTarget.EndsWith("The file '", [StringComparison]::OrdinalIgnoreCase) -and
+                            $afterTarget.StartsWith([string][char]39) -and $afterTarget.Substring(1) -match '^\s+is in use\b'
+                        $targetMatches = $colonTarget -or $quotedConflict -or $quotedInUse
                     }
                 }
                 if ($copyAge -le 32 -and $active -ieq $copyAction -and $targetMatches) {
                     $errorState = 'MATCHED'
-                    $errorKind = if ($noteMatch.Success) { 'NOTE' } else { 'ERROR' }
-                    $errorCode = if ($noteMatch.Success) { $noteMatch.Groups['code'].Value } else { $errorMatch.Groups['code'].Value }
+                    $errorKind = $kind
+                    $errorCode = $fixedCode
                 }
                 elseif ($errorState -ne 'MATCHED') {
                     $errorState = if ($copyAge -gt 32 -or $active -ine $copyAction) { 'CONTEXT' } else { 'TARGET' }
+                    $errorKind = $kind
+                    $errorCode = $fixedCode
                 }
             }
         }

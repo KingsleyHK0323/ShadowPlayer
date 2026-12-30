@@ -5,6 +5,7 @@ installation remains responsible for exercising Windows Installer itself.
 """
 
 # OpenAI-Codex_GateFixBF
+# OpenAI-Codex_GateTestsBG
 # OpenAI-Codex_GateTestsBE
 # OpenAI-Codex_GateTestsBD
 # OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
@@ -141,12 +142,20 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assert_order(classifier, "if ($rollbackExecution)", "$rollbackEnd.Success",
                           "$rollbackMarker =", "$rollbackHeader =", "ScriptType", "$rollbackExecution = $true",
                           "RollbackInfo", "$filesStarted = $true", "$copy = [regex]::Match", "SourceCabKey",
-                          "$copyState = 'MATCHED'", "$errorMatch =", "$noteMatch =", "$targetMatches = $true",
+                          "$copyState = 'MATCHED'", "$errorMatch =", "$noteMatch =", "$collisionCode =",
+                          "$fixedCode =", "if (-not $collisionCode)", "$targetMatches = $false",
+                          "$targetField = if ($code -eq '1310') { '3' } else { '2' }",
+                          "$matchingFields.Count -eq 1", "[StringComparer]::OrdinalIgnoreCase.Equals($value, $TargetPath)",
+                          "$colonTarget =", "$quotedConflict = $code -eq '1301'", "$quotedInUse = $code -eq '1306'",
+                          "$targetMatches = $colonTarget -or $quotedConflict -or $quotedInUse",
                           "$copyAge -le 32", "$active -ieq $copyAction", "$errorState = 'MATCHED'")
-        self.assert_order(classifier, "$errorState = 'MATCHED'", "$errorKind =", "$errorCode =", "Scheduled = [bool](",
-                          "FileCopy = $copyState -eq 'MATCHED'", "Error = $errorState -eq 'MATCHED'",
-                          "RollbackExecution = $rollbackExecution", "ErrorKind = $errorKind", "ErrorCode = $errorCode",
-                          "Failure = $(if ($invalid) { 'NONE' } else { $failure })")
+        self.assertIn("$code -in @('1301','1303','1304','1306','1310','1321')", classifier)
+        self.assertIn("$code -in @('2203','2318','2321')", classifier)
+        self.assertIn("$errorState = 'OTHER_CODE'", classifier)
+        self.assertIn("Cannot create the file '", classifier)
+        self.assertIn("A directory with this name already exists", classifier)
+        self.assertIn("The file '", classifier)
+        self.assertIn("is in use", classifier)
         self.assertIn("$invalid = $true", classifier)
         self.assertIn("$errorState -ne 'MATCHED'", classifier)
         start = source.index("# OpenAI-Codex_RollbackBC: Force a new-file collision")
@@ -166,6 +175,43 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Assert-InstalledPayloadMatchesMsi", "Assert-SyntheticLearningSnapshotPreserved")
         self.assertNotIn("$lockedFileError", proof)
         self.assertIn("$script:rollbackProof.RestoreCompleted", source)
+
+    def test_fresh_msi_conditions_and_version_boundaries(self):
+        # OpenAI-Codex_GateTestsBG: Check the actual MSI contract before refusal fixtures.
+        source = self.installed
+        contract = source[source.index("function Assert-FreshOnlyMsiContract"):
+                          source.index("function Save-FreshRefusalDiagnostic")]
+        self.assert_order(contract, "OpenDatabase($Path, 0)", "Get-MsiPropertyMap",
+                          "'Upgrade'", "'LaunchCondition'", "'InstallExecuteSequence'",
+                          "$properties['ProductCode'] -cne $script:expectedProductCode",
+                          "$properties['ProductVersion'] -cne $expectedVersion",
+                          "$properties['SecureCustomProperties'] -cne 'SPOLDER;SPNEWER'",
+                          "$upgrade.Count -ne 2", "$_.ActionProperty -ceq 'SPOLDER'",
+                          "$null -eq $_.VersionMin", "$_.VersionMax -ceq $expectedVersion",
+                          "$_.Attributes -ceq '2'", "$null -eq $_.Remove",
+                          "$_.ActionProperty -ceq 'SPNEWER'", "$_.VersionMin -ceq $expectedVersion",
+                          "$null -eq $_.VersionMax", "$_.Attributes -ceq '258'", "$null -eq $_.Remove",
+                          "$conditions.Count -ne 3",
+                          "VersionNT64 AND (Installed OR SPWINDOWSBUILD >= 10240)",
+                          "ShadowPlayer Snapshot v1.1.1 requires 64-bit Windows 10 or later. Removal of an existing installation remains available.",
+                          "Installed OR (NOT SPOLDER AND NOT SPNEWER)",
+                          "This fresh-only package cannot change another ShadowPlayer installation. Use the verified upgrade package.",
+                          "Installed OR (NOT DISABLEROLLBACK AND NOT RollbackDisabled)",
+                          "Windows Installer rollback must be enabled before installing or upgrading ShadowPlayer.",
+                          "$_.Action -ceq 'RemoveExistingProducts'", "throw 'The supplied MSI is not the fresh-only artifact.'")
+        self.assertIn("$expectedVersion = '1.1.1'", source)
+        versions = "@('1.0.0','1.0.9','1.1.0','1.1.1','1.1.2')"
+        fixture = source[source.index("function New-SyntheticRelatedMsi"):source.index("function Assert-FreshOnlyMsiContract")]
+        self.assertIn("$Version -cnotin " + versions, fixture)
+        refusal = source[source.index("function Test-FreshOnlyRelatedProductRefusal"):]
+        self.assert_order(refusal, "Assert-FreshOnlyMsiContract -Path $MsiPath",
+                          "foreach ($version in " + versions + ")", "New-SyntheticRelatedMsi -Directory $directory -Version $version",
+                          "Assert-SyntheticRelatedIdentity -Fixture $fixture", "$phase = 'candidate refusal'",
+                          "if ($Kind -ceq 'msi')", "$code -ne 1603", "LaunchConditions",
+                          "--ci-silent", "$code -ne 0x535001", "$phase = 'post-refusal preservation'",
+                          "Assert-SyntheticRelatedIdentity -Fixture $fixture", "finally {",
+                          "Assert-SyntheticRelatedIdentity -Fixture $fixture", "'/x'",
+                          "Get-ProductState -ProductCode $fixture.Product", "SingleRelatedProduct()")
 
     def test_standard_profile_fixed_codes_match_all_consumers(self):
         # OpenAI-Codex_GateTestsBE: Keep child and parent failure codes synchronized without broad matching.
@@ -190,7 +236,8 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertEqual(len(stages), len(set(stages)))
         self.assertEqual(stages.count("internal"), 1)
         self.assertTrue({"paths_temp_owner", "paths_temp_acl", "paths_temp_create",
-                         "paths_temp_env", "paths_temp_verify"} <= set(stages))
+                         "paths_temp_env", "paths_temp_verify", "install_hash", "install_launch",
+                         "install_exit", "install_product", "install_path"} <= set(stages))
         child_match = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0])
         workflow_child_match = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0])
         workflow_parent_match = re.search(r"parent_\(\?:([^)]*)\)", workflow_lines[0])
@@ -214,6 +261,17 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "$script:stage = 'paths_stage'")
         self.assert_order(parent, "$phase = 'parent_child'", "$phase = 'parent_protocol'",
                           "$phase = 'child_' + $Matches[1]", "$phase = 'parent_recheck'")
+        install = child[child.index("function Invoke-Msi"):child.index("function Assert-Related")]
+        self.assert_order(install, "if ($Installing)", "$script:stage = 'install_launch'",
+                          "Assert-PlainPath $script:msiexec", "Assert-PrivateDirectory $script:privateTemp $ExpectedSid",
+                          "$proc.Start()", "if ($Installing) { $script:stage = 'install_exit' }",
+                          "$proc.WaitForExit", "$proc.ExitCode -in @(0, 3010)")
+        self.assert_order(child, "$script:stage = 'install_hash'", "(Get-FileDigest $msi) -ceq $MsiSha256",
+                          "Invoke-Msi -Arguments @('/i', $msi", "$script:stage = 'install_product'",
+                          "Assert-ProductRegistration $true", "$script:stage = 'install_path'", "Assert-InstalledEngine")
+        self.assert_order(child, "function Assert-InstalledEngine", "Resolve-VerifiedLocalPath $script:enginePath",
+                          "[string]::Equals($resolved, $script:enginePath", "(Get-FileDigest $resolved) -ceq $EngineSha256",
+                          "function Assert-Product", "Assert-InstalledEngine")
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", child)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", parent)
         self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", self.workflow)
