@@ -17,6 +17,7 @@ OpenAI-Codex_UnlinkedInventoryAI
 # OpenAI-Codex_RecheckServiceAH
 # OpenAI-Codex_TimeMapAK
 # OpenAI-Codex_EvidenceTimingAZ
+# OpenAI-Codex_EvidenceFixBB
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -603,13 +604,25 @@ class NativeVideoTests(unittest.TestCase):
         selected = self.select_evidence()
         payload = {"proposal_id": selected["proposal_id"], "receipt": selected["receipt"]}
         before = self.repo.writes
+        committed = self.repo.read(GAME, "video")
         self.storage.bound.clear()
-        view = self.call("refresh")["selected_evidence"]
+        # OpenAI-Codex_EvidenceFixBB: The confirmed display receipt changes when
+        # local verification is lost. Refresh drops the old selection.
+        self.assertIsNone(self.call("refresh")["selected_evidence"])
+        for action in ("confirm-observation", "correct-observation", "reject-observation"):
+            with self.subTest(action=action):
+                self.assertNotEqual(self.call(action, "0", payload=payload)["status_code"], "saved")
+                self.assertEqual(self.repo.writes, before)
+                self.assertEqual(self.repo.read(GAME, "video"), committed)
+        # Explicit reselection may display the saved evidence without granting review.
+        view = self.select_evidence()
         self.assertIsNotNone(view)
         self.assertFalse(view["can_confirm"])
         self.assertFalse(view["can_correct"])
-        self.assertNotEqual(self.call("reject-observation", "0", payload=payload)["status_code"], "saved")
+        readonly_payload = {"proposal_id": view["proposal_id"], "receipt": view["receipt"]}
+        self.assertNotEqual(self.call("reject-observation", "0", payload=readonly_payload)["status_code"], "saved")
         self.assertEqual(self.repo.writes, before)
+        self.assertEqual(self.repo.read(GAME, "video"), committed)
 
     def test_moments_and_separate_input_times_require_current_local_grant(self):
         self.call("add-clip", edits={"video_path": "/private/long.mp4", "clip_start": "0",

@@ -9,6 +9,7 @@ OpenAI-Codex_DeviceOverlapV
 OpenAI-Codex_SharedButtonW
 OpenAI-Codex_WinInputAQ
 OpenAI-Codex_HostIdentityBA
+   OpenAI-Codex_DeviceFixBB
 """
 
 from dataclasses import replace
@@ -60,7 +61,7 @@ class NativeDevicesTests(unittest.TestCase):
                 self.calls.append((expected.copy(), enabled, focused))
                 return self.readings, self.statuses, self.observed
 
-        backend = IdentifiedBackend({2: reading(), 3: JoystickReading((32767,) * 6, 0)},
+        backend = IdentifiedBackend({2: reading(), 3: JoystickReading((32767, 32767, 0, 32767, 32767, 32767), 0)},
                                     {2: "connected", 3: "connected"})
         backend.observed = {2: identity, 3: changed}
         devices = NativeDevices(backend=backend)
@@ -71,7 +72,18 @@ class NativeDevicesTests(unittest.TestCase):
         self.assertEqual(backend.calls, [({2: identity, 3: changed}, True, True)])
         self.assertEqual(result["identities"], [[4, identity], [5, identity], [6, changed]])
         self.assertEqual(result["states"], [[4, "connected"], [5, "connected"], [6, "connected"]])
-        self.assertIsNotNone(result["value"])
+        self.assertEqual(result["value"], -1.0)
+        # OpenAI-Codex_DeviceFixBB: Opposing physical axes must not become neutral.
+        conflict_backend = IdentifiedBackend(
+            {2: reading(), 3: JoystickReading((32767,) * 6, 0)},
+            {2: "connected", 3: "connected"})
+        conflict_backend.observed = {2: identity, 3: changed}
+        conflict = NativeDevices(backend=conflict_backend).handle("devices_poll", params)
+        self.assertIsNone(conflict["value"])
+        self.assertEqual(conflict["states"], [
+            [4, "direction_conflict"], [5, "connected"], [6, "direction_conflict"]])
+        self.assertEqual(conflict["identities"], [[4, identity], [5, identity], [6, changed]])
+        self.assertEqual(conflict_backend.closes, 1)
         # A backend that reports a different or malformed identity cannot supply a value.
         for bad in (changed, [11, 22, 33, True], [11, 22, 33, 0], None,
                     [1, 2, 2, 0, 0, 65535, 0, 65535, *([-1, -1] * 4)]):

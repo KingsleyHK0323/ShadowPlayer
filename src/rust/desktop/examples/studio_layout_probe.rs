@@ -59,7 +59,8 @@ fn cases() -> VecDeque<Case> {
 }
 
 // OpenAI-Codex_AnnotationProbeAY
-OpenAI-Codex_AnnotationSeekAZ: Report only fixed categories, never catalog contents.
+// OpenAI-Codex_ProbeFixBB
+// OpenAI-Codex_AnnotationSeekAZ: Report only fixed categories, never catalog contents.
 fn annotation_link_failure(ui: &DeskWindow) -> Option<&'static str> {
     let studio = ui.global::<Studio>();
     let desk = ui.global::<Desk>();

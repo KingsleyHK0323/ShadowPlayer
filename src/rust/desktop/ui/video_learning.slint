@@ -1402,6 +1402,12 @@ export component VideoLearning inherits Rectangle {
                             "选择建议以查看证据。确认或拒绝显示的值。编辑区用于新增或更正。");
                         wrap: word-wrap;
                     }
+                    // OpenAI-Codex_VideoFocusBB: Identify the selected clip without exposing its path.
+                    if root.clip-index >= 0 && root.clip-index < root.clips.length : VideoCopy {
+                        text: Desk.tx("Selected clip", "Selected clip", "所選片段", "所選片段", "所选片段")
+                            + " \{root.clips[root.clip-index].title} · \{root.clips[root.clip-index].start} – \{root.clips[root.clip-index].end}";
+                        wrap: char-wrap;
+                    }
                     if root.recheck-ready : VerticalLayout {
                         spacing: 6px;
                         VideoCopy {
@@ -1600,7 +1606,7 @@ export component VideoLearning inherits Rectangle {
                         if !root.correction-open : VideoHeading {
                             text: Desk.tx("Add a new annotation", "Add a new annotation", "新增標註", "新增標註", "新增标注");
                         }
-                        if !root.correction-open : VerticalLayout {
+                        if !root.correction-open : new-annotation-layout := VerticalLayout {
                             spacing: 6px;
                             VideoHeading { text: Desk.tx("Choose a retained frame", "Choose a retained frame", "選擇保留的影格", "選擇保留的影格", "选择保留的画面"); }
                             VideoCopy {
@@ -1624,15 +1630,26 @@ export component VideoLearning inherits Rectangle {
                                     "沒有可用的已核實保留影格。請先分析已授權片段；結果過期時請重新分析。",
                                     "没有可用的已核实保留画面。请先分析已授权片段；结果过期时请重新分析。");
                             }
-                            if root.moments.length > 0 : ScrollView {
+                            if root.moments.length > 0 : moment-scroll := ScrollView {
                                 height: min(180px, max(96px, root.height * 0.24));
-                                VerticalLayout {
+                                // OpenAI-Codex_VideoFocusBB: Reveal focused rows inside this list only.
+                                content-height: max(self.height, moment-list.preferred-height + 8px);
+                                moment-list := VerticalLayout {
                                     width: root.width - 64px;
                                     height: self.preferred-height;
                                     spacing: 4px;
                                     for moment[index] in root.moments : VideoButton {
                                         changed keyboard-focused => {
                                             if (index == 0) { root.track-annotation-navigation(2, self.keyboard-focused && self.available); }
+                                            if (self.keyboard-focused && self.available) {
+                                                if (self.y + moment-scroll.content-y < 4px) {
+                                                    moment-scroll.content-y = max(min(0px, moment-scroll.visible-height - moment-scroll.content-height), min(0px, 4px - self.y));
+                                                } else if (self.y + self.height + moment-scroll.content-y > moment-scroll.visible-height - 4px) {
+                                                    moment-scroll.content-y = max(min(0px, moment-scroll.visible-height - moment-scroll.content-height), min(0px, moment-scroll.visible-height - 4px - self.y - self.height));
+                                                }
+                                                // OpenAI-Codex_VideoFocusBB: Reveal the list viewport in the outer scroll as well.
+                                                video-content.reveal-annotation(review-section.y + annotation-editor.y + editor-layout.y + new-annotation-layout.y + moment-scroll.y, moment-scroll.height);
+                                            }
                                         }
                                         caption: "\{moment.title} ms · " + moment.status;
                                         primary: root.moment-selected-ms != "" && root.moment-selected-ms == moment.title;
@@ -2229,7 +2246,7 @@ export component VideoLearning inherits Rectangle {
                     return accept;
                 }
                 // OpenAI-Codex_ReviewFit: Scroll the review without moving button focus.
-                if (root.review-kind == "delete_source" && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
                     if (event.text == Key.UpArrow) {
                         review-scroll.content-y = min(0px, review-scroll.content-y + 32px);
                     } else {

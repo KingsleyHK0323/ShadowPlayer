@@ -1,4 +1,4 @@
-"""Static language wiring checks. OpenAI-Codex_LanguageEntry, OpenAI-Codex_LanguageCheckAH, OpenAI-Codex_HeaderLanguageAM."""
+"""Static language wiring checks. OpenAI-Codex_LanguageEntry, OpenAI-Codex_LanguageCheckAH, OpenAI-Codex_HeaderLanguageAM, OpenAI-Codex_LangFixBB."""
 
 from pathlib import Path
 import re
@@ -67,8 +67,14 @@ class NativeLanguageActionsTests(unittest.TestCase):
         self.assertRegex(choose, r"\blanguage\s*!=\s*Desk\s*\.\s*lang\b")
         self.assertNotRegex(choose, r"\bDesk\s*\.\s*lang\s*=(?!=)")
         self.assertNotRegex(choose, r'\bDesk\s*\.\s*action\s*\(\s*"(?:preferences|updates|accept)"')
-        actions = blocks(choices, r"\bSettingsAction\s*\{")
+        # OpenAI-Codex_LangFixBB: The five choices inherit the keyboard action through LanguageChoice.
+        choice_control = one_block(settings, r"\bcomponent\s+LanguageChoice\s+inherits\s+SettingsAction\s*\{")
+        self.assertRegex(choice_control, r"\bvisible\s*:\s*root\.selected\s*;")
+        self.assertNotRegex(choice_control, r"\b(?:clicked|key-pressed|key-released)\s*=>")
+        actions = blocks(choices, r"\bLanguageChoice\s*\{")
         self.assertEqual(len(actions), 5)
+        self.assertFalse(blocks(choices, r"\bSettingsAction\s*\{"))
+        captions = ("English (US)", "English (UK)", "繁體中文（香港）", "繁體中文（台灣）", "简体中文")
         seen = set()
         for action in actions:
             selected = re.search(r"\bselected\s*:\s*Desk\s*\.\s*lang\s*==\s*(\d+)", action)
@@ -77,8 +83,12 @@ class NativeLanguageActionsTests(unittest.TestCase):
             self.assertIsNotNone(selected)
             self.assertIsNotNone(call)
             self.assertEqual(selected.group(1), call.group(1))
+            index = int(call.group(1))
+            self.assertIn(index, range(5))
+            self.assertRegex(action, r'\bcaption\s*:\s*"' + re.escape(captions[index]) + r'"\s*;')
+            self.assertRegex(action, r"\bavailable\s*:\s*!Desk\.busy\s*&&\s*!Desk\.confirming\s*;")
             self.assertEqual(len(re.findall(r"\broot\s*\.\s*choose\s*\(", activated)), 1)
-            seen.add(int(call.group(1)))
+            seen.add(index)
         self.assertEqual(seen, set(range(5)))
         for name in ("settings.slint", "consent.slint"):
             with self.subTest(entry=name):
@@ -88,6 +98,11 @@ class NativeLanguageActionsTests(unittest.TestCase):
         clicked = one_block(control, r"\bclicked\s*=>\s*\{")
         released = one_block(control, r"\bkey-released\s*\([^)]*\)\s*=>\s*\{")
         pressed = one_block(control, r"\bkey-pressed\s*\([^)]*\)\s*=>\s*\{")
+        self.assertRegex(settings, r"\bcomponent\s+SettingsAction\s+inherits\s+FocusScope\s*\{")
+        self.assertRegex(clicked, r"\broot\.focus\s*\(\s*\)")
+        self.assertRegex(control, r"\bborder-width\s*:\s*root\.has-focus\s*\|\|\s*root\.selected\s*\?")
+        self.assertRegex(control, r"\bborder-color\s*:\s*root\.has-focus\s*\?")
+        self.assertRegex(control, r"\bchanged\s+has-focus\s*=>\s*\{\s*if\s*\(\s*!root\.has-focus\s*\)")
         for body in (clicked, released):
             self.assertEqual(len(re.findall(r"\broot\s*\.\s*activated\s*\(", body)), 1)
         self.assertNotRegex(pressed, r"\broot\s*\.\s*activated\s*\(")

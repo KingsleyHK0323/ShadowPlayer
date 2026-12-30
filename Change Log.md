@@ -2,6 +2,8 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
+- Keep focused retained-frame rows visible and identify the selected clip by title and interval. Allow Up/Down scrolling in long reviews. Fix an uncommented line in the hosted layout probe. GUI and hosted acceptance remain pending. <!-- OpenAI-Codex_docs_bb -->
+
 - Consolidate the three predecessor MSIs in the standalone MSI preflight and avoid duplicate Setup resources. Require consent and verified missing-source recovery for direct MSI use. Standard-account upgrade acceptance remains pending. <!-- OpenAI-Codex_docs_as -->
 
 - Specify standard-user permission for the candidate preference reset. Add a disposable Windows hosted standard-account scenario for cancellation, stale confirmation, renewed review, reset, reopening and removal with synthetic workspace and export preservation.
