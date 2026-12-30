@@ -4,6 +4,7 @@ These checks inspect the integrated workflow and installer sources. Hosted
 installation remains responsible for exercising Windows Installer itself.
 """
 
+# OpenAI-Codex_GateTestsBE
 # OpenAI-Codex_GateTestsBD
 # OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
 # OpenAI-Codex_SourceCode03: check the installed native desktop acceptance contract.
@@ -77,23 +78,26 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
             offset = index + len(part)
 
     def test_returning_home_filters_only_one_verified_winit_target(self):
-        # OpenAI-Codex_GateTestsBD: Only the verified same-thread helper may be excluded.
+        # OpenAI-Codex_GateTestsBE: Verify identity before accepting either permitted style.
         source = self.installed
         classifier = source[source.index("private static bool HasEmptyWindowTitle("):
                             source.index("public static WindowSnapshot[] GetVisibleOwnedWindows(")]
         self.assert_order(classifier, "private static bool HasEmptyWindowTitle(", "GetWindowTextLength(hWnd)",
                           "GetWindowText(hWnd, title, title.Capacity)", "private static int CheckWinitEventTarget(",
-                          "if (!targetClass) return -1", "!emptyTitle || threadId == 0 || owner != IntPtr.Zero || !hasArea",
+                          "styleKind = -1", "if (!targetClass) return -1",
+                          "!emptyTitle || threadId == 0 || owner != IntPtr.Zero || !hasArea",
                           "!IsWindowVisible(hWnd) || IsIconic(hWnd)", "GetWindowLong(hWnd, -16)",
-                          "style != 0x90000000u", "GetWindowLong(hWnd, -20)",
-                          "(extended & ~0x00000100u) != 0x080800A0u",
+                          "GetWindowLong(hWnd, -20)", "(extended & ~0x00000100u) != 0x080800A0u",
                           "GetWindowThreadProcessId(hWnd, out currentProcess)",
                           "GetClassKind(hWnd, out diagnosticClass, out currentTargetClass)",
                           "currentThread != threadId || currentProcess != processId || !currentTargetClass",
-                          "GetWindow(hWnd, 4) != IntPtr.Zero", "!HasEmptyWindowTitle(hWnd)", "return 0")
+                          "GetWindow(hWnd, 4) != IntPtr.Zero", "!HasEmptyWindowTitle(hWnd)",
+                          "styleKind = ((style & 0x90000000u)", "style & 0x04000000u",
+                          "style & ~0x94000000u", "if ((style & ~0x04000000u) != 0x90000000u) return 3", "return 0")
         self.assertIn('String.Equals(value, "Winit Thread Event Target", StringComparison.Ordinal)', source)
         self.assertIn("WinitEventTarget = winitCheck == 0", source)
         self.assertIn("WinitTargetCheck = winitCheck", source)
+        self.assertIn("WinitStyleKind = winitStyleKind", source)
         helper = source[source.index("function Get-ReturningHomeWindows"):source.index("function Test-InstalledReturningHome")]
         self.assert_order(helper, "GetVisibleOwnedWindows($ProcessId)", "$main.Count -ne 1",
                           "$helpers = @(", "$_.Handle -ne $main[0].Handle", "$_.ThreadId -eq $main[0].ThreadId",
@@ -103,11 +107,17 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
         self.assertIn("-not $_.WinitEventTarget", helper)
         home = source[source.index("function Test-InstalledReturningHome"):]
         self.assertGreaterEqual(home.count("Get-ReturningHomeWindows -ProcessId $processId"), 3)
-        self.assertIn("$window.WinitTargetCheck -ge 1 -and $window.WinitTargetCheck -le 6", home)
+        self.assert_order(home, "$window.ThreadId -eq $mainCandidate.ThreadId", "$window.WinitStyleKind -ge 0",
+                          "$window.WinitStyleKind -le 7", "$script:homeWinitStyle = [int]$window.WinitStyleKind",
+                          "$script:homeWinitStyleCount = [Math]::Min(2,", "$window.WinitTargetCheck -ge 1")
+        self.assertIn("$script:homeWinitStyleCount -eq 1", home)
+        self.assertIn("$script:homeWinitStyle -band 1", home)
+        self.assertIn("$script:homeWinitStyle -band 2", home)
+        self.assertIn("$script:homeWinitStyle -band 4", home)
         self.assertIn("GetVisibleOwnedWindows($ProcessId)", source[:source.index("function Get-ReturningHomeWindows")])
 
     def test_rollback_uses_new_file_collision_and_original_handle(self):
-        # OpenAI-Codex_GateTestsBD: Require forward copy and error evidence before rollback.
+        # OpenAI-Codex_GateTestsBE: Require forward evidence and a distinct rollback execution marker.
         source = self.installed
         directory = source[source.index("public static class RollbackDirectory"):
                            source.index("$script:rollbackProof.Stage = 'baseline-proof'")]
@@ -124,18 +134,20 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
             self.assertIn(guard, identity)
         encoding = source[source.index("function Get-HostedRollbackLogEncoding"):
                           source.index("function Get-HostedRollbackCollisionProof")]
-        self.assert_order(encoding, "16777216", "UTF-32 rollback logs are not supported",
-                          "UTF16LE", "UTF16BE", "UTF8")
+        self.assert_order(encoding, "16777216", "UTF-32 rollback logs are not supported", "UTF16LE", "UTF16BE", "UTF8")
         classifier = source[source.index("function Get-HostedRollbackCollisionProof"):
                             source.index("$rollbackDirectorySource = @'")]
-        self.assert_order(classifier, "$rollbackExecution = $true", "$filesStarted = $true",
-                          "^Executing", "SourceCabKey", "$copyState = 'MATCHED'", "$isCollisionError",
-                          "$copyAge -le 32", "$active -ieq $copyAction", "$targetPattern", "$errorState = 'MATCHED'")
+        self.assert_order(classifier, "if ($rollbackExecution)", "$rollbackEnd.Success",
+                          "$rollbackMarker =", "$rollbackHeader =", "ScriptType", "$rollbackExecution = $true",
+                          "RollbackInfo", "$filesStarted = $true", "$copy = [regex]::Match", "SourceCabKey",
+                          "$copyState = 'MATCHED'", "$errorMatch =", "$noteMatch =", "$targetMatches = $true",
+                          "$copyAge -le 32", "$active -ieq $copyAction", "$errorState = 'MATCHED'")
+        self.assert_order(classifier, "$errorState = 'MATCHED'", "$errorKind =", "$errorCode =", "Scheduled = [bool](",
+                          "FileCopy = $copyState -eq 'MATCHED'", "Error = $errorState -eq 'MATCHED'",
+                          "RollbackExecution = $rollbackExecution", "ErrorKind = $errorKind", "ErrorCode = $errorCode",
+                          "Failure = $(if ($invalid) { 'NONE' } else { $failure })")
         self.assertIn("$invalid = $true", classifier)
-        for guard in ("Failure = $(if ($invalid) { 'NONE' } else { $failure })",
-                      "FileCopy = $copyState -eq 'MATCHED'", "Error = $errorState -eq 'MATCHED'",
-                      "RollbackExecution = $rollbackExecution", "Scheduled = [bool]("):
-            self.assertIn(guard, classifier)
+        self.assertIn("$errorState -ne 'MATCHED'", classifier)
         start = source.index("# OpenAI-Codex_RollbackBC: Force a new-file collision")
         proof = source[start:source.index("# OpenAI-Codex_RejectModifiedBaseline", start)]
         self.assert_order(proof, "$newEngine.Count -ne 1", "$oldEngine.Count -ne 0",
@@ -145,6 +157,7 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "$collision.Dispose()", "$installReturnCode -ne 1603", "Get-HostedRollbackLogEncoding -Path",
                           "Get-HostedRollbackFileIdentity -MsiPath $msiPath", "Get-HostedRollbackCollisionProof -Path",
                           "collisionScheduled={0};collisionFileCopy={1};collisionError={2};collisionFailure={3}",
+                          "rollbackExecution={5};errorKind={6};errorCode={7}",
                           "-not $proof.RollbackExecution", "-not $proof.Scheduled", "-not $proof.FileCopy", "-not $proof.Error",
                           "$proof.Failure -notin @('InstallFiles','InstallFinalize')",
                           "rollbackSeen=YES", "firstFailureAction=(?:InstallFiles|InstallFinalize)",
@@ -152,6 +165,44 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Assert-InstalledPayloadMatchesMsi", "Assert-SyntheticLearningSnapshotPreserved")
         self.assertNotIn("$lockedFileError", proof)
         self.assertIn("$script:rollbackProof.RestoreCompleted", source)
+
+    def test_standard_profile_fixed_codes_match_all_consumers(self):
+        # OpenAI-Codex_GateTestsBE: Keep child and parent failure codes synchronized without broad matching.
+        child = (ROOT / "tests/windows/Test-StandardProfile.ps1").read_text(encoding="utf-8-sig")
+        parent = (ROOT / "tests/windows/Invoke-StandardProfileTest.ps1").read_text(encoding="utf-8-sig")
+        stage_lines = [line for line in child.splitlines() if "$failedStage -cnotin @(" in line]
+        parent_lines = [line for line in parent.splitlines() if "STANDARD_PROFILE_FAIL" in line and "([regex]" not in line
+                        and "STANDARD_PROFILE_FAIL (" in line]
+        workflow_lines = [line for line in self.workflow.splitlines()
+                          if "STANDARD_PROFILE_FAIL" in line and "child_" in line]
+        self.assertEqual(len(stage_lines), 1)
+        self.assertEqual(len(parent_lines), 1)
+        self.assertEqual(len(workflow_lines), 1)
+        stages = re.findall(r"'([a-z_]+)'", stage_lines[0])
+        self.assertEqual(len(stages), len(set(stages)))
+        self.assertTrue({"paths_temp_owner", "paths_temp_acl", "paths_temp_create",
+                         "paths_temp_env", "paths_temp_verify"} <= set(stages))
+        child_codes = re.search(r"STANDARD_PROFILE_FAIL \(([^)]*)\)", parent_lines[0]).group(1).split("|")
+        workflow_child = re.search(r"child_\(\?:([^)]*)\)", workflow_lines[0]).group(1).split("|")
+        self.assertEqual(stages, child_codes)
+        self.assertEqual(stages, workflow_child)
+        parent_codes = re.search(r"parent_\(\?:([^)]*)\)", workflow_lines[0]).group(1).split("|")
+        actual_parent = set(re.findall(r"\$(?:phase|failure) = '(parent_[a-z_]+)'", parent))
+        self.assertEqual(len(parent_codes), len(set(parent_codes)))
+        self.assertEqual({"parent_" + code for code in parent_codes}, actual_parent)
+        self.assert_order(child, "function New-AccountPrivateTemp", "$script:stage = 'paths_temp_owner'",
+                          "$script:stage = 'paths_temp_acl'", "$script:stage = 'paths_temp_create'",
+                          "CreatePrivateDirectory($temp", "$script:stage = 'paths_temp_acl'",
+                          "Assert-PrivateDirectory $resolved $Sid")
+        self.assert_order(child, "$script:stage = 'paths_profile'", "$script:stage = 'paths_temp'",
+                          "$script:stage = 'paths_temp_env'", "$script:stage = 'paths_temp_verify'",
+                          "$script:stage = 'paths_stage'")
+        self.assert_order(parent, "$phase = 'parent_child'", "$phase = 'parent_protocol'",
+                          "$phase = 'child_' + $Matches[1]", "$phase = 'parent_recheck'")
+        self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", child)
+        self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", parent)
+        self.assertIn("STANDARD_PROFILE_OK cancel=1 stale=1 reset=1 preserved=1 reopened=1 removed=1", self.workflow)
+
     def test_original_msi_pins_agree_across_boundaries(self):
         for number, (version, name, size, digest) in PUBLISHED_MSI_PINS.items():
             with self.subTest(version=version):

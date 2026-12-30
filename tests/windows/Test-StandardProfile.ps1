@@ -1,6 +1,7 @@
 # OpenAI-Codex_StandardResetAZ
 # OpenAI-Codex_ProfilePathBC
 # OpenAI-Codex_ProfileTempBD
+# OpenAI-Codex_ProfileBE
 # Hosted-only child verification for a newly created standard account.
 param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
 
@@ -65,28 +66,46 @@ function Resolve-VerifiedLocalPath([string]$Path) {
     return $resolved
 }
 
-function Assert-AccountOwner([string]$Path, [string]$Sid) {
+function Assert-TrustedDirectoryOwner([string]$Path, [string]$Sid) {
     Assert-PlainPath $Path
-    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
-    Assert-Condition ($owner.Value -ceq $Sid)
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    Assert-Condition ($owner -cin @($Sid, 'S-1-5-18', 'S-1-5-32-544'))
 }
 
-function Assert-PrivateWritableDirectory([string]$Path, [string]$Sid) {
-    Assert-AccountOwner $Path $Sid
+function Assert-TrustedDirectoryAccess([string]$Path, [string]$Sid, [bool]$RequireCreate) {
+    Assert-PlainPath $Path
     $acl = Get-Acl -LiteralPath $Path
     $danger = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
     $canCreate = $false
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        # The new directory receives a protected DACL, so inherit-only rules do not apply here.
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
         $rights = $rule.FileSystemRights
         if (($rights -band $danger) -eq 0) { continue }
         Assert-Condition ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
         $ruleSid = $rule.IdentityReference.Value
         Assert-Condition ($ruleSid -cin @($Sid, 'S-1-5-18', 'S-1-5-32-544'))
-        if ($ruleSid -ceq $Sid -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and ($rights -band [Security.AccessControl.FileSystemRights]::CreateDirectories) -ne 0) {
+        if ($ruleSid -ceq $Sid -and ($rights -band [Security.AccessControl.FileSystemRights]::CreateDirectories) -ne 0) {
             $canCreate = $true
         }
     }
-    Assert-Condition $canCreate
+    if ($RequireCreate) { Assert-Condition $canCreate }
+}
+
+function Assert-PrivateDirectory([string]$Path, [string]$Sid) {
+    Assert-PlainPath $Path
+    $acl = Get-Acl -LiteralPath $Path
+    Assert-Condition ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $Sid -and $acl.AreAccessRulesProtected)
+    $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-Condition ($rules.Count -eq 3)
+    $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach ($allowed in @($Sid, 'S-1-5-18', 'S-1-5-32-544')) {
+        $matching = @($rules | Where-Object { $_.IdentityReference.Value -ceq $allowed })
+        Assert-Condition ($matching.Count -eq 1)
+        $rule = $matching[0]
+        Assert-Condition (-not $rule.IsInherited -and $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
+        Assert-Condition ($rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl -and $rule.InheritanceFlags -eq $inherit -and $rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None)
+    }
 }
 
 function Assert-DedicatedChild([string]$ScriptPath) {
@@ -104,21 +123,36 @@ function Assert-DedicatedChild([string]$ScriptPath) {
     Assert-Condition ($launch[12] -ceq '-Commit' -and $launch[13] -ceq $Commit)
 }
 
-function Resolve-AccountTemp([string]$Local, [string]$UserProfile, [string]$Sid) {
-    $temp = Join-Path $Local 'Temp'
+function New-AccountPrivateTemp([string]$Local, [string]$UserProfile, [string]$Sid, [string]$Suffix) {
+    $script:stage = 'paths_temp_owner'
+    Assert-TrustedDirectoryOwner $UserProfile $Sid
+    Assert-TrustedDirectoryOwner $Local $Sid
+    $script:stage = 'paths_temp_acl'
+    Assert-TrustedDirectoryAccess $UserProfile $Sid $false
+    Assert-TrustedDirectoryAccess $Local $Sid $true
+    $script:stage = 'paths_temp_create'
+    Assert-Condition ($Suffix -cmatch '\A[0-9a-f]{12}\z')
+    $temp = Join-Path $Local ('sp-profile-temp-' + $Suffix)
     Assert-LocalSyntax $temp
-    Assert-AccountOwner $UserProfile $Sid
-    Assert-PrivateWritableDirectory $Local $Sid
-    if (-not [IO.Directory]::Exists($temp)) {
-        Assert-Condition (-not [IO.File]::Exists($temp))
-        # Create only under the verified account-owned local directory, without replacing anything.
-        Assert-PlainPath $Local
-        Assert-Condition ([StandardProfilePathNative]::CreateDirectoryW($temp, [IntPtr]::Zero))
+    Assert-PlainPath $Local
+    Assert-TrustedDirectoryOwner $Local $Sid
+    Assert-TrustedDirectoryAccess $Local $Sid $true
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $owner = [Security.Principal.SecurityIdentifier]::new($Sid)
+    $security.SetOwner($owner)
+    $security.SetAccessRuleProtection($true, $false)
+    $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach ($allowed in @($Sid, 'S-1-5-18', 'S-1-5-32-544')) {
+        $principalSid = [Security.Principal.SecurityIdentifier]::new($allowed)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($principalSid, [Security.AccessControl.FileSystemRights]::FullControl, $inherit, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)
+        $security.AddAccessRule($rule)
     }
+    # Create exclusively with the protected DACL already present; never change an existing directory.
+    Assert-Condition ([StandardProfilePathNative]::CreatePrivateDirectory($temp, $security.GetSecurityDescriptorBinaryForm()))
+    $script:stage = 'paths_temp_acl'
     $resolved = Resolve-VerifiedLocalPath $temp
     Assert-Condition ([string]::Equals($resolved, $temp, [StringComparison]::OrdinalIgnoreCase))
-    Assert-Condition ([IO.Directory]::Exists($resolved))
-    Assert-PrivateWritableDirectory $resolved $Sid
+    Assert-PrivateDirectory $resolved $Sid
     return $resolved
 }
 
@@ -326,10 +360,30 @@ public static class StandardProfilePathNative {
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     public static extern uint GetLongPathNameW(string path, StringBuilder buffer, uint capacity);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool InheritHandle;
+    }
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool CreateDirectoryW(string path, IntPtr security);
+    private static extern bool CreateDirectoryWithSecurity(string path, ref SecurityAttributes attributes);
+    public static bool CreatePrivateDirectory(string path, byte[] descriptor) {
+        var pinned = GCHandle.Alloc(descriptor, GCHandleType.Pinned);
+        try {
+            var attributes = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = pinned.AddrOfPinnedObject(),
+                InheritHandle = false
+            };
+            return CreateDirectoryWithSecurity(path, ref attributes);
+        } finally {
+            pinned.Free();
+        }
+    }
 }' -ErrorAction Stop
     $userProfile = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
     $local = Resolve-VerifiedLocalPath ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData))
@@ -346,13 +400,15 @@ public static class StandardProfilePathNative {
     Assert-Condition ([string]::Equals($roaming, (Join-Path $userProfile 'AppData\Roaming'), [StringComparison]::OrdinalIgnoreCase))
     $script:stage = 'paths_temp'
     Assert-DedicatedChild $PSCommandPath
-    $temp = Resolve-AccountTemp $local $userProfile $ExpectedSid
+    $temp = New-AccountPrivateTemp $local $userProfile $ExpectedSid $suffix
     # Ignore inherited temporary paths; change only this verified child process.
+    $script:stage = 'paths_temp_env'
     $env:TEMP = $temp
     $env:TMP = $temp
+    $script:stage = 'paths_temp_verify'
     $reportedTemp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
     Assert-Condition ([string]::Equals($reportedTemp, $temp, [StringComparison]::OrdinalIgnoreCase))
-    Assert-PlainPath $reportedTemp
+    Assert-PrivateDirectory $reportedTemp $ExpectedSid
     $script:verifiedLocal = $local
     $script:stage = 'paths_stage'
     $root = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -515,7 +571,7 @@ public static class StandardProfilePathNative {
             Assert-Product $false
         } catch {}
     }
-    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
+    if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
 }

@@ -1,4 +1,6 @@
 #Requires -Version 7.2
+# OpenAI-Codex_WindowsGateBE: Merge home-window and rollback evidence checks.
+# OpenAI-Codex_HomeBE: Accept only the verified winit style variants.
 # OpenAI-Codex_WindowsGateBD: Merge home-window and rollback evidence checks.
 # OpenAI-Codex_HomeWindowBD: Verify the winit helper without accepting other windows.
 # OpenAI-Codex_WindowsGateBC: Merge independent home-window and rollback acceptance changes.
@@ -359,7 +361,7 @@ function Get-MsiFailureSummary {
         $doingActionPattern = '^\s*' + $prefixPattern + 'Doing\s+action:\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\s*$'
         $actionStartOpPattern = '^\s*' + $prefixPattern + 'Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*(?<action>[A-Za-z][A-Za-z0-9_]*)\b'
         $operationPattern = '^\s*' + $prefixPattern + 'Executing\s+op:\s*(?<operation>[A-Za-z][A-Za-z0-9_]*)\s*\('
-        $rollbackPattern = '^\s*' + $prefixPattern + '(?:RollbackInfo\b|Rollback(?:\s+script)?\b|Executing\s+rollback\s+script\b|Doing\s+action:\s*Rollback(?:Info)?\b|Executing\s+op:\s*Rollback(?:Info)?\b|Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*Rollback(?:Info)?\b|Action\s+start\b.*?:\s*Rollback(?:Info)?\.)'
+        $rollbackPattern = '^\s*' + $prefixPattern + '(?:RollbackInfo\b|Rollback(?:\s+script)?\b|Executing\s+rollback\s+script\b|Doing\s+action:\s*Rollback(?:Info)?\b|Executing\s+op:\s*Rollback(?:Info)?\b|Executing\s+op:\s*Header\s*\([^)]*(?:,|\()\s*ScriptType\s*=\s*2\s*(?:,|\))|Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*Rollback(?:Info)?\b|Action\s+start\b.*?:\s*Rollback(?:Info)?\.)'
         $errorCodePattern = '^\s*' + $prefixPattern + '(?:DEBUG:\s*)?Error\s+(?<code>[0-9]{4})(?:\.|:|\s|$)'
         $noteCodePattern = '^\s*' + $prefixPattern + 'Note:\s*1:\s*(?<code>[0-9]{4})(?:\s|$)'
         $propertyPattern = '^\s*' + $prefixPattern + 'Property\s*\(\s*[sc]\s*\)\s*:\s*(?<name>SPWINDOWSBUILD|VersionNT64)\s*=\s*(?<value>\S*)\s*$'
@@ -1807,6 +1809,8 @@ function Test-InstalledReturningHome {
     $script:homeExtraClasses = 0
     $script:homeExtraFlags = 0
     $script:homeWinitChecks = 0
+    $script:homeWinitStyle = -1
+    $script:homeWinitStyleCount = 0
     Assert-NoReparseAncestors -Path $ExecutablePath
     if ((Get-Sha256Hex -Path $ExecutablePath) -cne $ExpectedSha256) {
         throw 'The installed GUI no longer matches the verified payload.'
@@ -1863,6 +1867,8 @@ function Test-InstalledReturningHome {
             $script:homeExtraClasses = 0
             $script:homeExtraFlags = 0
             $script:homeWinitChecks = 0
+            $script:homeWinitStyle = -1
+            $script:homeWinitStyleCount = 0
             if ($windows.Count -gt 1) {
                 $mainCandidate = $null
                 if ($matchingWindows.Count -eq 1 -and $matchingWindows[0].Visible -and
@@ -1895,6 +1901,13 @@ function Test-InstalledReturningHome {
                     if ($window.DiagnosticClass -in @(1,2,4,8,16,32,64,128,256,512)) {
                         $script:homeExtraClasses = $script:homeExtraClasses -bor $window.DiagnosticClass
                     } else { $script:homeExtraClasses = $script:homeExtraClasses -bor 1 }
+                    # Expose style categories only for the verified same-thread helper.
+                    if ($null -ne $mainCandidate -and $window.ProcessId -eq $processId -and
+                        $window.ThreadId -eq $mainCandidate.ThreadId -and $window.WinitStyleKind -ge 0 -and
+                        $window.WinitStyleKind -le 7) {
+                        $script:homeWinitStyle = [int]$window.WinitStyleKind
+                        $script:homeWinitStyleCount = [Math]::Min(2, $script:homeWinitStyleCount + 1)
+                    }
                     if ($window.WinitTargetCheck -ge 1 -and $window.WinitTargetCheck -le 6) {
                         $script:homeWinitChecks = $script:homeWinitChecks -bor (1 -shl ($window.WinitTargetCheck - 1))
                     }
@@ -2958,6 +2971,7 @@ namespace ShadowPlayerFirstRunUi {
         public uint ThreadId { get; set; }
         public bool WinitEventTarget { get; set; }
         public int WinitTargetCheck { get; set; }
+        public int WinitStyleKind { get; set; }
     }
 
     public static class NativeWindow {
@@ -3061,14 +3075,15 @@ namespace ShadowPlayerFirstRunUi {
         }
 
         private static int CheckWinitEventTarget(IntPtr hWnd, uint processId, uint threadId,
-                bool targetClass, bool emptyTitle, IntPtr owner, bool hasArea) {
+                bool targetClass, bool emptyTitle, IntPtr owner, bool hasArea, out int styleKind) {
+            styleKind = -1;
             if (!targetClass) return -1;
             if (!emptyTitle || threadId == 0 || owner != IntPtr.Zero || !hasArea ||
                 !IsWindowVisible(hWnd) || IsIconic(hWnd)) return 1;
             Marshal.SetLastPInvokeError(0);
             uint style = unchecked((uint)GetWindowLong(hWnd, -16));
             if (Marshal.GetLastWin32Error() != 0) return 2;
-            if (style != 0x90000000u) return 3;
+            // Validate the ordinary style after verifying the helper identity.
             Marshal.SetLastPInvokeError(0);
             uint extended = unchecked((uint)GetWindowLong(hWnd, -20));
             if (Marshal.GetLastWin32Error() != 0) return 4;
@@ -3082,6 +3097,11 @@ namespace ShadowPlayerFirstRunUi {
             if (currentThread != threadId || currentProcess != processId || !currentTargetClass ||
                 GetWindow(hWnd, 4) != IntPtr.Zero || !IsWindowVisible(hWnd) ||
                 IsIconic(hWnd) || !HasEmptyWindowTitle(hWnd)) return 6;
+            // Report only fixed bits after the class, identity and extended style are verified.
+            // WS_VISIBLE | WS_POPUP is required; WS_CLIPSIBLINGS is the only optional bit.
+            styleKind = ((style & 0x90000000u) == 0x90000000u ? 1 : 0) |
+                ((style & 0x04000000u) != 0 ? 2 : 0) | ((style & ~0x94000000u) != 0 ? 4 : 0);
+            if ((style & ~0x04000000u) != 0x90000000u) return 3;
             return 0;
         }
 
@@ -3105,8 +3125,9 @@ namespace ShadowPlayerFirstRunUi {
                 int diagnosticClass;
                 bool targetClass;
                 int classKind = GetClassKind(hWnd, out diagnosticClass, out targetClass);
+                int winitStyleKind;
                 int winitCheck = CheckWinitEventTarget(hWnd, processId, threadId, targetClass, emptyTitle, owner,
-                    hasRect && rect.Right > rect.Left && rect.Bottom > rect.Top);
+                    hasRect && rect.Right > rect.Left && rect.Bottom > rect.Top, out winitStyleKind);
                 results.Add(new WindowSnapshot {
                     Handle = hWnd,
                     ProcessId = processId,
@@ -3121,7 +3142,8 @@ namespace ShadowPlayerFirstRunUi {
                     DiagnosticClass = diagnosticClass,
                     ThreadId = threadId,
                     WinitEventTarget = winitCheck == 0,
-                    WinitTargetCheck = winitCheck
+                    WinitTargetCheck = winitCheck,
+                    WinitStyleKind = winitStyleKind
                 });
                 return true;
             };
@@ -4478,6 +4500,7 @@ function Get-HostedRollbackLogEncoding {
 }
 
 # OpenAI-Codex_RollbackEvidenceBD: Track execution markers independently of UI action text.
+# OpenAI-Codex_RollbackBE: Verify forward collision and actual rollback execution.
 function Get-HostedRollbackCollisionProof {
     param([string]$Path, $FileIdentity, [string]$TargetPath, [Text.Encoding]$LogEncoding)
     $ignoreCase = [Text.RegularExpressions.RegexOptions]::IgnoreCase
@@ -4488,6 +4511,8 @@ function Get-HostedRollbackCollisionProof {
     $copyAge = 33
     $copyState = 'NO_OPERATION'
     $errorState = 'NO_ERROR'
+    $errorKind = 'NONE'
+    $errorCode = 'NONE'
     $failure = 'NONE'
     $invalid = $false
     $rollbackExecution = $false
@@ -4505,12 +4530,27 @@ function Get-HostedRollbackCollisionProof {
             $isServer = [regex]::IsMatch($line, $server, $ignoreCase)
             if ($isServer) { $line = [regex]::Replace($line, $server, '', $ignoreCase) }
             elseif ([regex]::IsMatch($line, $otherMsi, $ignoreCase)) { continue }
-            # RollbackInfo can be written while the forward script is being prepared.
-            # Only an explicit rollback execution marker ends the forward evidence scan.
-            if ([regex]::IsMatch($line, '^\s*(?:Executing\s+rollback\s+script\b|Doing\s+action:\s*Rollback\b|Action\s+start\b.*?:\s*Rollback\.|Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*Rollback\b|Rollback:)', $ignoreCase)) {
-                $rollbackExecution = $true
-                break
+            # Continue scanning action results after rollback without accepting rollback copies.
+            if ($rollbackExecution) {
+                $rollbackEnd = [regex]::Match($line.Trim(), $endPattern, $ignoreCase)
+                if ($rollbackEnd.Success -and $errorState -eq 'MATCHED' -and
+                    $rollbackEnd.Groups['value'].Value -eq '3' -and $failure -eq 'NONE') {
+                    $action = $rollbackEnd.Groups['action'].Value
+                    if ($action -in @('InstallFiles','InstallFinalize')) {
+                        $failure = if ($action -ieq 'InstallFiles') { 'InstallFiles' } else { 'InstallFinalize' }
+                    }
+                }
+                continue
             }
+            $rollbackMarker = [regex]::IsMatch($line, '^\s*(?:Executing\s+rollback\s+script\b|Rollback:)', $ignoreCase) -or
+                ($isServer -and [regex]::IsMatch($line, '^Executing\s+op:\s*ActionStart\s*\(\s*Name\s*=\s*Rollback\b', $ignoreCase))
+            $rollbackHeader = $isServer -and [regex]::IsMatch($line, '^Executing\s+op:\s*Header\s*\([^)]*(?:,|\()\s*ScriptType\s*=\s*2\s*(?:,|\))', $ignoreCase)
+            if ($rollbackMarker -or $rollbackHeader) {
+                $rollbackExecution = $true
+                continue
+            }
+            # RollbackInfo is script metadata, not evidence that rollback is executing.
+            if ([regex]::IsMatch($line, '^\s*(?:RollbackInfo\b|Executing\s+op:\s*RollbackInfo\b)', $ignoreCase)) { continue }
             if ($copyAge -le 32) { $copyAge++ }
             $end = [regex]::Match($line.Trim(), $endPattern, $ignoreCase)
             if ($end.Success) {
@@ -4574,10 +4614,33 @@ function Get-HostedRollbackCollisionProof {
                 elseif ($copyState -ne 'MATCHED') { $copyState = 'IDENTITY' }
                 continue
             }
-            $isCollisionError = [regex]::IsMatch($line.Trim(), '^(?:Product:\s*[^\r\n]*?--\s*)?(?:DEBUG:\s*)?Error\s+(?:1306|1310|1321)(?:\.|:|\s)', $ignoreCase)
-            if ($isCollisionError) {
-                if ($copyAge -le 32 -and $active -ieq $copyAction -and [regex]::IsMatch($line, $targetPattern, $ignoreCase)) {
+            $errorMatch = [regex]::Match($line.Trim(), '^(?:Product:\s*[^\r\n]*?--\s*)?(?:DEBUG:\s*)?Error\s+(?<code>1303|1304|1306|1310|1321)(?:\.|:|\s)', $ignoreCase)
+            $noteMatch = [regex]::Match($line.Trim(), '^Note:\s*1:\s*(?<code>1303|1304|1306|1310|1321)(?=\s|$)', $ignoreCase)
+            if ($errorMatch.Success -or $noteMatch.Success) {
+                $targetMatches = $false
+                if ($noteMatch.Success) {
+                    # MSI record fields must name the exact destination, not a substring.
+                    foreach ($field in [regex]::Matches($line.Trim(), '\s+(?<index>[23]):\s*(?<value>.*?)(?=\s+[3-9]:|$)', $ignoreCase)) {
+                        $value = $field.Groups['value'].Value.Trim()
+                        if ($value.Length -ge 2 -and $value[0] -eq '"' -and $value[$value.Length - 1] -eq '"') {
+                            $value = $value.Substring(1, $value.Length - 2)
+                        }
+                        if ([StringComparer]::OrdinalIgnoreCase.Equals($value, $TargetPath)) { $targetMatches = $true }
+                    }
+                }
+                else {
+                    $targetMatch = [regex]::Match($line, $targetPattern, $ignoreCase)
+                    if ($targetMatch.Success) {
+                        $beforeTarget = $line.Substring(0, $targetMatch.Index).TrimEnd()
+                        $afterTarget = $line.Substring($targetMatch.Index + $targetMatch.Length).Trim()
+                        $targetMatches = $beforeTarget -match ':\s*"?$' -and
+                            $afterTarget -match '^"?(?:\.\s+(?:System error|Verify|The system|Error)\b|\.\s*$|$)'
+                    }
+                }
+                if ($copyAge -le 32 -and $active -ieq $copyAction -and $targetMatches) {
                     $errorState = 'MATCHED'
+                    $errorKind = if ($noteMatch.Success) { 'NOTE' } else { 'ERROR' }
+                    $errorCode = if ($noteMatch.Success) { $noteMatch.Groups['code'].Value } else { $errorMatch.Groups['code'].Value }
                 }
                 elseif ($errorState -ne 'MATCHED') {
                     $errorState = if ($copyAge -gt 32 -or $active -ine $copyAction) { 'CONTEXT' } else { 'TARGET' }
@@ -4593,6 +4656,8 @@ function Get-HostedRollbackCollisionProof {
         RollbackExecution = $rollbackExecution
         CopyState = $copyState
         ErrorState = $errorState
+        ErrorKind = $errorKind
+        ErrorCode = $errorCode
         Failure = $(if ($invalid) { 'NONE' } else { $failure })
     }
 }
@@ -4770,8 +4835,8 @@ namespace ShadowPlayerBeta {
         [Console]::WriteLine(('SHADOWPLAYER_ROLLBACK_PROOF=collisionScheduled={0};collisionFileCopy={1};collisionError={2};collisionFailure={3}' -f
             $scheduleText, $copyText, $errorText, $proof.Failure))
         $executionText = if ($proof.RollbackExecution) { 'YES' } else { 'NO' }
-        [Console]::WriteLine(('SHADOWPLAYER_ROLLBACK_DIAGNOSTIC=logEncoding={0};copyState={1};errorState={2};firstFailureAction={3};rollbackSeen={4};rollbackExecution={5}' -f
-            $logFormat.Name, $proof.CopyState, $proof.ErrorState, $firstAction, $rollbackText, $executionText))
+        [Console]::WriteLine(('SHADOWPLAYER_ROLLBACK_DIAGNOSTIC=logEncoding={0};copyState={1};errorState={2};firstFailureAction={3};rollbackSeen={4};rollbackExecution={5};errorKind={6};errorCode={7}' -f
+            $logFormat.Name, $proof.CopyState, $proof.ErrorState, $firstAction, $rollbackText, $executionText, $proof.ErrorKind, $proof.ErrorCode))
         if (-not $proof.RollbackExecution -or -not $proof.Scheduled -or -not $proof.FileCopy -or -not $proof.Error -or
             $proof.Failure -notin @('InstallFiles','InstallFinalize') -or -not $logText.Contains($productCode) -or
             $diagnostic -notmatch 'rollbackSeen=YES' -or $diagnostic -notmatch '^firstFailureAction=(?:InstallFiles|InstallFinalize);') {
@@ -5387,6 +5452,13 @@ catch {
                         default { 'multiple' }
                     }
                     $failure += " Winit check=$winitCode."
+                }
+                if ($script:homeWinitStyleCount -eq 1 -and $script:homeWinitStyle -is [int] -and
+                    $script:homeWinitStyle -ge 0 -and $script:homeWinitStyle -le 7) {
+                    $required = if ($script:homeWinitStyle -band 1) { 'present' } else { 'missing' }
+                    $clip = if ($script:homeWinitStyle -band 2) { 'present' } else { 'absent' }
+                    $other = if ($script:homeWinitStyle -band 4) { 'present' } else { 'absent' }
+                    $failure += " Winit style required=$required clip-siblings=$clip other=$other."
                 }
             }
         }

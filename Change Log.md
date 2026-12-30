@@ -2,11 +2,11 @@
 
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
-- Request focus once when the video annotation correction field becomes available and scroll the focused control into view. Have the Studio probe wait for actual field focus before typing. Provide a headless Sway keyboard seat without sending key events and retain the Winit focus check. Check the temporary standard account's private local temp directory before setting TEMP and TMP in the verified child. Distinguish RollbackInfo from actual rollback execution in bounded installer logs. Report fixed rejection categories for strictly checked Winit event windows. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_bd -->
+- Keep focused video annotation controls and retained-frame rows in view, identify the selected clip by title and interval, and allow Up/Down scrolling in long reviews. Request correction-field focus once when available. Restore the Studio probe match branches and wait for actual field focus before typing. <!-- OpenAI-Codex_docs_be -->
 
-- Restore three match branches in the Studio layout probe. Limit Windows event checks to verified Winit event windows and report fixed stages for standard-account diagnostics. Revise the planned 1.1.0 rollback check to use a directory collision with the new engine payload. Hosted acceptance remains pending. <!-- OpenAI-Codex_docs_bc -->
+- Provide a headless Sway keyboard seat without sending key events and retain actual Winit focus checks. On Windows, verify the event window identity and styles, allow only the specified optional clip-siblings style, and report fixed rejection and style categories. <!-- OpenAI-Codex_docs_be -->
 
-- Keep focused retained-frame rows visible and identify the selected clip by title and interval. Allow Up/Down scrolling in long reviews. Fix an uncommented line in the hosted layout probe. GUI and hosted acceptance remain pending. <!-- OpenAI-Codex_docs_bb -->
+- Verify the temporary standard account directory and create its private temp directory with a protected ACL before setting TEMP and TMP in the verified child. For the planned 1.1.0 rollback check, use the new engine destination collision and distinguish RollbackInfo from actual rollback execution. Correlate the forward copy, exact target error and failure action in bounded logs. Hosted and GUI acceptance remain pending. <!-- OpenAI-Codex_docs_be -->
 
 - Consolidate the three predecessor MSIs in the standalone MSI preflight and avoid duplicate Setup resources. Require consent and verified missing-source recovery for direct MSI use. Standard-account upgrade acceptance remains pending. <!-- OpenAI-Codex_docs_as -->
 
