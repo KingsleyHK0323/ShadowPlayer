@@ -96,6 +96,15 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 </details>
 
+## Unpublished Windows installer guidance
+
+The issue #2 correction is absent from the official 1.1.1 downloads. With the corrected Setup EXE only, use this read-only check before installation.
+
+`.\ShadowPlayer_1.1.1_x64-setup.exe --check-only | Out-Host`
+
+Back up learning data and workspaces first. The check does not prove installation will succeed on every Windows 11 device. See the [installer guide](packaging/windows/beta/installer/README.md#issue-2-unpublished-preflight-candidate) for result codes and safe troubleshooting.
+<!-- OpenAI-Codex_issue02_docs -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

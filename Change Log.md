@@ -1,5 +1,10 @@
 # Change Log
 
+## Unreleased — Windows installer preflight for issue #2
+
+- Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.
+- Add a read-only Setup `--check-only` preflight with fixed result codes. It performs no installation and does not establish success on every Windows 11 device. The official 1.1.1 downloads do not include this correction. <!-- OpenAI-Codex_issue02_docs -->
+
 ## Snapshot Version 1.1.1 — Published
 
 - Publish Windows x64 Setup and MSI and Linux x86-64 DEB and tar.gz with separate checksum lists. Back up learning data and workspaces before installing. Windows upgrades require explicit backup acknowledgement and verified recognized installations. Installers are unsigned.

@@ -38,6 +38,28 @@ pwsh -NoProfile -NonInteractive -File packaging/windows/beta/installer/Build-Win
 
 For the isolated fresh-only build, use `-FreshOnly` and omit all three previous MSI parameters. This output cannot be used to validate replacement of an installed version. Fresh-only Setup rejects a unique, valid, installed non-current product before checking the older registration or staging files. Invalid or ambiguous registrations remain blocked. The full upgrade path retains its existing verification rules. <!-- OpenAI-Codex_docs_bh -->
 
+## Issue #2: unpublished preflight candidate
+
+The full candidate permits one verified current or supported legacy installation alongside a known stale index only when the index is fully proven invalid. Check state -1 and the machine, current-user, all-users and ARP evidence for conflicts. Stop on conflicting identities or denied access. Do not remove registrations or bypass validation. The official 1.1.1 downloads do not include this correction.
+
+For the corrected Setup EXE only, run the following in PowerShell.
+
+```powershell
+.\ShadowPlayer_1.1.1_x64-setup.exe --check-only | Out-Host
+```
+
+The check performs no installation or writes. Successful output is exactly one of `SP_SETUP_CHECK_ONLY_V1:new`, `SP_SETUP_CHECK_ONLY_V1:current` or `SP_SETUP_CHECK_ONLY_V1:legacy` with exit code 0. Failure is `SP_SETUP_CHECK_ONLY_V1:failed:SP-<phase>-<result>` with exit code 2. A successful preflight does not prove installation will succeed or guarantee compatibility with every Windows 11 device.
+
+Keep backups of learning data and workspaces. The fixed codes may help explain a refusal.
+
+- `SP-30-5` or `SP-32-5` means a cross-account query was denied.
+- `SP-7-0` means multiple active entries were found.
+- `SP-8-0` means no valid entry was found.
+- `SP-29-0` means the package did not match.
+
+Share only the fixed code and a general status when seeking help. Do not share personal data, edit the registry, elevate privileges or manually delete files to work around a refusal.
+<!-- OpenAI-Codex_issue02_docs -->
+
 ## Inputs
 
 The build requires a clean onedir payload directory and an external UTF-8 manifest without a byte-order mark. The manifest must match `PayloadManifest.schema.json` and contain exactly these top-level fields:

@@ -12,6 +12,7 @@ installation remains responsible for exercising Windows Installer itself.
 # OpenAI-Codex_GateTestsBD
 # OpenAI-Codex_SourceCode04, OpenAI-Codex_snapshot111_qa
 # OpenAI-Codex_SourceCode03: check the installed native desktop acceptance contract.
+# OpenAI-Codex_Issue02_SC03
 
 import json
 import os
@@ -225,7 +226,7 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "VerifyUninstallRegistrations(null)", "return null;",
                           "MsiEnumRelatedProductsW(UpgradeCode, 0, 1", "CheckResult(second)",
                           "first != MsiErrorSuccess || second != MsiErrorNoMoreItems",
-                          "string registeredProduct = productCode.ToString()",
+                          "registeredProduct = productCode.ToString()",
                           "if (!string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))",
                           'Guid.TryParseExact(registeredProduct, "B", out relatedProduct)',
                           "relatedProduct == Guid.Empty", 'ReadInstalledProductProperty(registeredProduct, "State")',
@@ -1043,6 +1044,77 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Assert-ManagedRecoveryResources -Path $setupPath",
                           "Binary.ShadowPlayerPreflight", "Assert-ManagedRecoveryResources -Path $preflightFile -Pins $recoveryPins")
 
+    def test_related_index_and_account_proofs(self):
+        # OpenAI-Codex_Issue02_SC03: A stale index requires proof across all accounts.
+        for preflight in (False, True):
+            with self.subTest(msi_preflight=preflight):
+                full = self.setup_mode(msi_preflight=preflight, fresh_only=False)
+                select = full[full.index("private static RecoveryMsi SelectRecoveryMsi()"):
+                              full.index("private static List<string> ReadRelatedProducts()")]
+                self.assert_order(select, "ReadRelatedProducts()", "if (products.Count == 0)",
+                                  "VerifyUninstallRegistrations(null)", "return null;",
+                                  "StringComparer.OrdinalIgnoreCase", "foreach (string product in products)",
+                                  "!seen.Add(product)", "TryGetPinnedArpIdentity(product",
+                                  "MsiQueryProductStateW(product)", "if (state == -1)",
+                                  "IsPinnedInactiveRelatedProduct(product)", "inactive.Add(product)",
+                                  "else if (state == 5)", "if (registeredProduct != null)",
+                                  "registeredProduct = product", "else", "if (registeredProduct == null)",
+                                  "VerifyUninstallRegistrations(registeredProduct)",
+                                  "foreach (string product in inactive)", "IsPinnedInactiveRelatedProduct(product)")
+                self.assertIn("VerifyRelatedProductsUnchanged(products, registeredProduct)", select)
+                self.assert_order(select, "if (registeredProduct != null)", "CheckPhase(7)",
+                                  "registeredProduct = product", "if (registeredProduct == null)", "CheckPhase(8)")
+                self.assertIn("CheckPhase(9)", full)
+                self.assert_order(select, "VerifyInstalledProduct(legacy.ProductCode, legacy.PackageCode",
+                                  "VerifyLegacyExecutable(legacy)", "ReadSourceListPackageName(legacy.ProductCode)")
+                enum = full[full.index("private static List<string> ReadRelatedProducts()"):
+                            full.index("private static void VerifyRelatedProductsUnchanged(")]
+                self.assert_order(enum, "index <= 4", "MsiEnumRelatedProductsW(UpgradeCode, 0, index, product)",
+                                  "CheckResult(result)", "result == MsiErrorNoMoreItems",
+                                  "result != MsiErrorSuccess", "index == 4", "CheckPhase(3)", "products.Add(")
+                reread = full[full.index("private static void VerifyRelatedProductsUnchanged("):
+                              full.index("private static bool IsPinnedInactiveRelatedProduct(")]
+                self.assert_order(reread, "ReadRelatedProducts()", "StringComparer.OrdinalIgnoreCase",
+                                  "SameProductCode(product, product)", "!observed.Add(product)",
+                                  "!original.SetEquals(observed)", "MsiQueryProductStateW(activeProduct) != 5")
+                inactive = full[full.index("private static bool IsPinnedInactiveRelatedProduct("):
+                                full.index("private static void VerifyInstalledProduct(")]
+                self.assert_order(inactive, "SameProductCode(productCode, CurrentProductCode)",
+                                  "TryGetPinnedArpIdentity(productCode", "MsiQueryProductStateW(productCode) != -1",
+                                  "QueryProductContext(productCode, null, 4, 0)",
+                                  "machine.Result != MsiErrorNoMoreItems", "QueryProductContext(productCode, null, 3, 0)",
+                                  "current.Result != MsiErrorNoMoreItems",
+                                  'QueryProductContext(productCode, "S-1-1-0", 3, 0)',
+                                  "allUsers.Result != MsiErrorNoMoreItems",
+                                  "return MsiQueryProductStateW(productCode) == -1")
+                self.assertEqual(inactive.count("QueryProductContext("), 3)
+
+    def test_check_only_is_read_only_and_mode_specific(self):
+        # OpenAI-Codex_Issue02_SC03: The check result cannot grant installation consent.
+        for preflight in (False, True):
+            for fresh in (False, True):
+                with self.subTest(msi_preflight=preflight, fresh_only=fresh):
+                    source = self.setup_mode(msi_preflight=preflight, fresh_only=fresh)
+                    if preflight:
+                        self.assertNotIn('Array.IndexOf(args, "--check-only")', source)
+                    else:
+                        main = source[source.index("private static int Main(string[] args)"):]
+                        self.assert_order(main, 'Array.IndexOf(args, "--check-only")', "args.Length == 1",
+                                          "return RunCheckOnly()", "return WriteCheckOnlyFailure(null)",
+                                          "bool silent =", "MessageBox.Show(", "CreateUniqueDirectory(")
+                    check = source[source.index("private static int RunCheckOnly()"):]
+                    check = check[:check.index("\n    }") + len("\n    }")]
+                    self.assert_order(check, "CheckPhase(1)", "Is64BitOperatingSystem",
+                                      "IsWindows10OrLater()", "SelectRecoveryMsi()",
+                                      "WriteCheckOnlyLine(", "CheckOnlyClassification(", "return 0;",
+                                      "catch (Exception exception)", "WriteCheckOnlyFailure(exception)")
+                    self.assertNotRegex(check, r"MessageBox|Process\.Start|CreateUniqueDirectory|RestoreLegacy|File\.")
+                    self.assertIn("SP_SETUP_CHECK_ONLY_V1:", source)
+                    self.assertIn("SP_SETUP_CHECK_V1:", source)
+                    self.assertIn('case InstallationClassification.New: return "new";', source)
+                    self.assertIn('case InstallationClassification.Current: return "current";', source)
+                    self.assertIn('case InstallationClassification.Legacy: return "legacy";', source)
+
 # OpenAI-Codex_RegistrationTestAW: Compile only the reviewed pure classifier on hosted Windows.
 _REGISTRATION_ENUM = """
 private enum UninstallClass
@@ -1114,14 +1186,24 @@ def _registration_fragments(source):
 
 # OpenAI-Codex_RegistrationTestsAX: Only reviewed pure declarations enter the compiler.
 _REGISTRATION_PINNED_METHODS = ("""
+    private static bool SameProductCode(string left, string right)
+    {
+        Guid a;
+        Guid b;
+        return left != null && right != null && left.Length == 38 && right.Length == 38
+            && Guid.TryParseExact(left, "B", out a) && a != Guid.Empty
+            && Guid.TryParseExact(right, "B", out b) && b != Guid.Empty
+            && string.Equals(left, a.ToString("B"), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(right, b.ToString("B"), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.ToString("B"), b.ToString("B"), StringComparison.OrdinalIgnoreCase);
+    }
+""",
+"""
     private static bool ClassifyPinnedArp(bool windowsInstaller, string keyName, string displayName,
         string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
     {
-        Guid code;
         return windowsInstaller && !string.IsNullOrEmpty(expectedName) && !string.IsNullOrEmpty(expectedVersion)
-            && Guid.TryParseExact(expectedCode, "B", out code) && code != Guid.Empty
-            && string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
-            && string.Equals(keyName, expectedCode, StringComparison.Ordinal)
+            && SameProductCode(keyName, expectedCode)
             && string.Equals(displayName, expectedName, StringComparison.Ordinal)
             && string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)
             && string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal);
@@ -1133,10 +1215,7 @@ _REGISTRATION_PINNED_METHODS = ("""
     {
         if (string.IsNullOrEmpty(expectedName) || string.IsNullOrEmpty(expectedVersion)) { return 16; }
         if (!windowsInstaller) { return 34; }
-        Guid code;
-        if (!Guid.TryParseExact(expectedCode, "B", out code) || code == Guid.Empty
-            || !string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
-            || !string.Equals(keyName, expectedCode, StringComparison.Ordinal)) { return 35; }
+        if (!SameProductCode(keyName, expectedCode)) { return 35; }
         if (!string.Equals(displayName, expectedName, StringComparison.Ordinal)) { return 36; }
         if (!string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)) { return 37; }
         if (!string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal)) { return 38; }
@@ -1173,7 +1252,7 @@ def _registration_pinned_tokens(source):
 
 
 def _registration_pinned_fragments(source):
-    names = ("ClassifyPinnedArp", "PinnedArpFailurePhase", "IsCurrentUserUnmanaged",
+    names = ("SameProductCode", "ClassifyPinnedArp", "PinnedArpFailurePhase", "IsCurrentUserUnmanaged",
              "IsExclusiveUserUnmanaged")
     fragments = []
     for name, approved in zip(names, _REGISTRATION_PINNED_METHODS):
@@ -1210,8 +1289,12 @@ private static int PinnedCases()
         || PinnedArpFailurePhase(true, id, name, version, publisher, "bad", name, version) != 35) return 23;
     if (ClassifyPinnedArp(true, "{00000000-0000-0000-0000-000000000000}", name, version, publisher, "{00000000-0000-0000-0000-000000000000}", name, version) != false
         || PinnedArpFailurePhase(true, "{00000000-0000-0000-0000-000000000000}", name, version, publisher, "{00000000-0000-0000-0000-000000000000}", name, version) != 35) return 24;
-    if (ClassifyPinnedArp(true, lower, name, version, publisher, lower, name, version) != false
-        || PinnedArpFailurePhase(true, lower, name, version, publisher, lower, name, version) != 35) return 25;
+    if (ClassifyPinnedArp(true, lower, name, version, publisher, id, name, version) != true
+        || PinnedArpFailurePhase(true, lower, name, version, publisher, id, name, version) != 16) return 25;
+    if (!SameProductCode(id, lower) || SameProductCode(null, id) || SameProductCode(id, "")
+        || SameProductCode(id, "ABCDEF01-2345-6789-ABCD-EF0123456789")
+        || SameProductCode("{00000000-0000-0000-0000-000000000000}", "{00000000-0000-0000-0000-000000000000}")
+        || SameProductCode(id, "{ABCDEF01-2345-6789-ABCD-EF0123456788}")) return 50;
     if (ClassifyPinnedArp(true, id, "ShadowPlayer Beta", version, publisher, id, name, version) != false
         || PinnedArpFailurePhase(true, id, "ShadowPlayer Beta", version, publisher, id, name, version) != 36) return 26;
     if (ClassifyPinnedArp(true, id, name, "1.0.0", publisher, id, name, version) != false
@@ -1276,7 +1359,7 @@ class RegistrationClassificationTests(unittest.TestCase):
     assert_order = WindowsUpgradeRecoverySourceTests.assert_order
 
     def test_pinned_registration_and_msi_phase_contract(self):
-        # OpenAI-Codex_RegistrationTestsAX: Keep registry and MSI failures distinct.
+        # OpenAI-Codex_Issue02_SC03: Inspect the registry and MSI proof boundaries.
         source = (INSTALLER / "SetupLauncher.cs").read_text(encoding="utf-8-sig")
         _registration_pinned_fragments(source)
         for declaration in (
@@ -1290,8 +1373,11 @@ class RegistrationClassificationTests(unittest.TestCase):
                      source.index("#if !FRESH_ONLY", source.index("private static void VerifyUninstallRegistrations("))]
         self.assert_order(arp, "RegistryHive.CurrentUser, Microsoft.Win32.RegistryHive.LocalMachine",
                           "RegistryView.Registry64, Microsoft.Win32.RegistryView.Registry32",
-                          "CheckPhase(phase + 1)", "ClassifyUninstallRegistration(",
-                          "TryGetPinnedArpIdentity(name", "if (pinnedKey && !expectedKey)",
+                          "RegistryRights.EnumerateSubKeys", "uninstall.GetSubKeyNames()",
+                          "RegistryRights.QueryValues", "if (entry == null)",
+                          "CheckPhase(phase + 1)", "throw new InvalidOperationException(RelatedProductFailureMessage)",
+                          "ClassifyUninstallRegistration(", "TryGetPinnedArpIdentity(name",
+                          "SameProductCode(name, expectedProduct)", "if (pinnedKey && !expectedKey)",
                           "if (hive == Microsoft.Win32.RegistryHive.LocalMachine && expectedKey)",
                           "CheckPhase(14)", "TryGetPinnedArpIdentity(expectedProduct",
                           "CheckPhase(16)", "CheckPhase(15)", "IsArpWindowsInstaller(entry)",
@@ -1303,12 +1389,13 @@ class RegistrationClassificationTests(unittest.TestCase):
                      source.index("private static void VerifyUninstallRegistrations(")]
         self.assert_order(msi, "CheckPhase(17)", "WindowsIdentity.GetCurrent()", "CheckPhase(18)",
                           "QueryProductContext(productCode, null, 4, 0)",
-                          "machine.Result != MsiErrorNoMoreItems", "CheckPhase(19)",
-                          "CheckPhase(30)", 'QueryProductContext(productCode, "S-1-1-0", 3, 0)',
-                          "first.Result != MsiErrorSuccess", "CheckPhase(31)",
-                          "IsCurrentUserUnmanaged(", "CheckPhase(32)",
-                          'QueryProductContext(productCode, "S-1-1-0", 3, 1)',
+                          "machine.Result != MsiErrorNoMoreItems", "CheckPhase(30)",
+                          'QueryProductContext(productCode, "S-1-1-0", 3, 0)',
+                          "first.Result != MsiErrorSuccess", "CheckPhase(31)", "IsCurrentUserUnmanaged(",
+                          "CheckPhase(32)", 'QueryProductContext(productCode, "S-1-1-0", 3, 1)',
                           "IsExclusiveUserUnmanaged(", "second.Result == MsiErrorSuccess", "CheckPhase(33)")
+        self.assertNotIn("CanIgnoreDisappearedUninstallKey", source)
+        self.assertNotIn("ContainsUninstallKey", source)
         self.assertEqual(msi.count("IsExclusiveUserUnmanaged("), 1)
         query = source[source.index("private static ProductContext QueryProductContext("):
                        source.index("private static bool IsCurrentUserUnmanaged(")]

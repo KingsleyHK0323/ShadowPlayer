@@ -5,6 +5,7 @@
 // OpenAI-Codex_RegistrationAX
 // OpenAI-Codex_FreshBH: Reject unique non-current products before pinned registration checks.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -37,6 +38,8 @@ internal static class SetupLauncher
     private const int SetupFailure = 2;
 
     // OpenAI-Codex_SetupEvidenceAV: Emit only fixed phases and MSI return codes.
+    private enum InstallationClassification { New, Current, Legacy }
+    private static InstallationClassification installationClassification;
     private static int checkPhase = 1;
     private static uint checkResult;
     private static void CheckPhase(int phase)
@@ -164,6 +167,10 @@ internal static class SetupLauncher
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateDirectoryW(string path, IntPtr securityAttributes);
 
+    [DllImport("msi.dll", EntryPoint = "MsiQueryProductStateW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int MsiQueryProductStateW(string productCode);
+
     [DllImport("msi.dll", EntryPoint = "MsiGetProductInfoExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern uint MsiGetProductInfoExW(
@@ -230,6 +237,15 @@ internal static class SetupLauncher
     [STAThread]
     private static int Main(string[] args)
     {
+#if !MSI_PREFLIGHT
+        // OpenAI-Codex_SourceCode01: Check-only never enters the installation path.
+        if (Array.IndexOf(args, "--check-only") >= 0)
+        {
+            if (args.Length == 1) { return RunCheckOnly(); }
+            CheckPhase(1);
+            return WriteCheckOnlyFailure(null);
+        }
+#endif
         // OpenAI-Codex_SourceCode01: CI must explicitly attest to the backup separately from silence.
         bool silent = (args.Length == 1 || args.Length == 2)
             && string.Equals(args[0], "--ci-silent", StringComparison.Ordinal)
@@ -245,6 +261,7 @@ internal static class SetupLauncher
         string temporaryDirectory = null;
         string embeddedMsiPath = null;
         bool embeddedMsiVerified = false;
+        bool checkingInstallation = false;
         string stableMsiPath = null;
         long stableMsiLength = 0L;
         FileStream stableMsiSourceLock = null;
@@ -265,7 +282,9 @@ internal static class SetupLauncher
             {
                 return 1602;
             }
+            checkingInstallation = true;
             RecoveryMsi legacy = SelectRecoveryMsi();
+            checkingInstallation = false;
             if (legacy != null && silent && !backupConfirmed)
             {
                 // OpenAI-Codex_SourceCode01: Silence alone never authorizes replacement or source staging.
@@ -367,7 +386,8 @@ internal static class SetupLauncher
 #endif
         catch (Exception exception)
         {
-            string message = "Setup could not continue. " + exception.Message;
+            string message = checkingInstallation ? PrecheckFailureMessage(exception)
+                : "Setup could not continue. " + exception.Message;
             if (!string.IsNullOrEmpty(logPath))
             {
                 message += Environment.NewLine + "Private local Windows Installer log: " + logPath;
@@ -524,8 +544,131 @@ internal static class SetupLauncher
         }
     }
 
+    // OpenAI-Codex_SourceCode01: Emit only a fixed classification or numeric failure.
+    private static string CheckOnlyClassification(InstallationClassification classification)
+    {
+        switch (classification)
+        {
+            case InstallationClassification.New: return "new";
+            case InstallationClassification.Current: return "current";
+            case InstallationClassification.Legacy: return "legacy";
+            default: throw new InvalidOperationException();
+        }
+    }
+
+    private static uint DiagnosticResult(Exception exception)
+    {
+        return exception is UnauthorizedAccessException || exception is System.Security.SecurityException
+            ? 5U : checkResult;
+    }
+
+    private static void WriteCheckOnlyLine(string line)
+    {
+        // OpenAI-Codex_SourceCode01: Open the inherited stdout handle for a WinExe pipe.
+        using (var output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)))
+        {
+            output.WriteLine(line);
+            output.Flush();
+        }
+    }
+
+    private static int WriteCheckOnlyFailure(Exception exception)
+    {
+        try
+        {
+            WriteCheckOnlyLine("SP_SETUP_CHECK_ONLY_V1:failed:SP-"
+                + checkPhase.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-"
+                + DiagnosticResult(exception).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch (Exception) { }
+        return SetupFailure;
+    }
+
+    private static int RunCheckOnly()
+    {
+        try
+        {
+            CheckPhase(1);
+            if (!Environment.Is64BitOperatingSystem || !IsWindows10OrLater())
+            {
+                return WriteCheckOnlyFailure(null);
+            }
+            SelectRecoveryMsi();
+            WriteCheckOnlyLine("SP_SETUP_CHECK_ONLY_V1:" + CheckOnlyClassification(installationClassification));
+            return 0;
+        }
+        catch (Exception exception) { return WriteCheckOnlyFailure(exception); }
+    }
+
+    private static string PrecheckFailureMessage(Exception exception)
+    {
+        uint result = DiagnosticResult(exception);
+        string reason;
+        if (result == 5 || exception is UnauthorizedAccessException || exception is System.Security.SecurityException)
+        {
+            reason = "Read-only access was denied. Installation identity could not be verified.";
+        }
+        else if (checkPhase == 2 || checkPhase == 7 || checkPhase == 11 || checkPhase == 33)
+        {
+            reason = "Duplicate or invalid related product registrations were found.";
+        }
+        else if (checkPhase == 19)
+        {
+            reason = "A machine-wide installation was found. This upgrade requires a verified current-user installation.";
+        }
+        else if (checkPhase == 31 || checkPhase == 6 || (checkPhase == 30 && result == 0))
+        {
+            reason = "The installation belongs to another account or its installation context does not match.";
+        }
+        else if (checkPhase == 29)
+        {
+            reason = "The installed version matches, but its MSI package identity differs or could not be verified.";
+        }
+        else if (checkPhase == 27)
+        {
+            reason = "The registered product version does not match the expected version.";
+        }
+        else if (checkPhase == 25 || checkPhase == 5)
+        {
+            reason = "The installation is incomplete or its product state could not be verified.";
+        }
+        else if (checkPhase == 3)
+        {
+            reason = "The related product count exceeds the supported limit.";
+        }
+        else if (checkPhase == 4)
+        {
+            reason = "A related product is not one of the pinned installations.";
+        }
+        else if (checkPhase == 8 || checkPhase == 9)
+        {
+            reason = checkPhase == 9 ? "The related product registrations changed during verification."
+                : "No verified active installation was found.";
+        }
+        else if (checkPhase == 14 || checkPhase == 15 || checkPhase == 16
+            || (checkPhase >= 34 && checkPhase <= 38) || (checkPhase >= 80 && checkPhase <= 99)
+            || checkPhase == 26 || checkPhase == 28)
+        {
+            reason = "The uninstall registration or product identity does not match the pinned installation.";
+        }
+        else if (checkPhase >= 40 && checkPhase <= 62)
+        {
+            reason = "The installed file or MSI source could not be verified.";
+        }
+        else
+        {
+            reason = "An unknown or unverified installation was found. Its identity could not be established.";
+        }
+        return reason + " Keep the installation and data in place. SP-"
+            + checkPhase.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-"
+            + result.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private static RecoveryMsi SelectRecoveryMsi()
     {
+        installationClassification = InstallationClassification.New;
+        string registeredProduct;
+#if FRESH_ONLY
         CheckPhase(10);
         var productCode = new StringBuilder(ProductCodeBufferCapacity);
         uint first = MsiEnumRelatedProductsW(UpgradeCode, 0, 0, productCode);
@@ -546,9 +689,7 @@ internal static class SetupLauncher
         {
             throw new InvalidOperationException(RelatedProductFailureMessage);
         }
-
-        string registeredProduct = productCode.ToString();
-#if FRESH_ONLY
+        registeredProduct = productCode.ToString();
         // A non-current product can only be refused. Never stage or install it.
         if (!string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
         {
@@ -560,12 +701,82 @@ internal static class SetupLauncher
             }
             throw new FreshOnlyRelatedProductException();
         }
-#endif
         VerifyUninstallRegistrations(registeredProduct);
+#else
+        // OpenAI-Codex_SourceCode01: Finish MSI enumeration before querying any product state.
+        List<string> products = ReadRelatedProducts();
+        if (products.Count == 0)
+        {
+            VerifyUninstallRegistrations(null);
+            return null;
+        }
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var inactive = new List<string>();
+        registeredProduct = null;
+        foreach (string product in products)
+        {
+            Guid code;
+            CheckPhase(2);
+            if (product.Length != 38 || !Guid.TryParseExact(product, "B", out code) || code == Guid.Empty
+                || !string.Equals(product, code.ToString("B"), StringComparison.OrdinalIgnoreCase)
+                || !seen.Add(product))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            string pinnedName;
+            string pinnedVersion;
+            CheckPhase(4);
+            if (!TryGetPinnedArpIdentity(product, out pinnedName, out pinnedVersion))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            CheckPhase(5);
+            int state = MsiQueryProductStateW(product);
+            if (state == -1)
+            {
+                if (!IsPinnedInactiveRelatedProduct(product))
+                {
+                    throw new InvalidOperationException(RelatedProductFailureMessage);
+                }
+                inactive.Add(product);
+            }
+            else if (state == 5)
+            {
+                if (registeredProduct != null)
+                {
+                    CheckPhase(7);
+                    throw new InvalidOperationException(RelatedProductFailureMessage);
+                }
+                registeredProduct = product;
+            }
+            else
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+        }
+        if (registeredProduct == null)
+        {
+            CheckPhase(8);
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+        // A pinned inactive code must have no ARP entry in any scanned view.
+        VerifyUninstallRegistrations(registeredProduct);
+        foreach (string product in inactive)
+        {
+            if (!IsPinnedInactiveRelatedProduct(product))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+        }
+#endif
         CheckPhase(13);
         if (string.Equals(registeredProduct, CurrentProductCode, StringComparison.OrdinalIgnoreCase))
         {
             VerifyInstalledProduct(CurrentProductCode, CurrentPackageCode, CurrentProductVersion, "ShadowPlayer");
+#if !FRESH_ONLY
+            if (inactive.Count != 0) { VerifyRelatedProductsUnchanged(products, registeredProduct); }
+#endif
+            installationClassification = InstallationClassification.Current;
             return null;
         }
 
@@ -598,9 +809,84 @@ internal static class SetupLauncher
         {
             throw new InvalidOperationException(LegacyMsiSourceFailureMessage);
         }
+        if (inactive.Count != 0) { VerifyRelatedProductsUnchanged(products, registeredProduct); }
+        installationClassification = InstallationClassification.Legacy;
         return legacy;
 #endif
     }
+
+#if !FRESH_ONLY
+    private static List<string> ReadRelatedProducts()
+    {
+        var products = new List<string>();
+        for (uint index = 0; index <= 4; index++)
+        {
+            CheckPhase(10);
+            var product = new StringBuilder(ProductCodeBufferCapacity);
+            uint result = MsiEnumRelatedProductsW(UpgradeCode, 0, index, product);
+            CheckResult(result);
+            if (result == MsiErrorNoMoreItems) { return products; }
+            if (result != MsiErrorSuccess) { throw new InvalidOperationException(RelatedProductFailureMessage); }
+            if (index == 4)
+            {
+                CheckPhase(3);
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+            products.Add(product.ToString());
+        }
+        throw new InvalidOperationException(RelatedProductFailureMessage);
+    }
+
+    // OpenAI-Codex_SourceCode01: Recheck the complete set after verifying the active product.
+    private static void VerifyRelatedProductsUnchanged(List<string> products, string activeProduct)
+    {
+        List<string> reread = ReadRelatedProducts();
+        CheckPhase(9);
+        var original = new HashSet<string>(products, StringComparer.OrdinalIgnoreCase);
+        var observed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string product in reread)
+        {
+            if (!SameProductCode(product, product) || !observed.Add(product))
+            {
+                throw new InvalidOperationException(RelatedProductFailureMessage);
+            }
+        }
+        if (!original.SetEquals(observed)) { throw new InvalidOperationException(RelatedProductFailureMessage); }
+        CheckPhase(5);
+        if (MsiQueryProductStateW(activeProduct) != 5)
+        {
+            throw new InvalidOperationException(RelatedProductFailureMessage);
+        }
+    }
+
+    private static bool IsPinnedInactiveRelatedProduct(string productCode)
+    {
+        string name;
+        string version;
+        CheckPhase(4);
+        if (SameProductCode(productCode, CurrentProductCode)
+            || !TryGetPinnedArpIdentity(productCode, out name, out version)) { return false; }
+        CheckPhase(5);
+        if (MsiQueryProductStateW(productCode) != -1) { return false; }
+
+        CheckPhase(18);
+        ProductContext machine = QueryProductContext(productCode, null, 4, 0);
+        if (machine.Result != MsiErrorNoMoreItems)
+        {
+            if (machine.Result == MsiErrorSuccess) { CheckPhase(19); }
+            return false;
+        }
+        CheckPhase(6);
+        ProductContext current = QueryProductContext(productCode, null, 3, 0);
+        if (current.Result != MsiErrorNoMoreItems) { return false; }
+        // Other accounts cannot be excluded by a null-SID query.
+        CheckPhase(30);
+        ProductContext allUsers = QueryProductContext(productCode, "S-1-1-0", 3, 0);
+        if (allUsers.Result != MsiErrorNoMoreItems) { return false; }
+        CheckPhase(5);
+        return MsiQueryProductStateW(productCode) == -1;
+    }
+#endif
 
     private static void VerifyInstalledProduct(string productCode, string expectedPackageCode,
                                                string version, string productName)
@@ -706,14 +992,24 @@ internal static class SetupLauncher
         return name != null;
     }
 
+    // OpenAI-Codex_SourceCode01: Accept only canonical braced GUIDs, regardless of letter case.
+    private static bool SameProductCode(string left, string right)
+    {
+        Guid a;
+        Guid b;
+        return left != null && right != null && left.Length == 38 && right.Length == 38
+            && Guid.TryParseExact(left, "B", out a) && a != Guid.Empty
+            && Guid.TryParseExact(right, "B", out b) && b != Guid.Empty
+            && string.Equals(left, a.ToString("B"), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(right, b.ToString("B"), StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.ToString("B"), b.ToString("B"), StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool ClassifyPinnedArp(bool windowsInstaller, string keyName, string displayName,
         string displayVersion, string publisher, string expectedCode, string expectedName, string expectedVersion)
     {
-        Guid code;
         return windowsInstaller && !string.IsNullOrEmpty(expectedName) && !string.IsNullOrEmpty(expectedVersion)
-            && Guid.TryParseExact(expectedCode, "B", out code) && code != Guid.Empty
-            && string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
-            && string.Equals(keyName, expectedCode, StringComparison.Ordinal)
+            && SameProductCode(keyName, expectedCode)
             && string.Equals(displayName, expectedName, StringComparison.Ordinal)
             && string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)
             && string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal);
@@ -725,10 +1021,7 @@ internal static class SetupLauncher
     {
         if (string.IsNullOrEmpty(expectedName) || string.IsNullOrEmpty(expectedVersion)) { return 16; }
         if (!windowsInstaller) { return 34; }
-        Guid code;
-        if (!Guid.TryParseExact(expectedCode, "B", out code) || code == Guid.Empty
-            || !string.Equals(expectedCode, code.ToString("B").ToUpperInvariant(), StringComparison.Ordinal)
-            || !string.Equals(keyName, expectedCode, StringComparison.Ordinal)) { return 35; }
+        if (!SameProductCode(keyName, expectedCode)) { return 35; }
         if (!string.Equals(displayName, expectedName, StringComparison.Ordinal)) { return 36; }
         if (!string.Equals(displayVersion, expectedVersion, StringComparison.Ordinal)) { return 37; }
         if (!string.Equals(publisher, ExpectedPublisher, StringComparison.Ordinal)) { return 38; }
@@ -858,13 +1151,17 @@ internal static class SetupLauncher
                 CheckPhase(phase);
                 using (Microsoft.Win32.RegistryKey root = Microsoft.Win32.RegistryKey.OpenBaseKey(hive, view))
                 using (Microsoft.Win32.RegistryKey uninstall = root.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Uninstall", false))
+                    @"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                    Microsoft.Win32.RegistryKeyPermissionCheck.ReadSubTree,
+                    System.Security.AccessControl.RegistryRights.EnumerateSubKeys | System.Security.AccessControl.RegistryRights.QueryValues))
                 {
                     if (uninstall == null) { continue; }
                     foreach (string name in uninstall.GetSubKeyNames())
                     {
                         CheckPhase(phase);
-                        using (Microsoft.Win32.RegistryKey entry = uninstall.OpenSubKey(name, false))
+                        using (Microsoft.Win32.RegistryKey entry = uninstall.OpenSubKey(name,
+                            Microsoft.Win32.RegistryKeyPermissionCheck.ReadSubTree,
+                            System.Security.AccessControl.RegistryRights.QueryValues))
                         {
                             if (entry == null)
                             {
@@ -878,8 +1175,7 @@ internal static class SetupLauncher
                             string pinnedName;
                             string pinnedVersion;
                             bool pinnedKey = TryGetPinnedArpIdentity(name, out pinnedName, out pinnedVersion);
-                            bool expectedKey = !string.IsNullOrEmpty(expectedProduct)
-                                && string.Equals(name, expectedProduct, StringComparison.OrdinalIgnoreCase);
+                            bool expectedKey = SameProductCode(name, expectedProduct);
                             if (pinnedKey && !expectedKey)
                             {
                                 CheckPhase(phase + (string.IsNullOrEmpty(expectedProduct) ? 2 : 3));

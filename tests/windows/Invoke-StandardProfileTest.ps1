@@ -1,5 +1,6 @@
 # OpenAI-Codex_StandardHostAZ
 # OpenAI-Codex_ProfileHostBC
+# OpenAI-Codex_Issue02_SC05
 # Hosted Windows-only parent for the isolated standard-profile acceptance case.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -253,6 +254,7 @@ try {
         $env:GITHUB_REF -ceq 'refs/heads/Source_Code' -and
         $env:GITHUB_REPOSITORY -ceq 'KingsleyHK0323/ShadowPlayer' -and $env:SP_STANDARD_PROFILE_QA -ceq '1')
     Assert-Condition ($env:SP_PROFILE_MSI_SHA256 -cmatch '\A[0-9a-f]{64}\z' -and
+        $env:SP_PROFILE_SETUP_SHA256 -cmatch '\A[0-9a-f]{64}\z' -and
         $env:SP_PROFILE_ENGINE_SHA256 -cmatch '\A[0-9a-f]{64}\z' -and
         $env:SP_PROFILE_COMMIT -cmatch '\A[0-9a-f]{40}\z' -and $env:SP_PROFILE_COMMIT -ceq $env:GITHUB_SHA)
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -304,6 +306,7 @@ try {
     $setupPattern = '\A([0-9a-f]{64})  ' + [regex]::Escape($setupName) + '\z'
     Assert-Condition ($sums[1] -cmatch $setupPattern)
     $setupSha = $Matches[1]
+    Assert-Condition ($setupSha -ceq $env:SP_PROFILE_SETUP_SHA256)
     foreach ($pair in @(@($msiName, $env:SP_PROFILE_MSI_SHA256), @($setupName, $setupSha))) {
         $file = [IO.File]::Open([IO.Path]::Combine($package, $pair[0]), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try { Assert-Condition ((Get-StreamSha256 $file) -ceq $pair[1]) } finally { $file.Dispose() }
@@ -334,11 +337,14 @@ try {
     New-PrivateDirectory $stage $accountSid
     $msi = [IO.Path]::Combine($stage, $msiName)
     $childFile = [IO.Path]::Combine($stage, 'Test-StandardProfile.ps1')
+    $setup = [IO.Path]::Combine($stage, $setupName)
     Copy-VerifiedFile ([IO.Path]::Combine($package, $msiName)) $msi $env:SP_PROFILE_MSI_SHA256 ''
+    Copy-VerifiedFile ([IO.Path]::Combine($package, $setupName)) $setup $setupSha ''
     Copy-VerifiedFile $childSource $childFile '' $childBlob
     Assert-PrivateAcl $msi $accountSid $false
+    Assert-PrivateAcl $setup $accountSid $false
     Assert-PrivateAcl $childFile $accountSid $false
-    Assert-Condition ([IO.Directory]::GetFileSystemEntries($stage).Length -eq 2)
+    Assert-Condition ([IO.Directory]::GetFileSystemEntries($stage).Length -eq 3)
     $childStream = [IO.File]::Open($childFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try { $childSha = Get-StreamSha256 $childStream } finally { $childStream.Dispose() }
 
@@ -360,7 +366,8 @@ try {
     # and no supplied block, Windows creates the target user's environment.
     foreach ($arg in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $childFile,
         '-ExpectedSid', $accountSid.Value, '-MsiSha256', $env:SP_PROFILE_MSI_SHA256,
-        '-EngineSha256', $env:SP_PROFILE_ENGINE_SHA256, '-Commit', $env:SP_PROFILE_COMMIT)) {
+        '-EngineSha256', $env:SP_PROFILE_ENGINE_SHA256, '-Commit', $env:SP_PROFILE_COMMIT,
+        '-SetupSha256', $setupSha)) {
         $info.ArgumentList.Add($arg)
     }
     $child = [Diagnostics.Process]::new()
@@ -385,8 +392,8 @@ try {
     $phase = 'parent_recheck'
     [void](Get-PlainPath $stage $true)
     Assert-PrivateAcl $stage $accountSid $true
-    Assert-Condition ([IO.Directory]::GetFileSystemEntries($stage).Length -eq 2)
-    foreach ($pair in @(@($msi, $env:SP_PROFILE_MSI_SHA256), @($childFile, $childSha))) {
+    Assert-Condition ([IO.Directory]::GetFileSystemEntries($stage).Length -eq 3)
+    foreach ($pair in @(@($msi, $env:SP_PROFILE_MSI_SHA256), @($setup, $setupSha), @($childFile, $childSha))) {
         [void](Get-PlainPath $pair[0] $false)
         Assert-PrivateAcl $pair[0] $accountSid $false
         $file = [IO.File]::Open($pair[0], [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)

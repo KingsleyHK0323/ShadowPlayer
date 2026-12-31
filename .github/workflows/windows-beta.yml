@@ -2772,6 +2772,8 @@ jobs:
         env:
           SP_STANDARD_PROFILE_QA: '1'
           SP_PROFILE_MSI_SHA256: ${{ needs.build.outputs.fresh_msi_sha256 }}
+          # OpenAI-Codex_GitHubREPOManager02: pass the verified Setup hash to the standard-account check.
+          SP_PROFILE_SETUP_SHA256: ${{ needs.build.outputs.fresh_setup_sha256 }}
           SP_PROFILE_ENGINE_SHA256: ${{ needs.build.outputs.profile_engine_sha256 }}
           SP_PROFILE_COMMIT: ${{ needs.build.outputs.fresh_source_sha }}
         run: |

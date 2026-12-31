@@ -214,6 +214,29 @@ namespace ShadowPlayerBeta {
                 throw new InvalidOperationException("Related product identity is invalid.");
             return code.ToString("B").ToUpperInvariant();
         }
+        // OpenAI-Codex_SC02: Query only the pinned 1.0.0 product in the requested context.
+        [DllImport("msi.dll", EntryPoint = "MsiEnumProductsExW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint MsiEnumProductsExW(
+            string productCode, string userSid, uint context, uint index, StringBuilder installedProductCode,
+            out uint installedContext, StringBuilder sid, ref uint sidLength);
+
+        public static uint QueryPrevious100Context(int scope) {
+            uint context;
+            string userSid;
+            switch (scope) {
+                case 0: context = 4; userSid = null; break;
+                case 1: context = 3; userSid = null; break;
+                case 2: context = 3; userSid = "S-1-1-0"; break;
+                default: throw new ArgumentOutOfRangeException("scope");
+            }
+            var product = new StringBuilder(39);
+            var sid = new StringBuilder(BufferCapacity);
+            uint sidLength = (uint)sid.Capacity;
+            uint installedContext;
+            return MsiEnumProductsExW(Previous100ProductCode, userSid, context, 0, product,
+                out installedContext, sid, ref sidLength);
+        }
         public static MsiProductQueryResult Query(string productCode, string property) {
             if ((!String.Equals(productCode, CandidateProductCode, StringComparison.Ordinal) &&
                  !String.Equals(productCode, Previous110ProductCode, StringComparison.Ordinal) &&
@@ -248,6 +271,19 @@ namespace ShadowPlayerBeta {
         private bool overflow;
         public int Phase { get; private set; }
         public uint ResultCode { get; private set; }
+        // OpenAI-Codex_SC02: Compare the complete bounded byte stream without exposing it.
+        public bool IsEmpty { get { return !overflow && used == 0; } }
+        public bool MatchesOnly(string expected) {
+            if (overflow || expected == null) { return false; }
+            byte[] prefix = System.Text.Encoding.ASCII.GetBytes(expected);
+            if (used != prefix.Length + 1 && used != prefix.Length + 2) { return false; }
+            for (int i = 0; i < prefix.Length; i++) {
+                if (data[i] != prefix[i]) { return false; }
+            }
+            return used == prefix.Length + 1
+                ? data[prefix.Length] == 10
+                : data[prefix.Length] == 13 && data[prefix.Length + 1] == 10;
+        }
         public override bool CanRead { get { return false; } }
         public override bool CanSeek { get { return false; } }
         public override bool CanWrite { get { return true; } }
@@ -2183,6 +2219,65 @@ function Get-InstallerReturnCode {
         return [int]$process.ExitCode
     }
     finally { $process.Dispose() }
+}
+
+# OpenAI-Codex_SC02: Accept one fixed ASCII record from the pinned full Setup only.
+function Assert-SetupCheckOnly {
+    param(
+        [Parameter(Mandatory = $true)][string]$SetupPath,
+        [Parameter(Mandatory = $true)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][ValidateSet('new','current','legacy')][string]$ExpectedState,
+        [Parameter(Mandatory = $true)][string]$WorkingDirectory
+    )
+    Assert-NoReparseAncestors -Path $SetupPath
+    if ((Get-Sha256Hex -Path $SetupPath) -cne $ExpectedSha256.ToLowerInvariant()) {
+        throw 'Setup check identity failed.'
+    }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $SetupPath
+    $start.WorkingDirectory = $WorkingDirectory
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    Set-MinimalWindowsChildEnvironment -StartInfo $start -TemporaryDirectory $WorkingDirectory
+    $start.ArgumentList.Add('--check-only')
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $stdout = [ShadowPlayerBeta.SetupCheckSink]::new()
+    $stderr = [ShadowPlayerBeta.SetupCheckSink]::new()
+    $started = $false
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        if (-not $process.Start()) { throw 'Setup check could not start.' }
+        $started = $true
+        $process.StandardInput.Close()
+        $outTask = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $errTask = $process.StandardError.BaseStream.CopyToAsync($stderr)
+        $remaining = [int](30000 - $clock.ElapsedMilliseconds)
+        if ($remaining -le 0 -or -not $process.WaitForExit($remaining)) { throw 'Setup check timed out.' }
+        $remaining = [int](30000 - $clock.ElapsedMilliseconds)
+        if ($remaining -le 0 -or -not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask), $remaining)) {
+            throw 'Setup check streams timed out.'
+        }
+        if ($process.ExitCode -ne 0 -or -not $stdout.MatchesOnly('SP_SETUP_CHECK_ONLY_V1:' + $ExpectedState) -or -not $stderr.IsEmpty) {
+            throw 'Setup check protocol rejected.'
+        }
+        Assert-NoReparseAncestors -Path $SetupPath
+        if ((Get-Sha256Hex -Path $SetupPath) -cne $ExpectedSha256.ToLowerInvariant()) {
+            throw 'Setup check identity changed.'
+        }
+    }
+    finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill($true); [void]$process.WaitForExit(5000) } catch { }
+        }
+        $process.Dispose()
+        $stdout.Dispose()
+        $stderr.Dispose()
+        $clock.Stop()
+    }
 }
 
 # OpenAI-Codex_SourceCode03: return only allowlisted MSI action and numeric codes.
@@ -4231,7 +4326,9 @@ if (-not (Test-Path -LiteralPath $msiexecPath -PathType Leaf)) { throw 'Windows 
 $snapshotFiles = New-SyntheticLearningSnapshot -TemporaryRoot $runnerTemp
 # OpenAI-Codex_SourceCode03: Canaries model user-selected paths without accessing real user data.
 $script:externalCanaries = @()
-if ($is110Scenario) { $script:externalCanaries = @(New-SyntheticExternalCanaries -TemporaryRoot $runnerTemp) }
+if ($is110Scenario -or ($env:GITHUB_JOB -ceq 'installed-candidate' -and $Scenario -ceq 'fresh' -and $Kind -ceq 'exe')) {
+    $script:externalCanaries = @(New-SyntheticExternalCanaries -TemporaryRoot $runnerTemp)
+}
 $logPath = Join-Path $runnerTemp ('ShadowPlayer-' + $Kind + '-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $previousLogPath = Join-Path $runnerTemp ('ShadowPlayer-previous-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
 $failure = $null
@@ -4384,6 +4481,25 @@ try {
         $consentSource = Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'InstallSource'
         Assert-NoReparseAncestors -Path $guiPath
         $consentExecutableHash = Get-Sha256Hex -Path $guiPath
+        # OpenAI-Codex_SC02: Check the full candidate against the installed 1.1.0 without changing it.
+        if ($env:GITHUB_JOB -ceq 'installed-candidate' -and $Kind -ceq 'exe' -and $Scenario -ceq 'v110-upgrade') {
+            Assert-SetupCheckOnly -SetupPath $setupPath -ExpectedSha256 $SetupSha256 -ExpectedState legacy -WorkingDirectory $runnerTemp
+            Assert-Registration -ProductCode $baseline.ProductCode -ExpectedName $baseline.ProductName -ExpectedVersion $baselineVersion
+            Assert-GuardedProductAbsent -ProductCode $productCode
+            $checkInstaller = New-WindowsInstallerCom
+            try {
+                if ([string]$checkInstaller.ProductInfo($baseline.ProductCode, 'PackageCode') -cne $previousPackageCode) {
+                    throw 'The baseline package identity changed during Setup check.'
+                }
+            }
+            finally { Release-ComReference $checkInstaller }
+            if ((Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'InstallSource') -cne $consentSource -or
+                (Get-CurrentUserMsiProductValue -ProductCode $baseline.ProductCode -Property 'LocalPackage') -cne $consentCache -or
+                (Get-Sha256Hex -Path $consentCache) -cne $consentCacheHash -or (Get-Sha256Hex -Path $guiPath) -cne $consentExecutableHash) {
+                throw 'The baseline source, managed cache or executable changed during Setup check.'
+            }
+            Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+        }
         foreach ($consentKind in @('msi','exe')) {
             if ($consentKind -ceq 'msi') {
                 $consentLog = Join-Path $runnerTemp ('ShadowPlayer-ConsentRefusal-' + [Guid]::NewGuid().ToString('N') + '.msi.log')
@@ -4433,6 +4549,130 @@ try {
         }
     }
 
+# OpenAI-Codex_SC02: Restrict this inventory to hosted Setup log names, not their contents.
+function Get-HostedUpgradeLogNames {
+    param([Parameter(Mandatory = $true)][string]$LogRoot)
+    Assert-NoReparseAncestors -Path $LogRoot
+    if (-not (Test-Path -LiteralPath $LogRoot -PathType Container)) { return }
+    $logs = @(Get-ChildItem -LiteralPath $LogRoot -Filter 'Setup-*.msi.log' -File -Force)
+    if ($logs.Count -gt 256) { throw 'hosted-upgrade-log-count' }
+    foreach ($log in $logs) {
+        if ($log.Name -cnotmatch '^Setup-[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.msi\.log$') {
+            throw 'hosted-upgrade-log-name'
+        }
+        $log.Name
+    }
+}
+
+# OpenAI-Codex_SC02: Require the outer execute sequence and its server-side upgrade properties.
+function Assert-HostedUpgradeLog {
+    param([Parameter(Mandatory = $true)][string]$LogRoot,
+          [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$PriorNames)
+    $names = @(Get-HostedUpgradeLogNames -LogRoot $LogRoot)
+    foreach ($name in $PriorNames) {
+        if ($name -cnotin $names) { throw 'hosted-upgrade-log-inventory' }
+    }
+    $newNames = @($names | Where-Object { $_ -cnotin $PriorNames })
+    if ($newNames.Count -ne 1) { throw 'hosted-upgrade-log-count' }
+    $path = Join-Path $LogRoot $newNames[0]
+    $proof = Get-HostedBaselineFileProof -Path $path -MaximumLength 16777216
+    if ($proof.Length -le 0) { throw 'hosted-upgrade-log-size' }
+    Assert-NoReparseAncestors -Path $path
+    $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $reader = $null
+    try {
+        if ($stream.Length -ne $proof.Length -or
+            [ShadowPlayerBeta.SyntheticFixtureOwner]::Identity($stream) -cne $proof.Identity) {
+            throw 'hosted-upgrade-log-identity'
+        }
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            if ([Convert]::ToHexString($hash.ComputeHash($stream)).ToLowerInvariant() -cne $proof.Sha256) {
+                throw 'hosted-upgrade-log-identity'
+            }
+            $stream.Position = 0
+        }
+        finally { $hash.Dispose() }
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        $text = $reader.ReadToEnd()
+    }
+    finally {
+        if ($null -ne $reader) { $reader.Dispose() }
+        $stream.Dispose()
+    }
+    $after = Get-HostedBaselineFileProof -Path $path -MaximumLength 16777216
+    if ($after.Identity -cne $proof.Identity -or $after.Length -ne $proof.Length -or
+        $after.Sha256 -cne $proof.Sha256) { throw 'hosted-upgrade-log-identity' }
+
+    $phase = 0
+    $seen110 = $false
+    $seenOlder = $false
+    $expected = '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}'
+    foreach ($line in ($text -split '\r?\n')) {
+        if ($line -cmatch '^Action start [^:]+:[^:]+:[^:]+: ([A-Za-z]+)\.') {
+            $action = $Matches[1]
+            if ($action -ceq 'FindRelatedProducts') {
+                if ($phase -ne 0) { throw 'hosted-upgrade-log-sequence' }
+                $phase = 1
+            }
+            elseif ($action -ceq 'LaunchConditions') {
+                if ($phase -ne 2 -or -not $seen110 -or -not $seenOlder) {
+                    throw 'hosted-upgrade-log-sequence'
+                }
+                $phase = 3
+            }
+            elseif ($action -ceq 'InstallInitialize') {
+                if ($phase -ne 4) { throw 'hosted-upgrade-log-sequence' }
+                return
+            }
+            elseif ($action -ceq 'RemoveExistingProducts' -and $phase -lt 4) {
+                throw 'hosted-upgrade-log-sequence'
+            }
+        }
+        if ($line -cmatch '^Action ended [^:]+:[^:]+:[^:]+: (FindRelatedProducts|LaunchConditions)\. Return value ([0-9]+)\.') {
+            $action = $Matches[1]
+            $result = $Matches[2]
+            if ($result -cne '1') { throw 'hosted-upgrade-log-sequence' }
+            if ($action -ceq 'FindRelatedProducts' -and $phase -eq 1) { $phase = 2 }
+            elseif ($action -ceq 'LaunchConditions' -and $phase -eq 3) { $phase = 4 }
+            else { throw 'hosted-upgrade-log-sequence' }
+        }
+        # Client/property dumps and later removed-product sessions are not selection evidence.
+        if ($phase -ge 1 -and $phase -le 4 -and
+            $line -cmatch '^MSI \(s\).*: PROPERTY CHANGE: (Adding|Modifying|Deleting) (SPPREVIOUS|SPPREVIOUS101|SPPREVIOUS110|SPOLDER|SPNEWER) property\b') {
+            $verb = $Matches[1]
+            $property = $Matches[2]
+            if ($phase -gt 2 -or $verb -cne 'Adding' -or
+                $property -cnotin @('SPPREVIOUS110','SPOLDER')) {
+                throw 'hosted-upgrade-log-selection'
+            }
+            $pattern = "^MSI \(s\).*: PROPERTY CHANGE: Adding $property property\. Its value is '" +
+                [regex]::Escape($expected) + "'\.\s*$"
+            if ($line -cnotmatch $pattern) { throw 'hosted-upgrade-log-selection' }
+            if ($property -ceq 'SPPREVIOUS110') {
+                if ($seen110) { throw 'hosted-upgrade-log-selection' }
+                $seen110 = $true
+            }
+            else {
+                if ($seenOlder) { throw 'hosted-upgrade-log-selection' }
+                $seenOlder = $true
+            }
+        }
+    }
+    throw 'hosted-upgrade-log-sequence'
+}
+
+# OpenAI-Codex_SC02: A failed native query is never evidence of absence.
+function Assert-HostedPrevious100Absent {
+    $scopes = @('machine','current','all')
+    for ($index = 0; $index -lt $scopes.Count; $index++) {
+        try { $result = [ShadowPlayerBeta.CurrentUserMsiRegistration]::QueryPrevious100Context($index) }
+        catch { throw 'hosted-upgrade-native-unavailable' }
+        if ($result -ne 259) {
+            throw ('hosted-upgrade-product scope={0} win32={1}' -f $scopes[$index], $result)
+        }
+    }
+}
 # OpenAI-Codex_RollbackBC: Only the hosted rollback fixture uses this directory handle.
 # OpenAI-Codex_RollbackProofBC: Bind the copy evidence to the pinned MSI File table.
 function Get-HostedRollbackFileIdentity {
@@ -5078,6 +5318,23 @@ namespace ShadowPlayerBeta {
         $legacyCachePresent = Test-PreviousProductManagedCachePresent -ProductCode $baseline.ProductCode
     }
     if ($null -ne $preparedLegacyProfile) { Assert-PreparedLegacyProfile -Prepared $preparedLegacyProfile }
+    # OpenAI-Codex_SC02: Check only the full hosted EXE upgrade transaction.
+    $verifyPinnedUpgradeSelection = $env:GITHUB_JOB -ceq 'installed-candidate' -and
+        $Kind -ceq 'exe' -and $Scenario -ceq 'v110-upgrade'
+    $upgradeLogRoot = $null
+    $upgradePriorNames = @()
+    if ($verifyPinnedUpgradeSelection) {
+        Assert-HostedCandidateTestEnvironment
+        if ($env:CANDIDATE_SCENARIO -cne $Scenario -or $env:CANDIDATE_KIND -cne $Kind -or
+            $env:UPGRADE_BASELINE_MODE -cnotin @('published','archive') -or $useDownloadedSetup -or
+            $baseline.ProductCode -cne '{C56D9A21-8F34-4C77-A9E2-61B4D3F85016}' -or
+            $baselineVersion -cne '1.1.0') { throw 'hosted-upgrade-fixture' }
+        $currentStep = 'hosted native product absence'
+        Assert-HostedPrevious100Absent
+        $currentStep = 'hosted native upgrade selection'
+        $upgradeLogRoot = Join-Path (Join-Path (Join-Path $env:LOCALAPPDATA 'KingsleyHK0323') 'ShadowPlayer') 'InstallerLogs'
+        $upgradePriorNames = @(Get-HostedUpgradeLogNames -LogRoot $upgradeLogRoot)
+    }
     $currentStep = 'artifact install'
     $installWatch = $null
     $installMs = 'unavailable'
@@ -5199,6 +5456,10 @@ namespace ShadowPlayerBeta {
             throw 'Setup EXE source evidence did not match the hosted install scenario.'
         }
     }
+    if ($verifyPinnedUpgradeSelection) {
+        $currentStep = 'hosted native upgrade selection'
+        Assert-HostedUpgradeLog -LogRoot $upgradeLogRoot -PriorNames $upgradePriorNames
+    }
     $currentStep = 'synthetic learning snapshot after candidate install'
     Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
 
@@ -5301,6 +5562,47 @@ namespace ShadowPlayerBeta {
     Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $payloadMap
     # OpenAI-Codex_VideoPackWindows: verify installed tool identities without executing them.
     Assert-VideoToolsPayloadRecords -Entries $payloadMap -BuildInfoPath (Join-Path $installRoot 'VideoTools\build-info.json')
+    # OpenAI-Codex_SC02: Re-enter only the full fresh Setup before any application is launched.
+    if ($env:GITHUB_JOB -ceq 'installed-candidate' -and $Scenario -ceq 'fresh' -and $Kind -ceq 'exe') {
+        $currentStep = 'same-version Setup re-entry'
+        $reentryProfile = New-InstalledGuiProfile -WorkingDirectory $runnerTemp
+        $reentrySourceDirectory = Get-PersistedInstallerSourceDirectory -Sha256 $MsiSha256
+        foreach ($reentryPhase in @('before-check','before','after')) {
+            Assert-Registration -ProductCode $productCode -ExpectedName 'ShadowPlayer' -ExpectedVersion $expectedVersion
+            foreach ($publishedBaseline in $publishedBaselines.Values) {
+                Assert-GuardedProductAbsent -ProductCode $publishedBaseline.ProductCode
+            }
+            $reentryInstaller = New-WindowsInstallerCom
+            try {
+                if ([string]$reentryInstaller.ProductInfo($productCode, 'PackageCode') -cne $packageCode) {
+                    throw 'The installed package identity changed during Setup re-entry.'
+                }
+            }
+            finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($reentryInstaller) }
+            Assert-NoReparseAncestors -Path $setupPath
+            Assert-NoReparseAncestors -Path $msiPath
+            if ((Get-Sha256Hex -Path $setupPath) -cne $SetupSha256.ToLowerInvariant() -or
+                (Get-Sha256Hex -Path $msiPath) -cne $MsiSha256.ToLowerInvariant()) {
+                throw 'The original installer artifacts changed during Setup re-entry.'
+            }
+            Assert-ProductInstallerSource -ProductCode $productCode -ExpectedSourceDirectory $reentrySourceDirectory -FileName $msiName -ExpectedSha256 $MsiSha256
+            Assert-InstalledPayloadMatchesMsi -InstallRoot $installRoot -PayloadMap $payloadMap
+            Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles
+            Assert-InstalledDefaultProfileDirectories -IsolatedProfile $reentryProfile
+            Assert-NoFirstRunSettings -IsolatedProfile $reentryProfile
+            if (Test-Path -LiteralPath $reentryProfile.AppState) {
+                throw 'Setup re-entry created synthetic default application data.'
+            }
+            if ($reentryPhase -ceq 'before-check') {
+                Assert-SetupCheckOnly -SetupPath $setupPath -ExpectedSha256 $SetupSha256 -ExpectedState current -WorkingDirectory $runnerTemp
+            }
+            if ($reentryPhase -ceq 'before') {
+                # The same Setup invokes MSI maintenance with /i; verify its effects after it exits.
+                $reentryCode = Get-InstallerReturnCode -Executable $setupPath -Arguments @('--ci-silent') -WorkingDirectory $runnerTemp
+                if ($reentryCode -notin @(0,3010)) { throw 'Same-version Setup re-entry failed.' }
+            }
+        }
+    }
     # OpenAI-Codex_SourceCode03: use only the successfully verified MSI file map.
     $artifactBytes = 'unavailable'
     $payloadFiles = 'unavailable'
@@ -5445,6 +5747,17 @@ catch {
     $failureScriptLine = Get-PositiveInvocationScriptLine -ErrorRecord $_
     $failure = "Candidate $Kind validation failed at $failureStage."
     if ($null -ne $failureScriptLine) { $failure += " InvocationInfo.ScriptLineNumber=$failureScriptLine." }
+    # OpenAI-Codex_SC02: Report only fixed diagnostics and native numeric results.
+    if ($failureStage -ceq 'hosted native product absence' -and
+        $_.Exception.Message -cmatch '^hosted-upgrade-product scope=(machine|current|all) win32=([0-9]{1,10})$') {
+        $failure += ' Native product scope=' + $Matches[1] + ' win32=' + $Matches[2] + '.'
+    }
+    if ($failureStage -ceq 'hosted native upgrade selection' -and
+        $_.Exception.Message -cin @('hosted-upgrade-log-inventory','hosted-upgrade-log-count',
+            'hosted-upgrade-log-name','hosted-upgrade-log-size','hosted-upgrade-log-identity',
+            'hosted-upgrade-log-sequence','hosted-upgrade-log-selection')) {
+        $failure += ' Native selection=' + $_.Exception.Message + '.'
+    }
     # OpenAI-Codex_WindowsProfileAW: Emit only fixed stages and bounded request IDs.
     if ($failureStage -cin @('installed isolated read-only profile precheck','installed isolated profile refusal check') -and
         $script:profileCheckStage -cin @('binding','hash','fixture','launch-info','start','write','read',

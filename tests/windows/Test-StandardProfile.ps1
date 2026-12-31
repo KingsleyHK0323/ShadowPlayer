@@ -7,7 +7,8 @@
 # OpenAI-Codex_ProfilePolicyBI
 # OpenAI-Codex_ProfileBH: Report only approved fixed MSI action stages.
 # Hosted-only child verification for a newly created standard account.
-param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit)
+# OpenAI-Codex_Issue02_SC05
+param([string]$ExpectedSid, [string]$MsiSha256, [string]$EngineSha256, [string]$Commit, [string]$SetupSha256)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -23,6 +24,7 @@ $script:nextId = 0
 $script:installer = $null
 $script:enginePath = $null
 $script:msiexec = $null
+$script:setupLock = $null
 
 function Assert-Condition([bool]$Condition) {
     if (-not $Condition) { throw 'Verification failed.' }
@@ -115,7 +117,7 @@ function Assert-PrivateDirectory([string]$Path, [string]$Sid) {
 function Assert-DedicatedChild([string]$ScriptPath) {
     # Only the fixed, separately launched child may change its process environment.
     $launch = [Environment]::GetCommandLineArgs()
-    Assert-Condition ($launch.Length -eq 14)
+    Assert-Condition ($launch.Length -eq 16)
     $flags = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File')
     for ($i = 0; $i -lt $flags.Count; $i++) {
         Assert-Condition ($launch[$i + 1] -ceq $flags[$i])
@@ -125,6 +127,7 @@ function Assert-DedicatedChild([string]$ScriptPath) {
     Assert-Condition ($launch[8] -ceq '-MsiSha256' -and $launch[9] -ceq $MsiSha256)
     Assert-Condition ($launch[10] -ceq '-EngineSha256' -and $launch[11] -ceq $EngineSha256)
     Assert-Condition ($launch[12] -ceq '-Commit' -and $launch[13] -ceq $Commit)
+    Assert-Condition ($launch[14] -ceq '-SetupSha256' -and $launch[15] -ceq $SetupSha256)
 }
 
 function New-AccountPrivateTemp([string]$Local, [string]$UserProfile, [string]$Sid, [string]$Suffix) {
@@ -208,10 +211,10 @@ function Write-NewFixture([string]$Path, [string]$Text) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant()
 }
 
-function Assert-StagedPackage {
-    Assert-PlainPath $script:packageMsi
+function Assert-StagedPackage([string]$Path = $script:packageMsi) {
+    Assert-PlainPath $Path
     # The staged file inherits only the protected parent directory's three rules.
-    $acl = Get-Acl -LiteralPath $script:packageMsi
+    $acl = Get-Acl -LiteralPath $Path
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     Assert-Condition ($rules.Count -eq 3)
     foreach ($sid in @($ExpectedSid, 'S-1-5-18', 'S-1-5-32-544')) {
@@ -403,6 +406,116 @@ function Invoke-Msi([string[]]$Arguments, [bool]$Installing = $false) {
     }
 }
 
+# OpenAI-Codex_Issue02_SC05: Accept only the fixed, read-only setup protocol.
+function Invoke-SetupCheck {
+    Assert-StagedPackage $script:packageSetup
+    Assert-Condition ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:setupLock)).ToLowerInvariant() -ceq $SetupSha256)
+    $script:setupLock.Position = 0
+    $start = [Diagnostics.ProcessStartInfo]::new($script:packageSetup)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.WorkingDirectory = $script:privateTemp
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.ArgumentList.Add('--check-only')
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $started = $false
+    try {
+        $started = $process.Start()
+        Assert-Condition $started
+        $out = [char[]]::new(129)
+        $err = [char[]]::new(1)
+        $outTask = $process.StandardOutput.ReadBlockAsync($out, 0, $out.Length)
+        $errTask = $process.StandardError.ReadBlockAsync($err, 0, 1)
+        Assert-Condition ([Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask, $errTask), (Get-Remaining 15000)))
+        Assert-Condition ($process.WaitForExit((Get-Remaining 5000)) -and $outTask.Result -lt $out.Length -and $errTask.Result -eq 0)
+        $line = [string]::new($out, 0, $outTask.Result)
+        if ($process.ExitCode -eq 0 -and $line -cmatch '\ASP_SETUP_CHECK_ONLY_V1:(new|current|legacy)\r?\n\z') {
+            return $Matches[1]
+        }
+        if ($process.ExitCode -eq 2 -and $line -cmatch '\ASP_SETUP_CHECK_ONLY_V1:failed:SP-(30|32)-5\r?\n\z') {
+            return ('denied' + $Matches[1])
+        }
+        throw 'Verification failed.'
+    } finally {
+        try {
+            if ($started -and -not $process.HasExited) {
+                $process.Kill()
+                Assert-Condition ($process.WaitForExit(5000))
+            }
+        } finally { $process.Dispose() }
+    }
+}
+
+function Test-ExactMachineMirror {
+    $count = 0
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+        $key = $null
+        try {
+            $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\' + $script:product, $false)
+            if ($null -eq $key) { continue }
+            $count++
+            Assert-Condition ($count -eq 1)
+            foreach ($entry in @(@('DisplayName', 'ShadowPlayer'), @('DisplayVersion', '1.1.1'), @('Publisher', 'KingsleyHK0323'))) {
+                Assert-Condition ($key.GetValueKind($entry[0]) -eq [Microsoft.Win32.RegistryValueKind]::String)
+                $value = $key.GetValue($entry[0], $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                Assert-Condition ($value -is [string] -and $value -ceq $entry[1])
+            }
+            Assert-Condition ($key.GetValueKind('WindowsInstaller') -eq [Microsoft.Win32.RegistryValueKind]::DWord)
+            $installer = $key.GetValue('WindowsInstaller')
+            Assert-Condition ($installer -is [int] -and $installer -eq 1)
+        } finally {
+            if ($null -ne $key) { $key.Dispose() }
+            $base.Dispose()
+        }
+    }
+    return ($count -eq 1)
+}
+
+function Get-InstalledSnapshot([string]$Root) {
+    # Hash only the verified installation tree. Reject links and bound traversal.
+    $entries = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($Root)
+    [long]$total = 0
+    while ($pending.Count -gt 0) {
+        $null = Get-Remaining 5000
+        $path = $pending.Pop()
+        Assert-PlainPath $path
+        Assert-Condition ($entries.Count -lt 8192 -and -not $entries.ContainsKey($path))
+        $item = [IO.FileInfo]::new($path)
+        $attributes = [IO.File]::GetAttributes($path)
+        if (($attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+            $entries.Add($path, 'directory')
+            foreach ($entry in [IO.Directory]::GetFileSystemEntries($path)) {
+                Assert-Condition ([string]::Equals([IO.Path]::GetDirectoryName($entry), $path, [StringComparison]::OrdinalIgnoreCase))
+                $pending.Push($entry)
+                Assert-Condition (($pending.Count + $entries.Count) -le 8192)
+            }
+        } else {
+            $item.Refresh()
+            $length = $item.Length
+            $time = $item.LastWriteTimeUtc.Ticks
+            Assert-Condition ($length -ge 0 -and $length -le 1073741824L -and $total -le (1073741824L - $length))
+            $total += $length
+            $digest = Get-FileDigest $path
+            $item.Refresh()
+            Assert-Condition ($item.Exists -and $item.Length -eq $length -and $item.LastWriteTimeUtc.Ticks -eq $time)
+            $entries.Add($path, ('{0}:{1}:{2}' -f $length, $time, $digest))
+        }
+    }
+    return ,$entries
+}
+
+function Assert-SameInstalledSnapshot($Before, $After) {
+    Assert-Condition ($Before.Count -eq $After.Count)
+    foreach ($path in $Before.Keys) {
+        Assert-Condition ($After.ContainsKey($path) -and $After[$path] -ceq $Before[$path])
+    }
+}
+
 function Assert-Related([bool]$Installed) {
     $count = 0
     foreach ($code in $script:installer.RelatedProducts($script:upgrade)) {
@@ -527,7 +640,7 @@ function Assert-ResetState {
 try {
     Assert-Condition ($PSVersionTable.PSVersion.Major -eq 7 -and [Environment]::Is64BitProcess)
     Assert-Condition ($args.Count -eq 0 -and $ExpectedSid -cmatch '\AS-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+\z')
-    Assert-Condition ($MsiSha256 -cmatch '\A[0-9a-f]{64}\z' -and $EngineSha256 -cmatch '\A[0-9a-f]{64}\z' -and $Commit -cmatch '\A[0-9a-f]{40}\z')
+    Assert-Condition ($MsiSha256 -cmatch '\A[0-9a-f]{64}\z' -and $EngineSha256 -cmatch '\A[0-9a-f]{64}\z' -and $Commit -cmatch '\A[0-9a-f]{40}\z' -and $SetupSha256 -cmatch '\A[0-9a-f]{64}\z')
     $script:stage = 'identity'
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -651,16 +764,22 @@ public static class StandardProfileMsiRegistration {
     }
     $script:stage = 'paths_entries'
     $msi = Join-Path $root 'ShadowPlayer_1.1.1_x64_en-US.msi'
+    $setup = Join-Path $root 'ShadowPlayer_1.1.1_x64-setup.exe'
     $entries = [IO.Directory]::GetFileSystemEntries($root)
-    Assert-Condition ($entries.Length -eq 2)
+    Assert-Condition ($entries.Length -eq 3)
     foreach ($entry in $entries) {
         Assert-PlainPath $entry
-        Assert-Condition ($entry -ceq $msi -or $entry -ceq $scriptPath)
+        Assert-Condition ($entry -ceq $msi -or $entry -ceq $setup -or $entry -ceq $scriptPath)
         Assert-Condition (-not [IO.Directory]::Exists($entry))
     }
     $script:stage = 'paths_digest'
-    Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
+    Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256 -and (Get-FileDigest $setup) -ceq $SetupSha256)
     $script:packageMsi = $msi
+    $script:packageSetup = $setup
+    Assert-StagedPackage $setup
+    $script:setupLock = [IO.File]::Open($setup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    Assert-Condition ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:setupLock)).ToLowerInvariant() -ceq $SetupSha256)
+    $script:setupLock.Position = 0
     $script:stage = 'handshake'
     $stdin = [Console]::OpenStandardInput()
     Assert-Condition ((Read-BoundedLine $stdin 160 10000) -ceq ('SPQA1|' + $Commit + '|' + $ExpectedSid))
@@ -712,6 +831,13 @@ public static class StandardProfileMsiRegistration {
     Assert-Condition (-not [IO.Directory]::Exists($installRoot) -and -not [IO.File]::Exists($installRoot))
     Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
     Assert-Condition (-not [IO.Directory]::Exists($fixtureRoot) -and -not [IO.File]::Exists($fixtureRoot))
+    # Open no UI and require the exact fresh result before the real MSI install.
+    $script:stage = 'install_product'
+    Assert-Condition ((Invoke-SetupCheck) -ceq 'new')
+    Assert-Product $false
+    Assert-Condition (-not [IO.Directory]::Exists($installRoot) -and -not [IO.File]::Exists($installRoot))
+    Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
+    Assert-Condition (-not [IO.Directory]::Exists($shortcutRoot) -and -not [IO.File]::Exists($shortcutRoot))
     $script:stage = 'install_hash'
     Assert-Condition ((Get-FileDigest $msi) -ceq $MsiSha256)
     Invoke-Msi -Arguments @('/i', $msi, '/qn', '/norestart', 'REBOOT=ReallySuppress') -Installing $true
@@ -720,6 +846,21 @@ public static class StandardProfileMsiRegistration {
     $script:stage = 'install_path'
     Assert-InstalledEngine
     $script:owned = $true
+    # The installed MSI must remain intact even when cross-account inspection is denied.
+    $script:stage = 'install_product'
+    Assert-Product $true
+    $guiPath = Join-Path $installRoot 'ShadowPlayer.exe'
+    Assert-PlainPath $guiPath
+    $guiInfo = [IO.FileInfo]::new($guiPath)
+    Assert-Condition ($guiInfo.Exists -and $guiInfo.Length -gt 0)
+    $beforeCheck = Get-InstalledSnapshot $installRoot
+    $mirrorBefore = Test-ExactMachineMirror
+    $check = Invoke-SetupCheck
+    Assert-Condition ($check -ceq 'current' -or ($mirrorBefore -and $check -cin @('denied30', 'denied32')))
+    Assert-Product $true
+    Assert-Condition ((Test-ExactMachineMirror) -eq $mirrorBefore)
+    $afterCheck = Get-InstalledSnapshot $installRoot
+    Assert-SameInstalledSnapshot $beforeCheck $afterCheck
     $script:stage = 'fixtures'
     # Create only new, account-owned synthetic files. Never remove them manually.
     Assert-Condition (-not [IO.Directory]::Exists($script:stateDir) -and -not [IO.File]::Exists($script:stateDir))
@@ -790,4 +931,6 @@ public static class StandardProfileMsiRegistration {
     if ($failedStage -cnotin @('arguments', 'identity', 'paths', 'paths_profile', 'paths_temp', 'paths_temp_owner', 'paths_temp_acl', 'paths_temp_create', 'paths_temp_env', 'paths_temp_verify', 'paths_stage', 'paths_acl', 'paths_entries', 'paths_digest', 'handshake', 'package', 'install', 'install_hash', 'install_launch', 'install_exit', 'install_timeout', 'install_1603', 'install_1619', 'install_1625', 'install_policy_disable_msi', 'install_policy_user', 'install_policy_srp', 'install_other', 'install_preflight', 'install_conditions', 'install_validate', 'install_initialize', 'install_components', 'install_files', 'install_registry', 'install_shortcuts', 'install_register', 'install_publish', 'install_finalize', 'install_remove', 'install_product', 'install_path', 'fixtures', 'cancel', 'stale', 'reset', 'reopen', 'uninstall', 'internal')) { $failedStage = 'internal' }
     [Console]::Out.WriteLine('STANDARD_PROFILE_FAIL ' + $failedStage)
     exit 1
+} finally {
+    if ($null -ne $script:setupLock) { $script:setupLock.Dispose() }
 }
