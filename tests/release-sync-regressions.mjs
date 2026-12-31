@@ -21,7 +21,7 @@ const keys = ["sectionHeading", "sectionIntro", "latestRelease", "published", "c
   "updatesHeading", "atomFeed", "docsHeading", "openRelease", "releaseUnavailable", "sourceRevision",
   "websiteRevision", "sbomNotice", "notFinalRelease",
   "ciConclusion", "pythonCounts", "ciSuccess", "ciFailure", "ciCancelled", "ciTimedOut", "ciActionRequired", "ciNeutral", "ciSkipped", "ciStale",
-  "freshOnly", "linuxDownloads", "linuxChecksums"];
+  "freshOnly", "upgradeBackup", "linuxDownloads", "linuxChecksums"];
 let passed = 0;
 
 function test(name, action) {
@@ -73,7 +73,7 @@ test("download names and release qualification have English fallbacks", () => {
   }
 });
 
-test("18 locale dictionaries have exactly 42 nonempty keys", () => {
+test("18 locale dictionaries have exactly 43 nonempty keys", () => {
   assert.equal(payload.version, 1);
   assert.deepEqual(Object.keys(messages).sort(), [...locales].sort());
   assert.deepEqual(Object.keys(messages.en).sort(), [...keys].sort());
@@ -87,22 +87,36 @@ test("18 locale dictionaries have exactly 42 nonempty keys", () => {
   assert.equal(messages.en.sectionIntro, "Downloads are checked against SHA-256. This does not verify a publisher signature.");
   assert.equal(messages.en.notFinalRelease, "Prototype builds for testing. Game and device compatibility still needs verification.");
   assert.equal(messages.en.freshOnly, "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.");
+  assert.ok(messages.en.upgradeBackup.trim());
+  assert.notEqual(messages.en.upgradeBackup, messages.en.freshOnly);
   assert.equal(messages.en.linuxDownloads, "Linux x86-64 (tested on Ubuntu 24.04)");
   assert.equal(messages.en.linuxChecksums, "Linux checksums");
 });
 
-test("snapshot 1.1.0 platform downloads and fresh-install notice have independent checks", () => {
+test("snapshot platform downloads and version-specific Windows notices have independent checks", () => {
   for (const value of ["data-release-fresh-only", "data-release-linux", "data-release-linux-asset",
     "data-release-linux-sha256", "linuxAssets", "freshOnly", "linuxDownloads", "linuxChecksums",
     "Snapshot-v1.1.0", "ShadowPlayer_1.1.0_amd64.deb", "ShadowPlayer_1.1.0_linux-x86_64.tar.gz",
-    "SHA256SUMS-linux-x86_64.txt"]) {
+    "Snapshot-v1.1.1", "ShadowPlayer_1.1.1_amd64.deb", "ShadowPlayer_1.1.1_linux-x86_64.tar.gz",
+    "data-release-upgrade-backup", "upgradeBackup", "SHA256SUMS-linux-x86_64.txt"]) {
     assert.ok(releaseScript.includes(value), "Missing snapshot platform rule " + value);
   }
-  for (const value of ["data-release-fresh-only", "data-release-linux-asset", "data-release-linux-sha256",
-    "preview snapshot 1.1.0", "preview linux missing", "preview linux digest", "preview linux URL", "preview linux kind"]) {
+  for (const value of ["data-release-fresh-only", "data-release-upgrade-backup", "data-release-linux-asset", "data-release-linux-sha256",
+    "preview snapshot 1.1.0 fresh install", "preview snapshot 1.1.1 upgrade backup", "preview linux missing",
+    "preview linux digest", "preview linux URL", "preview linux kind", "preview linux old version"]) {
     assert.ok(browserScript.includes(value), "Missing snapshot browser coverage " + value);
   }
-  assert.ok(releaseScript.includes("release-strings.json?v=snapshot110-1"));
+  assert.ok(releaseScript.includes("release-strings.json?v=snapshot111-1"));
+  for (const value of ["Snapshot Version 1.1.1", "preview Windows ", "snapshotTitle", "verifyPublic111"]) {
+    assert.ok(browserScript.includes(value), "Missing snapshot title or integrity coverage " + value);
+  }
+  for (const value of ["ShadowPlayer_1.1.1_x64-setup.exe", "ShadowPlayer_1.1.1_x64_en-US.msi",
+    "ShadowPlayer_1.1.1_amd64.deb", "ShadowPlayer_1.1.1_linux-x86_64.tar.gz",
+    "045f14d17c755a6a8d456915a70b400072e4f7ac03fe2118142e052cad3fad3d",
+    "1276600bfd384014e0e83ad11eb8cfbc30d1518cac69b6e185fa7ddaa3c60efb",
+    "1476632b1b7020e06893c8d0d9f0f10ed75026871f2ae251db06ec50cc3a1ec7"]) {
+    assert.ok(browserScript.includes(value), "Missing published asset pin " + value);
+  }
 });
 
 test("release data requests and links are fixed and same-origin checked", () => {
@@ -168,3 +182,4 @@ console.log("PASS release-sync-regressions: " + passed + " checks");
 // Modified by: OpenAI-Codex_Dev52
 
 // Modified by: OpenAI-Codex_snapshot110_qa
+// Modified by: OpenAI-Codex_Website02

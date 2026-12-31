@@ -2,7 +2,7 @@
 
 const page = document.querySelector("[data-release-library]");
 const siteRoot = new URL("../", import.meta.url);
-const copyUrl = new URL("./release-strings.json?v=snapshot110-1", import.meta.url);
+const copyUrl = new URL("./release-strings.json?v=snapshot111-1", import.meta.url);
 const repository = "https://github.com/KingsleyHK0323/ShadowPlayer";
 const publicLinuxManifest = [
   {
@@ -25,6 +25,52 @@ const publicLinuxManifest = [
     "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS-linux-x86_64.txt",
     "sha256": "017cbfb51c13a50acf4f4deed056fcb35697ffa6fab61141154778b2646b8dc3",
     "size": 200
+  }
+];
+const publicWindowsManifest111 = [
+  {
+    "kind": "setup",
+    "name": "ShadowPlayer_1.1.1_x64-setup.exe",
+    "size": 145560120,
+    "sha256": "1276600bfd384014e0e83ad11eb8cfbc30d1518cac69b6e185fa7ddaa3c60efb",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64-setup.exe"
+  },
+  {
+    "kind": "msi",
+    "name": "ShadowPlayer_1.1.1_x64_en-US.msi",
+    "size": 145522688,
+    "sha256": "1476632b1b7020e06893c8d0d9f0f10ed75026871f2ae251db06ec50cc3a1ec7",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64_en-US.msi"
+  },
+  {
+    "kind": "checksums",
+    "name": "SHA256SUMS.txt",
+    "size": 198,
+    "sha256": "503f0e13acc277d07e0b9b4c8a923e93724c979bf062d4d1747754055c61cef9",
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS.txt"
+  }
+];
+const publicLinuxManifest111 = [
+  {
+    "kind": "deb",
+    "name": "ShadowPlayer_1.1.1_amd64.deb",
+    "sha256": "6a92bd79d5286b31653307b1829102f88f9d4b2dcb7d6a771f5a3ca302468451",
+    "size": 65888130,
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_amd64.deb"
+  },
+  {
+    "kind": "tar",
+    "name": "ShadowPlayer_1.1.1_linux-x86_64.tar.gz",
+    "sha256": "9ddfae1b473969205ac9904f3602f6c789f3c1379c6412133044c98075f50c93",
+    "size": 86511512,
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_linux-x86_64.tar.gz"
+  },
+  {
+    "kind": "linuxChecksums",
+    "name": "SHA256SUMS-linux-x86_64.txt",
+    "sha256": "045f14d17c755a6a8d456915a70b400072e4f7ac03fe2118142e052cad3fad3d",
+    "size": 200,
+    "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS-linux-x86_64.txt"
   }
 ];
 const localeCodes = new Set(["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"]);
@@ -68,6 +114,7 @@ const english = Object.freeze({
   sourceRevision: "Source revision",
   websiteRevision: "Website revision",
   freshOnly: "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.",
+  upgradeBackup: "Windows: Snapshot 1.1.1 can detect an existing installation for upgrade. Back up your learning files before upgrading.",
   linuxDownloads: "Linux x86-64 (tested on Ubuntu 24.04)",
   linuxChecksums: "Linux checksums",
   sbomNotice: "The dependency list covers the source build. Installer contents may differ."
@@ -355,17 +402,21 @@ if (page) {
     return release?.tag === "Snapshot-v1.1.0" && release.version === "1.1.0" && release.channel === "snapshot";
   }
 
+  function isUpgradeSnapshot(release) {
+    return release?.tag === "Snapshot-v1.1.1" && release.version === "1.1.1" && release.channel === "snapshot";
+  }
+
   function verifiedLinuxAssets(release, version) {
-    if (!isPublicSnapshot(release) || !Array.isArray(version?.linuxAssets)
-      || version.linuxAssets.length !== publicLinuxManifest.length) return null;
+    const manifest = isPublicSnapshot(release) ? publicLinuxManifest : isUpgradeSnapshot(release) ? publicLinuxManifest111 : null;
+    if (!manifest || !Array.isArray(version?.linuxAssets) || version.linuxAssets.length !== manifest.length) return null;
     const seen = new Set();
     for (const asset of version.linuxAssets) {
       if (!asset || typeof asset !== "object" || Array.isArray(asset) || Object.keys(asset).length !== 5) return null;
-      const expected = publicLinuxManifest.find((item) => item.kind === asset.kind);
+      const expected = manifest.find((item) => item.kind === asset.kind);
       if (!expected || seen.has(asset.kind) || !Object.keys(expected).every((key) => asset[key] === expected[key])) return null;
       seen.add(asset.kind);
     }
-    return seen.size === publicLinuxManifest.length ? publicLinuxManifest : null;
+    return seen.size === manifest.length ? manifest : null;
   }
 
   function releaseCopyNode(tag, key, className) {
@@ -377,9 +428,15 @@ if (page) {
   }
 
   function appendPublicLinux(release, version) {
-    if (!isPublicSnapshot(release) || !assetArea || !assetList) return;
-    const notice = releaseCopyNode("p", "freshOnly", "release-notice release-fresh-only");
-    notice.setAttribute("data-release-fresh-only", "");
+    if ((!isPublicSnapshot(release) && !isUpgradeSnapshot(release)) || !assetArea || !assetList) return;
+    if (isUpgradeSnapshot(release)) {
+      const title = document.createElement("h4");
+      title.textContent = "Snapshot Version 1.1.1";
+      assetArea.insertBefore(title, assetList);
+    }
+    const upgrade = isUpgradeSnapshot(release);
+    const notice = releaseCopyNode("p", upgrade ? "upgradeBackup" : "freshOnly", "release-notice release-fresh-only");
+    notice.setAttribute(upgrade ? "data-release-upgrade-backup" : "data-release-fresh-only", "");
     assetArea.insertBefore(notice, assetList);
     const assets = verifiedLinuxAssets(release, version);
     if (!assets) return;
@@ -516,7 +573,10 @@ if (page) {
     };
     return Object.entries(expected).every(([kind, name]) => {
       const asset = release.byKind.get(kind);
-      return asset && asset.name === name && Boolean(asset.sha256);
+      if (!asset || asset.name !== name || !asset.sha256) return false;
+      if (!isUpgradeSnapshot(release)) return true;
+      const pinned = publicWindowsManifest111.find((item) => item.kind === kind);
+      return pinned && asset.name === pinned.name && asset.size === pinned.size && asset.sha256 === pinned.sha256 && asset.url.href === pinned.url;
     });
   }
 
@@ -688,3 +748,4 @@ if (page) {
 
 // Modified by: OpenAI-Codex_Dev52
 // Modified by: OpenAI-Codex_Snapshot110_Web01
+// Modified by: OpenAI-Codex_Sync111_Web01

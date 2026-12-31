@@ -71,12 +71,13 @@ The website is available in 18 languages. The homepage screen-capture explanatio
 | Version | Availability |
 | --- | --- |
 | Snapshot v1.0.1 | [Windows x64 release record](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.0.1) retained as history. |
+| Snapshot Version 1.1.1 | [Published snapshot](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.1) for Windows x64 and Linux x86-64. <!-- OpenAI-Codex_Sync111_Web01 --> |
 | Snapshot Version 1.1.0 | [Published snapshot](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) for Windows x64 and Linux x86-64. <!-- OpenAI-Codex_Website02 --> |
 | Version 1.0.1 Public Beta | Reserved. No download is available. |
 
-Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#releases) to check the tag. Installer links appear only for a complete, verified set. When available, compare the SHA-256 for the exact installer you choose. A matching hash identifies the file. The installers are unsigned. The older v1.0.0 beta and 0.0.1 UI preview remain historical versions.
+Use [Releases and downloads](https://kingsleyhk0323.github.io/ShadowPlayer/#releases) to check the tag. Installer links appear only for a complete, verified set. For Snapshot 1.1.1, the site also checks the Linux package names, URLs, sizes and SHA-256 values before showing the Linux group. When available, compare the SHA-256 for the exact installer you choose. A matching hash identifies the file. The installers are unsigned. The older v1.0.0 beta and 0.0.1 UI preview remain historical versions.
 
-Windows supports new installations only. Linux offers a .deb package, a tar archive and a SHA-256 checksum list. Linux testing covered Ubuntu 24.04 x86-64, with Wayland capture limited to eligible XWayland windows. Local and cloud AI connections are coming soon. Real gameplay, physical input devices and broad model compatibility still need verification.
+Snapshot 1.1.0 for Windows supports new installations only. Snapshot 1.1.1 can detect an existing Windows installation for upgrade. Back up your learning files before upgrading. Linux offers a .deb package, a tar archive and a SHA-256 checksum list. Linux testing covered Ubuntu 24.04 x86-64, with Wayland capture limited to eligible XWayland windows. Local and cloud AI connections are coming soon. Real gameplay, physical input devices and broad model compatibility still need verification. <!-- OpenAI-Codex_Sync111_Web01 -->
 
 ### Player and installation records
 

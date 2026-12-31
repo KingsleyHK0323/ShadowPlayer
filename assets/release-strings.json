@@ -1,10 +1,12 @@
 {
   "version": 1,
   "modifiedBy": "OpenAI-Codex_Web03",
+  "snapshot111By": "OpenAI-Codex_Sync111_Web01",
   "previouslyModifiedBy": "OpenAI-Codex_Website03",
   "messages": {
     "en": {
       "freshOnly": "Windows: New installations only. If ShadowPlayer is already installed, keep it and wait for an upgrade package.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 can detect an existing installation for upgrade. Back up your learning files before upgrading.",
       "linuxDownloads": "Linux x86-64 (tested on Ubuntu 24.04)",
       "linuxChecksums": "Linux checksums",
       "sectionHeading": "Releases and downloads",
@@ -49,6 +51,7 @@
     },
     "zh-Hant": {
       "freshOnly": "Windows：僅限全新安裝。若已安裝 ShadowPlayer，請保留現有版本並等待升級套件。",
+      "upgradeBackup": "Windows：Snapshot 1.1.1 可偵測現有安裝以進行升級。升級前請備份學習檔案。",
       "linuxDownloads": "Linux x86-64（已在 Ubuntu 24.04 測試）",
       "linuxChecksums": "Linux 校驗碼",
       "sectionHeading": "版本與下載項目",
@@ -93,6 +96,7 @@
     },
     "zh-Hans": {
       "freshOnly": "Windows：仅限全新安装。若已安装 ShadowPlayer，请保留现有版本并等待升级软件包。",
+      "upgradeBackup": "Windows：Snapshot 1.1.1 可检测现有安装以进行升级。升级前请备份学习文件。",
       "linuxDownloads": "Linux x86-64（已在 Ubuntu 24.04 测试）",
       "linuxChecksums": "Linux 校验和",
       "sectionHeading": "版本与下载",
@@ -137,6 +141,7 @@
     },
     "ja": {
       "freshOnly": "Windows：新規インストールのみ。導入済みの場合はそのまま保持し、更新パッケージをお待ちください。",
+      "upgradeBackup": "Windows：Snapshot 1.1.1 は既存のインストールを検出してアップグレードできます。更新前に学習ファイルをバックアップしてください。",
       "linuxDownloads": "Linux x86-64（Ubuntu 24.04 でテスト済み）",
       "linuxChecksums": "Linux チェックサム",
       "sectionHeading": "リリースとダウンロード",
@@ -181,6 +186,7 @@
     },
     "ko": {
       "freshOnly": "Windows: 새 설치만 가능. 이미 설치되어 있다면 유지하고 업그레이드 패키지를 기다리세요.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1은 기존 설치를 감지하여 업그레이드할 수 있습니다. 업그레이드 전에 학습 파일을 백업하세요.",
       "linuxDownloads": "Linux x86-64(Ubuntu 24.04에서 테스트)",
       "linuxChecksums": "Linux 체크섬",
       "sectionHeading": "릴리스 및 다운로드",
@@ -225,6 +231,7 @@
     },
     "fr": {
       "freshOnly": "Windows : nouvelles installations uniquement. Si ShadowPlayer est déjà installé, conservez-le et attendez un paquet de mise à niveau.",
+      "upgradeBackup": "Windows : Snapshot 1.1.1 peut détecter une installation existante pour la mise à niveau. Sauvegardez vos fichiers d’apprentissage avant la mise à niveau.",
       "linuxDownloads": "Linux x86-64 (testé sur Ubuntu 24.04)",
       "linuxChecksums": "Sommes de contrôle Linux",
       "sectionHeading": "Versions et téléchargements",
@@ -269,6 +276,7 @@
     },
     "de": {
       "freshOnly": "Windows: nur Neuinstallationen. Behalten Sie eine vorhandene ShadowPlayer-Installation und warten Sie auf ein Upgrade-Paket.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 kann eine bestehende Installation für das Upgrade erkennen. Sichern Sie Ihre Lerndateien vor dem Upgrade.",
       "linuxDownloads": "Linux x86-64 (auf Ubuntu 24.04 getestet)",
       "linuxChecksums": "Linux-Prüfsummen",
       "sectionHeading": "Releases und Downloads",
@@ -313,6 +321,7 @@
     },
     "es": {
       "freshOnly": "Windows: solo instalaciones nuevas. Si ShadowPlayer ya está instalado, consérvalo y espera un paquete de actualización.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 puede detectar una instalación existente para actualizarla. Haz una copia de seguridad de tus archivos de aprendizaje antes de actualizar.",
       "linuxDownloads": "Linux x86-64 (probado en Ubuntu 24.04)",
       "linuxChecksums": "Sumas de comprobación de Linux",
       "sectionHeading": "Versiones y descargas",
@@ -357,6 +366,7 @@
     },
     "pt-BR": {
       "freshOnly": "Windows: apenas novas instalações. Se o ShadowPlayer já estiver instalado, mantenha-o e aguarde um pacote de atualização.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 pode detectar uma instalação existente para atualização. Faça backup dos arquivos de aprendizado antes de atualizar.",
       "linuxDownloads": "Linux x86-64 (testado no Ubuntu 24.04)",
       "linuxChecksums": "Somas de verificação do Linux",
       "sectionHeading": "Versões e downloads",
@@ -401,6 +411,7 @@
     },
     "it": {
       "freshOnly": "Windows: solo nuove installazioni. Se ShadowPlayer è già installato, mantienilo e attendi un pacchetto di aggiornamento.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 può rilevare un’installazione esistente per l’aggiornamento. Esegui il backup dei file di apprendimento prima di aggiornare.",
       "linuxDownloads": "Linux x86-64 (testato su Ubuntu 24.04)",
       "linuxChecksums": "Somme di controllo Linux",
       "sectionHeading": "Versioni e download",
@@ -445,6 +456,7 @@
     },
     "ru": {
       "freshOnly": "Windows: только новая установка. Если ShadowPlayer уже установлен, сохраните его и дождитесь пакета обновления.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 может обнаружить существующую установку для обновления. Перед обновлением сохраните резервную копию файлов обучения.",
       "linuxDownloads": "Linux x86-64 (проверено на Ubuntu 24.04)",
       "linuxChecksums": "Контрольные суммы Linux",
       "sectionHeading": "Релизы и загрузки",
@@ -489,6 +501,7 @@
     },
     "pl": {
       "freshOnly": "Windows: tylko nowe instalacje. Jeśli ShadowPlayer jest już zainstalowany, zachowaj go i poczekaj na pakiet aktualizacji.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 może wykryć istniejącą instalację do aktualizacji. Przed aktualizacją wykonaj kopię plików uczenia.",
       "linuxDownloads": "Linux x86-64 (test na Ubuntu 24.04)",
       "linuxChecksums": "Sumy kontrolne Linux",
       "sectionHeading": "Wydania i pobieranie",
@@ -533,6 +546,7 @@
     },
     "tr": {
       "freshOnly": "Windows: yalnızca yeni kurulumlar. ShadowPlayer zaten kuruluysa koruyun ve bir yükseltme paketi bekleyin.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 yükseltme için mevcut kurulumu algılayabilir. Yükseltmeden önce öğrenme dosyalarınızı yedekleyin.",
       "linuxDownloads": "Linux x86-64 (Ubuntu 24.04 üzerinde test edildi)",
       "linuxChecksums": "Linux sağlama toplamları",
       "sectionHeading": "Sürümler ve indirmeler",
@@ -577,6 +591,7 @@
     },
     "ar": {
       "freshOnly": "Windows: التثبيت الجديد فقط. إذا كان ShadowPlayer مثبتًا، فاحتفظ به وانتظر حزمة ترقية.",
+      "upgradeBackup": "Windows: يمكن لـ Snapshot 1.1.1 اكتشاف تثبيت موجود للترقية. انسخ ملفات التعلم احتياطيًا قبل الترقية.",
       "linuxDownloads": "Linux x86-64 (اختُبر على Ubuntu 24.04)",
       "linuxChecksums": "مجاميع التحقق لنظام Linux",
       "sectionHeading": "الإصدارات والتنزيلات",
@@ -621,6 +636,7 @@
     },
     "hi": {
       "freshOnly": "Windows: केवल नया इंस्टॉलेशन। यदि ShadowPlayer पहले से इंस्टॉल है, तो उसे रखें और अपग्रेड पैकेज की प्रतीक्षा करें।",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 अपग्रेड के लिए मौजूदा इंस्टॉलेशन पहचान सकता है। अपग्रेड से पहले अपनी सीखने की फ़ाइलों का बैकअप लें।",
       "linuxDownloads": "Linux x86-64 (Ubuntu 24.04 पर जाँचा गया)",
       "linuxChecksums": "Linux चेकसम",
       "sectionHeading": "रिलीज़ और डाउनलोड",
@@ -665,6 +681,7 @@
     },
     "id": {
       "freshOnly": "Windows: hanya instalasi baru. Jika ShadowPlayer sudah terpasang, pertahankan dan tunggu paket peningkatan.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 dapat mendeteksi instalasi yang ada untuk peningkatan. Cadangkan berkas pembelajaran sebelum meningkatkan versi.",
       "linuxDownloads": "Linux x86-64 (diuji pada Ubuntu 24.04)",
       "linuxChecksums": "Checksum Linux",
       "sectionHeading": "Rilis dan unduhan",
@@ -709,6 +726,7 @@
     },
     "th": {
       "freshOnly": "Windows: รองรับเฉพาะการติดตั้งใหม่ หากติดตั้ง ShadowPlayer แล้ว ให้เก็บไว้และรอแพ็กเกจอัปเกรด",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 สามารถตรวจพบการติดตั้งเดิมเพื่ออัปเกรดได้ โปรดสำรองไฟล์การเรียนรู้ก่อนอัปเกรด",
       "linuxDownloads": "Linux x86-64 (ทดสอบบน Ubuntu 24.04)",
       "linuxChecksums": "ผลรวมตรวจสอบ Linux",
       "sectionHeading": "รุ่นเผยแพร่และดาวน์โหลด",
@@ -753,6 +771,7 @@
     },
     "vi": {
       "freshOnly": "Windows: chỉ cài đặt mới. Nếu đã cài ShadowPlayer, hãy giữ nguyên và chờ gói nâng cấp.",
+      "upgradeBackup": "Windows: Snapshot 1.1.1 có thể phát hiện bản cài đặt hiện có để nâng cấp. Hãy sao lưu tệp học trước khi nâng cấp.",
       "linuxDownloads": "Linux x86-64 (đã thử nghiệm trên Ubuntu 24.04)",
       "linuxChecksums": "Tổng kiểm tra Linux",
       "sectionHeading": "Bản phát hành và tải xuống",
