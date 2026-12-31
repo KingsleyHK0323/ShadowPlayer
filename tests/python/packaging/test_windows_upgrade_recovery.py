@@ -870,8 +870,23 @@ class WindowsUpgradeRecoverySourceTests(unittest.TestCase):
                           "Phase = $setupSink.Phase; Rc = $setupSink.ResultCode")
         self.assertNotIn("ReadToEnd", helper)
         self.assertEqual(self.installed.count("-CaptureSetupCheck"), 1)
+        # OpenAI-Codex_Issue02_Correction01_SC03: Bound refusal checks to the consent loop.
         start = self.installed.index("$currentStep = 'unconfirmed upgrade refusal'")
-        refusal = self.installed[start:self.installed.index("Assert-Registration -ProductCode $baseline.ProductCode", start)]
+        end = self.installed.index("\nfunction ", start)
+        section = self.installed[start:end]
+        loop_marker = "foreach ($consentKind in @('msi','exe'))"
+        self.assertEqual(section.count(loop_marker), 1)
+        loop = start + section.index(loop_marker)
+        precheck = self.installed[start:loop]
+        self.assert_order(precheck, "Assert-SetupCheckOnly -SetupPath $setupPath -ExpectedSha256 $SetupSha256 -ExpectedState legacy",
+                          "Assert-Registration -ProductCode $baseline.ProductCode",
+                          "Assert-GuardedProductAbsent -ProductCode $productCode",
+                          "ProductInfo($baseline.ProductCode, 'PackageCode')", "$previousPackageCode",
+                          "-Property 'InstallSource'", "-Property 'LocalPackage'",
+                          "Get-Sha256Hex -Path $consentCache", "Get-Sha256Hex -Path $guiPath",
+                          "Assert-SyntheticLearningSnapshotPreserved -Records $snapshotFiles")
+        refusal_end = self.installed.index("Assert-Registration -ProductCode $baseline.ProductCode", loop, end)
+        refusal = self.installed[loop:refusal_end]
         self.assert_order(refusal, "$consentCode -ne 1603", "LaunchConditions",
                           "Get-InstallerReturnCode -Executable $setupPath",
                           "@('--ci-silent')", "-CaptureSetupCheck", "$consentCode -ne 1602")
