@@ -2665,6 +2665,53 @@ jobs:
             exit 1
           }
 
+      - name: Inspect standard profile installer policy
+        shell: pwsh
+        run: |
+          # OpenAI-Codex_PolicyBJ: report only fixed read-only policy categories.
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $server = 'unknown'
+          $client = 'unknown'
+          $domain = 'unknown'
+          try {
+            $os = @(Get-CimInstance -ClassName Win32_OperatingSystem -Property ProductType -WarningAction SilentlyContinue)
+            if ($os.Count -eq 1 -and ($os[0].ProductType -is [uint32] -or $os[0].ProductType -is [int])) {
+              if ($os[0].ProductType -eq 1) { $server = 'no'; $client = 'yes' }
+              elseif ($os[0].ProductType -in @(2, 3)) { $server = 'yes'; $client = 'no' }
+            }
+          } catch {}
+          try {
+            $cs = @(Get-CimInstance -ClassName Win32_ComputerSystem -Property PartOfDomain -WarningAction SilentlyContinue)
+            if ($cs.Count -eq 1 -and $cs[0].PartOfDomain -is [bool]) {
+              if ($cs[0].PartOfDomain) { $domain = 'yes' } else { $domain = 'no' }
+            }
+          } catch {}
+          function Get-InstallerPolicyCode($Key, [string]$Name) {
+            try {
+              if ($null -eq $Key) { return 'absent' }
+              if (@($Key.GetValueNames()) -inotcontains $Name) { return 'absent' }
+              if ($Key.GetValueKind($Name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { return 'unknown' }
+              $value = $Key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+              if ($value -is [int] -and $value -in @(0, 1, 2)) { return [string]$value }
+            } catch {}
+            return 'unknown'
+          }
+          $policies = @{ DisableMSI = 'unknown'; DisableUserInstalls = 'unknown'; AlwaysInstallElevated = 'unknown' }
+          $baseKey = $null
+          $key = $null
+          try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            $key = $baseKey.OpenSubKey('SOFTWARE\Policies\Microsoft\Windows\Installer', $false)
+            foreach ($name in @('DisableMSI', 'DisableUserInstalls', 'AlwaysInstallElevated')) {
+              $policies[$name] = Get-InstallerPolicyCode $key $name
+            }
+          } catch {} finally {
+            if ($null -ne $key) { $key.Dispose() }
+            if ($null -ne $baseKey) { $baseKey.Dispose() }
+          }
+          Write-Output "STANDARD_PROFILE_POLICY server=$server client=$client domain=$domain DisableMSI=$($policies['DisableMSI']) DisableUserInstalls=$($policies['DisableUserInstalls']) AlwaysInstallElevated=$($policies['AlwaysInstallElevated'])"
+
       - name: Verify standard account cancellation and confirmed reset
         shell: pwsh
         env:
