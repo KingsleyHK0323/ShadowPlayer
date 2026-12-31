@@ -573,10 +573,11 @@ function previewReleaseState(seed, complete) {
     url: REPO + "/releases/download/" + encodeURIComponent(latest.tag) + "/" + encodeURIComponent(name)
   });
   // Synthetic installer metadata is confined to the loopback preview. No files are downloaded.
-  const assets = complete ? [
+  const pinned = latest.tag === "Snapshot-v1.1.1" && latest.version === "1.1.1" && latest.channel === "snapshot";
+  const assets = complete ? (pinned ? structuredClone(SNAPSHOT_111_WINDOWS) : [
     installer("setup", "ShadowPlayer_" + latest.version + "_x64-setup.exe", "a"),
     installer("msi", "ShadowPlayer_" + latest.version + "_x64_en-US.msi", "b"), sums
-  ] : [sums];
+  ]) : [sums];
   latest.verified = complete;
   latest.assets = assets;
   Object.assign(result.version, { verified: complete, assets, downloadUrl: complete ? assets[0].url : null,
@@ -585,6 +586,7 @@ function previewReleaseState(seed, complete) {
   check(row, "Preview history row is missing.");
   Object.assign(row, { verified: complete, assets });
   verifySeed(result);
+  if (complete && pinned) verifyPublic111(result);
   return result;
 }
 
@@ -600,7 +602,8 @@ function previewSnapshotState(seed, version = "1.1.0") {
   const assets = version === "1.1.1" ? structuredClone(SNAPSHOT_111_WINDOWS) : latest.assets.map((asset) => {
     const name = asset.kind === "setup" ? "ShadowPlayer_" + version + "_x64-setup.exe"
       : asset.kind === "msi" ? "ShadowPlayer_" + version + "_x64_en-US.msi" : "SHA256SUMS.txt";
-    return { ...asset, name, url: REPO + "/releases/download/" + tag + "/" + name };
+    const hash = asset.kind === "setup" ? "a" : asset.kind === "msi" ? "b" : "c";
+    return { ...asset, name, size: 1234, sha256: hash.repeat(64), url: REPO + "/releases/download/" + tag + "/" + name };
   });
   Object.assign(latest, { tag, version, channel: "snapshot", url: REPO + "/releases/tag/" + tag, assets });
   const { schemaVersion, ...historyFields } = latest;
@@ -614,8 +617,10 @@ function previewSnapshotState(seed, version = "1.1.0") {
     linuxAssets: structuredClone(version === "1.1.1" ? SNAPSHOT_111_LINUX : SNAPSHOT_110_LINUX)
   });
   verifySeed(result);
+  if (version === "1.1.1") verifyPublic111(result);
   return result;
 }
+
 async function snapshotPlatformCases(browser, base, seed, dictionary) {
   const historical = previewSnapshotState(seed, "1.1.0");
   const full = previewSnapshotState(seed, "1.1.1");
@@ -782,3 +787,4 @@ try {
 
 // Modified by: OpenAI-Codex_snapshot110_qa
 // Modified by: OpenAI-Codex_Website02
+// Modified by: OpenAI-Codex_Website02_Preview02
