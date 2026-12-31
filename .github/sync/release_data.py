@@ -55,6 +55,29 @@ SNAPSHOT_110_LINUX_RELEASE = {
     ),
 }
 
+# OpenAI-Codex_SourceCode03: Pin the published Windows and Linux asset groups.
+SNAPSHOT_111_TAG = "Snapshot-v1.1.1"
+SNAPSHOT_111_DISPLAY_TITLE = "Snapshot Version 1.1.1"
+SNAPSHOT_111_RELEASE = {
+    "id": 504926432,
+    "tag": SNAPSHOT_111_TAG,
+    "version": "1.1.1",
+    "channel": "snapshot",
+    "linuxSource": "7c5903dc9f9cbd2a765df3c583ec6f365c2d99bd",
+    "windowsSource": "480c014071d300a2af8c08b9b39ba3de62262803",
+    "assetIds": {"ShadowPlayer_1.1.1_x64-setup.exe": 976033528, "ShadowPlayer_1.1.1_x64_en-US.msi": 976033540, "SHA256SUMS.txt": 976033536, "ShadowPlayer_1.1.1_amd64.deb": 976033535, "ShadowPlayer_1.1.1_linux-x86_64.tar.gz": 976033542, "SHA256SUMS-linux-x86_64.txt": 976033771},
+    "windowsAssets": (
+        {"kind": "setup", "name": "ShadowPlayer_1.1.1_x64-setup.exe", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64-setup.exe", "sha256": "1276600bfd384014e0e83ad11eb8cfbc30d1518cac69b6e185fa7ddaa3c60efb", "size": 145560120},
+        {"kind": "msi", "name": "ShadowPlayer_1.1.1_x64_en-US.msi", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64_en-US.msi", "sha256": "1476632b1b7020e06893c8d0d9f0f10ed75026871f2ae251db06ec50cc3a1ec7", "size": 145522688},
+        {"kind": "checksums", "name": "SHA256SUMS.txt", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS.txt", "sha256": "503f0e13acc277d07e0b9b4c8a923e93724c979bf062d4d1747754055c61cef9", "size": 198},
+    ),
+    "linuxAssets": (
+        {"kind": "deb", "name": "ShadowPlayer_1.1.1_amd64.deb", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_amd64.deb", "sha256": "6a92bd79d5286b31653307b1829102f88f9d4b2dcb7d6a771f5a3ca302468451", "size": 65888130},
+        {"kind": "tar", "name": "ShadowPlayer_1.1.1_linux-x86_64.tar.gz", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_linux-x86_64.tar.gz", "sha256": "9ddfae1b473969205ac9904f3602f6c789f3c1379c6412133044c98075f50c93", "size": 86511512},
+        {"kind": "linuxChecksums", "name": "SHA256SUMS-linux-x86_64.txt", "url": "https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS-linux-x86_64.txt", "sha256": "045f14d17c755a6a8d456915a70b400072e4f7ac03fe2118142e052cad3fad3d", "size": 200},
+    ),
+}
+
 IDENTITIES = {
     "Snapshot-v1.0.1": ("Snapshot v1.0.1", "1.0.1", "snapshot", "ShadowPlayer_1.0.1_x64-setup.exe", "ShadowPlayer_1.0.1_x64_en-US.msi"),
     "v1.0.0": ("ShadowPlayer 1.0.0 testing Version", "1.0.0", "release", "ShadowPlayer_1.0.0_x64-setup.exe", "ShadowPlayer_1.0.0_x64_en-US.msi"),
@@ -108,7 +131,8 @@ def _identity(tag: str, title: object) -> dict[str, str | None]:
     channel = "snapshot" if snapshot else "release"
     expected_title = f"Snapshot v{version}" if snapshot else f"ShadowPlayer {version}"
     accepted_title = title == expected_title or (
-        tag == SNAPSHOT_110_TAG and title == SNAPSHOT_110_DISPLAY_TITLE
+        (tag == SNAPSHOT_110_TAG and title == SNAPSHOT_110_DISPLAY_TITLE)
+        or (tag == SNAPSHOT_111_TAG and title == SNAPSHOT_111_DISPLAY_TITLE)
     )
     if not accepted_title:
         raise ReleaseDataError(f"The allowlisted release title does not match tag {tag}.")
@@ -133,6 +157,9 @@ def _digest(value: object, context: str) -> str | None:
 
 
 def _checksum_url_safe(url: str) -> bool:
+    # OpenAI-Codex_SourceCode03: Only this exact additional checksum URL is allowed.
+    if url == SNAPSHOT_111_RELEASE["linuxAssets"][2]["url"]:
+        return True
     try:
         parsed = urlsplit(url)
         port = parsed.port
@@ -425,11 +452,12 @@ def _atom_bytes(releases: list[dict[str, object]]) -> bytes:
         version = record["version"]
         tag = _tag(record["tag"])
         if channel == "snapshot" and isinstance(version, str):
-            title = (
-                SNAPSHOT_110_DISPLAY_TITLE
-                if tag == SNAPSHOT_110_TAG and version == "1.1.0"
-                else f"Snapshot v{version}"
-            )
+            if tag == SNAPSHOT_111_TAG and version == "1.1.1":
+                title = SNAPSHOT_111_DISPLAY_TITLE
+            elif tag == SNAPSHOT_110_TAG and version == "1.1.0":
+                title = SNAPSHOT_110_DISPLAY_TITLE
+            else:
+                title = f"Snapshot v{version}"
         elif channel == "release" and isinstance(version, str):
             title = f"ShadowPlayer {version}"
         elif channel == "legacy":
@@ -461,6 +489,45 @@ def _atom_bytes(releases: list[dict[str, object]]) -> bytes:
         "",
     ]
     return "\n".join(lines).encode("utf-8")
+
+
+def _snapshot_111_assets(
+    latest_raw: dict[str, object], listed_raw: dict[str, object],
+    checksum_get: Callable[[str, int], bytes],
+) -> list[dict[str, object]]:
+    """Require the complete published asset set in both GitHub responses."""
+    pin = SNAPSHOT_111_RELEASE
+    expected_assets = (*pin["windowsAssets"], *pin["linuxAssets"])
+    for raw in (latest_raw, listed_raw):
+        if (
+            type(raw.get("id")) is not int or raw["id"] != pin["id"]
+            or raw.get("tag_name") != pin["tag"] or raw.get("name") != SNAPSHOT_111_DISPLAY_TITLE
+            or raw.get("draft") is not False or raw.get("prerelease") is not False
+        ):
+            raise ReleaseDataError("Snapshot 1.1.1 identity differs from the published release.")
+        assets = raw.get("assets")
+        if not isinstance(assets, list) or len(assets) != len(expected_assets):
+            raise ReleaseDataError("Snapshot 1.1.1 requires the complete asset set.")
+        for expected in expected_assets:
+            matches = [a for a in assets if isinstance(a, dict) and a.get("name") == expected["name"]]
+            if len(matches) != 1:
+                raise ReleaseDataError("Snapshot 1.1.1 has missing or duplicate assets.")
+            asset = matches[0]
+            if (
+                type(asset.get("id")) is not int or asset["id"] != pin["assetIds"][expected["name"]]
+                or asset.get("state") != "uploaded" or type(asset.get("size")) is not int
+                or asset["size"] != expected["size"] or asset.get("browser_download_url") != expected["url"]
+                or asset.get("digest") != "sha256:" + expected["sha256"]
+            ):
+                raise ReleaseDataError("Snapshot 1.1.1 asset metadata differs from the published pin.")
+    checksum = pin["linuxAssets"][2]
+    data = checksum_get(checksum["url"], CHECKSUM_MAX_BYTES)
+    if not isinstance(data, bytes) or len(data) != checksum["size"] or hashlib.sha256(data).hexdigest() != checksum["sha256"]:
+        raise ReleaseDataError("Snapshot 1.1.1 Linux checksum bytes differ from the published pin.")
+    expected_rows = {a["name"]: a["sha256"] for a in pin["linuxAssets"][:2]}
+    if _parse_sums(data, set(expected_rows)) != expected_rows:
+        raise ReleaseDataError("Snapshot 1.1.1 Linux checksum rows differ from the published pin.")
+    return [dict(asset) for asset in pin["linuxAssets"]]
 
 
 def _snapshot_linux_assets(
@@ -543,6 +610,10 @@ def build_documents(
         version_doc["downloadUrl"] = None
         version_doc["sha256"] = None
     # OpenAI-Codex_SourceCode03: Keep Linux downloads out of historical and latest records.
+    if latest["tag"] == SNAPSHOT_111_TAG:
+        if not latest["verified"]:
+            raise ReleaseDataError("Snapshot 1.1.1 Windows assets are not verified.")
+        version_doc["linuxAssets"] = _snapshot_111_assets(latest_raw, matches[0], checksum_get)
     if latest["verified"] and latest["tag"] == SNAPSHOT_110_TAG and latest["version"] == "1.1.0" and latest["channel"] == "snapshot":
         linux_assets = _snapshot_linux_assets(latest_raw, matches[0])
         if linux_assets is not None:

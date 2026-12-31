@@ -114,6 +114,8 @@ def _write_release_outputs(root: Path, latest: dict[str, object] | None = None) 
         "releases": releases,
     }
     version_doc = dict(latest_doc)
+    if latest["tag"] == release_data.SNAPSHOT_111_TAG:
+        version_doc["linuxAssets"] = list(release_data.SNAPSHOT_111_RELEASE["linuxAssets"])
     setup = next((asset for asset in latest["assets"] if asset["kind"] == "setup"), None)
     if latest["verified"] and latest["channel"] in {"release", "snapshot"} and setup is not None:
         version_doc["downloadUrl"] = setup["url"]
@@ -368,6 +370,42 @@ class GeneratedMetadataTests(unittest.TestCase):
         )
         _write_release_outputs(self.root, snapshot)
         verify_output._validate_release_outputs(self.root)
+
+    def test_version_111_linux_assets_are_strictly_pinned(self) -> None:
+        tag = "Snapshot-v1.1.1"
+        latest = _release_record(tag=tag, version="1.1.1", channel="snapshot")
+        latest["assets"] = [dict(a) for a in release_data.SNAPSHOT_111_RELEASE["windowsAssets"]]
+        _write_release_outputs(self.root, latest)
+        verify_output._validate_release_outputs(self.root)
+        path = self.root / "version.json"
+        original = json.loads(path.read_text(encoding="utf-8"))
+        missing = dict(original)
+        missing.pop("linuxAssets")
+        path.write_text(json.dumps(missing), encoding="utf-8")
+        with self.assertRaises(verify_output.VerificationError):
+            verify_output._validate_release_outputs(self.root)
+        path.write_text(json.dumps(original), encoding="utf-8")
+        group = [dict(asset) for asset in release_data.SNAPSHOT_111_RELEASE["linuxAssets"]]
+        valid = {**original, "linuxAssets": group}
+        path.write_text(json.dumps(valid), encoding="utf-8")
+        verify_output._validate_release_outputs(self.root)
+        for invalid_group in (
+            group[:-1], list(reversed(group)), [*group, dict(group[0])],
+            [{**group[0], "size": True}, *group[1:]],
+            [{**group[0], "size": float(group[0]["size"])}, *group[1:]],
+            [{**group[0], "extra": "unexpected"}, *group[1:]],
+            [{**group[0], "url": "https://example.invalid/file"}, *group[1:]],
+        ):
+            with self.subTest(group=invalid_group):
+                path.write_text(json.dumps({**original, "linuxAssets": invalid_group}), encoding="utf-8")
+                with self.assertRaises(verify_output.VerificationError):
+                    verify_output._validate_release_outputs(self.root)
+        other = _release_record(tag="Snapshot-v1.2.3", version="1.2.3", channel="snapshot")
+        _write_release_outputs(self.root, other)
+        other_version = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**other_version, "linuxAssets": group}), encoding="utf-8")
+        with self.assertRaises(verify_output.VerificationError):
+            verify_output._validate_release_outputs(self.root)
 
     def test_version_linux_assets_are_optional_and_strictly_pinned(self) -> None:
         tag = "Snapshot-v1.1.0"
@@ -672,5 +710,6 @@ class EndToEndVerifierTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+# OpenAI-Codex_SourceCode03
 # OpenAI-Codex_verify_pages45
 # OpenAI-Codex_SourceCode03

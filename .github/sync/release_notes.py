@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
+import release_data
+
 
 AUTHOR = "OpenAI-Codex_release_notes45"
 RELEASES_URL = "https://github.com/KingsleyHK0323/ShadowPlayer/releases"
@@ -389,6 +391,8 @@ def _snapshot_display_title(release: Dict[str, Any]) -> Optional[str]:
         or release["tag"] != "Snapshot-v" + version
     ):
         return None
+    if release["tag"] == release_data.SNAPSHOT_111_TAG:
+        return release_data.SNAPSHOT_111_DISPLAY_TITLE
     if release["tag"] == "Snapshot-v1.1.0":
         return "Snapshot Version 1.1.0"
     return "Snapshot v" + version
@@ -418,6 +422,12 @@ def render_readme_section(latest: Dict[str, Any]) -> str:
             "- " + labels[asset["kind"]] + ": [" + asset["name"] + "](" + asset["url"]
             + ") — SHA-256: " + digest
         )
+    if latest["verified"] and latest["tag"] == release_data.SNAPSHOT_111_TAG and latest["version"] == "1.1.1" and latest["channel"] == "snapshot":
+        pin = release_data.SNAPSHOT_111_RELEASE
+        for asset in pin["linuxAssets"]:
+            lines.append("- Linux: [" + asset["name"] + "](" + asset["url"] + ") - SHA-256: " + asset["sha256"])
+        lines.append("- Windows source: [" + pin["windowsSource"] + "](https://github.com/KingsleyHK0323/ShadowPlayer/commit/" + pin["windowsSource"] + ")")
+        lines.append("- Linux source: [" + pin["linuxSource"] + "](https://github.com/KingsleyHK0323/ShadowPlayer/commit/" + pin["linuxSource"] + ")")
     if latest["verified"]:
         lines.append("- Installer and checksum asset hashes are marked verified by the supplied metadata.")
     else:
@@ -623,3 +633,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# OpenAI-Codex_SourceCode03

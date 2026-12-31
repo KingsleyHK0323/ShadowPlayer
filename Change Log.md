@@ -1,5 +1,10 @@
 # Change Log
 
+## Snapshot Version 1.1.1 — Published
+
+- Publish Windows x64 Setup and MSI and Linux x86-64 DEB and tar.gz with separate checksum lists. Back up learning data and workspaces before installing. Windows upgrades require explicit backup acknowledgement and verified recognized installations. Installers are unsigned.
+- Record the hosted Windows 21/21 and Linux 4/4 checks. Physical-device, human and real-game acceptance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_SourceCode04 -->
+
 ## Snapshot 1.1.1 — Unpublished candidate guidance
 
 - Keep focused video annotation controls and retained-frame rows in view, identify the selected clip by title and interval, and allow Up/Down scrolling in long reviews. Request correction-field focus once when available. Restore the Studio probe match branches and wait for actual field focus before typing. <!-- OpenAI-Codex_docs_be -->

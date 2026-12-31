@@ -28,7 +28,7 @@
   <tr>
     <td valign="top" width="50%">
       <h3>Windows and Linux Snapshot</h3>
-      <p><strong><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0">View Snapshot Version 1.1.0</a></strong></p>
+      <p><strong><a href="https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.1">View Snapshot Version 1.1.1</a></strong></p>
       <p>The latest Snapshot offers Windows x64 and Linux x86-64 installers. Choose the package for your platform below.</p>
     </td>
     <td valign="top" width="50%">
@@ -41,31 +41,31 @@
 
 ## Download
 
-**Snapshot 1.1.1 is an unpublished source-development candidate.** Published Snapshot 1.1.0 Windows Setup and MSI support fresh installation only. The 1.1.1 goal is fresh installation and automatic replacement of recognized earlier versions in the same installation flow, including 1.1.0. No separate 1.1.0 upgrade package is planned. This behavior still requires acceptance verification.
+**Snapshot Version 1.1.1 is published.** The Windows full Setup and MSI support fresh installation and replacement of recognized earlier versions, including 1.1.0, in the same installation flow. Back up your data first. Unverified or unknown installations are refused. <!-- OpenAI-Codex_SourceCode04 -->
 
-Back up your learning data and workspace separately before installing. On first use, the 1.1.1 candidate may ask to clear listed, recognized ShadowPlayer-owned state for the current account when its version cannot be established. Choose **Clear and continue** after backing up, or **Cancel** to leave it unchanged. The cleanup does not create a backup. User-selected workspaces, exports, other accounts and system installer caches are kept. Stop for an unverified 0.0.1 installation, another account, or an unrecognized or unknown version. <!-- OpenAI-Codex_native111_docs_l -->
+Back up your learning data and workspace separately before installing. On first use, Snapshot 1.1.1 may ask to clear listed, recognized ShadowPlayer-owned state for the current account when its version cannot be established. Choose **Clear and continue** after backing up, or **Cancel** to leave it unchanged. The cleanup does not create a backup. User-selected workspaces, exports, other accounts and system installer caches are kept. Stop for an unverified 0.0.1 installation, another account, or an unrecognized or unknown version. <!-- OpenAI-Codex_native111_docs_l -->
 
 
-The [latest release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0) is **Snapshot Version 1.1.0** (`Snapshot-v1.1.0`). The [release archive](https://github.com/KingsleyHK0323/ShadowPlayer/releases) retains earlier releases. Version 1.0.1 Public Beta has not been published.
+The [latest release](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.1) is **Snapshot Version 1.1.1** (`Snapshot-v1.1.1`). The [release archive](https://github.com/KingsleyHK0323/ShadowPlayer/releases) retains earlier releases.
 
-**Both Windows installers support fresh installation only. After downloading, an upgrade is blocked if another installation is present. The message is “A different ShadowPlayer installation was found and left unchanged.” Keep your existing version and learning data. Switching to the MSI will not upgrade it either. Wait for a compatible upgrade package.**
+**Snapshot 1.1.0 Windows Setup and MSI support fresh installation only.** Snapshot 1.1.1 can upgrade recognized earlier installations, including 1.1.0. Back up your learning files and workspace first. If an installation cannot be identified, stop and preserve it. Switching installers does not bypass this check. <!-- OpenAI-Codex_GitHubREPOManager01 -->
 
 Choose **one** installer for your platform and download its matching checksum list. The installers are unsigned. Stop if your system blocks the file or the checksum differs.
 
-- Windows x64: [Setup EXE](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_x64-setup.exe) or [MSI](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_x64_en-US.msi), with [SHA256SUMS.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS.txt).
-- Linux x86-64: [DEB](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_amd64.deb) or [tar.gz](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_linux-x86_64.tar.gz), with [SHA256SUMS-linux-x86_64.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS-linux-x86_64.txt).
+- Windows x64: [Setup EXE](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64-setup.exe) or [MSI](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64_en-US.msi), with [SHA256SUMS.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS.txt).
+- Linux x86-64: [DEB](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_amd64.deb) or [tar.gz](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_linux-x86_64.tar.gz), with [SHA256SUMS-linux-x86_64.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS-linux-x86_64.txt).
 
 Verify the full SHA-256 for your chosen file against its checksum list before opening it. On Windows, use PowerShell in the download folder, for example
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\ShadowPlayer_1.1.0_x64-setup.exe'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\ShadowPlayer_1.1.1_x64-setup.exe'
 ```
 
 Use the MSI filename for the checksum command if you downloaded the MSI. Close ShadowPlayer before installation. Do not delete the existing installation, Windows Installer cache or registry entries. Back up learning ZIPs and workspace folders separately.
 
-On Ubuntu 24.04 x86-64, install the verified DEB with your package manager or extract the verified tar.gz manually. On Wayland, capture is limited to eligible XWayland windows you approve. Native Wayland capture is not supported.
+Windows packages were built from `480c014071d300a2af8c08b9b39ba3de62262803`; Linux packages from `7c5903dc9f9cbd2a765df3c583ec6f365c2d99bd`.
 
-[Windows hosted checks](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/52321841644) and [Linux hosted checks](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/52321841560) verified fresh installation, self-check and removal. They do not establish predecessor Setup upgrades, full public updater handoff, physical-device or real-game acceptance. After installation, check **Settings → About / license and privacy…** for the build identity. <!-- OpenAI-Codex_SourceCode04 --> <!-- OpenAI-Codex_SourceCode05 -->
+[Windows hosted checks](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/52887179775) passed 21/21 and [Linux hosted checks](https://github.com/KingsleyHK0323/ShadowPlayer/actions/runs/52768209718) passed 4/4. These automated checks do not establish physical-device or real-game acceptance. After installation, check **Settings → About / license and privacy…** for the build identity. <!-- OpenAI-Codex_SourceCode04 -->
 
 
 <details>
@@ -93,7 +93,7 @@ See the [release sync guide](docs/release-sync.md) for how the summary is genera
 
 ## Native desktop development
 
-Snapshot 1.1.1 is an unpublished Rust/Slint candidate. Snapshot 1.1.0 remains the published release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.
+Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.
 
 In Signal Catch Teach, overlapping nonzero manual and controller input or conflicting manual directions pause teaching and clear held input. Release the controls and wait for neutral before resuming with fresh input. You can select multiple devices and demonstrate them separately over time. During manual probes and Teach, the app checks the same controller slot against in-memory product and capability data on Windows or the current connection node on Linux. If the controller changes or cannot be verified, review and bind it again. These checks cannot establish a unique physical serial number. Identical controllers may remain indistinguishable. <!-- OpenAI-Codex_docs_as -->
 
@@ -103,7 +103,7 @@ After switching language, wait for the new labels before confirming a Knowledge 
 
 For local video review, the candidate measures the source timestamp origin and reads frame timing before timestamp adjustment. [FFmpeg 8.0.4 setpts](https://github.com/FFmpeg/FFmpeg/blob/n8.0.4/libavfilter/setpts.c#L194-L202) clears frame duration, so timing must be read before that filter. The last frame must still cover the end of the selected interval. Saved frame details show image change and a whole-image displacement estimate when available. An unavailable estimate is unknown, and a first-frame zero does not establish that the scene was still. These values do not identify objects, keys or speed.
 
-For the unpublished 1.1.1 candidate, a bounded local MOV header fallback checks the sample description only when an MPEG-4 mp4v probe explicitly reports zero width and height. Positive dimensions use the normal probe path. If the fallback cannot be verified or later dimensions disagree, the candidate refuses it. <!-- OpenAI-Codex_studio_docs_ag -->
+For Snapshot 1.1.1, a bounded local MOV header fallback checks the sample description only when an MPEG-4 mp4v probe explicitly reports zero width and height. Positive dimensions use the normal probe path. If the fallback cannot be verified or later dimensions disagree, the candidate refuses it. <!-- OpenAI-Codex_studio_docs_ag -->
 
 A portable video export may be saved and read back without a verifiable source binding. If independent binding cannot be verified, keep the verified export and inspect the source carefully before managing it. Reloading an export does not grant permission to delete an original. <!-- OpenAI-Codex_studio_docs_ag -->
 
@@ -116,11 +116,11 @@ In **Learning data**, review the source of each example before exporting to a ne
 
 After successful workspace creation, the submitted name field is cleared. JSON files do not support SQLite record operations. Workspace edits remain drafts until saved. Save or discard them before switching or closing. In **Steps**, completed steps appear newest first with bounded, public before-and-after values when available; unsubmitted changes are excluded. The Files workspace shares a 500-step history for the current session. A truncation notice means some earlier steps are no longer shown. An export step records the copy operation and does not mean a new source was added. If a save response cannot be verified, the draft is retained. Check the file before reopening. In Game Monitor, use only the authorized source and a fresh frame for readback. Check for updates only with permission, then confirm the download and installer launch separately.
 
-The unpublished input candidate distinguishes the system pointer from an identified pen. Mouse and touchpad share the system pointer. The Linux X11 candidate can identify a driver-reported stylus only on the focused, app-owned Signal Catch canvas when matching XI2 evidence is available. If the source or event timing cannot be verified, the gesture stops. Physical pen compatibility and Wayland support remain unverified. <!-- OpenAI-Codex_studio_docs_x -->
+The 1.1.1 input guidance distinguishes the system pointer from an identified pen. Mouse and touchpad share the system pointer. The Linux X11 candidate can identify a driver-reported stylus only on the focused, app-owned Signal Catch canvas when matching XI2 evidence is available. If the source or event timing cannot be verified, the gesture stops. Physical pen compatibility and Wayland support remain unverified. <!-- OpenAI-Codex_studio_docs_x -->
 
 For a retained video moment, select a locally verified frame from the currently authorized clip before manually annotating it. The frame time and the input time you enter are separate. An entered time must stay within the same evidence interval and at most 1,000 ms from the frame. Leaving a new annotation time blank uses the frame time. Leaving a correction blank keeps the previous input time. Rejected or unverified evidence does not train a model. If the source changes, only the old worker may finish releasing its lease. <!-- OpenAI-Codex_studio_docs_x -->
 
-The hosted native journey uses synthetic actions. Synthetic frame preparation and analysis timings measure those stages only, excluding capture and display. They do not establish frame rate (FPS), human usability, physical-device or external-game compatibility, or 360 Hz performance. Package and acceptance results remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
+The hosted native journey uses synthetic actions. Synthetic frame preparation and analysis timings measure those stages only, excluding capture and display. They do not establish frame rate (FPS), human usability, physical-device or external-game compatibility, or 360 Hz performance. Hosted packaging checks passed for 1.1.1; physical-device and human acceptance remain unverified. <!-- OpenAI-Codex_native111_learning_docs -->
 
 The proposed hosted Studio layout probe checks selected display scales and retains synthetic snapshots at 100% scale. These images do not establish human usability or release acceptance. <!-- OpenAI-Codex_studio_docs_aa -->
 
@@ -144,9 +144,9 @@ In **Game Monitor**, capture temporarily reads the full selected window locally,
 
 After background video analysis, if the app lost focus, explicitly recheck the frames before reviewing them while the same authorization remains valid. Rechecking does not grant access or add a change to **Steps**. If authorization has ended, review the area permission again. <!-- OpenAI-Codex_studio_docs_ah -->
 
-### Studio in the unpublished 1.1.1 candidate
+### Studio in Snapshot 1.1.1
 
-The public Snapshot remains 1.1.0. The new Studio controls are integrated into the 1.1.1 development source. Hosted and human acceptance remain pending. Snapshot 1.1.0 does not include this new Studio.
+Studio is included in Snapshot 1.1.1. Hosted checks cover synthetic workflows. Human acceptance remains unverified.
 
 In **Game data**, save or discard the current draft before switching games, sections or selections. When existing records lack a new field, keep it optional first, fill it in every record in the category, then mark it required.
 
@@ -181,7 +181,7 @@ In **Learning data → Files**, open a JSON or JSONL file. Use **Previous page**
 
 In **Learning data → Video learning**, select a clip and choose **Read video size** to get its dimensions for pixel coordinates. Reading the size does not authorize or play the clip. Set the visible rectangle and masks, then choose **Review area permission** and confirm the displayed area. Changes to the area or masks require another review.
 
-After authorization, choose **Play preview** under **Local preview**. The app prepares and verifies the masked clip before displaying it. The preview is local and silent and does not write training data. Use **Pause preview**, **Resume preview**, **Stop preview** or the clip timeline to control playback. Preview sampling is capped at 15 frames per second. The 48 MiB limit applies to the RGB preview buffer, not total app memory or analysis speed. These controls are part of the unpublished 1.1.1 candidate and still await hosted acceptance.
+After authorization, choose **Play preview** under **Local preview**. The app prepares and verifies the masked clip before displaying it. The preview is local and silent and does not write training data. Use **Pause preview**, **Resume preview**, **Stop preview** or the clip timeline to control playback. Preview sampling is capped at 15 frames per second. The 48 MiB limit applies to the RGB preview buffer, not total app memory or analysis speed. These controls are available in Snapshot 1.1.1. Physical acceptance remains unverified.
 
 <!-- OpenAI-Codex_studio_docs_u -->
 
@@ -206,10 +206,10 @@ In **Storage**, enter a new absolute local path and choose **Export video learni
 
 Original deletion is separate from unlinking and requires two confirmations, a verified independent result and checks for shared files. On Linux, removal also requires a supported local filesystem, a writable source owned by the current user in a private owner-controlled directory, and the required cooperative locks. Shared or unverified sources cannot be deleted through this flow. If recovery is requested or the result is uncertain, inspect the retained files before further changes. Successful store transactions retain bounded protocol-managed recovery copies; unrelated legacy backups are left untouched.
 
-After unlinking or removing an original, retained video results can be exported again as a separate portable file. After closing and reopening the app, select the game and load the portable result to review saved evidence. Reloading does not restore area permission or deletion authority. The candidate includes a synthetic cold-reload check; hosted and real-file acceptance remain pending. A verified copy without a source binding grants no deletion permission. To review the original later, choose **Reconnect original**, select the matching file and review area permission again. If export or source binding is uncertain, keep the copy and inspect the source before retrying. <!-- OpenAI-Codex_studio_docs_aa -->
+After unlinking or removing an original, retained video results can be exported again as a separate portable file. After closing and reopening the app, select the game and load the portable result to review saved evidence. Reloading does not restore area permission or deletion authority. The hosted check uses synthetic data; real-file acceptance remains unverified. A verified copy without a source binding grants no deletion permission. To review the original later, choose **Reconnect original**, select the matching file and review area permission again. If export or source binding is uncertain, keep the copy and inspect the source before retrying. <!-- OpenAI-Codex_studio_docs_aa -->
 
 <!-- OpenAI-Codex_studio_r_docs -->
-### Change history and recovery in the unpublished candidate
+### Change history and recovery in Snapshot 1.1.1
 
 In **Game data**, choose a game and finish or cancel edits before opening **Game and video change history**. This read-only view lists that game's knowledge and video changes, newest first. Use **Newer**, **Older** or **Latest** to navigate. Game-data restoration is reviewed separately under **Game data steps**.
 
@@ -222,7 +222,7 @@ In **Video learning → Storage**, choose **Review recovery** only when the curr
 <!-- OpenAI-Codex_studio_docs_v -->
 ### Visual labels in Game Monitor
 
-For the unpublished 1.1.1 candidate, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. The visual readout does not request AI services or send game input.
+In Snapshot 1.1.1, use a visible area you have permission to capture. Visual labels use local numeric features and your confirmed labels. The visual readout does not request AI services or send game input.
 
 1. Open **Game Monitor**, select the intended window and choose **Review permission**. Check the source, scope and masks before confirming. Stop or revoke access when finished.
 2. Open **Visual labels** and choose **Capture one frame**. Choose **Select area**, mark the same visible area each time and choose **Use visual area**. The area must be at least 16 × 16 pixels, at most 262,144 pixels in total, and clear of masks.
@@ -258,9 +258,9 @@ In **Teach**, select and bind the intended input sources. Signal Catch accepts s
 
 Update actions recheck the current local permission and profile identity before proceeding. Network checking, downloading and installer handoff still require their respective consent. A change in context can cancel a pending action. The candidate carries bounded, masked RGB frame data through a local pipe for authorized live monitoring and analyzes it in the desktop. Synthetic comparisons measure JSON and RGB decoding and analysis cost only. They exclude capture, I/O and display and do not establish game frame rate or 360 Hz performance.
 
-These are candidate source changes. The 1.1.1 release, installation and upgrade acceptance, human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f --> <!-- OpenAI-Codex_native111_docs_k -->
+Hosted Windows and Linux checks passed for Snapshot 1.1.1. Human usability, physical-device behavior and real-game performance remain unverified. AI assist remains Coming soon. <!-- OpenAI-Codex_native111_docs_f --> <!-- OpenAI-Codex_native111_docs_k -->
 
-### Unpublished data-layer candidate
+### Data-layer behavior in Snapshot 1.1.1
 
 The candidate separates per-game input bindings, manual game knowledge, video evidence and reviewed labels. Manual and imported records do not become training samples automatically. Promoting an observed action or observation requires explicit review of the same revision and its digest. Imported authorization and review references still require independent trust checks.
 
@@ -270,13 +270,13 @@ The registered-root repository checks the selected root and game identity before
 
 Opposing controller components are checked before they are combined. Conflicting controller directions or overlapping nonzero manual and controller input pause practice. Release the controls and resume with fresh input. A verified neutral value remains distinct from unavailable input.
 
-The proposed hosted Studio exchange checks synthetic data between Linux, Windows and Linux. Its seven files are joined by review.spvideo, created through NativeVideo export, explicitly loaded, used for prediction without the original video and exported again using synthetic storage substitutes. Other exchanges retain seven files. The Studio checks cover database snapshots, bindings, manual knowledge, video evidence and the numerical model, with receipt, identity, size and SHA-256 checks. Hosted and human acceptance remain unverified.
+The hosted Studio exchange checks synthetic data between Linux, Windows and Linux. Its seven files are joined by review.spvideo, created through NativeVideo export, explicitly loaded, used for prediction without the original video and exported again using synthetic storage substitutes. Other exchanges retain seven files. The Studio checks cover database snapshots, bindings, manual knowledge, video evidence and the numerical model, with receipt, identity, size and SHA-256 checks. Human acceptance remains unverified.
 
 These data-layer components do not themselves capture or decode video, dispatch input, establish authorization, or remove original recordings. A separate FFmpeg source preflight is designed to verify the official source signature and report a SHA-256 on hosted runners. The source hash is not yet pinned, the build remains gated, and no decoder is bundled or connected by this change. The preflight does not compile or run the source. <!-- OpenAI-Codex_q2_docs -->
 
-### Additional unpublished 1.1.1 controls
+### Additional Snapshot 1.1.1 controls
 
-The following changes are integrated into the 1.1.1 development source. Hosted acceptance and real-device verification remain pending. The published Snapshot remains 1.1.0.
+The following controls are available in Snapshot 1.1.1. Real-device verification remains pending.
 
 - Local video review can show up to two bounded motion cues within the authorized area. They are short-term estimates from adjacent decoded frames, subject to masks and evidence checks. They do not identify a character or establish which input occurred. An ambiguous or stale pair may show no cue.
 - In Files, the legacy database preview can show counts for sessions, observations, actions, outcomes, annotations, model versions, evaluations, samples and changes. If the inventory is unavailable, it is marked as such. The independently saved JSONL contains the old records only. It does not contain the full inventory or history and grants no training permission.
@@ -289,9 +289,9 @@ The following changes are integrated into the 1.1.1 development source. Hosted a
 <!-- OpenAI-Codex_studio_docs_ai -->
 
 
-## Unpublished native desktop candidate
+## Native desktop guide
 
-The following steps describe the 1.1.1 development candidate. Hosted acceptance and real-device or game verification are still pending. The public Snapshot instructions remain applicable to the published build.
+The following steps describe Snapshot 1.1.1. Hosted checks use synthetic data. Real-device and game acceptance remain unverified.
 
 - In **Game data**, select the game and use the paged lists to find records or bindings. Use **Locate** on a binding conflict to find the affected entry even when a filter or another page hides it. Review both mappings. In input device settings, check button pairs on the same device for partial overlap and apply or discard changes before using the device.
 - In **Bindings**, for a selected saved binding with an available key combination, changing the display language updates the local combination summary and conflict labels. Your entered values are preserved. If a review was open, review it again before confirming. <!-- OpenAI-Codex_docs_as -->
@@ -303,7 +303,7 @@ To inspect an exact retained frame, authorize the clip area and select its time 
 - **Game Monitor** shows no recent measurement until a completed sample is available and clears stale measurements. Targets apply to the current session. Follow the input guidance to select devices and apply required bindings before starting Teach or Practice.
 - In build information, a source checkout can report **Build source not verified**. Use the displayed source identity only when verified. Hosted video decode checks report a fixed failure stage for diagnosis. Inspect the corresponding hosted build record for acceptance results.
 
-### Teach and Imitate in the unpublished candidate
+### Teach and Imitate in Snapshot 1.1.1
 
 Open **Teach** from Home. Keyboard is preselected for a new session. If the input selection has changed, open **Input devices** and select **Keyboard**. Choose **Start teaching**, focus the play area and alternate Left and Right. Collect at least 12 samples with two distinct action values, then **Stop** and **Train**. The readiness message explains whether more samples or a different action are needed. A new round replaces the current examples only after the first valid input. Training updates the installed model explicitly.
 
@@ -315,7 +315,7 @@ Open **Imitate** and choose **Start imitation** to use the trained model. The ro
 
 ### Create a game from a knowledge backup
 
-The unpublished 1.1.1 candidate adds **Create game from backup** in **Game data**. Open it even when the selected workspace has no games. Choose the local knowledge backup and enter a new game name. Review the source, new ID and record counts before confirming. Cancel leaves the workspace unchanged.
+Snapshot 1.1.1 adds **Create game from backup** in **Game data**. Open it even when the selected workspace has no games. Choose the local knowledge backup and enter a new game name. Review the source, new ID and record counts before confirming. Cancel leaves the workspace unchanged.
 
 The restored game has a new, unique ID and includes the manual fields, catalogue cards and input bindings from the backup. It does not copy source videos, training samples, permissions or workspace change history. The original game and backup remain in place. Use the existing game directly when a separate copy is unnecessary.
 
@@ -337,7 +337,7 @@ Video shared-reference counts cover only registered sources whose identities can
 
 In **Settings**, custom key and full-frame analysis targets accept whole numbers from 30 to 360 Hz. The full-frame target must not exceed the key target. An unapplied draft is retained when you change pages. Apply or discard it explicitly. These values are targets. Only a recent completed measurement indicates observed analysis speed, and it does not establish game performance.
 
-These additions are integrated into the 1.1.1 development source. Hosted acceptance and real-device verification remain pending. <!-- Signature: OpenAI-Codex_studio_docs_y -->
+These additions are in Snapshot 1.1.1. Real-device verification remains pending. <!-- Signature: OpenAI-Codex_studio_docs_y -->
 <!-- Signature: OpenAI-Codex_studio_docs_w -->
 
 
@@ -353,7 +353,7 @@ Each probe or decode process has a separate 512 MiB memory limit. Windows source
 
 ### Saved video predictions and portable results
 
-In **Video learning**, the unpublished candidate shows **Saved replay** and **Other sources** for saved evidence. Saved replay may include evidence from the selected clip. Other sources excludes the selected file and aliases with the same SHA-256. It compares the same visible rectangle and masks and requires agreeing nearby labels from at least two distinct other file hashes. A re-recording or re-encode can have a different hash while coming from the same session. Distinct hashes cannot establish independent recording sessions or authorship.
+In **Video learning**, Snapshot 1.1.1 shows **Saved replay** and **Other sources** for saved evidence. Saved replay may include evidence from the selected clip. Other sources excludes the selected file and aliases with the same SHA-256. It compares the same visible rectangle and masks and requires agreeing nearby labels from at least two distinct other file hashes. A re-recording or re-encode can have a different hash while coming from the same session. Distinct hashes cannot establish independent recording sessions or authorship.
 
 A suggested label needs explicit review. Missing, conflicting or unfamiliar evidence can leave the suggestion unsupported. A displayed input-time offset, when available, is an estimate from human annotations. It does not measure a key press. Imported reviews require an explicit decision to trust the annotations. A matching checksum does not establish who authored them. Unverified suggestions do not automatically send input or become confirmed training annotations.
 
@@ -362,7 +362,7 @@ On **Home**, follow **Learning data → Files → ZIP packages**. Choose **Expor
 
 ### Studio creation and review refinements
 
-These refinements are for the unpublished desktop candidate and await hosted acceptance. In **Game data**, choose **New game**, enter a name, then choose **Save changes**. Review the proposed creation and select **Confirm** to publish the game with its initial knowledge record. A duplicate name or stale review is rejected. Refresh and select the intended game or start a new review. If the write result is unknown, refresh and inspect the game list before trying again.
+These refinements are in Snapshot 1.1.1. In **Game data**, choose **New game**, enter a name, then choose **Save changes**. Review the proposed creation and select **Confirm** to publish the game with its initial knowledge record. A duplicate name or stale review is rejected. Refresh and select the intended game or start a new review. If the write result is unknown, refresh and inspect the game list before trying again.
 
 In **Video learning**, saved results can be reviewed and exported after the original file has been removed. Reload the portable result to inspect its saved evidence. This does not authorize the original, its area or deletion. To review the original again, reconnect the matching file and review the area and masks again.
 
@@ -401,7 +401,7 @@ To add or correct an annotation, link at least one Game data entry. In the candi
 
 For current verified evidence, a locally confirmed or corrected annotation can show whether its recorded input time is earlier than, equal to or later than the frame. This is annotation timing, not a measured key press. Older review records remain available to inspect. <!-- OpenAI-Codex_docs_as -->
 
-The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. In a short window, choose **Pages** to open the collapsible navigation and **Close pages** to return to the current page. Use **Language** to choose English (US/UK), Traditional Chinese (Hong Kong/Taiwan) or Simplified Chinese. Draft values remain unchanged when switching language. If a draft is suspended, copy it before discarding and reopening Game data. A language change does not confirm a pending review. These changes are for the unpublished 1.1.1 candidate. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_app_doc_al -->
+The candidate tightens Home spacing in narrow windows and uses a wider side-by-side Practice layout when space permits in short windows. In a short window, choose **Pages** to open the collapsible navigation and **Close pages** to return to the current page. Use **Language** to choose English (US/UK), Traditional Chinese (Hong Kong/Taiwan) or Simplified Chinese. Draft values remain unchanged when switching language. If a draft is suspended, copy it before discarding and reopening Game data. A language change does not confirm a pending review. These controls are in Snapshot 1.1.1. Human acceptance remains unverified. <!-- OpenAI-Codex_app_doc_al -->
 
 The candidate keeps each Practice round statistic with its value. In short Files layouts, open **Create v3 from v1/v2** for migration or **Inspect records / Save JSONL** for a records copy. The active tool has its own scroll area. Use Tab or Shift+Tab to reach fields and actions below the fold. Migration requires two new paths for the backup and v3 copy. The source remains in place and the copies are not registered automatically.
 
@@ -409,9 +409,13 @@ In Teach, select the source that actually sends movement. Mouse and touchpad sha
 
 When a time correction expires before saving, keep the draft values, select the mapping again and review the source and target times before submitting. If a write or export cannot be verified, inspect the workspace and any original or staging files before taking further action. Do not retry an uncertain write directly.
 
-The unpublished candidate includes a synthetic multi-source merge and fresh-reader check for independent video exports. Acceptance should also check that another process can read the retained results without restoring source or deletion permissions. Hosted and human acceptance remain pending. <!-- OpenAI-Codex_doc_app_am -->
+Snapshot 1.1.1 includes a synthetic multi-source merge and fresh-reader check for independent video exports. Acceptance should also check that another process can read the retained results without restoring source or deletion permissions. Human acceptance remains pending. <!-- OpenAI-Codex_doc_app_am -->
 
 ## Quick start
+
+In Snapshot 1.1.1, open **Teach**, select and bind your input sources, then start teaching in the focused Signal Catch window. Collect at least 12 valid samples covering two actions, stop and choose **Train**. Open **Imitate** and explicitly start imitation. AI assist remains Coming soon.
+
+### Legacy walkthrough (Snapshot 1.1.0)
 
 These controls describe the published Snapshot 1.1.0 interface and use English (US) labels. The whole exercise uses the built-in game, with no AI account or external game required.
 
@@ -472,9 +476,9 @@ The hosted Windows silent-rejection check reports fixed stages and numeric diagn
 
 The proposed hosted Windows check uses one temporary local standard account on a disposable VM and the same candidate fresh MSI. It cancels, rejects the old confirmation, rechecks and confirms, reopens the app, and checks that synthetic workspace and export files remain unchanged after removal. Existing and new acceptance scenarios still require execution on the same candidate commit. <!-- OpenAI-Codex_docs_as -->
 
-For the unpublished Windows candidate, the full package places the three verified predecessor MSIs in the standalone MSI for one preflight. Setup contains that same MSI without duplicate recovery resources. Setup holds a lock during verification and handoff. Direct MSI recovery requires consent, one verified known version and a genuinely missing ordinary source. It repairs and rechecks the source but cannot hold a lock for the entire transaction. Unknown or altered inputs stop recovery. User workspaces and the system installer cache are outside this recovery. <!-- OpenAI-Codex_docs_as -->
+For the Windows 1.1.1 full package, the full package places the three verified predecessor MSIs in the standalone MSI for one preflight. Setup contains that same MSI without duplicate recovery resources. Setup holds a lock during verification and handoff. Direct MSI recovery requires consent, one verified known version and a genuinely missing ordinary source. It repairs and rechecks the source but cannot hold a lock for the entire transaction. Unknown or altered inputs stop recovery. User workspaces and the system installer cache are outside this recovery. <!-- OpenAI-Codex_docs_as -->
 
-Hosted diagnostics distinguish Windows profile handshakes and existing installation identity failures and identify Linux upgrade stages with bounded codes. Rejection and restoration requirements remain in force. Full Windows and Linux upgrades and human acceptance remain unverified. Snapshot 1.1.1 is unpublished. <!-- OpenAI-Codex_docs_as -->
+Hosted diagnostics distinguish Windows profile handshakes and existing installation identity failures and identify Linux upgrade stages with bounded codes. Rejection and restoration requirements remain in force. The hosted runs passed; physical and human acceptance remain unverified. <!-- OpenAI-Codex_docs_as -->
 
 The [`Source_Code` branch](https://github.com/KingsleyHK0323/ShadowPlayer/tree/Source_Code) contains the Python worker, the native Rust/Slint desktop candidate and the earlier .NET host. See Native desktop development for the candidate boundary and hosted workflow. From the root of a source checkout, run the mock application to create and verify a synthetic demonstration in a new file.
 
@@ -493,7 +497,7 @@ python -B -m unittest discover -s tests/python -t . -v
 <details>
 <summary>Snapshot 1.1.0 desktop and update features</summary>
 
-**Snapshot Version 1.1.0** is available as `Snapshot-v1.1.0`. See the [Windows packaging guide](packaging/windows/beta/ReleaseInstructions.md) and [Linux packaging notes](packaging/linux/README.md) for package details. The public Windows packages are fresh-only. <!-- OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05 -->
+**Snapshot Version 1.1.0** is available as `Snapshot-v1.1.0`. See the [Windows packaging guide](packaging/windows/beta/ReleaseInstructions.md) and [Linux packaging notes](packaging/linux/README.md) for package details. The Snapshot 1.1.0 Windows packages are fresh-only. <!-- OpenAI-Codex_SourceCode01, OpenAI-Codex_SourceCode05 -->
 
 **Frame-grid source and packages**
 
@@ -610,7 +614,7 @@ In Snapshot 1.1.0, open **AI assist** to see **Coming soon**, then choose **Open
 - The app gives separate messages for identified connection failures during manual checks and downloads. In a narrow update window, progress and **Cancel** should stay visible together, with **Cancel** reachable by keyboard. Cancellation or a failed verification ends the download attempt. Any retry or installer launch requires an explicit action. Automatic check failures stay quiet. The updater closes HTTP error responses such as 503 without reading their body and retains the verification failure. <!-- OpenAI-Codex_SourceCode05 --> <!-- OpenAI-Codex_SourceCode03 -->
 - Downloading a package and opening a supported installer require separate approval. Both prompts show the same release source, version, unsigned publisher, filename, size and SHA-256, with **No** selected by default. The Windows Setup EXE is checked again at handoff. Windows MSI requires manual installation. Opening a Linux DEB in the app requires a protected download location and a usable `/usr/bin/xdg-open`. Otherwise, install the verified DEB manually from the path shown. Linux tar.gz remains download-only and is extracted manually. If an update task cannot start, **Check selected package** becomes available again and asks for fresh approval. Declining **Open installer** leaves the verified file unopened. If Windows Setup is cancelled or the installer cannot be opened or monitored reliably, check the package and download it again before approving another attempt. <!-- OpenAI-Codex_SourceCode03 --> <!-- OpenAI-Codex_SourceCode04 -->
 - The app lets you cancel without waiting for native installer work to finish. Cancellation stops actions awaiting dispatch. An installer already handed to the operating system may continue. <!-- OpenAI-Codex_SourceCode01 -->
-- The public Windows Setup and MSI are fresh-only. If an older installation is present, stop and keep your learning files. Do not remove the Windows Installer cache or registry entries. Earlier upgrade recovery instructions apply only to historical development packages. <!-- OpenAI-Codex_SourceCode01 -->
+- The public Snapshot 1.1.0 Windows Setup and MSI are fresh-only. Snapshot 1.1.1 can upgrade recognized earlier installations after you back up your learning files and workspace. Unknown installations are refused. Do not remove the Windows Installer cache or registry entries. <!-- OpenAI-Codex_GitHubREPOManager01 -->
 
 **Linux capture**
 

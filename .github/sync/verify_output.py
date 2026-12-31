@@ -697,9 +697,25 @@ def _validate_release_outputs(output: Path) -> None:
     if version_record["downloadUrl"] != expected_url or version_record["sha256"] != expected_hash:
         raise VerificationError("version_download_inconsistent")
 
+    # OpenAI-Codex_SourceCode03: Require both published platform groups for 1.1.1.
+    if latest["tag"] == release_data.SNAPSHOT_111_TAG:
+        pin = release_data.SNAPSHOT_111_RELEASE
+        expected = list(pin["windowsAssets"])
+        actual = latest["assets"]
+        if (
+            latest["version"] != pin["version"] or latest["channel"] != pin["channel"]
+            or latest["verified"] is not True or "linuxAssets" not in version_record
+            or not isinstance(actual, list) or len(actual) != len(expected)
+            or any(not isinstance(a, dict) or set(a) != set(e)
+                   or any(type(a[k]) is not type(v) or a[k] != v for k, v in e.items())
+                   for a, e in zip(actual, expected))
+        ):
+            raise VerificationError("version_snapshot_assets_invalid")
+
     # OpenAI-Codex_SourceCode03: Permit only the complete pinned snapshot group.
     if "linuxAssets" in version_record:
-        pin = release_data.SNAPSHOT_110_LINUX_RELEASE
+        pin = (release_data.SNAPSHOT_111_RELEASE if latest["tag"] == release_data.SNAPSHOT_111_TAG
+               else release_data.SNAPSHOT_110_LINUX_RELEASE)
         assets = version_record["linuxAssets"]
         if (
             latest["tag"] != pin["tag"] or latest["version"] != pin["version"]

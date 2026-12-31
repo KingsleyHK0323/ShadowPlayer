@@ -137,6 +137,8 @@ def _build(
         for tag, body in checksums.items():
             if url == release_data._asset_url(tag, "SHA256SUMS.txt"):
                 return body
+            if url == release_data._asset_url(tag, "SHA256SUMS-linux-x86_64.txt") and tag + "/linux" in checksums:
+                return checksums[tag + "/linux"]
         raise AssertionError("Unexpected checksum URL.")
 
     return release_data.build_documents(api_get, checksum_get)
@@ -389,6 +391,37 @@ class ReleaseDataTests(unittest.TestCase):
                 with self.subTest(change=change, latest_altered=latest is altered):
                     with self.assertRaisesRegex(release_data.ReleaseDataError, "metadata differs"):
                         _build(200, latest, [listed], {tag: sums})
+
+    def test_snapshot_111_requires_both_exact_platform_groups(self) -> None:
+        pin = release_data.SNAPSHOT_111_RELEASE
+        tag = pin["tag"]
+        record, _ = _release(tag, pin["id"])
+        record["name"] = "Snapshot Version 1.1.1"
+        record["assets"] = [
+            {"id": pin["assetIds"][a["name"]], "name": a["name"], "size": a["size"],
+             "state": "uploaded", "browser_download_url": a["url"], "digest": "sha256:" + a["sha256"]}
+            for a in (*pin["windowsAssets"], *pin["linuxAssets"])
+        ]
+        windows = (pin["windowsAssets"][1]["sha256"] + "  " + pin["windowsAssets"][1]["name"] + "\n"
+                   + pin["windowsAssets"][0]["sha256"] + "  " + pin["windowsAssets"][0]["name"] + "\n").encode("ascii")
+        linux = "".join(a["sha256"] + "  " + a["name"] + "\n" for a in pin["linuxAssets"][:2]).encode("ascii")
+        sums = {tag: windows, tag + "/linux": linux}
+        outputs = _build(200, record, [record], sums)
+        version = json.loads(outputs["version.json"])
+        self.assertEqual(version["linuxAssets"], list(pin["linuxAssets"]))
+        self.assertTrue(version["verified"])
+        self.assertIn(b"<title>Snapshot Version 1.1.1</title>", outputs["releases.atom"])
+        self.assertNotIn(b"<title>Snapshot v1.1.1</title>", outputs["releases.atom"])
+        for index in range(6):
+            for field, value in (("size", True), ("digest", "sha256:" + "0" * 64), ("state", "open"), ("id", 1)):
+                assets = [dict(a) for a in record["assets"]]
+                assets[index][field] = value
+                changed = {**record, "assets": assets}
+                with self.subTest(index=index, field=field):
+                    with self.assertRaises(release_data.ReleaseDataError):
+                        _build(200, changed, [changed], sums)
+        with self.assertRaises(release_data.ReleaseDataError):
+            _build(200, record, [record], {**sums, tag + "/linux": linux[:-1]})
 
     def test_snapshot_110_linux_group_requires_exact_uploaded_release(self) -> None:
         record, sums = _dual_platform_snapshot()
