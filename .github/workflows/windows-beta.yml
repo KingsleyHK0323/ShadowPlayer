@@ -2712,6 +2712,61 @@ jobs:
           }
           Write-Output "STANDARD_PROFILE_POLICY server=$server client=$client domain=$domain DisableMSI=$($policies['DisableMSI']) DisableUserInstalls=$($policies['DisableUserInstalls']) AlwaysInstallElevated=$($policies['AlwaysInstallElevated'])"
 
+      - name: Configure isolated hosted installer default
+        shell: pwsh
+        env:
+          POLICY_SOURCE_SHA: ${{ needs.build.outputs.fresh_source_sha }}
+        run: |
+          # OpenAI-Codex_PolicyBK: configure only an empty hosted server policy.
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $handles = [Collections.Generic.List[Microsoft.Win32.RegistryKey]]::new()
+          try {
+            if ($env:GITHUB_EVENT_NAME -cne 'push' -or
+                $env:GITHUB_REPOSITORY -cne 'KingsleyHK0323/ShadowPlayer' -or
+                $env:GITHUB_REF -cne 'refs/heads/Source_Code' -or
+                $env:GITHUB_JOB -cne 'standard-profile' -or
+                $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+                [Environment]::OSVersion.Version.Build -ne 26100 -or
+                -not [Environment]::Is64BitProcess -or
+                $env:POLICY_SOURCE_SHA -cnotmatch '\A[0-9a-f]{40}\z' -or
+                $env:GITHUB_SHA -cne $env:POLICY_SOURCE_SHA) { throw 'gate' }
+            $os = @(Get-CimInstance -ClassName Win32_OperatingSystem -Property ProductType -WarningAction SilentlyContinue)
+            $cs = @(Get-CimInstance -ClassName Win32_ComputerSystem -Property PartOfDomain -WarningAction SilentlyContinue)
+            if ($os.Count -ne 1 -or $os[0].ProductType -isnot [uint32] -or $os[0].ProductType -ne 3 -or
+                $cs.Count -ne 1 -or $cs[0].PartOfDomain -isnot [bool] -or $cs[0].PartOfDomain) { throw 'host' }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            $handles.Add($base)
+            $parts = @('SOFTWARE', 'Policies', 'Microsoft', 'Windows', 'Installer')
+            $cursor = $base
+            $missing = $false
+            foreach ($part in $parts) {
+              if (@($cursor.GetSubKeyNames()) -inotcontains $part) { $missing = $true; break }
+              $next = $cursor.OpenSubKey($part, $false)
+              if ($null -eq $next) { throw 'read' }
+              $handles.Add($next)
+              $cursor = $next
+            }
+            if (-not $missing -and (@($cursor.GetValueNames()).Count -ne 0 -or
+                @($cursor.GetSubKeyNames()).Count -ne 0)) { throw 'existing' }
+            $policyPath = 'SOFTWARE\Policies\Microsoft\Windows\Installer'
+            $writeKey = if ($missing) { $base.CreateSubKey($policyPath, $true) } else { $base.OpenSubKey($policyPath, $true) }
+            if ($null -eq $writeKey) { throw 'write' }
+            $handles.Add($writeKey)
+            if (@($writeKey.GetValueNames()).Count -ne 0 -or @($writeKey.GetSubKeyNames()).Count -ne 0) { throw 'changed' }
+            $writeKey.SetValue('DisableMSI', 0, [Microsoft.Win32.RegistryValueKind]::DWord)
+            if ($writeKey.GetValueKind('DisableMSI') -ne [Microsoft.Win32.RegistryValueKind]::DWord) { throw 'kind' }
+            $value = $writeKey.GetValue('DisableMSI', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($value -isnot [int] -or $value -ne 0) { throw 'verify' }
+          } catch {
+            Write-Output 'STANDARD_PROFILE_POLICY_CONFIG_FAIL'
+            exit 1
+          } finally {
+            foreach ($handle in $handles) { $handle.Dispose() }
+          }
+          Write-Output 'STANDARD_PROFILE_POLICY_CONFIG_OK'
+
       - name: Verify standard account cancellation and confirmed reset
         shell: pwsh
         env:
