@@ -1,5 +1,6 @@
 {
   "snapshot110By": "OpenAI-Codex_Web03",
+  "snapshot111CopyBy": "OpenAI-Codex_Sync111_Web01",
   "guideLocaleBy": "OpenAI-Codex_Website03",
   "captureLocaleBy": "OpenAI-Codex_Website03",
   "uxJourney03By": "OpenAI-Codex_UXJourney03",
@@ -1456,15 +1457,15 @@
     "The website previews use simulated actions.": "تستخدم معاينات الموقع إجراءات محاكاة.",
     "The route board learns from your examples and compares your next move.": "تتعلم لوحة المسار من أمثلتك وتقارن حركتك التالية.",
     "Real gameplay and physical input devices still need testing.": "لا تزال تجربة اللعب الفعلية وأجهزة الإدخال المادية بحاجة إلى اختبار.",
-    "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.": "نزّل ShadowPlayer Snapshot 1.1.0 لنظام Windows x64 أو Linux x86-64. درّب نموذجًا محليًا باستخدام Signal Catch وراجع ملفات التعلّم.",
-    "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.": "اختر حزمة ShadowPlayer Snapshot 1.1.0 لنظام Windows x64 أو Linux x86-64، وتحقق من SHA-256 وراجع قيود التثبيت والتوافق.",
-    "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.": "استخدم ShadowPlayer Snapshot 1.1.0 على Windows x64 أو Linux x86-64 لتدريب نموذج محلي ومراجعة ملفات التعلّم واستكشاف عروض المتصفح.",
-    "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.": "يدعم Snapshot 1.1.0 التعلّم المحلي على Windows x64 وLinux x86-64. ستتوفر اتصالات الذكاء الاصطناعي المحلي والسحابي قريبًا.",
+    "Download ShadowPlayer Snapshot 1.1.1 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.": "نزّل ShadowPlayer Snapshot 1.1.1 لنظام Windows x64 أو Linux x86-64. درّب نموذجًا محليًا باستخدام Signal Catch وراجع ملفات التعلّم.",
+    "Choose a ShadowPlayer Snapshot 1.1.1 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.": "اختر حزمة ShadowPlayer Snapshot 1.1.1 لنظام Windows x64 أو Linux x86-64، وتحقق من SHA-256 وراجع قيود التثبيت والتوافق.",
+    "Use ShadowPlayer Snapshot 1.1.1 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.": "استخدم ShadowPlayer Snapshot 1.1.1 على Windows x64 أو Linux x86-64 لتدريب نموذج محلي ومراجعة ملفات التعلّم واستكشاف عروض المتصفح.",
+    "Snapshot 1.1.1 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.": "يدعم Snapshot 1.1.1 التعلّم المحلي على Windows x64 وLinux x86-64. ستتوفر اتصالات الذكاء الاصطناعي المحلي والسحابي قريبًا.",
     "Coming soon": "قريبًا",
     "Local learning is available. Local and cloud AI connections are coming soon.": "التعلّم المحلي متاح. ستتوفر اتصالات الذكاء الاصطناعي المحلي والسحابي قريبًا.",
-    "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.": "اختر حزمة واحدة غير موقعة وتحقق من SHA-256. يدعم Windows التثبيت الجديد فقط. إذا كان ShadowPlayer مثبتًا، فاحتفظ به وانتظر حزمة ترقية.",
+    "Choose one unsigned package and verify its SHA-256. Back up your learning files before upgrading. Windows can upgrade recognized installations.": "اختر حزمة غير موقعة وتحقق من SHA-256 الخاص بها. انسخ ملفات التعلم احتياطيًا قبل الترقية. يستطيع Windows ترقية عمليات التثبيت التي يتعرف عليها.",
     "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.": "اختُبرت حزم Linux على Ubuntu 24.04 x86-64. على Wayland يقتصر الالتقاط على نوافذ XWayland المؤهلة.",
-    "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.": "مساعدة الذكاء الاصطناعي غير متاحة في Snapshot 1.1.0. تصف تفاصيل المزوّدين أدناه نموذجًا أوليًا سابقًا.",
+    "AI assist is unavailable in Snapshot 1.1.1. The provider details below describe an earlier prototype.": "مساعدة الذكاء الاصطناعي غير متاحة في Snapshot 1.1.1. تصف تفاصيل المزوّدين أدناه نموذجًا أوليًا سابقًا.",
     "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer.": "ألغِ الترقية إذا طلب Windows ملف MSI مفقودًا. لا يستطيع Snapshot 1.1.0 ترقية إصدار أقدم من ShadowPlayer."
   }
 }

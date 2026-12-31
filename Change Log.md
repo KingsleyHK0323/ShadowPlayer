@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update the homepage and guides to Snapshot 1.1.1, including localized upgrade and backup guidance. Preserve the historical 1.1.0 limitations. <!-- OpenAI-Codex_Sync111_Web01 -->
+
 - Document Snapshot Version 1.1.1 Windows and Linux downloads, the Windows upgrade and backup reminder, and the six-file verification rules. Retain the separate new-installation guidance for Snapshot 1.1.0. <!-- OpenAI-Codex_Sync111_Web01 -->
 
 - Document Snapshot Version 1.1.0 for Windows x64 and Linux x86-64. Windows supports new installations only. Describe Linux package and checksum verification, AI connections coming soon, and hidden links when installer files are missing. <!-- OpenAI-Codex_Website02 -->

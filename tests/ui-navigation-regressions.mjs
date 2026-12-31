@@ -460,15 +460,15 @@ for (const file of [...appScreens, "installed-files.html"]) {
 
 // Verify the published snapshot descriptions and independently translated copy.
 const snapshotCopy = {
-  "home": "Download ShadowPlayer Snapshot 1.1.0 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.",
-  "guide": "Choose a ShadowPlayer Snapshot 1.1.0 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.",
-  "usage": "Use ShadowPlayer Snapshot 1.1.0 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.",
-  "status": "Snapshot 1.1.0 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.",
+  "home": "Download ShadowPlayer Snapshot 1.1.1 for Windows x64 or Linux x86-64. Teach a local model with Signal Catch and review your learning files.",
+  "guide": "Choose a ShadowPlayer Snapshot 1.1.1 package for Windows x64 or Linux x86-64, check its SHA-256 and review installation and compatibility limits.",
+  "usage": "Use ShadowPlayer Snapshot 1.1.1 on Windows x64 or Linux x86-64 to teach a local model, review learning files and explore the browser demos.",
+  "status": "Snapshot 1.1.1 supports local learning on Windows x64 and Linux x86-64. Local and cloud AI connections are coming soon.",
   "coming": "Coming soon",
   "alt": "Local learning is available. Local and cloud AI connections are coming soon.",
-  "install": "Choose one unsigned package and verify its SHA-256. Windows supports new installations only. If ShadowPlayer is installed, keep it and wait for an upgrade package.",
+  "install": "Choose one unsigned package and verify its SHA-256. Back up your learning files before upgrading. Windows can upgrade recognized installations.",
   "linux": "Linux packages were tested on Ubuntu 24.04 x86-64. On Wayland, capture is limited to eligible XWayland windows.",
-  "model": "AI assist is unavailable in Snapshot 1.1.0. The provider details below describe an earlier prototype.",
+  "model": "AI assist is unavailable in Snapshot 1.1.1. The provider details below describe an earlier prototype.",
   "old": "Cancel the upgrade if Windows asks for a missing MSI. Snapshot 1.1.0 cannot upgrade an older version of ShadowPlayer."
 };
 for (const catalog of catalogs) {
@@ -491,3 +491,4 @@ for (const [page, key] of [["index.html", "status"], ["guide.html", "status"], [
   assert.ok(read(page).includes(snapshotCopy[key]), page + " includes " + key + " copy.");
 }
 // Modified by: OpenAI-Codex_Website02
+// Modified by: OpenAI-Codex_Sync111_Web01
