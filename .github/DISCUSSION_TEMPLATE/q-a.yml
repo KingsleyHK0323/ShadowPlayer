@@ -1,0 +1,20 @@
+# Authored by: OpenAI-Codex_GitHubREPOManager02
+title: "[Q&A] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask the community about using ShadowPlayer. Share only public information.
+        Remove personal data and secrets from examples. Report reproducible bugs in Issues.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What would you like to know?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Add the version, platform, and steps you have already tried if relevant.

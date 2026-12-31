@@ -1,0 +1,49 @@
+# OpenAI-Codex_GitHubREPOManager01
+name: Install or upgrade
+description: Report an installation, upgrade, or removal problem.
+title: "[Install or upgrade] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Back up your learning files before retrying. Do not post full logs, personal files, identifying information, passwords, tokens, or keys.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Tell us whether you were installing, upgrading, or removing the app and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: previous-version
+    attributes:
+      label: Previous version
+      description: Leave blank for a fresh installation or if unknown.
+  - type: input
+    id: target-version
+    attributes:
+      label: Version being installed
+      placeholder: "1.1.1"
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - Other or not sure
+  - type: dropdown
+    id: package
+    attributes:
+      label: Package type
+      options:
+        - Windows Setup EXE
+        - Windows MSI
+        - Linux DEB
+        - Linux tar.gz
+        - Other or not sure
+  - type: input
+    id: error-code
+    attributes:
+      label: Error code, if shown
+      description: Enter only the code. Do not paste logs or personal paths.

@@ -1,0 +1,27 @@
+# Authored by: OpenAI-Codex_GitHubREPOManager02
+title: "[Ideas] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Discuss an idea for ShadowPlayer. Keep examples public and omit secrets or private data.
+        Use Issues for actionable bug reports or feature requests ready for tracking.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or opportunity
+      description: What would this idea help users do?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Describe the idea and any alternatives you have considered.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Considerations
+      description: Note any limitations or questions for discussion.

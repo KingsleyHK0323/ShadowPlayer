@@ -1,0 +1,21 @@
+# Authored by: OpenAI-Codex_GitHubREPOManager02
+title: "[Show and tell] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share what you made or learned with ShadowPlayer.
+        Remove personal data and secrets from screenshots and links before posting.
+        Report bugs through Issues.
+  - type: textarea
+    id: showcase
+    attributes:
+      label: What are you sharing?
+      description: Describe your project, experiment, or result.
+    validations:
+      required: true
+  - type: textarea
+    id: lessons
+    attributes:
+      label: What did you learn?
+      description: Add public links or tips if you would like to share them.

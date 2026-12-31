@@ -1,0 +1,34 @@
+# OpenAI-Codex_GitHubREPOManager01
+name: Website issue
+description: Report a problem on a public ShadowPlayer page.
+title: "[Website] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Do not post personal information, private URLs, full logs, passwords, tokens, or keys.
+  - type: input
+    id: page
+    attributes:
+      label: Public page
+      description: Give the page path or public URL without query parameters or fragments.
+      placeholder: "/guide.html"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What went wrong?
+      description: Describe what you saw and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device type
+      placeholder: "Desktop, phone, or tablet"
+  - type: input
+    id: browser
+    attributes:
+      label: Browser
+      placeholder: "Browser name and version, if known"
