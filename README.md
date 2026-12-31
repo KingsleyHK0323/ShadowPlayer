@@ -74,13 +74,18 @@ Windows packages were built from `480c014071d300a2af8c08b9b39ba3de62262803`; Lin
 <!-- RELEASE-START -->
 ### Latest release
 
-- Release: [Snapshot Version 1.1.0](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.0)
-- Version: 1.1.0
-- Tag: Snapshot-v1.1.0
+- Release: [Snapshot Version 1.1.1](https://github.com/KingsleyHK0323/ShadowPlayer/releases/tag/Snapshot-v1.1.1)
+- Version: 1.1.1
+- Tag: Snapshot-v1.1.1
 - Channel: Snapshot
-- Setup EXE: [ShadowPlayer_1.1.0_x64-setup.exe](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_x64-setup.exe) — SHA-256: 36d4ef2cc40eefc25857ba4d3e9e766bce9d10028e237127c135195718f9439a
-- MSI: [ShadowPlayer_1.1.0_x64_en-US.msi](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/ShadowPlayer_1.1.0_x64_en-US.msi) — SHA-256: a35265928fadafe6c6faaa51b659f4f818dc26e9578479bb89fd9562e38638a9
-- Checksum list: [SHA256SUMS.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.0/SHA256SUMS.txt) — SHA-256: 90bbec8edd220fe650d137b0faac8214bd05f6bbfe762596670dc1e4a5e5a17c
+- Setup EXE: [ShadowPlayer_1.1.1_x64-setup.exe](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64-setup.exe) — SHA-256: 1276600bfd384014e0e83ad11eb8cfbc30d1518cac69b6e185fa7ddaa3c60efb
+- MSI: [ShadowPlayer_1.1.1_x64_en-US.msi](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_x64_en-US.msi) — SHA-256: 1476632b1b7020e06893c8d0d9f0f10ed75026871f2ae251db06ec50cc3a1ec7
+- Checksum list: [SHA256SUMS.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS.txt) — SHA-256: 503f0e13acc277d07e0b9b4c8a923e93724c979bf062d4d1747754055c61cef9
+- Linux: [ShadowPlayer_1.1.1_amd64.deb](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_amd64.deb) - SHA-256: 6a92bd79d5286b31653307b1829102f88f9d4b2dcb7d6a771f5a3ca302468451
+- Linux: [ShadowPlayer_1.1.1_linux-x86_64.tar.gz](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/ShadowPlayer_1.1.1_linux-x86_64.tar.gz) - SHA-256: 9ddfae1b473969205ac9904f3602f6c789f3c1379c6412133044c98075f50c93
+- Linux: [SHA256SUMS-linux-x86_64.txt](https://github.com/KingsleyHK0323/ShadowPlayer/releases/download/Snapshot-v1.1.1/SHA256SUMS-linux-x86_64.txt) - SHA-256: 045f14d17c755a6a8d456915a70b400072e4f7ac03fe2118142e052cad3fad3d
+- Windows source: [480c014071d300a2af8c08b9b39ba3de62262803](https://github.com/KingsleyHK0323/ShadowPlayer/commit/480c014071d300a2af8c08b9b39ba3de62262803)
+- Linux source: [7c5903dc9f9cbd2a765df3c583ec6f365c2d99bd](https://github.com/KingsleyHK0323/ShadowPlayer/commit/7c5903dc9f9cbd2a765df3c583ec6f365c2d99bd)
 - Installer and checksum asset hashes are marked verified by the supplied metadata.
 - Snapshot builds are not formal acceptance releases.
 - This release listing does not mark product acceptance as complete.
