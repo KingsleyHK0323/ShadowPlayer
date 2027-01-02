@@ -124,7 +124,7 @@ export component LibraryPage inherits Rectangle {
         running: LibraryState.auto-scan && !LibraryState.review;
         triggered => { Desk.action("lib-scan-tick", ""); }
     }
-    property <int> rows: ((LibraryState.games.length + root.columns - 1) / root.columns) as int;
+    property <int> rows: ceil(LibraryState.games.length / root.columns);
     background: Desk.surface-nav;
     ScrollView {
         width: parent.width; height: parent.height;
