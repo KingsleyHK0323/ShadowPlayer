@@ -15,6 +15,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "v3_data_jobs.rs"]
+mod jobs;
+use jobs::{Gate, Job, Receipt, Request};
+
 const VERSION: u32 = 1;
 const MAX_ITEM: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL: u64 = 512 * 1024 * 1024;
@@ -178,13 +182,18 @@ fn encode_next_index(root: &Path, mut index: Index) -> Result<(Index, Vec<u8>), 
     if bytes.len() as u64 > MAX_INDEX { return Err("limit") }
     Ok((index, bytes))
 }
+#[cfg(test)]
 fn save_index(root: &Path, index: Index) -> Result<Index, &'static str> {
+    save_index_with_gate(root, index, &Gate::new(true))
+}
+fn save_index_with_gate(root: &Path, index: Index, gate: &Gate) -> Result<Index, &'static str> {
     if latest_generation(root) != Some(index.generation) { return Err("changed") }
     let (index, bytes) = encode_next_index(root, index)?;
     if !disk_capacity(root, index.global_mb, index.free_mb, bytes.len() as u64) { return Err("limit") }
     // Publish a complete index without replacing an existing generation.
     // A reader must never mistake an in-progress write for a corrupt checkpoint.
     let stage = root.join(format!("stage-index-{}.json", new_id().ok_or("random")?));
+    gate.begin(root)?;
     write_new(&stage, &bytes)?;
     let target = index_path(root, index.generation);
     let published = fs::hard_link(&stage, &target)
@@ -207,7 +216,11 @@ fn outside_store(root: &Path, parent: &Path) -> bool {
         { ancestor == root }
     })
 }
+#[cfg(test)]
 fn create_root(parent: &Path) -> Result<PathBuf, &'static str> {
+    create_root_with_gate(parent, &Gate::new(true))
+}
+fn create_root_with_gate(parent: &Path, gate: &Gate) -> Result<PathBuf, &'static str> {
     let parent = local_file(parent.to_str().ok_or("path")?).ok_or("path")?;
     if !parent.is_dir() { return Err("path") }
     let root = parent.join(format!("ShadowPlayer-Data-{}", new_id().ok_or("random")?));
@@ -219,6 +232,7 @@ fn create_root(parent: &Path) -> Result<PathBuf, &'static str> {
         builder.mode(0o700);
         builder
     };
+    gate.begin(&root)?;
     builder.create(&root).map_err(|_| "write")?;
     Ok(root)
 }
@@ -265,8 +279,9 @@ fn current_index(root: &Path) -> Option<Index> {
 }
 // Bound recovery work and reuse checks for immutable blobs shared by checkpoints.
 fn complete_index(root: &Path, index: &Index, checked: &mut HashMap<(String, u64, String), bool>,
-    budget: &mut u64) -> Option<bool> {
+    budget: &mut u64, gate: &Gate) -> Option<bool> {
     for item in &index.items {
+        if gate.cancelled() { return None }
         let key = (item.blob.clone(), item.size, item.digest.clone());
         let valid = if let Some(valid) = checked.get(&key) { *valid } else {
             *budget = budget.checked_sub(item.size)?;
@@ -278,29 +293,38 @@ fn complete_index(root: &Path, index: &Index, checked: &mut HashMap<(String, u64
     }
     Some(true)
 }
+#[cfg(test)]
 fn recover_index(root: &Path) -> Option<(Index, u32)> {
+    recover_index_with_gate(root, &Gate::new(false))
+}
+fn recover_index_with_gate(root: &Path, gate: &Gate) -> Option<(Index, u32)> {
     let latest = latest_generation(root)?;
     if latest < 2 { return None }
     let mut checked = HashMap::new();
     let mut budget = 2 * 1024 * 1024 * 1024u64;
     if let Some(index) = read_generation(root, latest) {
-        if complete_index(root, &index, &mut checked, &mut budget)? { return None }
+        if complete_index(root, &index, &mut checked, &mut budget, gate)? { return None }
     }
     // An incomplete search never establishes a safe recovery point.
     for generation in (latest.saturating_sub(64).max(1)..latest).rev() {
+        if gate.cancelled() { return None }
         if let Some(index) = read_generation(root, generation) {
-            if complete_index(root, &index, &mut checked, &mut budget)? {
+            if complete_index(root, &index, &mut checked, &mut budget, gate)? {
                 return Some((index, latest))
             }
         }
     }
     None
 }
+#[cfg(test)]
 fn commit(root: &Path, index: Index, expected: u32) -> Result<Index, &'static str> {
+    commit_with_gate(root, index, expected, &Gate::new(true))
+}
+fn commit_with_gate(root: &Path, index: Index, expected: u32, gate: &Gate) -> Result<Index, &'static str> {
     if latest_generation(root) != Some(expected) { return Err("changed") }
     let mut next = index;
     next.generation = expected;
-    save_index(root, next)
+    save_index_with_gate(root, next, gate)
 }
 fn remaining_bytes(root: &Path) -> Option<u64> {
     #[cfg(target_os = "windows")]
@@ -410,7 +434,7 @@ fn verified_copy(root: &Path, item: &Item) -> Result<Vec<u8>, &'static str> {
 
 // Preflight the entire snapshot before creating a destination. Load at most one
 // managed file at a time and reject inconsistent metadata for shared contents.
-fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String) -> Result<(), &'static str> {
+fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String, gate: &Gate) -> Result<(), &'static str> {
     if current_index(old).as_ref() != Some(index) { return Err("changed") }
     if !outside_store(old, parent) { return Err("path") }
     let mut next = index.clone();
@@ -434,9 +458,12 @@ fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String
     if needed > limit || remaining_bytes(parent).is_none_or(|free| free < needed.saturating_add(reserve)) {
         return Err("limit")
     }
-    for item in &copies { drop(verified_copy(old, item)?); }
+    for item in &copies {
+        if gate.cancelled() { return Err("cancelled") }
+        drop(verified_copy(old, item)?);
+    }
     if current_index(old).as_ref() != Some(index) { return Err("changed") }
-    let root = create_root(parent)?;
+    let root = create_root_with_gate(parent, gate)?;
     *result_path = root.to_string_lossy().into_owned();
     next.root = root_id(&root).ok_or("path")?.into();
     let mut staged = Vec::new();
@@ -447,7 +474,7 @@ fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String
             staged.push(item.clone());
         }
         if current_index(old).as_ref() != Some(index) { return Err("changed") }
-        save_index(&root, next)?;
+        save_index_with_gate(&root, next, gate)?;
         Ok(())
     })();
     if result.is_err() && result != Err("partial") && !remove_unreferenced_staged(&root, &staged) {
@@ -456,6 +483,7 @@ fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String
     result
 }
 
+#[derive(Clone)]
 enum Plan {
     Create(PathBuf), Open(PathBuf), Recover(PathBuf, u32, u32), Peer(PathBuf), CopyStore(PathBuf),
     Import(PathBuf, Item), States(Vec<(String, String)>), Edit(Item),
@@ -464,9 +492,11 @@ enum Plan {
     Sync { peer: PathBuf, generation: u32, remote: Item, local: Option<Item> },
 }
 
+#[derive(Clone)]
 struct CapacitySample {
     at: u64, managed: u64, logical: u64, free: u64, count: usize,
 }
+#[derive(Default)]
 struct DragContext {
     root: String,
     generation: u32,
@@ -484,7 +514,20 @@ fn bound_drag(data: &slint::DataTransfer, context: &DragContext) -> Option<Rc<Dr
         && binding.generation == context.generation).then_some(binding)
 }
 
+#[derive(Default)]
 pub(crate) struct DataController {
+    session: Snapshot,
+    game: String,
+    job: Option<Job>,
+    receipt: Option<Receipt>,
+    drag_initialized: bool,
+    drag_context: Rc<RefCell<DragContext>>,
+}
+
+// The storage core contains only owned data. UI bindings stay on DataController.
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    gate: Gate,
     root: Option<PathBuf>, index: Option<Index>, peer: Option<PathBuf>, peer_generation: Option<u32>,
     pending: Option<Plan>, selected: HashSet<String>, focus: Option<String>,
     visible: Vec<String>, health: HashMap<String, String>, resolved: HashSet<String>,
@@ -492,11 +535,10 @@ pub(crate) struct DataController {
     query: String, owner_filter: String, root_path: String, input_path: String,
     peer_path: String, package_path: String, package_kind: usize, name: String, owner: String, source: String, project: String,
     dependencies: String, days: String, global_mb: String, game_mb: String, free_mb: String,
-    status: &'static str, review_text: String, sync_choice: Option<String>, result_path: String, drag_initialized: bool,
+    status: &'static str, review_text: String, sync_choice: Option<String>, result_path: String,
     capacity_history: VecDeque<CapacitySample>,
-    drag_context: Rc<RefCell<DragContext>>,
 }
-impl Default for DataController {
+impl Default for Snapshot {
     fn default() -> Self {
         Self { root: None, index: None, peer: None, peer_generation: None, pending: None, selected: HashSet::new(), focus: None,
             visible: vec![], health: HashMap::new(), resolved: HashSet::new(), area: 0, sort: 0,
@@ -504,9 +546,19 @@ impl Default for DataController {
             root_path: String::new(), input_path: String::new(), peer_path: String::new(), package_path: String::new(), package_kind: 0,
             name: String::new(), owner: String::new(), source: String::new(), project: String::new(),
             dependencies: String::new(), days: String::new(), global_mb: String::new(),
-            game_mb: String::new(), free_mb: String::new(), status: "empty", review_text: String::new(), sync_choice: None, result_path: String::new(), drag_initialized: false, capacity_history: VecDeque::new(),
-            drag_context: Rc::new(RefCell::new(DragContext { root: String::new(), generation: 0, token: Rc::new(()) })) }
+            game_mb: String::new(), free_mb: String::new(), status: "empty", review_text: String::new(), sync_choice: None, result_path: String::new(), capacity_history: VecDeque::new(),
+            gate: Gate::new(true) }
     }
+}
+// Storage tests exercise the same operation core without creating a window.
+#[cfg(test)]
+impl std::ops::Deref for DataController {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot { &self.session }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for DataController {
+    fn deref_mut(&mut self) -> &mut Snapshot { &mut self.session }
 }
 fn tr(lang: i32, preview: i32, en: &str, hk: &str, tw: &str, cn: &str) -> slint::SharedString {
     if let Some((ja, ko)) = super::v3_preferences::v3_lang_data::lookup(en) {
@@ -516,6 +568,31 @@ fn tr(lang: i32, preview: i32, en: &str, hk: &str, tw: &str, cn: &str) -> slint:
     crate::messages::tr(lang, en, en, hk, tw, cn)
 }
 fn status_text(code: &str, lang: i32, preview: i32) -> slint::SharedString {
+    let job = match code {
+        "checking" => Some(("Checking data. You can still cancel.",
+            "正在檢查資料，仍可取消。", "正在检查数据，仍可取消。",
+            "データを確認しています。まだキャンセルできます。", "데이터를 확인하고 있습니다. 아직 취소할 수 있습니다.")),
+        "cancelling" => Some(("Cancelling. Waiting for the current check to finish.",
+            "正在取消，請等候目前的檢查結束。", "正在取消，请等待当前检查结束。",
+            "キャンセル中です。現在の確認が終わるまでお待ちください。", "취소 중입니다. 현재 확인 작업이 끝날 때까지 기다려 주세요.")),
+        "writing" => Some(("Writing data. Wait for the result before leaving or closing the app.",
+            "正在寫入資料，請等候結果後再離開此頁或關閉程式。", "正在写入数据，请等待结果后再离开此页或关闭应用。",
+            "書き込み中です。結果が出るまでページを移動したり、アプリを閉じたりしないでください。",
+            "데이터를 쓰는 중입니다. 페이지를 이동하거나 앱을 닫기 전에 결과를 기다려 주세요.")),
+        "worker-unavailable" => Some(("The check could not finish. No write started.",
+            "無法完成檢查，尚未開始寫入。", "无法完成检查，尚未开始写入。",
+            "確認を完了できませんでした。書き込みは開始されていません。", "확인을 마치지 못했습니다. 쓰기는 시작되지 않았습니다.")),
+        "unknown" => Some(("Write result unknown. Inspect the destination before trying again.",
+            "無法確認寫入結果，請先檢查目的地再決定是否重試。", "无法确认写入结果，请先检查目标位置再决定是否重试。",
+            "書き込み結果が不明です。再試行の前に保存先を確認してください。", "쓰기 결과를 알 수 없습니다. 다시 시도하기 전에 저장 위치를 확인하세요.")),
+        "receipt" => Some(("Last write result", "上次寫入結果", "上次写入结果", "前回の書き込み結果", "최근 쓰기 결과")),
+        _ => None,
+    };
+    if let Some((en, hk, cn, ja, ko)) = job {
+        return match preview {
+            5 => ja.into(), 6 => ko.into(), _ => tr(lang, preview, en, hk, hk, cn),
+        }
+    }
     let (en, hk, cn) = match code {
         "empty" => ("Create or open a local managed data folder.", "請建立或開啟本機管理資料夾。", "请创建或打开本地管理文件夹。"),
         "review" => ("Review the operation before confirming.", "確認前請核對操作。", "确认前请核对操作。"),
@@ -568,7 +645,7 @@ fn drag_ids(payload: &str) -> Option<Vec<String>> {
 fn item_label(item: &Item) -> String {
     format!("{} · {} · {} B · {} · {}", item.name, item.owner, item.size, item.state, item.id)
 }
-impl DataController {
+impl Snapshot {
     fn record_capacity(&mut self, sample: CapacitySample) {
         if self.capacity_history.len() == 8 { self.capacity_history.pop_front(); }
         self.capacity_history.push_back(sample);
@@ -577,7 +654,6 @@ impl DataController {
         self.pending = Some(plan); self.review_text = description; self.status = "review";
     }
     fn load_root(&mut self, path: PathBuf, index: Index) {
-        self.drag_context.borrow_mut().token = Rc::new(());
         self.root_path = path.to_string_lossy().into_owned();
         self.global_mb = index.global_mb.map_or_else(String::new, |v| v.to_string());
         self.game_mb = index.game_mb.map_or_else(String::new, |v| v.to_string());
@@ -597,7 +673,7 @@ impl DataController {
         if index.generation != base.generation || current_index(root).as_ref() != Some(base) {
             return Err("changed")
         }
-        let saved = commit(root, index, base.generation)?;
+        let saved = commit_with_gate(root, index, base.generation, &self.gate)?;
         self.index = Some(saved); self.health.clear(); self.resolved.clear();
         Ok(())
     }
@@ -614,6 +690,7 @@ impl DataController {
             |total, (item, _)| total.checked_add(item.size)).ok_or("limit")?;
         if !disk_capacity(&root, index.global_mb, index.free_mb, additional) { return Err("limit") }
         let journal_path = root.join(format!("transaction-{}.json", new_id().ok_or("random")?));
+        self.gate.begin(&journal_path)?;
         if let Err(e) = write_new(&journal_path, &journal) {
             if e == "partial" {
                 self.result_path = journal_path.to_string_lossy().into_owned();
@@ -688,10 +765,10 @@ impl DataController {
     fn apply(&mut self, plan: Plan) -> Result<(), &'static str> {
         match plan {
             Plan::Create(parent) => {
-                let root = create_root(&parent)?;
+                let root = create_root_with_gate(&parent, &self.gate)?;
                 self.result_path = root.to_string_lossy().into_owned();
                 let index = blank(&root).ok_or("path")?;
-                let saved = save_index(&root, index)?;
+                let saved = save_index_with_gate(&root, index, &self.gate)?;
                 self.load_root(root, saved); self.status = "opened";
             }
             Plan::Open(path) => {
@@ -699,9 +776,9 @@ impl DataController {
                 self.load_root(path, index); self.status = "opened";
             }
             Plan::Recover(path, expected, checkpoint) => {
-                let (index, latest) = recover_index(&path).ok_or("corrupt")?;
+                let (index, latest) = recover_index_with_gate(&path, &self.gate).ok_or("corrupt")?;
                 if latest != expected || index.generation != checkpoint { return Err("changed") }
-                let saved = commit(&path, index, latest)?;
+                let saved = commit_with_gate(&path, index, latest, &self.gate)?;
                 self.load_root(path, saved); self.status = "recovered";
             }
             Plan::Peer(path) => {
@@ -712,7 +789,7 @@ impl DataController {
             Plan::CopyStore(parent) => {
                 let old = self.root.as_ref().ok_or("path")?;
                 let index = self.index.as_ref().ok_or("path")?;
-                copy_store(old, index, &parent, &mut self.result_path)?;
+                copy_store(old, index, &parent, &mut self.result_path, &self.gate)?;
                 self.status = "done";
             }
             Plan::Import(path, item) => {
@@ -755,7 +832,11 @@ impl DataController {
                 let mut index = self.index.clone().ok_or("path")?;
                 index.global_mb = global; index.game_mb = game; index.free_mb = free;
                 let root = self.root.as_ref().ok_or("path")?;
-                if !capacity(&index, root, "", 0) || index.items.iter().any(|i| !capacity(&index, root, &i.owner, 0)) { return Err("limit") }
+                if !capacity(&index, root, "", 0) { return Err("limit") }
+                for item in &index.items {
+                    if self.gate.cancelled() { return Err("cancelled") }
+                    if !capacity(&index, root, &item.owner, 0) { return Err("limit") }
+                }
                 self.commit_index(index)?;
             }
             Plan::Backup(items) | Plan::Restore(items) => {
@@ -764,6 +845,7 @@ impl DataController {
                 if index.items.len() + items.len() > MAX_ITEMS { return Err("limit") }
                 let mut writes = Vec::with_capacity(items.len());
                 for item in items {
+                    if self.gate.cancelled() { return Err("cancelled") }
                     if !capacity(&index, &root, &item.owner, item.size) { return Err("limit") }
                     if !index.items.contains(&item) { return Err("changed") }
                     let mut copy = item.clone();
@@ -784,19 +866,19 @@ impl DataController {
                 let root = self.root.as_ref().ok_or("path")?;
                 let index = self.index.as_ref().ok_or("path")?;
                 if current_index(root).map(|i| i.generation) != Some(index.generation) { return Err("changed") }
-                export_package(root, &path, &items, kind)?;
+                export_package(root, &path, &items, kind, &self.gate)?;
                 self.result_path = path.to_string_lossy().into_owned();
             }
             Plan::ImportPackage(path, digest) => {
                 let root = self.root.as_ref().ok_or("path")?.clone();
                 let index = self.index.clone().ok_or("path")?;
-                let (next, writes) = import_package(&root, &index, &path, &digest)?;
+                let (next, writes) = import_package(&root, &index, &path, &digest, &self.gate)?;
                 self.commit_import(next, writes)?;
             }
             Plan::RecoverImport(path, digest) => {
                 let root = self.root.as_ref().ok_or("path")?.clone();
                 let index = self.index.clone().ok_or("path")?;
-                let (next, actual, guard) = read_interrupted_import(&root, &index, &path)?;
+                let (next, actual, guard) = interrupted_with_gate(&root, &index, &path, &self.gate)?;
                 if actual != digest { return Err("changed") }
                 self.commit_index(next)?;
                 drop(guard);
@@ -843,46 +925,7 @@ impl DataController {
         Ok(())
     }
 
-    pub(crate) fn stop(&mut self, ui: &DeskWindow) {
-        self.drag_context.borrow_mut().token = Rc::new(());
-        self.pending = None;
-        self.sync_choice = None;
-        self.resolved.clear();
-        self.review_text.clear();
-        self.status = "stopped";
-        self.sync(ui);
-    }
-
-    pub(crate) fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str) {
-        if op == "data-cancel" {
-            self.pending = None;
-            self.sync_choice = None;
-            self.resolved.clear();
-            self.review_text.clear();
-            self.status = "cancelled";
-            self.sync(ui);
-            return
-        }
-        if self.pending.is_some() {
-            if op == "data-confirm" || op == "data-resolve" {
-                let conflict = matches!(&self.pending, Some(Plan::Sync { local: Some(_), .. }));
-                if (conflict && (op != "data-resolve" || !matches!(value, "local" | "newer" | "both")))
-                    || (!conflict && op != "data-confirm") {
-                    self.sync(ui);
-                    return
-                }
-                self.sync_choice = conflict.then(|| value.to_owned());
-                let plan = self.pending.take().unwrap();
-                match self.apply(plan) {
-                    Ok(()) => { if self.status == "review" { self.status = "done"; } }
-                    Err(e) => { self.status = e; }
-                }
-                self.sync_choice = None;
-                self.review_text.clear();
-            }
-            self.sync(ui);
-            return
-        }
+    fn prepare(&mut self, op: &str, value: &str) {
         self.result_path.clear();
         if let Some(field) = op.strip_prefix("data-edit-") {
             if value.len() <= 2048 && !value.chars().any(char::is_control) {
@@ -899,7 +942,6 @@ impl DataController {
                 if let Some(target) = target { *target = value.to_owned(); }
                 if matches!(field, "query" | "owner-filter") { self.selected.clear(); self.focus = None; }
             }
-            self.sync(ui);
             return
         }
         match op {
@@ -949,14 +991,14 @@ impl DataController {
                 } else { self.selected.extend(self.visible.iter().cloned()); }
             }
             "data-use-game" => {
-                let game = ui.global::<Desk>().get_game_key().to_string();
+                let game = value.to_owned();
                 if let Some(owner) = source_key(&game) {
                     self.owner = owner.to_owned(); self.source = game;
                 } else { self.status = "invalid"; }
             }
             "data-recover" => {
                 if let Some(path) = local_file(&self.root_path) {
-                    if let Some((checkpoint, latest)) = recover_index(&path) {
+                    if let Some((checkpoint, latest)) = recover_index_with_gate(&path, &self.gate) {
                         let detail = format!("{}\n{} → {} · {} B", path.to_string_lossy(),
                             latest, checkpoint.generation, checkpoint.items.iter().map(|i| i.size).sum::<u64>());
                         let generation = checkpoint.generation;
@@ -986,8 +1028,8 @@ impl DataController {
                 } else { self.status = "invalid"; }
             }
             "data-verify" => {
-                let Some(root) = self.root.as_ref() else { self.status = "invalid"; self.sync(ui); return };
-                let Some(index) = self.index.as_ref() else { self.status = "invalid"; self.sync(ui); return };
+                let Some(root) = self.root.as_ref() else { self.status = "invalid"; return };
+                let Some(index) = self.index.as_ref() else { self.status = "invalid"; return };
                 let targets: Vec<_> = index.items.iter().filter(|i| if self.selected.is_empty() {
                     self.visible.contains(&i.id)
                 } else { self.selected.contains(&i.id) }).collect();
@@ -995,6 +1037,7 @@ impl DataController {
                 else {
                     let mut ok = true;
                     for item in targets {
+                        if self.gate.cancelled() { return }
                         let valid = item_bytes(root, item).is_some();
                         self.health.insert(item.id.clone(), if valid { "verified" } else { "corrupt" }.into());
                         ok &= valid;
@@ -1052,12 +1095,6 @@ impl DataController {
                     self.set_pending(plan, detail);
                 }
             }
-            "data-folder" => {
-                if let Some(root) = self.root.as_ref().filter(|r| root_id(r).is_some() && local_file(&r.to_string_lossy()).is_some()) {
-                    self.result_path = root.to_string_lossy().into_owned();
-                    self.status = if open_folder(root) { "folder" } else { "folder-unavailable" };
-                } else { self.status = "path"; }
-            }
             "data-context" => {
                 let parsed = value.split_once('|').and_then(|(row, op)| Some((row.parse::<usize>().ok()?, op)));
                 if let Some((row, op)) = parsed {
@@ -1089,7 +1126,7 @@ impl DataController {
                         self.selected.iter().cloned().collect()
                     } else { self.focus.iter().cloned().collect() };
                     let payload = format!("{zone}|{}|{}|{}", index.root, index.generation, ids.join(","));
-                    self.handle(ui, "data-drop", &payload);
+                    self.prepare("data-drop", &payload);
                     return
                 } else { self.status = "invalid"; }
             }
@@ -1144,7 +1181,7 @@ impl DataController {
             "data-recover-import" => {
                 let candidate = self.root.as_ref().zip(self.index.as_ref()).ok_or("invalid").and_then(|(root, index)| {
                     let path = local_file(&self.input_path).ok_or("path")?;
-                    let (next, digest, _guard) = read_interrupted_import(root, index, &path)?;
+                    let (next, digest, _guard) = interrupted_with_gate(root, index, &path, &self.gate)?;
                     let detail = next.items[index.items.len()..].iter().map(item_label).collect::<Vec<_>>().join("\n");
                     Ok((path, digest, detail))
                 });
@@ -1160,7 +1197,7 @@ impl DataController {
                 let path = local_file(&self.package_path).filter(|p| !sensitive_path(p));
                 if self.index.is_none() { self.status = "invalid"; }
                 else if let Some(path) = path {
-                    if let Some((package, _, digest)) = read_package(&path) {
+                    if let Some((package, _, digest)) = read_package(&path, &self.gate) {
                         let detail = package.items.iter().map(item_label).collect::<Vec<_>>().join("\n");
                         let description = format!("{}\n{} · SHA-256 {digest}\n{detail}", path.to_string_lossy(), package.kind);
                         self.set_pending(Plan::ImportPackage(path, digest), description);
@@ -1169,7 +1206,7 @@ impl DataController {
             }
             "data-sync-start" => {
                 self.resolved.clear();
-                self.handle(ui, "data-sync-next", "");
+                self.prepare("data-sync-next", "");
                 return
             }
             "data-sync-next" => {
@@ -1196,17 +1233,89 @@ impl DataController {
             }
             _ => {}
         }
+    }
+}
+
+impl DataController {
+    fn bind_scope(&mut self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        if !desk.get_consented() {
+            self.withdraw();
+            self.drag_context.borrow_mut().token = Rc::new(());
+            return
+        }
+        let key = desk.get_game_key().to_string();
+        if key != self.game {
+            self.retire(true);
+            self.session = Snapshot::default();
+            self.game = key;
+            self.drag_context.borrow_mut().token = Rc::new(());
+        }
+    }
+
+    pub(crate) fn stop(&mut self, ui: &DeskWindow) {
+        self.drag_context.borrow_mut().token = Rc::new(());
+        self.retire(true);
+        if !self.busy() { self.session.status = "stopped"; }
+        self.sync(ui);
+    }
+
+    pub(crate) fn page_changed(&mut self, ui: &DeskWindow) {
+        self.drag_context.borrow_mut().token = Rc::new(());
+        if self.busy() || self.session.pending.is_some() {
+            self.retire(true);
+            if !self.busy() { self.session.status = "cancelled"; }
+            self.sync(ui);
+        }
+    }
+
+    pub(crate) fn tick(&mut self, ui: &DeskWindow) {
+        if !self.busy() { return }
+        let desk = ui.global::<Desk>();
+        let current = desk.get_consented() && !desk.get_emergency() && desk.get_page() == 10
+            && desk.get_game_key().as_str() == self.game;
+        if self.poll(current) { self.sync(ui); }
+    }
+
+    pub(crate) fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        let desk = ui.global::<Desk>();
+        if !desk.get_consented() || desk.get_emergency() || desk.get_page() != 10 { return }
+        self.bind_scope(ui);
+        if op == "data-cancel" && value.is_empty() {
+            if !self.busy() && self.session.pending.is_none() { return }
+            self.retire(false);
+            if !self.busy() { self.session.status = "cancelled"; }
+        } else if self.busy() {
+            return
+        } else if self.session.pending.is_some() {
+            if !self.answer_review(op, value) { return }
+        } else if matches!(op, "data-confirm" | "data-resolve" | "data-cancel") {
+            return
+        } else if op == "data-folder" {
+            // Keep the existing native folder action on its original OS thread.
+            self.session.result_path.clear();
+            if let Some(root) = self.session.root.as_ref().filter(|r|
+                root_id(r).is_some() && local_file(&r.to_string_lossy()).is_some()) {
+                self.session.result_path = root.to_string_lossy().into_owned();
+                self.session.status = if open_folder(root) { "folder" } else { "folder-unavailable" };
+            } else { self.session.status = "path"; }
+        } else if let Some(request) = Request::preview(op, value) {
+            self.submit(request);
+        } else {
+            let value = if op == "data-use-game" { self.game.as_str() } else { value };
+            self.session.prepare(op, value);
+        }
         self.sync(ui);
     }
 
     pub(crate) fn sync(&mut self, ui: &DeskWindow) {
-        let lang = ui.global::<Desk>().get_lang();
-        let preview = ui.global::<Desk>().get_locale_preview();
+        self.bind_scope(ui);
         let s = ui.global::<DataState>();
         {
             let mut context = self.drag_context.borrow_mut();
-            let root = self.index.as_ref().map_or("", |i| i.root.as_str());
-            let generation = self.index.as_ref().map_or(0, |i| i.generation);
+            let index = self.session.index.as_ref().filter(|_| !self.busy() && self.session.pending.is_none());
+            let root = index.map_or("", |i| i.root.as_str());
+            let generation = index.map_or(0, |i| i.generation);
             if context.root != root || context.generation != generation {
                 context.root = root.to_owned();
                 context.generation = generation;
@@ -1234,6 +1343,20 @@ impl DataController {
             s.on_accepts_transfer(move |data| bound_drag(&data, &context.borrow()).is_some());
             self.drag_initialized = true;
         }
+        // The page unmounts private content during emergency stop. Keep a matching
+        // receipt ready for unlock without restarting any work or reusing consent.
+        let receipt = self.visible_receipt().filter(|_| ui.global::<Desk>().get_consented());
+        let receipt_text = receipt.map(|r| (r.status, r.path.clone()));
+        self.session.render(ui, self.job.as_ref().map(Job::phase), receipt_text);
+    }
+}
+
+impl Snapshot {
+    // Called only by the UI owner. The worker sends data, never Slint values.
+    fn render(&mut self, ui: &DeskWindow, phase: Option<&'static str>, receipt: Option<(&'static str, String)>) {
+        let lang = ui.global::<Desk>().get_lang();
+        let preview = ui.global::<Desk>().get_locale_preview();
+        let s = ui.global::<DataState>();
         let query = self.query.to_lowercase();
         let owner = self.owner_filter.to_lowercase();
         let mut items: Vec<Item> = self.index.as_ref().map_or_else(Vec::new, |index| {
@@ -1308,11 +1431,10 @@ impl DataController {
         s.set_state_filter(self.state_filter as i32);
         s.set_duplicates(self.duplicates);
         s.set_rows(ModelRc::new(VecModel::from(rows)));
+        let selected_payload: slint::SharedString = if self.selected.len() > 32 { "".into() }
+            else { self.selected.iter().map(String::as_str).collect::<Vec<_>>().join(",").into() };
         let payloads: Vec<slint::SharedString> = items.iter().map(|i| {
-            let ids = if self.selected.contains(&i.id) { self.selected.iter().cloned().collect::<Vec<_>>() }
-                else { vec![i.id.clone()] };
-            if ids.len() > 32 { String::new().into() }
-            else { ids.join(",").into() }
+            if self.selected.contains(&i.id) { selected_payload.clone() } else { i.id.clone().into() }
         }).collect();
         s.set_row_payloads(ModelRc::new(VecModel::from(payloads)));
         s.set_checked(ModelRc::new(VecModel::from(checked)));
@@ -1320,8 +1442,13 @@ impl DataController {
         s.set_selected_count(self.selected.len() as i32);
         s.set_detail(detail.into());
         s.set_usage(usage.into());
-        s.set_status(status_text(self.status, lang, preview));
-        s.set_pending(self.pending.is_some());
+        s.set_status(status_text(phase.unwrap_or(self.status), lang, preview));
+        s.set_pending(self.pending.is_some() || phase.is_some());
+        s.set_processing(phase.is_some());
+        s.set_cancellable(phase == Some("checking"));
+        let result = receipt.as_ref().map_or_else(String::new, |(status, path)| format!("{}\n{}\n{}",
+            status_text("receipt", lang, preview), status_text(status, lang, preview), path));
+        s.set_receipt(result.into());
         s.set_conflict(matches!(&self.pending, Some(Plan::Sync { local: Some(_), .. })));
         s.set_review_detail(self.review_text.clone().into());
         s.set_ready(self.index.is_some());
@@ -1340,7 +1467,9 @@ impl DataController {
         s.set_global_mb(self.global_mb.clone().into());
         s.set_game_mb(self.game_mb.clone().into());
         s.set_free_mb(self.free_mb.clone().into());
-        s.set_result_path(self.result_path.clone().into());
+        s.set_result_path(if receipt.is_some_and(|(_, path)| path == self.result_path) {
+            slint::SharedString::default()
+        } else { self.result_path.clone().into() });
         s.set_package_path(self.package_path.clone().into());
         s.set_package_kind(self.package_kind as i32);
     }
@@ -1595,7 +1724,7 @@ fn package_valid(package: &Package) -> bool {
         && package.items.iter().try_fold(0u64, |n, i| n.checked_add(i.size)).is_some_and(|n| n <= MAX_ITEM)
 }
 
-fn read_package(path: &Path) -> Option<(Package, Vec<Vec<u8>>, String)> {
+fn read_package(path: &Path, gate: &Gate) -> Option<(Package, Vec<Vec<u8>>, String)> {
     let bytes = read_bounded(path, MAX_ITEM + MAX_INDEX + 76)?;
     if bytes.len() < 76 || &bytes[..8] != PACKAGE_MAGIC { return None }
     let length = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
@@ -1607,6 +1736,7 @@ fn read_package(path: &Path) -> Option<(Package, Vec<Vec<u8>>, String)> {
     let mut pos = 76 + length;
     let mut contents = Vec::new();
     for item in &package.items {
+        if gate.cancelled() { return None }
         let end = pos.checked_add(usize::try_from(item.size).ok()?)?;
         let content = bytes.get(pos..end)?;
         if sha256(content) != item.digest || sensitive_content(content) { return None }
@@ -1617,7 +1747,7 @@ fn read_package(path: &Path) -> Option<(Package, Vec<Vec<u8>>, String)> {
     Some((package, contents, sha256(&bytes)))
 }
 
-fn export_package(root: &Path, path: &Path, items: &[Item], kind: usize) -> Result<(), &'static str> {
+fn export_package(root: &Path, path: &Path, items: &[Item], kind: usize, gate: &Gate) -> Result<(), &'static str> {
     let kind = *PACKAGE_KINDS.get(kind).ok_or("invalid")?;
     if path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() != Some(kind) {
         return Err("invalid")
@@ -1633,10 +1763,12 @@ fn export_package(root: &Path, path: &Path, items: &[Item], kind: usize) -> Resu
     bytes.extend_from_slice(sha256(&header).as_bytes());
     bytes.extend_from_slice(&header);
     for item in items {
+        if gate.cancelled() { return Err("cancelled") }
         let content = item_bytes(root, item).ok_or("corrupt")?;
         if sensitive_content(&content) { return Err("invalid") }
         bytes.extend_from_slice(&content);
     }
+    gate.begin(path)?;
     write_new(path, &bytes)
 }
 
@@ -1655,13 +1787,17 @@ fn locked_transaction(root: &Path, path: &Path) -> Result<(fs::File, Vec<u8>), &
 }
 
 // Hold this guard until publication, and reacquire it after every review.
+#[cfg(test)]
 fn read_interrupted_import(root: &Path, index: &Index, path: &Path) -> Result<(Index, String, fs::File), &'static str> {
+    interrupted_with_gate(root, index, path, &Gate::new(false))
+}
+fn interrupted_with_gate(root: &Path, index: &Index, path: &Path, gate: &Gate) -> Result<(Index, String, fs::File), &'static str> {
     let (guard, bytes) = locked_transaction(root, path)?;
-    let next = interrupted_index(root, index, &bytes).ok_or("corrupt")?;
+    let next = interrupted_index(root, index, &bytes, gate).ok_or("corrupt")?;
     Ok((next, sha256(&bytes), guard))
 }
 
-fn interrupted_index(root: &Path, index: &Index, bytes: &[u8]) -> Option<Index> {
+fn interrupted_index(root: &Path, index: &Index, bytes: &[u8], gate: &Gate) -> Option<Index> {
     let (generation, items): (u32, Vec<Item>) = serde_json::from_slice(bytes).ok()?;
     if generation > index.generation || items.is_empty() || index.items.len().checked_add(items.len())? > MAX_ITEMS {
         return None
@@ -1677,14 +1813,15 @@ fn interrupted_index(root: &Path, index: &Index, bytes: &[u8]) -> Option<Index> 
         return None
     }
     for item in &next.items[index.items.len()..] {
+        if gate.cancelled() { return None }
         let content = item_bytes(root, item)?;
         if sensitive_content(&content) { return None }
     }
     Some(next)
 }
 
-fn import_package(root: &Path, index: &Index, path: &Path, digest: &str) -> Result<(Index, Vec<(Item, BlobSource)>), &'static str> {
-    let (package, contents, actual) = read_package(path).ok_or("corrupt")?;
+fn import_package(root: &Path, index: &Index, path: &Path, digest: &str, gate: &Gate) -> Result<(Index, Vec<(Item, BlobSource)>), &'static str> {
+    let (package, contents, actual) = read_package(path, gate).ok_or("corrupt")?;
     if actual != digest { return Err("changed") }
     if index.items.len() + package.items.len() > MAX_ITEMS { return Err("limit") }
     let total: u64 = package.items.iter().map(|i| i.size).sum();
@@ -1694,6 +1831,7 @@ fn import_package(root: &Path, index: &Index, path: &Path, digest: &str) -> Resu
     let mut next = index.clone();
     let mut writes = Vec::new();
     for (item, bytes) in package.items.into_iter().zip(contents) {
+        if gate.cancelled() { return Err("cancelled") }
         if !capacity(&next, root, &item.owner, item.size) { return Err("limit") }
         let mut copy = item.clone();
         copy.id = ids.get(&item.id).ok_or("invalid")?.clone();

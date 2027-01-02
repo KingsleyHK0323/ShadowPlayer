@@ -1,5 +1,6 @@
 // OpenAI-Codex_SC02
 // OpenAI-Codex_main_rules
+// OpenAI-Codex_main_catalog
 // OpenAI-Codex_AboutBalanceAS
 import { AboutSlint, Palette, ScrollView, LineEdit } from "std-widgets.slint";
 import { Desk } from "state.slint";
@@ -31,6 +32,7 @@ export { VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
 component PageLinks inherits Rectangle {
     in property <int> item;
     in property <string> caption;
+    callback selected(int);
     min-height: max(44px, 46px * Desk.ui-scale / 100 + 12px);
     preferred-height: self.min-height;
     background: transparent;
@@ -39,11 +41,12 @@ component PageLinks inherits Rectangle {
         height: parent.height;
         caption: root.caption;
         selected: Desk.page == root.item;
-        activated => { Desk.action("page", "\{root.item}"); }
+        activated => { root.selected(root.item); }
     }
 }
 
 component PageNavigation inherits Rectangle {
+    callback selected(int);
     background: Desk.surface-nav;
     VerticalLayout {
         padding: 6px;
@@ -53,6 +56,7 @@ component PageNavigation inherits Rectangle {
             max-height: self.min-height;
             item: page_id;
             caption: Desk.page-caption(page_id);
+            selected(p) => { root.selected(p); }
         }
         Rectangle { vertical-stretch: 1; background: transparent; }
     }
@@ -82,6 +86,7 @@ component SearchDestination inherits Rectangle {
 component ShellSearch inherits Rectangle {
     callback selected(int);
     callback close();
+    callback input-initialized();
     background: Desk.surface;
     VerticalLayout {
         padding: 12px;
@@ -92,7 +97,7 @@ component ShellSearch inherits Rectangle {
                 horizontal-stretch: 1;
                 placeholder-text: Desk.tx("Search pages and settings", "Search pages and settings", "搜尋頁面及設定", "搜尋頁面及設定", "搜索页面和设置");
                 accessible-label: Desk.tx("Search pages and settings", "Search pages and settings", "搜尋頁面及設定", "搜尋頁面及設定", "搜索页面和设置");
-                init => { self.focus(); }
+                init => { self.focus(); root.input-initialized(); }
             }
             DeskButton {
                 caption: Desk.tx("Close search", "Close search", "關閉搜尋", "關閉搜尋", "关闭搜索");
@@ -131,8 +136,9 @@ component ShellSearch inherits Rectangle {
 // OpenAI-Codex_ConsentContrastAE
 // Confirmation replaces the workspace so hidden controls cannot receive input.
 component ConfirmationPage inherits Rectangle {
+    callback cancel-focused(bool);
     background: Desk.surface;
-    init => { cancel_focus.focus(); }
+    init => { cancel_focus.focus(); root.cancel-focused(cancel_focus.has-focus); }
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
@@ -175,7 +181,10 @@ component ConfirmationPage inherits Rectangle {
                 property <string> down-key: "";
                 accessible-role: button;
                 accessible-label: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
-                changed has-focus => { if (!cancel_focus.has-focus) { cancel_focus.down-key = ""; } }
+                changed has-focus => {
+                    if (!cancel_focus.has-focus) { cancel_focus.down-key = ""; }
+                    root.cancel-focused(cancel_focus.has-focus);
+                }
                 key-pressed(event) => {
                     if (cancel_focus.has-focus && (event.text == Key.Return || event.text == " ")) {
                         if (!event.repeat && cancel_focus.down-key == "") { cancel_focus.down-key = event.text; }
@@ -439,6 +448,10 @@ export component DeskWindow inherits Window {
     out property <length> stop-bottom: stop_trigger.y + stop_trigger.height;
     out property <bool> search-trigger-focused: search_trigger.keyboard-focused;
     out property <bool> search-panel-open: root.search-open;
+    // Observe mounted controls without exposing their text or changing focus.
+    out property <bool> search-input-initialized: false;
+    out property <bool> confirmation-cancel-focused: false;
+    changed search-open => { if (!root.search-open) { root.search-input-initialized = false; } }
     out property <bool> navigation-focus-ready: navigation_focus.has-focus;
     // Read-only panel state for accessibility and host inspection.
     out property <bool> language-panel-open: root.language_open;
@@ -554,7 +567,7 @@ if ((!root.short-shell && !Desk.sidebar-hidden) || !root.workspace-allowed || De
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
         if (root.confirming) { language_open = false; root.status-open = false; root.navigation-open = false; root.search-open = false; }
-        else { root.restore-shell-focus(); }
+        else { root.confirmation-cancel-focused = false; root.restore-shell-focus(); }
     }
     shell_focus := FocusScope {
         changed has-focus => {
@@ -720,6 +733,7 @@ if !root.short-shell && !Desk.sidebar-hidden: nav_scroll := ScrollView {
                             PageNavigation {
                                 width: nav_scroll.width;
                                 height: max(nav_scroll.height, 520px * Desk.ui-scale / 100 + 180px);
+                                selected(p) => { Desk.action("page", "\{p}"); }
                             }
                         }
                         DeskContent { horizontal-stretch: 1; }
@@ -752,6 +766,7 @@ if !root.short-shell && !Desk.sidebar-hidden: nav_scroll := ScrollView {
                 if root.search-open && root.workspace-allowed && !Desk.confirming: ShellSearch {
                     width: parent.width;
                     height: parent.height;
+                    input-initialized => { root.search-input-initialized = true; }
                     selected(p) => {
                         root.search-open = false;
                         root.navigate(p);
@@ -780,6 +795,8 @@ if !root.short-shell && !Desk.sidebar-hidden: nav_scroll := ScrollView {
                         PageNavigation {
                             width: navigation_scroll.width;
                             height: max(navigation_scroll.height, 520px * Desk.ui-scale / 100 + 180px);
+                            // Selecting the current page emits no page change to dismiss this panel.
+                            selected(p) => { root.navigate(p); }
                         }
                     }
                 }
@@ -834,6 +851,7 @@ if !root.short-shell && !Desk.sidebar-hidden: nav_scroll := ScrollView {
                 if Desk.confirming: ConfirmationPage {
                     width: parent.width;
                     height: parent.height;
+                    cancel-focused(active) => { root.confirmation-cancel-focused = active; }
                 }
             }
             if PreferencesState.banner-visible && root.workspace-allowed && !Desk.confirming: Rectangle {

@@ -1,5 +1,6 @@
 //! Isolated cross-process regression tests for the runtime input lease.
 //! OpenAI-Codex_main_rules
+//! OpenAI-Codex_main_catalog
 
 use super::{platform, record_count, shared, InputLease, RuntimeBus, RuntimeError, MAX_RECORDS, RECORD};
 use std::fs;
@@ -115,7 +116,7 @@ impl Worker {
     fn spawn(dir: &Path, root_name: &str) -> Self {
         let module = module_path!().split_once("::").expect("test module").1;
         let test_name = format!("{module}::worker");
-        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        let child = Command::new(std::env::current_exe().expect("test executable"))
             .args(["--ignored", "--exact", &test_name, "--nocapture", "--test-threads=1"])
             .env(CHILD_MARKER, "1").current_dir(dir)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())

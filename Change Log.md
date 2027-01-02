@@ -2,14 +2,15 @@
 
 ## Unreleased / local review candidate
 
-- Add manual game and source entries with separate capture, learning and control reviews. Allow multiple sources per game and clear the active grant when the selection changes.
+- Add manual game and source entries with separate capture, learning and control reviews. Include the trimmed platform in source identity, preserve the current grant on passive reselection, and revoke it when the game or source changes. New sources remain unconfirmed. <!-- OpenAI-Codex_main_rules -->
+- Define a debug smoke check for synthetic library sources, duplicate rejection and explicit authorization. It does not cover real-game or device acceptance. <!-- OpenAI-Codex_main_rules -->
 - Add local manual sample entry and evaluation without an additional AI provider. Keep manual observations distinct from independent acceptance.
-- Warn before exiting if any game has unsaved evaluation changes and let users cancel to return to the app without an automatic save. <!-- OpenAI-Codex_main_catalog -->
+- Include unsaved game library, learning workspace, record, visual and evaluation changes in the existing exit confirmation, including stopped game contexts. Cancel returns to editing without an automatic save. <!-- OpenAI-Codex_main_catalog --> <!-- OpenAI-Codex_main_rules -->
 - Add settings and local data review controls, companion windows that route commands through the main window, and same-user stop generation checks. A stop notification cannot grant permission or resume work.
 - Retain the five established display-language variants. Japanese and Korean translations remain in progress. Platform and real-game acceptance remain unverified. <!-- OpenAI-Codex_GitHub01 -->
 - Route Home card editing through Home and other preferences through Settings. Add the optional ten-lesson guide and a local, category-based diagnostic preview after consent.
 - Keep optional per-game companion layouts for the session, including two separately configured compact windows. Set evaluation checkpoints to ten minutes by default, with three rolling and up to three locked per game. Restored tasks remain stopped until explicitly started.
-- Reject stale data-centre saves and require another review. Bind private dragging to the current data view and retain move controls as a fallback.
+- Run data-centre checks and operations one at a time in the background. Allow cancellation before the first write, and drain the receipt or rollback after writing starts. Retire requests and hide receipt paths on consent withdrawal. Ask for a new choice on each sync conflict. Bind private dragging to the current data view and retain move controls as a fallback. <!-- OpenAI-Codex_main_rules -->
 - Preview supported Japanese and Korean labels with English fallback for unlisted text. The established language settings remain available for switching back. <!-- OpenAI-Codex_GitHub01 -->
 
 - Keep local stop latched when cross-instance notification fails and require an explicit retry before unlocking. Reject stale direction replies and scope evaluation evidence to the selected source. Load saved preferences on request, preserve unreadable revisions and original store files when copying, and retain uncertain import records for review. Define hosted Windows and Ubuntu desktop checks and a Linux preview contract check for same-repository PRs. <!-- OpenAI-Codex_GitHub01 -->

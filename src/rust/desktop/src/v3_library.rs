@@ -64,6 +64,11 @@ fn id_part(s: &str) -> bool {
 }
 fn game_id(g: &Game) -> String { format!("g1.{}", g.id) }
 fn source_key(g: &Game, s: &Source) -> String { format!("{}.s{}", game_id(g), s.id) }
+
+// OpenAI-Codex_main_rules: Platform is part of a source's identity.
+fn source_location(s: &Source) -> (&str, &str, &str, &str, &str) {
+    (&s.kind, s.platform.trim(), &s.locator, &s.inner, &s.region)
+}
 pub(super) fn valid_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -127,7 +132,7 @@ fn valid_file(f: &LibraryFile) -> bool {
         let mut locations = HashSet::new();
         for s in &g.sources {
             if !valid_source(s) || s.id >= f.next_source || !sources.insert(s.id)
-                || !locations.insert((&s.kind, &s.locator, &s.inner, &s.region)) { return false }
+                || !locations.insert(source_location(s)) { return false }
         }
     }
     true
@@ -350,13 +355,18 @@ fn level_text(level: &str, lang: i32, preview: i32) -> slint::SharedString {
         "limited" => "Limited", "unsupported" => "Unsupported", _ => "Unknown" }, lang, preview)
 }
 impl LibraryController {
+    // OpenAI-Codex_main_rules: Revocation does not discard unsaved library changes.
+    pub(crate) fn has_unsaved(&self) -> bool { self.dirty }
     fn file(&self) -> LibraryFile {
         LibraryFile { version: VERSION, next_source: self.next_source, games: self.games.clone() }
     }
-    pub(crate) fn revoke(&mut self, ui: &DeskWindow) {
+    fn revoke_access(&mut self) {
         self.active = None;
         self.pending = None;
         self.auto_scan = false;
+    }
+    pub(crate) fn revoke(&mut self, ui: &DeskWindow) {
+        self.revoke_access();
         let desk = ui.global::<Desk>();
         desk.set_game_key("".into());
         desk.set_game_name("".into());
@@ -496,19 +506,27 @@ impl LibraryController {
         if self.pending.is_some() && !matches!(op, "lib-confirm" | "lib-cancel" | "lib-revoke") { return }
         match op {
             "lib-row" => {
-                if let Some(i) = value.parse::<usize>().ok().and_then(|i| self.visible.get(i)).copied() {
-                    if self.selected != Some(i) { self.clear_grant(ui); }
-                    self.selected = Some(i); self.source = None;
-                    if let Some(g) = self.games.get(i) { self.draft.category = g.category.clone(); self.draft.folder = g.folder.clone(); }
+                if let Some(i) = value.parse::<usize>().ok().and_then(|i| self.visible.get(i)).copied()
+                    .filter(|i| *i < self.games.len()) {
+                    if self.selected != Some(i) {
+                        self.clear_grant(ui);
+                        self.selected = Some(i);
+                        self.source = None;
+                        if let Some(g) = self.games.get(i) { self.draft.category = g.category.clone(); self.draft.folder = g.folder.clone(); }
+                    }
+                } else {
+                    self.clear_grant(ui);
+                    self.selected = None;
+                    self.source = None;
                 }
             }
             "lib-source-row" => {
                 let source = self.selected.and_then(|i| self.games.get(i))
                     .and_then(|g| value.parse::<usize>().ok().and_then(|i| g.sources.get(i))).map(|s| s.id);
-                if source != self.source { self.clear_grant(ui); }
-                self.source = source;
-                if source.is_some() {
-                    self.draft.evidence.clear();
+                if source != self.source {
+                    self.clear_grant(ui);
+                    self.source = source;
+                    if source.is_some() { self.draft.evidence.clear(); }
                 }
             }
             "lib-scan-tick" => { if self.auto_scan { self.scan(false); } }
@@ -582,7 +600,7 @@ impl LibraryController {
                         capture_evidence: String::new(), learning_evidence: String::new(), control_evidence: String::new() };
                     if g.sources.len() >= MAX_SOURCES || self.next_source == u32::MAX { self.status = "limit" }
                     else if valid_source(&src) && !g.sources.iter().any(|x|
-                        x.kind == src.kind && x.locator == src.locator && x.inner == src.inner && x.region == src.region) {
+                        source_location(x) == source_location(&src)) {
                         self.source = Some(src.id); g.sources.push(src); self.next_source += 1; self.status = "source"; self.dirty = true;
                     } else { self.status = "invalid" }
                 } else { self.status = "invalid" }
@@ -650,9 +668,113 @@ impl LibraryController {
     }
 }
 
+// OpenAI-Codex_main_rules: Exercise only synthetic library entries in debug smoke mode.
+#[cfg(debug_assertions)]
+pub(crate) fn smoke_sources(ui: &DeskWindow) -> Result<(), &'static str> {
+    let desk = ui.global::<Desk>();
+    if !desk.get_game_key().is_empty() || !desk.get_game_name().is_empty() {
+        return Err("initial-context");
+    }
+    let mut library = LibraryController::default();
+    let result = (|| {
+        macro_rules! check {
+            ($condition:expr, $step:literal) => {
+                if !($condition) { return Err($step); }
+            };
+        }
+        macro_rules! action {
+            ($op:literal, $value:expr) => { library.handle(ui, $op, $value); };
+        }
+        action!("lib-edit-name", "Synthetic game A");
+        action!("lib-add", "");
+        check!(library.games.len() == 1, "add-game");
+        action!("lib-edit-platform", "Unlisted platform A");
+        action!("lib-edit-locator", "synthetic://shared");
+        for kind in KINDS {
+            library.handle(ui, "lib-kind", kind);
+            library.handle(ui, "lib-add-source", "");
+        }
+        check!(library.games[0].sources.len() == 4 && !library.auto_scan, "four-kinds");
+        check!(library.games[0].sources.iter().all(|s|
+            s.capture == "unknown" && s.learning == "unknown" && s.control == "unknown"), "untested");
+        action!("lib-kind", "window");
+        action!("lib-edit-platform", "Unlisted platform B");
+        action!("lib-add-source", "");
+        check!(library.games[0].sources.len() == 5, "distinct-platform");
+        action!("lib-edit-platform", "  Unlisted platform B  ");
+        action!("lib-add-source", "");
+        check!(library.games[0].sources.len() == 5 && library.status == "invalid", "duplicate");
+        action!("lib-source-row", "1");
+        check!(library.active.is_none() && desk.get_game_key().is_empty(), "unconfirmed");
+        action!("lib-select", "");
+        check!(library.pending.is_some() && library.active.is_none() && desk.get_game_key().is_empty(), "review");
+        action!("lib-confirm", "");
+        let first = desk.get_game_key().to_string();
+        check!(!first.is_empty() && library.active.as_deref() == Some(first.as_str()), "confirm");
+        action!("lib-row", "0");
+        action!("lib-source-row", "1");
+        check!(desk.get_game_key().as_str() == first.as_str() && library.active.as_deref() == Some(first.as_str()), "reselect");
+        action!("lib-source-row", "4");
+        check!(library.active.is_none() && desk.get_game_key().is_empty(), "change-source");
+        action!("lib-select", "");
+        check!(library.pending.is_some() && desk.get_game_key().is_empty(), "second-review");
+        action!("lib-confirm", "");
+        check!(!desk.get_game_key().is_empty() && desk.get_game_key().as_str() != first, "second-confirm");
+        action!("lib-edit-name", "Synthetic game B");
+        action!("lib-add", "");
+        check!(library.games.len() == 2 && library.active.is_none() && desk.get_game_key().is_empty(), "change-game");
+        action!("lib-kind", "window");
+        action!("lib-edit-platform", "Unlisted platform A");
+        action!("lib-add-source", "");
+        action!("lib-source-row", "0");
+        action!("lib-select", "");
+        check!(library.pending.is_some() && desk.get_game_key().is_empty(), "other-game-review");
+        action!("lib-confirm", "");
+        check!(!desk.get_game_key().is_empty(), "other-game-confirm");
+        action!("lib-revoke", "");
+        check!(library.active.is_none() && desk.get_game_key().is_empty() && !library.auto_scan, "revoke");
+        Ok(())
+    })();
+    library.revoke(ui);
+    LibraryController::default().sync(ui);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn revocation_preserves_unsaved_library_changes() {
+        let mut library = LibraryController::default();
+        assert!(!library.has_unsaved());
+        library.dirty = true;
+        library.revoke_access();
+        assert!(library.has_unsaved());
+    }
+    #[test]
+    fn source_identity_includes_trimmed_platform_on_load_and_add() {
+        let source = Source {
+            id: 1, kind: "custom".into(), platform: "Platform A".into(),
+            locator: "same".into(), inner: "inner".into(), region: "region".into(),
+            capture: "unknown".into(), learning: "unknown".into(), control: "unknown".into(),
+            capture_evidence: String::new(), learning_evidence: String::new(), control_evidence: String::new(),
+        };
+        let mut other = source.clone();
+        other.id = 2;
+        other.platform = "Platform B".into();
+        assert_ne!(source_location(&source), source_location(&other));
+        let game = Game {
+            id: "00000000000000000000000000000001".into(), edition: String::new(), name: "Example".into(),
+            genre: String::new(), category: String::new(), folder: String::new(), favorite: false,
+            cover: Cover::default(), sources: vec![source, other],
+        };
+        let mut file = LibraryFile { version: VERSION, next_source: 3, games: vec![game] };
+        assert!(valid_file(&file));
+        file.games[0].sources[1].platform = "  Platform A  ".into();
+        assert_eq!(source_location(&file.games[0].sources[0]), source_location(&file.games[0].sources[1]));
+        assert!(!valid_file(&file));
+    }
+
     #[test]
     fn links_are_data_and_do_not_accept_credentials() {
         assert!(safe_link("custom-game://example/play"));

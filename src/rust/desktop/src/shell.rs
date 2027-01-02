@@ -58,6 +58,29 @@ use std::rc::Rc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Default)]
+struct WorkspaceChanges {
+    workspace: bool,
+    record: bool,
+    visual: bool,
+}
+
+impl WorkspaceChanges {
+    fn read(ui: &DeskWindow) -> Self {
+        let desk = ui.global::<Desk>();
+        Self { workspace: desk.get_dirty(), record: desk.get_record_dirty(), visual: desk.get_visual_dirty() }
+    }
+    fn merge(self, other: Self) -> Self {
+        Self { workspace: self.workspace || other.workspace, record: self.record || other.record, visual: self.visual || other.visual }
+    }
+    fn publish(self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        desk.set_dirty(self.workspace);
+        desk.set_record_dirty(self.record);
+        desk.set_visual_dirty(self.visual);
+    }
+}
+
 struct Shell {
     guidance: v3_guidance::GuidanceController,
     panels: v3_panels::PanelController,
@@ -75,7 +98,8 @@ struct Shell {
     // The last reconciled, confirmed game identity. Never derive it from a name.
     game_key: String,
     // Preserve each stopped workspace in its own context during this session.
-    contexts: std::collections::HashMap<String, (Practice, Workspace)>,
+    contexts: std::collections::HashMap<String, (Practice, Workspace, WorkspaceChanges)>,
+    retiring_changes: Option<WorkspaceChanges>,
     library_review: Option<&'static str>,
     practice: Practice,
     workspace: Workspace,
@@ -188,8 +212,8 @@ fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExitChanges { None, Workspace, Visual, Both }
 
-fn exit_changes(workspace: bool, visual: bool, evaluation: bool) -> ExitChanges {
-    match (workspace || evaluation, visual) {
+fn exit_changes(workspace: bool, visual: bool, evaluation: bool, library: bool) -> ExitChanges {
+    match (workspace || evaluation || library, visual) {
         (false, false) => ExitChanges::None,
         (true, false) => ExitChanges::Workspace,
         (false, true) => ExitChanges::Visual,
@@ -219,6 +243,19 @@ fn workspace_write_wait(ui: &DeskWindow) {
         "工作區正在寫入。請等候結果後再切頁或關閉。",
         "工作區正在寫入。請等候結果後再切頁或關閉。",
         "工作区正在写入。请等待结果后再切页或关闭。");
+}
+
+// OpenAI-Codex_main_rules: A submitted data operation must retain its receipt.
+fn data_write_blocks(writing: bool, op: &str) -> bool {
+    writing && matches!(op, "page" | "exit" | "decline" | "exit-after-stop-warning")
+}
+
+fn data_write_wait(ui: &DeskWindow) {
+    say(ui, "A data operation is pending. Wait for its result before changing context or closing.",
+        "A data operation is pending. Wait for its result before changing context or closing.",
+        "資料操作尚未完成。請等候結果後再切換環境或關閉。",
+        "資料操作尚未完成。請等候結果後再切換環境或結束。",
+        "数据操作尚未完成。请等待结果后再切换环境或关闭。");
 }
 
 // OpenAI-Codex_ResetUiAS: Only a reset prompt can retire the onboarding reset plan.
@@ -477,6 +514,7 @@ impl Shell {
             evaluation: Default::default(),
             game_key: String::new(),
             contexts: Default::default(),
+            retiring_changes: None,
             library_review: None,
             practice: Practice::default(),
             workspace: Workspace::default(),
@@ -575,7 +613,7 @@ impl Shell {
     fn update_busy(&self, ui: &DeskWindow) {
         let busy = self.training.busy()
             || (!self.smoke
-                && (self.workspace.busy() || self.monitor.busy()
+                && (self.workspace.busy() || self.data_centre.busy() || self.monitor.busy()
                     || self.profile.busy() || self.devices.blocks_controls()));
         ui.global::<Desk>().set_busy(busy);
     }
@@ -939,6 +977,9 @@ impl Shell {
             self.guidance.sync(ui);
         }
         if self.was_consented && !consented {
+            if !self.game_key.is_empty() {
+                self.retiring_changes.get_or_insert_with(|| WorkspaceChanges::read(ui));
+            }
             self.library_review = None;
             self.library.revoke(ui);
             self.stop_activity(ui);
@@ -1016,6 +1057,9 @@ impl Shell {
 
     fn emergency_stop_from(&mut self, ui: &DeskWindow, publish: bool) {
         let desk = ui.global::<Desk>();
+        if !self.game_key.is_empty() {
+            self.retiring_changes.get_or_insert_with(|| WorkspaceChanges::read(ui));
+        }
         desk.set_emergency(true);
         self.revocation_pending_queue_clear = true;
         self.library_review = None;
@@ -1077,6 +1121,13 @@ impl Shell {
 
     // A game change is committed on the UI thread. Retire old work before
     // dispatching or polling again, and keep stopped data in its own context.
+    fn workspace_changes(&self, ui: &DeskWindow) -> WorkspaceChanges {
+        self.contexts.values().fold(
+            WorkspaceChanges::read(ui).merge(self.retiring_changes.unwrap_or_default()),
+            |changes, (_, _, retained)| changes.merge(*retained),
+        )
+    }
+
     fn reconcile_game(&mut self, ui: &DeskWindow) {
         let desk = ui.global::<Desk>();
         let mut key = desk.get_game_key().to_string();
@@ -1086,13 +1137,14 @@ impl Shell {
             self.emergency_stop(ui);
         }
         if key == self.game_key { return; }
-        if !self.smoke && self.workspace.write_pending() {
+        if !self.smoke && (self.workspace.write_pending() || self.data_centre.write_pending()) {
             // An unexpected identity change cannot transfer an in-flight write.
             if !desk.get_emergency() { self.emergency_stop(ui); }
             desk.set_game_key("".into());
             desk.set_game_name("".into());
             return;
         }
+        let old_changes = WorkspaceChanges::read(ui).merge(self.retiring_changes.take().unwrap_or_default());
         self.stop_interaction(ui, false);
         if !self.smoke {
             self.monitor.revoke_context(ui);
@@ -1100,9 +1152,11 @@ impl Shell {
             self.stop_extensions(ui);
         }
         self.evaluation.stop(ui);
+        let old_changes = old_changes.merge(WorkspaceChanges::read(ui));
         let old_game = game_identity(&self.game_key).unwrap_or("").to_owned();
         let new_game = game_identity(&key).unwrap_or("").to_owned();
         if old_game == new_game {
+            old_changes.publish(ui);
             self.game_key = key;
             self.evaluation.sync(ui);
             if !self.smoke { self.sync_extensions(ui); }
@@ -1110,10 +1164,13 @@ impl Shell {
         }
         let old_practice = std::mem::take(&mut self.practice);
         let old_workspace = std::mem::take(&mut self.workspace);
-        self.contexts.insert(old_game, (old_practice, old_workspace));
-        if let Some((practice, workspace)) = self.contexts.remove(&new_game) {
+        self.contexts.insert(old_game, (old_practice, old_workspace, old_changes));
+        if let Some((practice, workspace, changes)) = self.contexts.remove(&new_game) {
             self.practice = practice;
             self.workspace = workspace;
+            changes.publish(ui);
+        } else {
+            WorkspaceChanges::default().publish(ui);
         }
         self.game_key = key;
         self.evaluation.sync(ui);
@@ -1190,12 +1247,27 @@ impl Shell {
         desk.set_prompt(tr(desk.get_lang(), "Discard unsaved changes?", "Discard unsaved changes?",
             "捨棄未儲存的變更？", "捨棄未儲存的變更？", "放弃未保存的更改？"));
         let lang = desk.get_lang();
+        let exit_library_dirty = matches!(op, "exit" | "exit-after-stop-warning") && self.library.has_unsaved();
         let exit_evaluation_dirty = matches!(op, "exit" | "exit-after-stop-warning")
             && self.evaluation.has_unsaved();
         let changes = if matches!(op, "exit" | "exit-after-stop-warning") {
-            exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty(), exit_evaluation_dirty)
+            let retained = self.workspace_changes(ui);
+            exit_changes(retained.workspace || retained.record, retained.visual, exit_evaluation_dirty, exit_library_dirty)
         } else { ExitChanges::Workspace };
-        desk.set_prompt_detail(match changes {
+        desk.set_prompt_detail(if matches!(op, "exit" | "exit-after-stop-warning") {
+            // OpenAI-Codex_main_rules: Name each unsaved source in the existing exit prompt.
+            let mut sources = Vec::new();
+            if exit_library_dirty { sources.push(tr(lang, "game library", "game library", "遊戲庫", "遊戲庫", "游戏库").to_string()); }
+            if self.workspace_changes(ui).workspace || self.workspace_changes(ui).record { sources.push(tr(lang, "learning workspace", "learning workspace", "學習工作區", "學習工作區", "学习工作区").to_string()); }
+            if exit_evaluation_dirty { sources.push(tr(lang, "evaluation", "evaluation", "評估", "評估", "评估").to_string()); }
+            if self.workspace_changes(ui).visual { sources.push(tr(lang, "visual labels", "visual labels", "視覺標籤", "視覺標籤", "视觉标签").to_string()); }
+            let separator = if (0..2).contains(&lang) { ", " } else { "、" };
+            format!("{}{}{}", tr(lang, "Unsaved changes in ", "Unsaved changes in ", "尚未儲存：", "尚未儲存：", "尚未保存："),
+                sources.join(separator), tr(lang, ". Cancel to return to editing, or discard all changes and exit.",
+                    ". Cancel to return to editing, or discard all changes and exit.",
+                    "。取消以返回編輯，或捨棄所有變更並退出。", "。取消以返回編輯，或捨棄所有變更並結束。",
+                    "。取消以返回编辑，或放弃所有更改并退出。")).into()
+        } else { match changes {
             ExitChanges::Both if exit_evaluation_dirty => tr(lang,
                 "Evaluation changes and visual labels are unsaved. Cancel to return to editing, or discard all changes and exit.",
                 "Evaluation changes and visual labels are unsaved. Cancel to return to editing, or discard all changes and exit.",
@@ -1232,7 +1304,7 @@ impl Shell {
                 "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
                 "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
                 "学习工作区有未保存的编辑草稿或数据库记录。放弃更改后可继续，或取消以继续编辑。"),
-        });
+        }});
         desk.set_confirm_label(if matches!(op, "exit" | "exit-after-stop-warning") {
             tr(lang, "Discard and exit", "Discard and exit", "捨棄並結束", "捨棄並結束", "放弃并退出")
         } else {
@@ -1256,6 +1328,14 @@ impl Shell {
         // Emergency stop bypasses confirmations and in-flight write guards.
         if op == "emergency" && value.is_empty() {
             self.emergency_stop(ui);
+            return;
+        }
+        // Cancelling a data review is safe even while another channel is busy.
+        if !self.smoke && op == "data-cancel" && value.is_empty()
+            && ui.global::<Desk>().get_page() == 10 && ui.global::<Desk>().get_consented()
+        {
+            self.data_centre.handle(ui, op, value);
+            self.update_busy(ui);
             return;
         }
         // Internal exit confirmations cannot be invoked directly by UI actions.
@@ -1303,6 +1383,7 @@ impl Shell {
         if desk.get_emergency() {
             if op == "unlock-emergency" && value.is_empty() {
                 desk.set_emergency(false);
+                if !self.smoke && desk.get_page() == 10 { self.data_centre.sync(ui); }
                 say(ui, "Unlocked. Start each task manually.", "Unlocked. Start each task manually.",
                     "已解除鎖定。請逐項手動啟動任務。", "已解除鎖定。請逐項手動啟動任務。", "已解锁。请逐项手动启动任务。");
                 return;
@@ -1369,9 +1450,9 @@ impl Shell {
                 if let Some((operation, argument)) = pending {
                     if operation == "exit-stop-warning" {
                         // Unsaved data still requires its own confirmation.
-                        let desk = ui.global::<Desk>();
-                        if exit_confirmation_needed(exit_changes(desk.get_dirty() || desk.get_record_dirty(),
-                            desk.get_visual_dirty(), self.evaluation.has_unsaved()), false)
+                        let retained = self.workspace_changes(ui);
+                        if exit_confirmation_needed(exit_changes(retained.workspace || retained.record,
+                            retained.visual, self.evaluation.has_unsaved(), self.library.has_unsaved()), false)
                         {
                             self.confirm(ui, "exit-after-stop-warning", "");
                         } else {
@@ -1407,6 +1488,7 @@ impl Shell {
         if op == "blur" {
             // OpenAI-Codex_SourceCode03
             if !self.smoke { self.workspace.focus_lost(ui); }
+            if !self.smoke && ui.global::<Desk>().get_page() == 10 { self.data_centre.page_changed(ui); }
             let desk = ui.global::<Desk>();
             if !self.smoke && desk.get_page() == 6 {
                 self.profile.page_changed(ui);
@@ -1438,6 +1520,13 @@ impl Shell {
 
     fn dispatch_inner(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) {
         let desk = ui.global::<Desk>();
+        if !self.smoke && data_write_blocks(self.data_centre.write_pending(), op) {
+            if matches!(op, "exit" | "decline" | "exit-after-stop-warning") {
+                self.stop_activity(ui);
+            }
+            data_write_wait(ui);
+            return;
+        }
         if !self.smoke && workspace_write_blocks(self.workspace.write_pending(), op) {
             if matches!(op, "exit" | "decline") {
                 self.stop_activity(ui);
@@ -1477,7 +1566,8 @@ impl Shell {
             }
             if !self.smoke { self.monitor.cancel_direction(ui); }
             let workspace_dirty = desk.get_dirty() || desk.get_record_dirty();
-            let changes = exit_changes(workspace_dirty, desk.get_visual_dirty(), self.evaluation.has_unsaved());
+            let retained = self.workspace_changes(ui);
+            let changes = exit_changes(retained.workspace || retained.record, retained.visual, self.evaluation.has_unsaved(), self.library.has_unsaved());
             if exit_confirmation_needed(changes, confirmed) {
                 self.confirm(ui, if op == "exit-after-stop-warning" { op } else { "exit" }, "");
                 return;
@@ -1534,6 +1624,10 @@ impl Shell {
                 self.workspace.page_changed(ui);
                 self.workspace.stop(ui);
             }
+            if !self.smoke && desk.get_page() == 10 {
+                // Revoke unsubmitted data plans before leaving the data centre.
+                self.data_centre.page_changed(ui);
+            }
             if !self.smoke {
                 if page == 0 { self.guidance.sync(ui); }
                 // Revoke update confirmation synchronously before leaving the page.
@@ -1573,6 +1667,7 @@ impl Shell {
             }
             if op.starts_with("data-") && desk.get_page() == 10 {
                 self.data_centre.handle(ui, op, value);
+                self.update_busy(ui);
                 return;
             }
             if preferences_route(op, desk.get_page()) {
@@ -1584,7 +1679,7 @@ impl Shell {
             if desk.get_page() != 8 { return; }
             let changing = changes_game(op, self.library_review);
             // Opening or cancelling a review must not interrupt current work.
-            if changing && (self.workspace.write_pending() || desk.get_dirty()
+            if changing && op != "lib-revoke" && (self.workspace.write_pending() || self.data_centre.write_pending() || desk.get_dirty()
                     || desk.get_record_dirty() || desk.get_visual_dirty())
             {
                 say(ui, "Resolve unsaved work before changing the game context.",
@@ -1594,6 +1689,9 @@ impl Shell {
                 return;
             }
             if changing {
+                if op == "lib-revoke" && !self.game_key.is_empty() {
+                    self.retiring_changes.get_or_insert_with(|| WorkspaceChanges::read(ui));
+                }
                 self.stop_interaction(ui, false);
                 self.monitor.revoke_context(ui);
                 self.workspace.stop(ui);
@@ -1819,6 +1917,15 @@ impl Shell {
     }
 
     fn tick(&mut self, ui: &DeskWindow) -> bool {
+        // Revoke unsubmitted work before accepting any result after consent is lost.
+        if !self.smoke && self.was_consented && !ui.global::<Desk>().get_consented() {
+            self.data_centre.stop(ui);
+        }
+        // Drain receipts even when stopped, exiting, or the runtime channel is busy.
+        if !self.smoke {
+            self.data_centre.tick(ui);
+            self.update_busy(ui);
+        }
         if self.stop_notice.due(Instant::now()) { self.publish_stop(ui); }
         if self.exit_after_notice && !matches!(self.stop_notice, StopNotice::Pending { .. }) {
             self.exit_after_notice = false;
@@ -1830,7 +1937,10 @@ impl Shell {
         if self.exit_after_direction {
             self.monitor.tick(ui);
             if !self.monitor.direction_pending() {
-                if !self.smoke && self.workspace.write_pending() {
+                if !self.smoke && self.data_centre.write_pending() {
+                    self.exit_after_direction = false;
+                    data_write_wait(ui);
+                } else if !self.smoke && self.workspace.write_pending() {
                     self.exit_after_direction = false;
                     workspace_write_wait(ui);
                 } else if !self.smoke && self.stop_notice.needs_warning() && !self.exit_stop_ack {
@@ -1994,7 +2104,8 @@ impl Shell {
         let view = self.practice.snapshot();
         matches!(self.stop_notice, StopNotice::Pending { .. })
             || self.neutral_wait.is_some() || self.training.busy() || (view.running && !view.paused)
-            || (!self.smoke && (self.workspace.busy() || self.workspace.write_pending() || self.monitor.needs_tick()
+            || (!self.smoke && (self.workspace.busy() || self.workspace.write_pending()
+                || self.data_centre.busy() || self.data_centre.write_pending() || self.monitor.needs_tick()
                 || self.profile.busy() || self.devices.busy()
                 || (ui.global::<Desk>().get_page() == 1 && ui.global::<Desk>().get_running())))
     }
@@ -2410,6 +2521,11 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 };
                 let desk = ui.global::<Desk>();
                 if shell.exit_after_direction { return slint::CloseRequestResponse::KeepWindowShown; }
+                if !shell.smoke && shell.data_centre.write_pending() {
+                    shell.stop_activity(&ui);
+                    data_write_wait(&ui);
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 if !shell.smoke && shell.workspace.write_pending() {
                     // Revoke other activity immediately; keep the window and write receipt.
                     shell.stop_activity(&ui);
@@ -2422,7 +2538,8 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 }
                 // An answer to a previous prompt must never confirm a new exit prompt.
                 actions.borrow_mut().retain(|(op, _)| op != "confirm");
-                let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty(), shell.evaluation.has_unsaved());
+                let retained = shell.workspace_changes(&ui);
+                let changes = exit_changes(retained.workspace || retained.record, retained.visual, shell.evaluation.has_unsaved(), shell.library.has_unsaved());
                 if exit_confirmation_needed(changes, false) {
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
@@ -2546,6 +2663,11 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                     passed &= view.paused;
                     shell.dispatch(&ui, "stop", "");
                     passed &= !shell.practice.snapshot().running;
+                    #[cfg(debug_assertions)]
+                    if let Err(step) = v3_library::smoke_sources(&ui) {
+                        eprintln!("Smoke library check failed: {step}.");
+                        passed = false;
+                    }
                     ok.set(passed);
                     shell.shutdown(&ui);
                     let _ = ui.hide();
@@ -2607,6 +2729,18 @@ mod tests {
             since + Duration::from_millis(101)), NeutralDecision::Reject);
         assert_eq!(neutral_decision(now, Some((0.0, since)), false, now), NeutralDecision::Reject);
         assert_eq!(neutral_decision(since, Some((0.0, now)), false, since), NeutralDecision::Reject);
+    }
+
+    #[test]
+    fn data_write_protects_context_without_blocking_revocation() {
+        use super::data_write_blocks;
+        for op in ["page", "exit", "decline", "exit-after-stop-warning"] {
+            assert!(data_write_blocks(true, op));
+            assert!(!data_write_blocks(false, op));
+        }
+        for op in ["emergency", "stop", "blur", "data-cancel", "language"] {
+            assert!(!data_write_blocks(true, op));
+        }
     }
 
     #[test]
@@ -2678,19 +2812,45 @@ mod tests {
             (false, true, ExitChanges::Visual),
             (true, true, ExitChanges::Both),
         ] {
-            assert_eq!(exit_changes(workspace, visual, false), changes);
+            assert_eq!(exit_changes(workspace, visual, false, false), changes);
             assert_eq!(exit_confirmation_needed(changes, false), workspace || visual);
             assert!(!exit_confirmation_needed(changes, true));
         }
     }
 
     #[test]
+    fn retained_workspace_flags_require_exit_confirmation() {
+        use super::WorkspaceChanges;
+        let retained = WorkspaceChanges { workspace: false, record: true, visual: true };
+        let combined = WorkspaceChanges::default().merge(retained);
+        assert!(!combined.workspace);
+        assert!(combined.record && combined.visual);
+        let changes = exit_changes(combined.workspace || combined.record, combined.visual, false, false);
+        assert!(exit_confirmation_needed(changes, false));
+        assert!(!exit_confirmation_needed(changes, true));
+    }
+
+    #[test]
+    fn exit_confirmation_includes_library_without_blocking_other_contexts() {
+        for workspace in [false, true] {
+            for visual in [false, true] {
+                for evaluation in [false, true] {
+                    let changes = exit_changes(workspace, visual, evaluation, true);
+                    assert!(exit_confirmation_needed(changes, false));
+                    assert!(!exit_confirmation_needed(changes, true));
+                }
+            }
+        }
+        assert_eq!(exit_changes(false, false, false, true), ExitChanges::Workspace);
+    }
+
+    #[test]
     fn exit_confirmation_includes_evaluation_drafts_without_a_dirty_workspace() {
-        let evaluation = exit_changes(false, false, true);
+        let evaluation = exit_changes(false, false, true, false);
         assert_eq!(evaluation, ExitChanges::Workspace);
         assert!(exit_confirmation_needed(evaluation, false));
         assert!(!exit_confirmation_needed(evaluation, true));
-        let both = exit_changes(false, true, true);
+        let both = exit_changes(false, true, true, false);
         assert_eq!(both, ExitChanges::Both);
         assert!(exit_confirmation_needed(both, false));
     }

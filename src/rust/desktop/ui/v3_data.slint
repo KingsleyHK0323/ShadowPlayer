@@ -1,4 +1,5 @@
 // OpenAI-Codex_SourceCode05
+// OpenAI-Codex_main_regression
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 import { LibraryButton, LibraryField } from "v3_library.slint";
@@ -15,6 +16,9 @@ export global DataState {
     in-out property <int> selected-count: 0;
     in-out property <bool> duplicates: false;
     in-out property <bool> pending: false;
+    in-out property <bool> processing: false;
+    in-out property <bool> cancellable: false;
+    in-out property <string> receipt: "";
     in-out property <bool> conflict: false;
     in-out property <bool> ready: false;
     in-out property <bool> peer-ready: false;
@@ -49,13 +53,29 @@ export global DataState {
 
 export component DataPage inherits Rectangle {
     background: Desk.surface-nav;
-    ScrollView {
-        width: parent.width; height: parent.height;
+    VerticalLayout {
+        if DataState.processing: HorizontalLayout {
+            padding: 12px; spacing: 12px;
+            Text { text: DataState.status; color: Desk.accent-ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            if DataState.cancellable && Desk.consented && !Desk.emergency: LibraryButton {
+                caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                activated => { Desk.action("data-cancel", ""); }
+            }
+        }
+        if !DataState.processing && (!Desk.consented || Desk.emergency): Text {
+            text: Desk.locale-preview == 5 ? "データセンターはロックされています。" :
+                Desk.locale-preview == 6 ? "데이터 센터가 잠겨 있습니다." :
+                Desk.tx("Data centre locked.", "Data centre locked.", "資料中心已鎖定。", "資料中心已鎖定。", "数据中心已锁定。");
+            color: Desk.warning-ink; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+        }
+        if Desk.consented && !Desk.emergency: ScrollView {
+            vertical-stretch: 1;
         VerticalLayout {
             padding: 16px; spacing: 12px;
             Text { text: Desk.tx("Data centre", "Data centre", "資料中心", "資料中心", "数据中心"); color: Desk.ink; font-size: 24px; font-weight: 600; wrap: word-wrap; }
-            Text { text: DataState.status; color: Desk.accent-ink; wrap: word-wrap; }
-            if DataState.pending: Rectangle {
+            if !DataState.processing: Text { text: DataState.status; color: Desk.accent-ink; wrap: word-wrap; }
+            if DataState.receipt != "": Text { text: DataState.receipt; color: Desk.ink; wrap: word-wrap; }
+            if DataState.pending && !DataState.processing: Rectangle {
                 background: Desk.surface-panel; border-color: Desk.warning-ink; border-width: 2px; border-radius: 6px;
                 VerticalLayout {
                     padding: 12px; spacing: 8px;
@@ -308,6 +328,7 @@ LibraryButton { caption: Desk.tx("Remove from bin, retain copy", "Remove from bi
                 LibraryButton { caption: Desk.tx("Set retention on focused copy", "Set retention on focused copy", "設定目前副本保留期", "設定目前副本保留期", "设置当前副本保留期"); selected: false; available: !DataState.pending; activated => { Desk.action("data-retention", ""); } }
                 Text { text: Desk.tx("Retention is recorded for review. Copies are never automatically deleted.", "Retention is recorded for review. Copies are never automatically deleted.", "保留期僅供核對。程式不會自動刪除副本。", "保留期僅供核對。程式不會自動刪除副本。", "保留期仅供核对。程序不会自动删除副本。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
             }
+        }
         }
     }
 }

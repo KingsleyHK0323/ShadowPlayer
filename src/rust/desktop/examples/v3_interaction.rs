@@ -1,10 +1,12 @@
 //! Synthetic native interaction checks. No product controllers or filesystem access.
 //! OpenAI-Codex_main_rules
+//! OpenAI-Codex_main_catalog
 
 use slint::{ComponentHandle, LogicalSize, Timer, TimerMode};
 use slint::platform::WindowEvent;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,8 +21,53 @@ enum Step {
     Settings, Category, Show(i32), Snapshot(i32),
 }
 
+// Keep the 20 logical steps per case stable. Each frame yields to the UI event
+// loop before a newly mounted or refocused control receives the next input.
+#[derive(Clone, Copy)]
+enum Frame {
+    Setup(Case), ShowConfirmation, FocusStop(bool), Stop, FocusUnlock, Unlock, VerifyUnlock,
+    FocusMenu, OpenMenu, EscapeMenu, ReopenFocus, FocusHome, ChooseHome, VerifyHome,
+    FocusSearch, OpenSearch, VerifySearch, TypeQuery(usize), FocusResult, ChooseResult, VerifyResult(usize),
+    CategoryAnchor, FocusCategory, ChooseCategory, Show(i32), Snapshot(i32),
+}
+
+impl Step {
+    fn frames(self) -> VecDeque<Frame> {
+        use Frame::*;
+        match self {
+            Self::Setup(case) => [Setup(case)].into(),
+            Self::Stop => [FocusStop(false), Stop, FocusUnlock, Unlock, VerifyUnlock].into(),
+            Self::ConfirmStop => [ShowConfirmation, FocusStop(true), Stop, FocusUnlock, Unlock, VerifyUnlock].into(),
+            Self::Menu => [FocusMenu, OpenMenu, EscapeMenu, ReopenFocus, OpenMenu, FocusHome, ChooseHome, VerifyHome].into(),
+            Self::OpenSearch => [FocusSearch, OpenSearch, VerifySearch].into(),
+            Self::ChooseSearch(i) => [TypeQuery(i), FocusResult, ChooseResult, VerifyResult(i)].into(),
+            Self::Settings => [Show(6)].into(),
+            Self::Category => [CategoryAnchor, FocusCategory, ChooseCategory].into(),
+            Self::Show(page) => [Show(page)].into(),
+            Self::Snapshot(page) => [Snapshot(page)].into(),
+        }
+    }
+}
+
+const STEP_COUNT: usize = 240;
 const SEARCH: [&str; 3] = ["game library", "learning evaluation", "data centre"];
 const PAGES: [i32; 3] = [8, 9, 10];
+
+fn fail(code: &'static str, step: usize) -> ! {
+    // Unix preserves only the low byte of the exit code. Reserve 241+ for startup
+    // and contract failures, leaving each in-progress step distinguishable.
+    let exit = match (code, step) {
+        (_, 1..=STEP_COUNT) => step as i32,
+        ("window-create", _) => 241,
+        ("window-show", _) => 242,
+        ("step-contract", _) => 243,
+        _ => 244,
+    };
+    let mut output = std::io::stdout().lock();
+    let _ = writeln!(output, "v3-interaction: {code}-step-{step}");
+    let _ = output.flush();
+    std::process::exit(exit);
+}
 
 fn key(ui: &DeskWindow, text: &str) {
     ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.into() });
@@ -58,7 +105,7 @@ fn snapshot(ui: &DeskWindow) -> Result<u64, &'static str> {
 fn main() {
     let ui = match DeskWindow::new() {
         Ok(ui) => ui,
-        Err(_) => { eprintln!("v3-interaction: window-create-step-0"); std::process::exit(1); }
+        Err(_) => fail("window-create", 0),
     };
     ui.set_windows_typography(cfg!(target_os = "windows"));
     let actions = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
@@ -72,7 +119,9 @@ fn main() {
             match op.as_str() {
                 "emergency" => { desk.set_emergency(true); desk.set_confirming(false); }
                 "unlock-emergency" => desk.set_emergency(false),
-                "page" => if let Ok(page) = value.parse::<i32>() { desk.set_page(page); },
+                "page" => if let Ok(page) = value.parse::<i32>() {
+                    if page != desk.get_page() { desk.set_page(page); }
+                },
                 _ => {}
             }
         }
@@ -90,7 +139,9 @@ fn main() {
             }
         }
     }
-    let steps = RefCell::new(steps);
+    if steps.len() != STEP_COUNT { fail("step-contract", 0); }
+    let steps = RefCell::new(steps.into_iter().map(Step::frames).collect::<VecDeque<_>>());
+    let waiting = Cell::new(0u8);
     let result = Rc::new(RefCell::new(None::<Result<usize, &'static str>>));
     let output = result.clone();
     let progress = Rc::new(Cell::new(0usize));
@@ -100,16 +151,28 @@ fn main() {
     let deadline = Instant::now() + Duration::from_secs(120);
     let timer = Timer::default();
     let weak = ui.as_weak();
-    if ui.show().is_err() { eprintln!("v3-interaction: window-show-step-0"); std::process::exit(1); }
-    timer.start(TimerMode::Repeated, Duration::from_millis(120), move || {
+    if ui.show().is_err() { fail("window-show", 0); }
+    timer.start(TimerMode::Repeated, Duration::from_millis(75), move || {
         let Some(ui) = weak.upgrade() else { return };
         let outcome = (|| -> Result<bool, &'static str> {
             if Instant::now() >= deadline { return Err("deadline"); }
-            let Some(step) = steps.borrow_mut().pop_front() else { return Ok(true) };
+            let frame = steps.borrow().front().and_then(|step| step.front()).copied().ok_or("step-contract")?;
             let desk = ui.global::<Desk>();
-            actions.borrow_mut().clear();
-            match step {
-                Step::Setup(case) => {
+            // No key is sent during a mount wait. Never retry an action or clear
+            // its callbacks until the entire logical step has been verified.
+            let pending = match frame {
+                Frame::FocusStop(true) if !ui.get_confirmation_cancel_focused() => Some("confirm-cancel-focus"),
+                Frame::VerifySearch if !ui.get_search_input_initialized() => Some("search-mount"),
+                _ => None,
+            };
+            if let Some(code) = pending {
+                if waiting.get() >= 20 { return Err(code); }
+                waiting.set(waiting.get() + 1);
+                return Ok(false);
+            }
+            waiting.set(0);
+            match frame {
+                Frame::Setup(case) => {
                     size.set((case.width, case.height));
                     ui.window().set_size(LogicalSize::new(case.width as f32, case.height as f32));
                     desk.set_ui_scale(case.scale);
@@ -123,66 +186,132 @@ fn main() {
                     desk.set_page(0);
                     hashes.borrow_mut().clear();
                 }
-                Step::Stop | Step::ConfirmStop => {
+                Frame::ShowConfirmation => desk.set_confirming(true),
+                Frame::FocusStop(confirming) => {
+                    if desk.get_confirming() != confirming { return Err("confirm-state"); }
                     let (width, height) = size.get();
                     if ui.get_stop_right() <= 0.0 || ui.get_stop_right() > width as f32
                         || ui.get_stop_bottom() <= 0.0 || ui.get_stop_bottom() > height as f32
                     { return Err("stop-bounds"); }
-                    if matches!(step, Step::ConfirmStop) {
-                        desk.set_confirming(true);
-                    }
                     if !seek(&ui, || ui.get_stop_trigger_focused()) { return Err("stop-focus"); }
+                }
+                Frame::Stop => {
+                    if !ui.get_stop_trigger_focused() { return Err("stop-focus"); }
                     key(&ui, "\n");
-                    if !actions.borrow().iter().any(|(op, value)| op == "emergency" && value.is_empty())
-                        || !desk.get_emergency() { return Err("stop-action"); }
+                }
+                Frame::FocusUnlock => {
+                    if !matches!(actions.borrow().as_slice(), [(op, value)] if op == "emergency" && value.is_empty())
+                        || !desk.get_emergency() || desk.get_confirming() { return Err("stop-action"); }
                     if !seek(&ui, || ui.get_stop_trigger_focused()) { return Err("unlock-focus"); }
+                }
+                Frame::Unlock => {
+                    if !ui.get_stop_trigger_focused() { return Err("unlock-focus"); }
                     key(&ui, "\n");
-                    if !actions.borrow().iter().any(|(op, value)| op == "unlock-emergency" && value.is_empty())
+                }
+                Frame::VerifyUnlock => {
+                    if !matches!(actions.borrow().as_slice(), [_, (op, value)] if op == "unlock-emergency" && value.is_empty())
                         || desk.get_emergency() { return Err("unlock-action"); }
                 }
-                Step::Menu => {
+                Frame::FocusMenu => {
                     if !seek(&ui, || ui.get_navigation_trigger_focused()) { return Err("menu-focus"); }
-                    key(&ui, "\n");
-                    if !ui.get_navigation_panel_open() { return Err("menu-open"); }
-                    key(&ui, "\u{1b}");
-                    if ui.get_navigation_panel_open() { return Err("menu-close"); }
                 }
-                Step::OpenSearch => {
-                    if !seek(&ui, || ui.get_search_trigger_focused()) { return Err("search-focus"); }
+                Frame::OpenMenu => {
+                    if !ui.get_navigation_trigger_focused() { return Err("menu-focus"); }
                     key(&ui, "\n");
+                }
+                Frame::EscapeMenu => {
+                    if !ui.get_navigation_panel_open() || !ui.get_navigation_focus_ready() {
+                        return Err("menu-open");
+                    }
+                    key(&ui, "\u{1b}");
+                }
+                Frame::ReopenFocus => {
+                    if ui.get_navigation_panel_open() { return Err("menu-close"); }
+                    if !ui.get_shell_focus_ready() || !actions.borrow().is_empty() {
+                        return Err("menu-escape-focus");
+                    }
+                    if desk.get_page() != 0 || !seek(&ui, || ui.get_navigation_trigger_focused()) {
+                        return Err("menu-reopen-focus");
+                    }
+                }
+                Frame::FocusHome => {
+                    if !ui.get_navigation_panel_open() || !ui.get_navigation_focus_ready() {
+                        return Err("menu-reopen");
+                    }
+                    key(&ui, "\t");
+                }
+                Frame::ChooseHome => {
+                    // Re-select Home without a page change from the host.
+                    if !ui.get_navigation_panel_open() { return Err("menu-item-focus"); }
+                    key(&ui, "\n");
+                }
+                Frame::VerifyHome => {
+                    if !matches!(actions.borrow().as_slice(), [(op, value)] if op == "page" && value == "0")
+                        || desk.get_page() != 0 { return Err("menu-same-action"); }
+                    if ui.get_navigation_panel_open() { return Err("menu-same-close"); }
+                    if !ui.get_shell_focus_ready() { return Err("menu-same-focus"); }
+                }
+                Frame::FocusSearch => {
+                    if !seek(&ui, || ui.get_search_trigger_focused()) { return Err("search-focus"); }
+                }
+                Frame::OpenSearch => {
+                    if !ui.get_search_trigger_focused() { return Err("search-focus"); }
+                    key(&ui, "\n");
+                }
+                Frame::VerifySearch => {
                     if !ui.get_search_panel_open() { return Err("search-open"); }
                 }
-                Step::ChooseSearch(i) => {
+                Frame::TypeQuery(i) => {
                     for ch in SEARCH[i].chars() { key(&ui, &ch.to_string()); }
+                }
+                Frame::FocusResult => {
                     key(&ui, "\t");
                     key(&ui, "\t");
+                }
+                Frame::ChooseResult => {
+                    if !ui.get_search_panel_open() { return Err("search-result-focus"); }
                     key(&ui, "\n");
+                }
+                Frame::VerifyResult(i) => {
                     if desk.get_page() != PAGES[i] || ui.get_search_panel_open()
-                        || !actions.borrow().iter().any(|(op, value)| op == "page" && value == &PAGES[i].to_string())
+                        || !matches!(actions.borrow().as_slice(), [(op, value)]
+                            if op == "page" && value == &PAGES[i].to_string())
                     { return Err("search-destination"); }
                 }
-                Step::Settings => { desk.set_page(6); }
-                Step::Category => {
-                    // From the toolbar, traverse the category search and filters without activating them.
+                Frame::CategoryAnchor => {
                     if !seek(&ui, || ui.get_stop_trigger_focused()) { return Err("category-anchor"); }
+                }
+                Frame::FocusCategory => {
+                    // Traverse the category search and filters without activating them.
+                    if !ui.get_stop_trigger_focused() { return Err("category-anchor"); }
                     let (width, _) = size.get();
                     let tabs = if width >= 880 { 4 } else { 7 };
                     for _ in 0..tabs { key(&ui, "\t"); }
+                }
+                Frame::ChooseCategory => {
                     key(&ui, "\n");
-                    if !actions.borrow().iter().any(|(op, value)| op == "prefs-category" && value == "0") {
+                    if !matches!(actions.borrow().as_slice(), [(op, value)] if op == "prefs-category" && value == "0") {
                         return Err("settings-category");
                     }
                 }
-                Step::Show(page) => { desk.set_page(page); }
-                Step::Snapshot(page) => {
+                Frame::Show(page) => desk.set_page(page),
+                Frame::Snapshot(page) => {
                     if desk.get_page() != page { return Err("page-state"); }
                     let hash = snapshot(&ui)?;
                     if hashes.borrow().iter().any(|(_, previous)| *previous == hash) { return Err("page-content-identical"); }
                     hashes.borrow_mut().push((page, hash));
                 }
             }
-            count.set(count.get() + 1);
-            Ok(false)
+            if Instant::now() >= deadline { return Err("deadline"); }
+            let mut queue = steps.borrow_mut();
+            let step = queue.front_mut().ok_or("step-contract")?;
+            let _ = step.pop_front();
+            if step.is_empty() {
+                let _ = queue.pop_front();
+                count.set(count.get() + 1);
+                actions.borrow_mut().clear();
+            }
+            Ok(queue.is_empty())
         })();
         match outcome {
             Ok(false) => {}
@@ -193,9 +322,14 @@ fn main() {
     let loop_ok = slint::run_event_loop().is_ok();
     timer.stop();
     let outcome = result.borrow_mut().take();
+    let failed_step = if progress.get() < STEP_COUNT { progress.get() + 1 } else { 0 };
     match (loop_ok, outcome) {
-        (true, Some(Ok(steps))) => println!("v3-interaction: passed ({steps} steps)"),
-        (_, Some(Err(code))) => { eprintln!("v3-interaction: {code}-step-{}", progress.get() + 1); std::process::exit(1); }
-        _ => { eprintln!("v3-interaction: event-loop-step-{}", progress.get() + 1); std::process::exit(1); }
+        (true, Some(Ok(STEP_COUNT))) => {
+            println!("v3-interaction: passed ({STEP_COUNT} steps)");
+            let _ = std::io::stdout().flush();
+        }
+        (true, Some(Ok(_))) => fail("step-contract", 0),
+        (_, Some(Err(code))) => fail(code, failed_step),
+        _ => fail("event-loop", failed_step),
     }
 }
