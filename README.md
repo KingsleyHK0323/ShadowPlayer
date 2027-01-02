@@ -125,6 +125,8 @@ Stop remains active locally if notification to other instances fails. Retry noti
 
 The candidate uses a single Windows file-information handle binding and updated Slint scroll aliases. Synthetic smoke coverage is defined for 11 pages and for stop and unlock without automatic resumption. The five-language baseline remains unchanged. <!-- OpenAI-Codex_main_notes -->
 
+On Windows, new stop notifications, input leases and guidance records explicitly use the current user as owner. Existing files that fail verification are rejected without changing permissions or replacing their data. <!-- OpenAI-Codex_main_notes -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

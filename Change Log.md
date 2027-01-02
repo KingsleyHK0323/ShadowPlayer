@@ -18,6 +18,8 @@
 - Define synthetic smoke coverage for 11 pages and stop/unlock without automatic resumption. Retain the five-language baseline.
 - Define a read-only static Pages package check for same-repository PRs, using the current or explicitly paired website. No release data generation, publishing, hardware or real-game acceptance is covered.
 
+- Set the current user as owner when creating Windows stop-notification, input-lease and guidance files. Validate paths from the drive root and reject existing files that fail verification without changing permissions or replacing data. <!-- OpenAI-Codex_main_notes -->
+
 ## Unreleased — Windows installer preflight for issue #2
 
 - Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.

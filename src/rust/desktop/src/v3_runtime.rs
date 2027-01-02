@@ -282,7 +282,7 @@ mod platform {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
     use std::path::{Component, Prefix};
 
     type Ptr = *mut c_void;
@@ -297,6 +297,8 @@ mod platform {
         fn LocalFree(memory: Ptr) -> Ptr;
         fn GetDriveTypeW(root: *const u16) -> u32;
         fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
+        fn CreateFileW(path: *const u16, access: u32, share: u32, security: Ptr,
+            disposition: u32, flags: u32, template: Ptr) -> Ptr;
         fn GetLastError() -> u32;
         fn GetFinalPathNameByHandleW(handle: RawHandle, path: *mut u16, size: u32, flags: u32) -> u32;
     }
@@ -332,6 +334,13 @@ mod platform {
 
     fn wide(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().chain(Some(0)).collect() }
 
+    // Test builds identify only the fixed security stage, never paths or identities.
+    fn unavailable(_stage: &'static str) -> RuntimeError {
+        #[cfg(test)]
+        eprintln!("Runtime security check failed at {_stage}.");
+        RuntimeError::Unavailable
+    }
+
     // TOKEN_USER begins with a SID pointer into this aligned buffer.
     fn user() -> Result<Vec<usize>, RuntimeError> {
         let mut handle = std::ptr::null_mut();
@@ -351,53 +360,59 @@ mod platform {
         Ok(buffer)
     }
 
-    fn verify(file: &File, private: bool, directory: bool) -> Result<(), RuntimeError> {
+    fn final_path(file: &File) -> Result<Vec<u16>, RuntimeError> {
         // A volume GUID is unavailable for network shares, including mapped paths.
-        let mut final_path = vec![0u16; 32768];
+        let mut path = vec![0u16; 32768];
         let length = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(),
-            final_path.as_mut_ptr(), final_path.len() as u32, 1) } as usize;
+            path.as_mut_ptr(), path.len() as u32, 1) } as usize;
         let prefix: Vec<u16> = "\\\\?\\Volume{".encode_utf16().collect();
-        if length == 0 || length >= final_path.len() || !final_path[..length].starts_with(&prefix) {
-            return Err(RuntimeError::Unavailable);
+        if length == 0 || length >= path.len() || !path[..length].starts_with(&prefix) {
+            return Err(unavailable("local-volume"));
         }
-        let meta = file.metadata().map_err(|_| RuntimeError::Unavailable)?;
+        path.truncate(length);
+        Ok(path)
+    }
+
+    fn verify(file: &File, private: bool, directory: bool) -> Result<Vec<u16>, RuntimeError> {
+        let path = final_path(file)?;
+        let meta = file.metadata().map_err(|_| unavailable("metadata"))?;
         if meta.file_attributes() & 0x400 != 0 || meta.is_dir() != directory || (!directory && !meta.is_file()) {
-            return Err(RuntimeError::Unavailable);
+            return Err(unavailable("object-type"));
         }
-        let info = crate::windows_file_info::file_information(file).map_err(|_| RuntimeError::Unavailable)?;
-        if !directory && info.number_of_links != 1 { return Err(RuntimeError::Unavailable); }
-        let user = user()?;
+        let info = crate::windows_file_info::file_information(file).map_err(|_| unavailable("file-information"))?;
+        if !directory && info.number_of_links != 1 { return Err(unavailable("link-count")); }
+        let user = user().map_err(|_| unavailable("token-user"))?;
         let sid = user[0] as Ptr;
         let (mut owner, mut acl, mut descriptor) =
             (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         let result = unsafe { GetSecurityInfo(file.as_raw_handle(), 1, 1 | 4, &mut owner,
             std::ptr::null_mut(), &mut acl, std::ptr::null_mut(), &mut descriptor) };
-        if result != 0 { return Err(RuntimeError::Unavailable); }
+        if result != 0 { return Err(unavailable("security-info")); }
         let _descriptor = Local(descriptor);
-        if owner.is_null() || unsafe { EqualSid(owner, sid) } == 0 { return Err(RuntimeError::Unavailable); }
-        if !private { return Ok(()); }
-        if acl.is_null() { return Err(RuntimeError::Unavailable); }
+        if owner.is_null() || unsafe { EqualSid(owner, sid) } == 0 { return Err(unavailable("owner")); }
+        if !private { return Ok(path); }
+        if acl.is_null() { return Err(unavailable("dacl")); }
         let count = unsafe { (*(acl as *const Acl)).count };
         for index in 0..count {
             let mut ace = std::ptr::null_mut();
             if unsafe { GetAce(acl, u32::from(index), &mut ace) } == 0 || ace.is_null() {
-                return Err(RuntimeError::Unavailable);
+                return Err(unavailable("ace-read"));
             }
             // Only ordinary allow ACEs for this user or LocalSystem are accepted.
             let header = ace as *const u8;
             let size = unsafe { std::ptr::read_unaligned(header.add(2) as *const u16) };
-            if unsafe { *header } != 0 || size < 12 { return Err(RuntimeError::Unavailable); }
+            if unsafe { *header } != 0 || size < 12 { return Err(unavailable("ace-type")); }
             let ace_sid = unsafe { header.add(8) as Ptr };
             if unsafe { IsValidSid(ace_sid) } == 0
                 || (unsafe { EqualSid(ace_sid, sid) } == 0 && unsafe { IsWellKnownSid(ace_sid, 22) } == 0)
-            { return Err(RuntimeError::Unavailable); }
+            { return Err(unavailable("ace-sid")); }
         }
-        Ok(())
+        Ok(path)
     }
 
     fn directory_handle(path: &Path) -> Result<File, RuntimeError> {
-        OpenOptions::new().read(true).custom_flags(0x02000000 | 0x00200000)
-            .open(path).map_err(|_| RuntimeError::Unavailable)
+        OpenOptions::new().read(true).share_mode(3).custom_flags(0x02000000 | 0x00200000)
+            .open(path).map_err(|_| unavailable("directory-open"))
     }
 
     fn local_path(path: &Path) -> bool {
@@ -407,9 +422,13 @@ mod platform {
         let Prefix::Disk(drive) = prefix.kind() else { return false };
         let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
         if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 { return false; }
-        let mut current = PathBuf::new();
-        for part in path.components() {
-            if matches!(part, Component::ParentDir | Component::CurDir) { return false; }
+        if !matches!(parts.next(), Some(Component::RootDir)) { return false; }
+        // Check the absolute drive root before each child, never the drive-relative prefix.
+        let mut current = PathBuf::from(format!("{}:\\", char::from(drive)));
+        let Ok(root_meta) = fs::symlink_metadata(&current) else { return false };
+        if !root_meta.is_dir() || root_meta.file_attributes() & 0x400 != 0 { return false; }
+        for part in parts {
+            if !matches!(part, Component::Normal(_)) { return false; }
             current.push(part.as_os_str());
             let Ok(meta) = fs::symlink_metadata(&current) else { return false };
             if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 { return false; }
@@ -417,7 +436,7 @@ mod platform {
         true
     }
 
-    pub(super) fn create_private(path: &Path) -> Result<(), RuntimeError> {
+    fn private_descriptor(inherit: bool) -> Result<Local, RuntimeError> {
         let user = user()?;
         let mut text = std::ptr::null_mut();
         if unsafe { ConvertSidToStringSidW(user[0] as Ptr, &mut text) } == 0 || text.is_null() {
@@ -429,13 +448,23 @@ mod platform {
         if len == 256 { return Err(RuntimeError::Unavailable); }
         let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })
             .map_err(|_| RuntimeError::Unavailable)?;
-        let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+        // Set the owner at creation, including when the token's default owner is Administrators.
+        let sddl = if inherit {
+            format!("O:{sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})")
+        } else {
+            format!("O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})")
+        };
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = std::ptr::null_mut();
         if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1,
             &mut descriptor, std::ptr::null_mut()) } == 0 { return Err(RuntimeError::Unavailable); }
-        let _descriptor = Local(descriptor);
+        Ok(Local(descriptor))
+    }
+
+    pub(super) fn create_private(path: &Path) -> Result<(), RuntimeError> {
+        let descriptor = private_descriptor(true)?;
         let attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32,
-            descriptor, inherit: 0 };
+            descriptor: descriptor.0, inherit: 0 };
         if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0
             && unsafe { GetLastError() } != 183 { return Err(RuntimeError::Unavailable); }
         Ok(())
@@ -444,40 +473,57 @@ mod platform {
     pub(super) fn directory() -> Result<PathBuf, RuntimeError> {
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or(RuntimeError::Unavailable)?;
         if !local_path(&base) { return Err(RuntimeError::Unavailable); }
-        verify(&directory_handle(&base)?, false, true)?;
+        drop(verify(&directory_handle(&base)?, false, true)?);
         let dir = base.join("ShadowPlayerV3Runtime");
         create_private(&dir)?;
         if !local_path(&dir) { return Err(RuntimeError::Unavailable); }
-        verify(&directory_handle(&dir)?, true, true)?;
+        drop(verify(&directory_handle(&dir)?, true, true)?);
         Ok(dir)
     }
 
     pub(super) fn guidance_directory(create: bool) -> Result<Option<PathBuf>, RuntimeError> {
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or(RuntimeError::Unavailable)?;
         if !local_path(&base) { return Err(RuntimeError::Unavailable); }
-        verify(&directory_handle(&base)?, false, true)?;
+        drop(verify(&directory_handle(&base)?, false, true)?);
         let dir = base.join("ShadowPlayerV3Guidance");
         if !dir.exists() {
             if !create { return Ok(None); }
             create_private(&dir)?;
         }
         if !local_path(&dir) { return Err(RuntimeError::Unavailable); }
-        verify(&directory_handle(&dir)?, true, true)?;
+        drop(verify(&directory_handle(&dir)?, true, true)?);
         Ok(Some(dir))
     }
 
     pub(super) fn open_file(dir: &Path, name: &str) -> Result<File, RuntimeError> {
         if !matches!(name, "stop-records" | "input-owner" | "guidance-records") || !local_path(dir) {
-            return Err(RuntimeError::Unavailable);
+            return Err(unavailable("directory-path"));
         }
-        verify(&directory_handle(dir)?, true, true)?;
+        // Keep the verified directory open without delete sharing while opening its child.
+        let directory = directory_handle(dir)?;
+        let mut expected = verify(&directory, true, true).map_err(|_| unavailable("directory-verify"))?;
         let path = dir.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if !meta.is_file() || meta.file_attributes() & 0x400 != 0 { return Err(RuntimeError::Unavailable); }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || meta.file_attributes() & 0x400 != 0 =>
+                return Err(unavailable("existing-file-type")),
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(unavailable("file-metadata")),
         }
-        let file = OpenOptions::new().read(true).write(true).create(true)
-            .share_mode(3).custom_flags(0x00200000).open(path).map_err(|_| RuntimeError::Unavailable)?;
-        verify(&file, true, false)?;
+        let descriptor = private_descriptor(false).map_err(|_| unavailable("file-security-descriptor"))?;
+        let attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: descriptor.0, inherit: 0 };
+        // OPEN_ALWAYS applies the descriptor only to a new file. Existing files are never resecured.
+        let handle = unsafe { CreateFileW(wide(&path).as_ptr(), 0x80000000 | 0x40000000, 3,
+            (&attributes as *const SecurityAttributes).cast_mut().cast(), 4, 0x00200000,
+            std::ptr::null_mut()) };
+        if handle == (-1isize) as Ptr { return Err(unavailable("file-open")); }
+        let file = unsafe { File::from_raw_handle(handle) };
+        let actual = verify(&file, true, false).map_err(|_| unavailable("file-verify"))?;
+        while expected.last() == Some(&92) { expected.pop(); }
+        expected.push(92);
+        expected.extend(name.encode_utf16());
+        if actual != expected { return Err(unavailable("file-parent")); }
         Ok(file)
     }
 }
@@ -511,6 +557,7 @@ mod tests {
                 let dir = self.0.join("private");
                 let _ = fs::remove_file(dir.join("stop-records"));
                 let _ = fs::remove_file(dir.join("input-owner"));
+                let _ = fs::remove_file(dir.join("linked-records"));
                 let _ = fs::remove_dir(dir);
                 let _ = fs::remove_dir(&self.0);
             }
@@ -558,6 +605,17 @@ mod tests {
         drop(retained);
         let next = peer.try_acquire_input().unwrap();
         assert!(next.is_current(&first).unwrap());
+        drop(next);
+        drop(peer);
+        drop(first);
+
+        // An existing file with another link must be rejected without changing its security.
+        let private = directory.0.join("private");
+        let link = private.join("linked-records");
+        fs::hard_link(private.join("stop-records"), &link).unwrap();
+        assert!(matches!(platform::open_file(&private, "stop-records"), Err(RuntimeError::Unavailable)));
+        fs::remove_file(link).unwrap();
+        assert!(platform::open_file(&private, "stop-records").is_ok());
     }
 
     #[test]
