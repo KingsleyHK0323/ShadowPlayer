@@ -1,7 +1,9 @@
+// OpenAI-Codex_SC02
 // OpenAI-Codex_HomePathsAB
 // OpenAI-Codex_FirstLaunchZ
 // OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
+import { GuidanceCard } from "v3_guidance.slint";
 
 // Shared controls keep keyboard focus and selection independently visible.
 export component DeskButton inherits Rectangle {
@@ -22,15 +24,15 @@ export component DeskButton inherits Rectangle {
     }
     property <string> down-key: "";
     changed enabled => { if (!root.enabled) { root.down-key = ""; } }
-    min-height: 44px;
-    preferred-height: 44px;
+    min-height: max(44px, caption_text.preferred-height + 16px);
+    preferred-height: self.min-height;
     border-radius: 5px;
-    background: !root.enabled ? #182027 :
-                (touch.pressed || root.down-key != "") ? (root.primary ? #65c8d1 : #31515a) :
-                touch.has-hover ? (root.primary ? #aff5f8 : #24343d) :
-                root.primary ? #8eeaf1 : root.selected ? #1a3038 : #141c22;
+    background: !root.enabled ? Desk.surface-panel :
+                (touch.pressed || root.down-key != "") ? (root.primary ? #65c8d1 : Desk.surface-hover) :
+                touch.has-hover ? (root.primary ? #aff5f8 : Desk.surface-hover) :
+                root.primary ? #8eeaf1 : root.selected ? Desk.surface-selected : Desk.surface-panel;
     border-width: focus_scope.has-focus ? 2px : 1px;
-    border-color: focus_scope.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #26323b;
+    border-color: focus_scope.has-focus ? Desk.ink : root.selected ? Desk.accent-ink : Desk.border-ink;
     focus_scope := FocusScope {
         width: parent.width;
         height: parent.height;
@@ -62,16 +64,16 @@ export component DeskButton inherits Rectangle {
             visible: focus_scope.has-focus;
             background: transparent;
             border-width: 2px;
-            border-color: root.primary && root.enabled ? #0c1014 : #eef5fa;
+            border-color: root.primary && root.enabled ? #0c1014 : Desk.ink;
             border-radius: 3px;
         }
-        Text {
+        caption_text := Text {
             x: 10px;
             width: parent.width - 20px;
             height: parent.height;
             text: root.caption;
-            color: !root.enabled ? #a8bbc5 : root.primary ? #0c1014 : #eef5fa;
-            font-size: 14px;
+            color: !root.enabled ? Desk.muted-ink : root.primary ? #0c1014 : Desk.ink;
+            font-size: 14px * Desk.ui-scale / 100;
             font-weight: root.primary || root.selected ? 600 : 400;
             vertical-alignment: center;
             wrap: word-wrap;
@@ -101,9 +103,9 @@ component HomeStep inherits Rectangle {
     in property <bool> primary: false;
     in property <int> onboarding-id: 0;
     property <bool> stacked: self.width < 430px;
-    background: #141c22;
+    background: Desk.surface-panel;
     border-width: 1px;
-    border-color: #26323b;
+    border-color: Desk.border-ink;
     border-radius: 6px;
     preferred-height: max(step-description.y + step-description.preferred-height, second-button.y + second-button.height) + (root.width < 900px ? 6px : 8px);
     step-heading := Text {
@@ -111,8 +113,8 @@ component HomeStep inherits Rectangle {
         y: root.width < 900px ? 6px : 8px;
         width: root.stacked ? parent.width - 24px : parent.width - 220px;
         text: root.heading;
-        color: #8eeaf1;
-        font-size: 17px;
+        color: Desk.accent-ink;
+        font-size: 17px * Desk.ui-scale / 100;
         font-weight: 600;
         wrap: word-wrap;
     }
@@ -144,127 +146,271 @@ component HomeStep inherits Rectangle {
         y: root.stacked ? second-button.y + second-button.height + 6px : step-heading.y + step-heading.preferred-height + 3px;
         width: root.stacked ? parent.width - 24px : parent.width - 220px;
         text: root.description;
-        color: #a8bbc5;
-        font-size: 14px;
+        color: Desk.muted-ink;
+        font-size: 14px * Desk.ui-scale / 100;
         wrap: word-wrap;
     }
 }
 
-export component HomePage inherits Rectangle {
-    background: #0c1014;
-    // The keyboard is one bit in the existing multi-select device mask.
+// Layout preferences affect optional cards only. Safety controls remain outside the layout.
+export global HomeLayoutState {
+    in-out property <[int]> order: [0, 1, 2, 3];
+    in-out property <[bool]> items-visible: [true, true, true, true];
+    in-out property <[int]> sizes: [1, 1, 1, 1];
+    in-out property <bool> editing: false;
+    in-out property <bool> storage-enabled: false;
+    in-out property <bool> error: false;
+    in-out property <int> selected: 0;
+    public pure function widget-name(id: int) -> string {
+        if (id == 0) { return Desk.tx("Game overview", "Game overview", "遊戲概覽", "遊戲概覽", "游戏概览"); }
+        if (id == 1) { return Desk.tx("Learning evaluation", "Learning evaluation", "學習評估", "學習評估", "学习评估"); }
+        if (id == 2) { return Desk.tx("Quick start guide", "Quick start guide", "快速入門指南", "快速入門指南", "快速入门指南"); }
+        return Desk.tx("Update notice", "Update notice", "更新提示", "更新提示", "更新提示");
+    }
+}
+
+component HomeWidget inherits Rectangle {
+    in property <int> widget-id;
+    in property <int> card-size;
+    in property <bool> shown;
     property <bool> keyboard-selected: Desk.selected-devices - 2 * floor(Desk.selected-devices / 2) == 1;
+    visible: root.shown;
+    min-height: root.shown ? body.preferred-height + (root.card-size == 2 ? 24px : 0px) : 0px;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
+    background: root.card-size == 2 ? Desk.surface-panel : transparent;
+    border-radius: 6px;
+    body := VerticalLayout {
+        x: root.card-size == 2 ? 12px : 0px;
+        y: root.card-size == 2 ? 12px : 0px;
+        width: (root.width - (root.card-size == 2 ? 24px : 0px)) * (root.card-size == 0 ? 80 : 100) / 100;
+        height: self.preferred-height;
+        spacing: 6px;
+        if root.widget-id == 0: VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: Desk.game-key != "" ? Desk.game-name : Desk.tx("No confirmed game selected", "No confirmed game selected", "尚未確認遊戲", "尚未確認遊戲", "尚未确认游戏");
+                color: Desk.accent-ink;
+                font-size: 16px * Desk.ui-scale / 100;
+                wrap: word-wrap;
+            }
+            DeskButton {
+                caption: Desk.tx("Open game library", "Open game library", "開啟遊戲庫", "開啟遊戲庫", "打开游戏库");
+                primary: true;
+                activated => { Desk.action("page", "8"); }
+            }
+        }
+        if root.widget-id == 1: VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: Desk.tx("Samples", "Samples", "樣本", "樣本", "样本") + " · \{Desk.samples}";
+                color: Desk.muted-ink; wrap: word-wrap;
+                font-size: 14px * Desk.ui-scale / 100;
+            }
+            DeskButton {
+                caption: Desk.tx("Open learning evaluation", "Open learning evaluation", "開啟學習評估", "開啟學習評估", "打开学习评估");
+                activated => { Desk.action("page", "9"); }
+            }
+        }
+        if root.widget-id == 2: VerticalLayout {
+            spacing: 6px;
+            Text {
+                text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
+                color: Desk.ink;
+                font-size: 23px * Desk.ui-scale / 100;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Desk.tx("Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本地学习你的操作，不会控制其他窗口。");
+                color: Desk.muted-ink;
+                font-size: 16px * Desk.ui-scale / 100;
+                wrap: word-wrap;
+            }
+            // OpenAI-Codex_HomeFitAQ: Keep the sample and model notice above the steps.
+            if Desk.samples > 0 : Text {
+                text: Desk.trained ? Desk.tx("The first valid input replaces samples. Imitate uses the current model until you train.", "The first valid input replaces samples. Imitate uses the current model until you train.", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一轮的首次有效输入才会替换样本。再次训练前，模仿仍使用现有模型。") : Desk.tx("Only the first valid input replaces samples. Train updates the model.", "Only the first valid input replaces samples. Train updates the model.", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效输入才替换样本。训练后才更新模型。");
+                color: Desk.warning-ink;
+                font-size: 14px * Desk.ui-scale / 100;
+                wrap: word-wrap;
+            }
+            HomeStep {
+                onboarding-id: 1;
+                heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
+                description: root.keyboard-selected
+                    ? Desk.tx("Start in Teach. Alternate Left and Right, then Stop.", "Start in Teach. Alternate Left and Right, then Stop.", "在示範頁開始，輪流按左右鍵，再停止。", "在示範頁開始，輪流按左右鍵，再停止。", "在示范页开始，轮流按左右键，再停止。")
+                    : Desk.selected-devices == 0
+                        ? Desk.tx("In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在“输入设备”选键盘或其他设备。开始示范后再停止。")
+                        : Desk.tx("Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已选设备，或在“输入设备”加入键盘。开始示范后再停止。");
+                button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
+                destination: "2";
+                available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
+                primary: !Desk.trained && !Desk.training-ready;
+            }
+            HomeStep {
+                heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
+                description: Desk.paused
+                    ? Desk.tx("Paused · Resume or stop on the active page.", "Paused · Resume or stop on the active page.", "已暫停 · 請在目前頁面繼續或停止。", "已暫停 · 請在目前頁面繼續或停止。", "已暂停 · 请在当前页面继续或停止。")
+                    : Desk.running
+                        ? (Desk.teach-pending
+                            ? Desk.tx("Waiting for first input · Previous samples remain for now.", "Waiting for first input · Previous samples remain for now.", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次输入 · 暂时保留上轮样本。")
+                            : Desk.tx("Running · Stop on the active page when ready.", "Running · Stop on the active page when ready.", "進行中 · 準備好後在目前頁面停止。", "進行中 · 準備好後在目前頁面停止。", "进行中 · 准备好后在当前页面停止。"))
+                        : Desk.busy
+                            ? Desk.tx("Working · Please wait.", "Working · Please wait.", "處理中 · 請稍候。", "處理中 · 請稍候。", "处理中 · 请稍候。")
+                            : Desk.trained && Desk.training-ready
+                                ? Desk.tx("Open Imitate for the model, or review samples in Teach before training again.", "Open Imitate for the model, or review samples in Teach before training again.", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "打开模仿使用模型，或到示范页查看样本后再训练。")
+                                : Desk.trained && Desk.samples == 0
+                                    ? Desk.tx("Model ready · Open Imitate, then select Start imitation.", "Model ready · Open Imitate, then select Start imitation.", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就绪 · 打开模仿后按开始模仿。")
+                                    : Desk.training-ready
+                                        ? Desk.tx("Samples ready · Select Train in Teach, then open Imitate.", "Samples ready · Select Train in Teach, then open Imitate.", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "样本已就绪 · 在示范页按训练，再打开模仿。")
+                                        : Desk.samples-need-variety
+                                            ? Desk.tx("Samples: \{Desk.samples} · Try two inputs or values in a new round.", "Samples: \{Desk.samples} · Try two inputs or values in a new round.", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "样本：\{Desk.samples} · 请再示范两种不同输入或数值。")
+                                            : Desk.samples >= 12
+                                                ? Desk.tx("Samples: \{Desk.samples} · Check readiness in Teach before training.", "Samples: \{Desk.samples} · Check readiness in Teach before training.", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "样本：\{Desk.samples} · 请到示范页查看训练条件。")
+                                                : Desk.tx("Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "样本：\{Desk.samples} · 至少收集 12 个，再停止并训练。");
+                // OpenAI-Codex_OnboardingAP: Opening Teach never starts a new round.
+                button-caption: Desk.samples-need-variety && !Desk.training-ready
+                    ? Desk.tx("Open Teach for a new round", "Open Teach for a new round", "開啟示範準備新一輪", "開啟示範準備新一輪", "打开示范准备新一轮")
+                    : Desk.trained && (Desk.training-ready || Desk.samples == 0)
+                    ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
+                    : Desk.training-ready
+                        ? Desk.tx("Open Teach to train", "Open Teach to train", "開啟示範以訓練", "開啟示範以訓練", "打开示范以训练")
+                        : Desk.samples > 0
+                            ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本")
+                            : Desk.tx("Prepare training", "Prepare training", "準備訓練", "準備訓練", "准备训练");
+                destination: Desk.samples-need-variety && !Desk.training-ready ? "2" :
+                    (Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2");
+                // OpenAI-Codex_HomeModelAX: Opening the existing model never starts imitation.
+                secondary-caption: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety)
+                    ? Desk.tx("Use existing model", "Use existing model", "使用現有模型", "使用現有模型", "使用现有模型")
+                    : Desk.trained && Desk.training-ready
+                        ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本") : "";
+                secondary-destination: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety) ? "3" : "2";
+                available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
+                primary: Desk.training-ready || Desk.trained;
+            }
+            HomeStep {
+                heading: Desk.tx("3 · Export ZIP after training", "3 · Export ZIP after training", "3 · 訓練後匯出 ZIP", "3 · 訓練後匯出 ZIP", "3 · 训练后导出 ZIP");
+                description: Desk.tx("Learning data → Files → Export ZIP. Confirm a new path.", "Learning data → Files → Export ZIP. Confirm a new path.", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "学习数据 → 文件 → 导出 ZIP。输入新路径并确认。");
+                button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
+                destination: "5";
+            }
+            if !Desk.trained : Text {
+                // OpenAI-Codex_ZipSurfaceAI: Adoption follows the file summary.
+                text: Desk.tx("Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "打开“学习数据 → 文件 → 加载 ZIP”。查看文件摘要后，再选择是否采用可用的基础模型。");
+                color: Desk.muted-ink;
+                font-size: 14px * Desk.ui-scale / 100;
+                wrap: word-wrap;
+            }
+        }
+        if root.widget-id == 3: VerticalLayout {
+            spacing: 6px;
+            if Desk.has-update : HomeStep {
+                heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
+                description: Desk.tx("Open Settings to review the version and source.", "Open Settings to review the version and source.", "前往設定查看版本與來源。", "前往設定查看版本與來源。", "前往设置查看版本和来源。");
+                button-caption: Desk.tx("Review in Settings", "Review in Settings", "前往設定查看", "前往設定查看", "前往设置查看");
+                destination: "6";
+            }
+            if !Desk.has-update: Text {
+                text: Desk.tx("No update reported", "No update reported", "尚未回報更新", "尚未回報更新", "尚未报告更新");
+                color: Desk.muted-ink; wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component HomeLayoutEditor inherits Rectangle {
+    background: Desk.surface-panel;
+    border-width: 1px; border-color: Desk.border-ink; border-radius: 6px;
+    preferred-height: editor.preferred-height + 24px;
+    editor := VerticalLayout {
+        x: 12px; y: 12px; width: parent.width - 24px;
+        height: self.preferred-height; spacing: 8px;
+        Text {
+            text: Desk.tx("Preview changes before saving", "Preview changes before saving", "儲存前預覽變更", "儲存前預覽變更", "保存前预览更改");
+            color: Desk.ink; wrap: word-wrap;
+        }
+        for widget in HomeLayoutState.order: DeskButton {
+            caption: HomeLayoutState.widget-name(widget) + (HomeLayoutState.items-visible[widget] ? " · " + Desk.tx("On", "On", "開", "開", "开") : " · " + Desk.tx("Off", "Off", "關", "關", "关"));
+            selected: HomeLayoutState.selected == widget;
+            activated => { HomeLayoutState.selected = widget; }
+        }
+        if HomeLayoutState.selected >= 0 && HomeLayoutState.selected < 4: VerticalLayout {
+            spacing: 4px;
+            Text {
+                text: HomeLayoutState.widget-name(HomeLayoutState.selected);
+                color: Desk.accent-ink; font-weight: 600; wrap: word-wrap;
+            }
+            DeskButton {
+                caption: HomeLayoutState.items-visible[HomeLayoutState.selected] ? Desk.tx("Hide widget", "Hide widget", "隱藏小工具", "隱藏小工具", "隐藏小工具") : Desk.tx("Show widget", "Show widget", "顯示小工具", "顯示小工具", "显示小工具");
+                activated => { Desk.action("prefs-home-toggle", "\{HomeLayoutState.selected}"); }
+            }
+            for size in 3: DeskButton {
+                caption: size == 0 ? Desk.tx("Compact", "Compact", "精簡", "精簡", "精简") : size == 1 ? Desk.tx("Standard", "Standard", "標準", "標準", "标准") : Desk.tx("Expanded", "Expanded", "展開", "展開", "展开");
+                selected: HomeLayoutState.sizes[HomeLayoutState.selected] == size;
+                activated => { Desk.action("prefs-home-size", "\{HomeLayoutState.selected}:\{size}"); }
+            }
+            for widget[index] in HomeLayoutState.order: HorizontalLayout {
+                spacing: 4px;
+                visible: widget == HomeLayoutState.selected;
+                if widget == HomeLayoutState.selected: DeskButton {
+                    caption: Desk.tx("Move up", "Move up", "上移", "上移", "上移");
+                    enabled: index > 0;
+                    activated => { Desk.action("prefs-home-move", "\{widget}:-1"); }
+                }
+                if widget == HomeLayoutState.selected: DeskButton {
+                    caption: Desk.tx("Move down", "Move down", "下移", "下移", "下移");
+                    enabled: index < 3;
+                    activated => { Desk.action("prefs-home-move", "\{widget}:1"); }
+                }
+            }
+        }
+        DeskButton { caption: Desk.tx("Restore default layout", "Restore default layout", "還原預設佈局", "還原預設佈局", "恢复默认布局"); activated => { Desk.action("prefs-home-reset", ""); } }
+        DeskButton { caption: Desk.tx("Save layout", "Save layout", "儲存佈局", "儲存佈局", "保存布局"); primary: true; activated => { Desk.action("prefs-home-save", ""); } }
+        DeskButton { caption: Desk.tx("Cancel editing", "Cancel editing", "取消編輯", "取消編輯", "取消编辑"); activated => { Desk.action("prefs-home-cancel", ""); } }
+        Text {
+            text: HomeLayoutState.storage-enabled ? Desk.tx("Changes are saved locally when you save the layout.", "Changes are saved locally when you save the layout.", "儲存佈局時會寫入本機。", "儲存佈局時會寫入本機。", "保存布局时会写入本地。") : Desk.tx("Layout changes last this session. Enable local saving in Settings to keep them after restart.", "Layout changes last this session. Enable local saving in Settings to keep them after restart.", "佈局變更僅在本次工作階段有效。請在設定啟用本機儲存以便重啟後保留。", "佈局變更僅在本次工作階段有效。請在設定啟用本機儲存以便重啟後保留。", "布局更改仅在本次会话有效。请在设置中启用本地保存以便重启后保留。");
+            color: Desk.muted-ink; wrap: word-wrap;
+        }
+        if HomeLayoutState.error: Text {
+            text: Desk.tx("The layout could not be saved. Your previous layout is preserved.", "The layout could not be saved. Your previous layout is preserved.", "無法儲存佈局。先前佈局已保留。", "無法儲存佈局。先前佈局已保留。", "无法保存布局。先前布局已保留。");
+            color: Desk.warning-ink; wrap: word-wrap;
+        }
+    }
+}
+
+export component HomePage inherits Rectangle {
+    background: Desk.surface;
     property <bool> onboarding-home-ready: Desk.page == 0 && !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
     changed onboarding-home-ready => {
         if (!root.onboarding-home-ready) { Desk.report-onboarding-focus(1, false); }
     }
     preferred-height: content.preferred-height + 24px;
-    // OpenAI-Codex_HomeFitAK: Tighten only narrow home spacing to keep the guide visible.
     content := VerticalLayout {
-        x: 12px;
-        y: root.width < 900px ? 8px : 12px;
-        width: parent.width - 24px;
-        height: self.preferred-height;
+        x: 12px; y: root.width < 900px ? 8px : 12px;
+        width: parent.width - 24px; height: self.preferred-height;
         spacing: root.width < 900px ? 3px : 8px;
         Text {
-            text: Desk.tx("Quick start · about 5 minutes", "Quick start · about 5 minutes", "快速體驗 · 約五分鐘", "快速體驗 · 約五分鐘", "快速体验 · 约五分钟");
-            color: #eef5fa;
-            font-size: 23px;
-            font-weight: 700;
-            wrap: word-wrap;
+            text: Desk.tx("Home", "Home", "首頁", "首頁", "首页");
+            color: Desk.ink; font-size: 26px * Desk.ui-scale / 100;
+            font-weight: 700; wrap: word-wrap;
         }
-        Text {
-            text: Desk.tx("Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch learns locally from your input. Other windows stay untouched.", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本機學習你的操作，不會控制其他視窗。", "Signal Catch 在本地学习你的操作，不会控制其他窗口。");
-            color: #a8bbc5;
-            font-size: 16px;
-            wrap: word-wrap;
+        if !HomeLayoutState.editing: DeskButton {
+            caption: Desk.tx("Edit home", "Edit home", "編輯首頁", "編輯首頁", "编辑首页");
+            activated => { Desk.action("prefs-home-begin", ""); }
         }
-        // OpenAI-Codex_HomeFitAQ: Keep the sample and model notice above the steps.
-        if Desk.samples > 0 : Text {
-            text: Desk.trained ? Desk.tx("The first valid input replaces samples. Imitate uses the current model until you train.", "The first valid input replaces samples. Imitate uses the current model until you train.", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一輪的首次有效輸入才會取代樣本。再次訓練前，模仿仍使用現有模型。", "新一轮的首次有效输入才会替换样本。再次训练前，模仿仍使用现有模型。") : Desk.tx("Only the first valid input replaces samples. Train updates the model.", "Only the first valid input replaces samples. Train updates the model.", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效輸入才取代樣本。訓練後才更新模型。", "首次有效输入才替换样本。训练后才更新模型。");
-            color: #ffce8d;
-            font-size: 14px;
-            wrap: word-wrap;
+        if HomeLayoutState.editing: HomeLayoutEditor { }
+        GuidanceCard { }
+        for widget in HomeLayoutState.order: HomeWidget {
+            widget-id: widget;
+            card-size: HomeLayoutState.sizes[widget];
+            shown: HomeLayoutState.items-visible[widget];
         }
-        HomeStep {
-            onboarding-id: 1;
-            heading: Desk.tx("1 · Teach", "1 · Teach", "1 · 示範教學", "1 · 示範教學", "1 · 示范教学");
-            description: root.keyboard-selected
-                ? Desk.tx("Start in Teach. Alternate Left and Right, then Stop.", "Start in Teach. Alternate Left and Right, then Stop.", "在示範頁開始，輪流按左右鍵，再停止。", "在示範頁開始，輪流按左右鍵，再停止。", "在示范页开始，轮流按左右键，再停止。")
-                : Desk.selected-devices == 0
-                    ? Desk.tx("In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "In Input devices, choose Keyboard or another device. Start, demonstrate, then Stop.", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在「輸入裝置」選鍵盤或其他裝置。開始示範後再停止。", "在“输入设备”选键盘或其他设备。开始示范后再停止。")
-                    : Desk.tx("Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "Use your selected devices, or add Keyboard in Input devices. Start, demonstrate, then Stop.", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已選裝置，或在「輸入裝置」加入鍵盤。開始示範後再停止。", "使用已选设备，或在“输入设备”加入键盘。开始示范后再停止。");
-            button-caption: Desk.tx("Open Teach", "Open Teach", "開啟示範教學", "開啟示範教學", "打开示范教学");
-            destination: "2";
-            available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
-            primary: !Desk.trained && !Desk.training-ready;
-        }
-        HomeStep {
-            heading: Desk.tx("2 · Train and imitate", "2 · Train and imitate", "2 · 訓練與模仿", "2 · 訓練與模仿", "2 · 训练与模仿");
-            description: Desk.paused
-                ? Desk.tx("Paused · Resume or stop on the active page.", "Paused · Resume or stop on the active page.", "已暫停 · 請在目前頁面繼續或停止。", "已暫停 · 請在目前頁面繼續或停止。", "已暂停 · 请在当前页面继续或停止。")
-                : Desk.running
-                    ? (Desk.teach-pending
-                        ? Desk.tx("Waiting for first input · Previous samples remain for now.", "Waiting for first input · Previous samples remain for now.", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次輸入 · 暫時保留上輪樣本。", "等待首次输入 · 暂时保留上轮样本。")
-                        : Desk.tx("Running · Stop on the active page when ready.", "Running · Stop on the active page when ready.", "進行中 · 準備好後在目前頁面停止。", "進行中 · 準備好後在目前頁面停止。", "进行中 · 准备好后在当前页面停止。"))
-                    : Desk.busy
-                        ? Desk.tx("Working · Please wait.", "Working · Please wait.", "處理中 · 請稍候。", "處理中 · 請稍候。", "处理中 · 请稍候。")
-                        : Desk.trained && Desk.training-ready
-                            ? Desk.tx("Open Imitate for the model, or review samples in Teach before training again.", "Open Imitate for the model, or review samples in Teach before training again.", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "開啟模仿使用模型，或到示範頁檢視樣本後再訓練。", "打开模仿使用模型，或到示范页查看样本后再训练。")
-                            : Desk.trained && Desk.samples == 0
-                                ? Desk.tx("Model ready · Open Imitate, then select Start imitation.", "Model ready · Open Imitate, then select Start imitation.", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就緒 · 開啟模仿後按開始模仿。", "模型已就绪 · 打开模仿后按开始模仿。")
-                                : Desk.training-ready
-                                    ? Desk.tx("Samples ready · Select Train in Teach, then open Imitate.", "Samples ready · Select Train in Teach, then open Imitate.", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "樣本已就緒 · 在示範頁按訓練，再開啟模仿。", "样本已就绪 · 在示范页按训练，再打开模仿。")
-                                    : Desk.samples-need-variety
-                                        ? Desk.tx("Samples: \{Desk.samples} · Try two inputs or values in a new round.", "Samples: \{Desk.samples} · Try two inputs or values in a new round.", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "樣本：\{Desk.samples} · 請再示範兩種不同輸入或數值。", "样本：\{Desk.samples} · 请再示范两种不同输入或数值。")
-                                        : Desk.samples >= 12
-                                            ? Desk.tx("Samples: \{Desk.samples} · Check readiness in Teach before training.", "Samples: \{Desk.samples} · Check readiness in Teach before training.", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "樣本：\{Desk.samples} · 請到示範頁查看訓練條件。", "样本：\{Desk.samples} · 请到示范页查看训练条件。")
-                                            : Desk.tx("Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "Samples: \{Desk.samples} · Collect at least 12, then Stop and Train.", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "樣本：\{Desk.samples} · 至少收集 12 筆，再停止並訓練。", "样本：\{Desk.samples} · 至少收集 12 个，再停止并训练。");
-            // OpenAI-Codex_OnboardingAP: Opening Teach never starts a new round.
-            button-caption: Desk.samples-need-variety && !Desk.training-ready
-                ? Desk.tx("Open Teach for a new round", "Open Teach for a new round", "開啟示範準備新一輪", "開啟示範準備新一輪", "打开示范准备新一轮")
-                : Desk.trained && (Desk.training-ready || Desk.samples == 0)
-                ? Desk.tx("Open Imitate", "Open Imitate", "開啟模仿", "開啟模仿", "打开模仿")
-                : Desk.training-ready
-                    ? Desk.tx("Open Teach to train", "Open Teach to train", "開啟示範以訓練", "開啟示範以訓練", "打开示范以训练")
-                    : Desk.samples > 0
-                        ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本")
-                        : Desk.tx("Prepare training", "Prepare training", "準備訓練", "準備訓練", "准备训练");
-            destination: Desk.samples-need-variety && !Desk.training-ready ? "2" :
-                (Desk.trained && (Desk.training-ready || Desk.samples == 0) ? "3" : "2");
-            // OpenAI-Codex_HomeModelAX: Opening the existing model never starts imitation.
-            secondary-caption: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety)
-                ? Desk.tx("Use existing model", "Use existing model", "使用現有模型", "使用現有模型", "使用现有模型")
-                : Desk.trained && Desk.training-ready
-                    ? Desk.tx("Review samples", "Review samples", "檢視樣本", "檢視樣本", "查看样本") : "";
-            secondary-destination: Desk.trained && !Desk.training-ready && Desk.samples > 0 && (Desk.samples < 12 || Desk.samples-need-variety) ? "3" : "2";
-            available: !Desk.running && !Desk.paused && !Desk.busy && !Desk.confirming;
-            primary: Desk.training-ready || Desk.trained;
-        }
-        HomeStep {
-            heading: Desk.tx("3 · Export ZIP after training", "3 · Export ZIP after training", "3 · 訓練後匯出 ZIP", "3 · 訓練後匯出 ZIP", "3 · 训练后导出 ZIP");
-            description: Desk.tx("Learning data → Files → Export ZIP. Confirm a new path.", "Learning data → Files → Export ZIP. Confirm a new path.", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "學習資料 → 檔案 → 匯出 ZIP。輸入新路徑並確認。", "学习数据 → 文件 → 导出 ZIP。输入新路径并确认。");
-            button-caption: Desk.tx("Open Learning data", "Open Learning data", "開啟學習資料", "開啟學習資料", "打开学习数据");
-            destination: "5";
-        }
-        if !Desk.trained : Text {
-            // OpenAI-Codex_ZipSurfaceAI: Adoption follows the file summary.
-            text: Desk.tx("Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "Open Learning data → Files → Load ZIP. Review the file summary before choosing an available base model.", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "到「學習資料 → 檔案 → 載入 ZIP」。檢視檔案摘要後，再選擇是否採用可用的基礎模型。", "打开“学习数据 → 文件 → 加载 ZIP”。查看文件摘要后，再选择是否采用可用的基础模型。");
-            color: #a8bbc5;
-            font-size: 14px;
-            wrap: word-wrap;
-        }
-        if Desk.has-update : HomeStep {
-            heading: Desk.tx("Update available", "Update available", "有新版", "有新版", "有新版本");
-            description: Desk.tx("Open Settings to review the version and source.", "Open Settings to review the version and source.", "前往設定查看版本與來源。", "前往設定查看版本與來源。", "前往设置查看版本和来源。");
-            button-caption: Desk.tx("Review in Settings", "Review in Settings", "前往設定查看", "前往設定查看", "前往设置查看");
-            destination: "6";
-        }
-        Rectangle { height: 1px; background: #26323b; }
+        Rectangle { height: 1px; background: Desk.border-ink; }
         Text {
             text: Desk.tx("For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "For other windows, review capture permissions in Game Monitor. Opening it grants no access.", "如需其他視窗，請在遊戲監察檢視擷取權限。開啟頁面不會授權。", "如需其他視窗，請在遊戲監控檢視擷取權限。開啟頁面不會授權。", "如需其他窗口，请在游戏监控查看采集权限。打开页面不会授权。");
-            color: #a8bbc5;
-            font-size: 14px;
+            color: Desk.muted-ink;
+            font-size: 14px * Desk.ui-scale / 100;
             wrap: word-wrap;
         }
         DeskButton {
@@ -278,7 +424,7 @@ export component HomePage inherits Rectangle {
         }
         if Desk.details : Text {
             text: Desk.info;
-            color: #a8bbc5;
+            color: Desk.muted-ink;
             wrap: word-wrap;
         }
     }

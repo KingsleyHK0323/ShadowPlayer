@@ -21,7 +21,23 @@
 //! OpenAI-Codex_BatchShell52
 //! OpenAI-Codex_NeutralPauseAQ
 //! OpenAI-Codex_PenCanvasX
+//! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_SourceCode01_Runtime
 
+#[path = "v3_library.rs"]
+mod v3_library;
+#[path = "v3_evaluation.rs"]
+mod v3_evaluation;
+#[path = "v3_panels.rs"]
+mod v3_panels;
+#[path = "v3_data.rs"]
+mod v3_data;
+#[path = "v3_preferences.rs"]
+mod v3_preferences;
+#[path = "v3_runtime.rs"]
+pub(crate) mod v3_runtime;
+#[path = "v3_guidance.rs"]
+mod v3_guidance;
 #[path = "canvas_input.rs"]
 mod canvas_input;
 #[cfg(target_os = "linux")]
@@ -42,6 +58,24 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 struct Shell {
+    guidance: v3_guidance::GuidanceController,
+    panels: v3_panels::PanelController,
+    data_centre: v3_data::DataController,
+    preferences: v3_preferences::PreferencesController,
+    runtime: Option<v3_runtime::RuntimeBus>,
+    runtime_generation: Option<u64>,
+    runtime_failed: bool,
+    runtime_busy: bool,
+    stop_publish_pending: bool,
+    revocation_pending_queue_clear: bool,
+    was_consented: bool,
+    library: v3_library::LibraryController,
+    evaluation: v3_evaluation::EvaluationController,
+    // The last reconciled, confirmed game identity. Never derive it from a name.
+    game_key: String,
+    // Preserve each stopped workspace in its own context during this session.
+    contexts: std::collections::HashMap<String, (Practice, Workspace)>,
+    library_review: Option<&'static str>,
     practice: Practice,
     workspace: Workspace,
     monitor: Monitor,
@@ -128,6 +162,84 @@ fn reset_prompt(pending: Option<&(String, String)>) -> bool {
 
 fn confirmation_cancel_preempts(confirming: bool, op: &str, value: &str) -> bool {
     confirming && op == "confirm" && value == "no"
+}
+
+// Opening a review or cancelling it does not change the current game.
+fn changes_game(op: &str, review: Option<&str>) -> bool {
+    op == "lib-revoke" || (op == "lib-confirm" && matches!(review, Some("lib-select" | "lib-load")))
+}
+
+fn preferences_route(op: &str, page: i32) -> bool {
+    if op.starts_with("prefs-home-") { page == 0 }
+    else { op.starts_with("prefs-") && page == 6 }
+}
+
+// The source identity remains part of every live authorization. Only the
+// immutable game portion is used to retain data across entries for one game.
+fn game_identity(key: &str) -> Option<&str> {
+    let (game, source) = key.rsplit_once(".s")?;
+    let hex = game.strip_prefix("g1.")?;
+    if key.len() > 64 || hex.len() != 32
+        || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || source.is_empty() || source.starts_with('0')
+        || !source.bytes().all(|b| b.is_ascii_digit())
+        || source.parse::<u32>().ok().filter(|n| *n != 0).is_none()
+    {
+        return None;
+    }
+    Some(game)
+}
+
+fn emergency_allows(op: &str, value: &str, pending_exit: bool) -> bool {
+    matches!(op, "exit" | "decline") || (op == "unlock-emergency" && value.is_empty())
+        || (op == "confirm" && pending_exit)
+}
+
+#[cfg(test)]
+mod runtime_context_tests {
+    use super::{changes_game, emergency_allows, game_identity, preferences_route};
+
+    #[test]
+    fn preferences_are_routed_only_to_their_own_page() {
+        for page in 0..=10 {
+            assert_eq!(preferences_route("prefs-home-save", page), page == 0);
+            assert_eq!(preferences_route("prefs-home-cancel", page), page == 0);
+            assert_eq!(preferences_route("prefs-category", page), page == 6);
+            assert!(!preferences_route("page", page));
+        }
+    }
+
+    #[test]
+    fn game_identity_requires_canonical_source() {
+        let game = "g1.0123456789abcdef0123456789abcdef";
+        assert_eq!(game_identity(&format!("{game}.s1")), Some(game));
+        assert_eq!(game_identity(&format!("{game}.s4294967295")), Some(game));
+        for suffix in ["", ".s0", ".s01", ".s4294967296", ".s-1", ".s1x"] {
+            assert!(game_identity(&format!("{game}{suffix}")).is_none());
+        }
+        assert!(game_identity("g1.0123456789ABCDEF0123456789abcdef.s1").is_none());
+    }
+
+    #[test]
+    fn reviews_do_not_stop_work_until_confirmed() {
+        assert!(!changes_game("lib-select", None));
+        assert!(!changes_game("lib-cancel", Some("lib-select")));
+        assert!(!changes_game("lib-confirm", Some("lib-save")));
+        assert!(changes_game("lib-confirm", Some("lib-select")));
+        assert!(changes_game("lib-confirm", Some("lib-load")));
+        assert!(changes_game("lib-revoke", None));
+    }
+
+    #[test]
+    fn emergency_allows_only_unlock_and_exit_flow() {
+        assert!(emergency_allows("exit", "", false));
+        assert!(emergency_allows("confirm", "yes", true));
+        assert!(emergency_allows("unlock-emergency", "", false));
+        assert!(!emergency_allows("confirm", "yes", false));
+        assert!(!emergency_allows("teach", "", false));
+        assert!(!emergency_allows("eval-resume", "", false));
+        assert!(!emergency_allows("unlock-emergency", "unexpected", false));
+    }
 }
 
 // A pending local profile recheck never consumes or queues a positive answer.
@@ -284,6 +396,22 @@ fn direction(value: &str) -> Option<i32> {
 impl Shell {
     fn new(smoke: bool) -> Self {
         Self {
+            guidance: Default::default(),
+            panels: Default::default(),
+            data_centre: Default::default(),
+            preferences: Default::default(),
+            runtime: None,
+            runtime_generation: None,
+            runtime_failed: false,
+            runtime_busy: false,
+            stop_publish_pending: false,
+            revocation_pending_queue_clear: false,
+            was_consented: false,
+            library: Default::default(),
+            evaluation: Default::default(),
+            game_key: String::new(),
+            contexts: Default::default(),
+            library_review: None,
             practice: Practice::default(),
             workspace: Workspace::default(),
             monitor: Monitor::default(),
@@ -329,7 +457,10 @@ impl Shell {
             desk.set_consented(true);
         } else {
             self.profile.init(ui);
+            self.preferences.sync(ui);
+            self.guidance.sync(ui);
         }
+        self.was_consented = desk.get_consented();
         self.sync_practice(ui);
         self.update_busy(ui);
     }
@@ -561,6 +692,13 @@ impl Shell {
     }
 
     fn apply_canvas_effect(&mut self, ui: &DeskWindow) {
+        if (self.canvas_effect.get() != PointerEffect::None || self.pointer_conflict_pending.get())
+            && self.check_runtime(ui)
+        {
+            self.canvas_effect.set(PointerEffect::None);
+            self.pointer_conflict_pending.set(false);
+            return;
+        }
         let desk = ui.global::<Desk>();
         let view = self.practice.snapshot();
         let active = canvas_active(desk.get_page(), view.running, view.paused,
@@ -686,7 +824,228 @@ impl Shell {
         if !self.smoke {
             self.workspace.stop(ui);
             self.profile.stop(ui);
+            self.stop_extensions(ui);
         }
+        self.update_busy(ui);
+    }
+
+    fn stop_extensions(&mut self, ui: &DeskWindow) {
+        self.guidance.stop(ui);
+        self.panels.stop(ui);
+        self.data_centre.stop(ui);
+        self.preferences.stop(ui);
+    }
+
+    fn sync_extensions(&mut self, ui: &DeskWindow) {
+        self.guidance.sync(ui);
+        self.panels.sync(ui);
+        self.data_centre.sync(ui);
+        self.preferences.sync(ui);
+    }
+
+    fn bind_runtime(&mut self) -> Result<(), v3_runtime::RuntimeError> {
+        let bus = v3_runtime::RuntimeBus::open()?;
+        let generation = bus.generation()?;
+        self.runtime = Some(bus);
+        self.runtime_generation = Some(generation);
+        self.runtime_busy = false;
+        self.runtime_failed = false;
+        Ok(())
+    }
+
+    fn stop_for_runtime_failure(&mut self, ui: &DeskWindow) {
+        if ui.global::<Desk>().get_emergency() { return; }
+        self.emergency_stop_from(ui, false);
+        say(ui, "The stop channel could not be verified. Emergency stop is active until you unlock and verify it again.",
+            "The stop channel could not be verified. Emergency stop is active until you unlock and verify it again.",
+            "無法核實停止通道。緊急停止持續生效，直至解除鎖定並重新核實。",
+            "無法核實停止通道。緊急停止持續生效，直到解除鎖定並重新核實。",
+            "无法核实停止通道。紧急停止持续生效，直至解锁并重新核实。");
+    }
+
+    fn check_runtime(&mut self, ui: &DeskWindow) -> bool {
+        if self.smoke { return false; }
+        let consented = ui.global::<Desk>().get_consented();
+        if !self.was_consented && consented {
+            self.preferences.sync(ui);
+            self.guidance.sync(ui);
+        }
+        if self.was_consented && !consented {
+            self.library_review = None;
+            self.library.revoke(ui);
+            self.stop_activity(ui);
+            if !self.smoke { self.monitor.revoke_context(ui); }
+            self.evaluation.stop(ui);
+        }
+        self.was_consented = consented;
+        // Do not create runtime files before consent. An explicit stop may bind separately.
+        if !consented && self.runtime.is_none() {
+            self.runtime_busy = false;
+            return false;
+        }
+        // An invalid channel stays latched until an explicit unlock rebinds it.
+        if self.runtime_failed {
+            if consented && !ui.global::<Desk>().get_emergency() {
+                self.stop_for_runtime_failure(ui);
+                return true;
+            }
+            return false;
+        }
+        if self.runtime.is_none() {
+            if let Err(error) = self.bind_runtime() {
+                self.runtime_busy = error == v3_runtime::RuntimeError::Busy;
+                self.runtime_failed = !self.runtime_busy;
+                if self.runtime_failed && consented && !ui.global::<Desk>().get_emergency() {
+                    self.stop_for_runtime_failure(ui);
+                }
+                return true;
+            }
+        }
+        let Some(bus) = self.runtime.as_ref() else { return true; };
+        match bus.generation() {
+            Ok(generation) => {
+                self.runtime_busy = false;
+                if self.runtime_generation.is_some_and(|old| generation < old) {
+                    self.runtime_failed = true;
+                    self.runtime = None;
+                    self.stop_for_runtime_failure(ui);
+                    return true;
+                }
+                let changed = self.runtime_generation.is_some_and(|old| old != generation);
+                self.runtime_generation = Some(generation);
+                if changed && !ui.global::<Desk>().get_emergency() {
+                    self.emergency_stop_from(ui, false);
+                }
+                changed
+            }
+            Err(v3_runtime::RuntimeError::Busy) => {
+                // A writer is active. Refuse new work for this turn and retry.
+                self.runtime_busy = true;
+                let view = self.practice.snapshot();
+                if view.running && !view.paused {
+                    self.pause_input_state();
+                    if !self.smoke { self.devices.stop(ui); }
+                    self.sync_practice(ui);
+                }
+                true
+            }
+            Err(_) => {
+                // Losing the stop channel invalidates active interactive ownership.
+                self.runtime = None;
+                self.runtime_busy = false;
+                self.runtime_failed = true;
+                self.stop_for_runtime_failure(ui);
+                true
+            }
+        }
+    }
+
+    // Revoke interactive capabilities before accepting any further action.
+    // Submitted storage writes retain their owner and must drain normally.
+    fn emergency_stop(&mut self, ui: &DeskWindow) {
+        self.emergency_stop_from(ui, true);
+    }
+
+    fn emergency_stop_from(&mut self, ui: &DeskWindow, publish: bool) {
+        let desk = ui.global::<Desk>();
+        desk.set_emergency(true);
+        self.revocation_pending_queue_clear = true;
+        self.library_review = None;
+        self.library.revoke(ui);
+        self.cancel_pending_prompt(ui);
+        self.stop_interaction(ui, true);
+        if !self.smoke {
+            self.monitor.revoke_context(ui);
+            self.workspace.stop(ui);
+            self.profile.stop(ui);
+            self.stop_extensions(ui);
+        }
+        self.evaluation.stop(ui);
+        self.update_busy(ui);
+        say(ui, "Emergency stop is active. Unlock before starting any task again.",
+            "Emergency stop is active. Unlock before starting any task again.",
+            "緊急停止已啟用。解除鎖定後須逐項重新啟動。",
+            "緊急停止已啟用。解除鎖定後須逐項重新啟動。",
+            "紧急停止已启用。解锁后须逐项重新启动。");
+        if publish && !self.smoke {
+            self.stop_publish_pending = true;
+            self.publish_stop(ui);
+        }
+    }
+
+    fn publish_stop(&mut self, ui: &DeskWindow) {
+        let result = if self.runtime.is_none() { self.bind_runtime() } else { Ok(()) }
+            .and_then(|_| self.runtime.as_ref().ok_or(v3_runtime::RuntimeError::Unavailable))
+            .and_then(|bus| bus.request_stop());
+        match result {
+            Ok(()) => {
+                self.stop_publish_pending = false;
+                if let Some(generation) = self.runtime.as_ref().and_then(|bus| bus.generation().ok()) {
+                    self.runtime_generation = Some(generation);
+                }
+            }
+            Err(v3_runtime::RuntimeError::Busy) => {
+                // Retry the stop notification without granting any new authority.
+                say(ui, "Local stop is active. The channel is busy; notification will be retried.",
+                    "Local stop is active. The channel is busy; notification will be retried.",
+                    "本機已停止。通道暫忙，將重試通知其他實例。", "本機已停止。通道暫忙，將重試通知其他實例。",
+                    "本机已停止。通道暂忙，将重试通知其他实例。");
+            }
+            Err(_) => {
+                self.stop_publish_pending = false;
+                say(ui, "Local emergency stop is active. Other instances could not be notified.",
+                    "Local emergency stop is active. Other instances could not be notified.",
+                    "本機緊急停止已啟用，無法通知其他實例。", "本機緊急停止已啟用，無法通知其他實例。",
+                    "本机紧急停止已启用，无法通知其他实例。");
+            }
+        }
+    }
+
+    // A game change is committed on the UI thread. Retire old work before
+    // dispatching or polling again, and keep stopped data in its own context.
+    fn reconcile_game(&mut self, ui: &DeskWindow) {
+        let desk = ui.global::<Desk>();
+        let mut key = desk.get_game_key().to_string();
+        if !key.is_empty() && game_identity(&key).is_none() {
+            self.library.revoke(ui);
+            key.clear();
+            self.emergency_stop(ui);
+        }
+        if key == self.game_key { return; }
+        if !self.smoke && self.workspace.write_pending() {
+            // An unexpected identity change cannot transfer an in-flight write.
+            if !desk.get_emergency() { self.emergency_stop(ui); }
+            desk.set_game_key("".into());
+            desk.set_game_name("".into());
+            return;
+        }
+        self.stop_interaction(ui, false);
+        if !self.smoke {
+            self.monitor.revoke_context(ui);
+            self.workspace.stop(ui);
+            self.stop_extensions(ui);
+        }
+        self.evaluation.stop(ui);
+        let old_game = game_identity(&self.game_key).unwrap_or("").to_owned();
+        let new_game = game_identity(&key).unwrap_or("").to_owned();
+        if old_game == new_game {
+            self.game_key = key;
+            self.evaluation.sync(ui);
+            if !self.smoke { self.sync_extensions(ui); }
+            return;
+        }
+        let old_practice = std::mem::take(&mut self.practice);
+        let old_workspace = std::mem::take(&mut self.workspace);
+        self.contexts.insert(old_game, (old_practice, old_workspace));
+        if let Some((practice, workspace)) = self.contexts.remove(&new_game) {
+            self.practice = practice;
+            self.workspace = workspace;
+        }
+        self.game_key = key;
+        self.evaluation.sync(ui);
+        if !self.smoke { self.sync_extensions(ui); }
+        self.training_sync.set(None);
+        self.sync_practice(ui);
         self.update_busy(ui);
     }
 
@@ -703,7 +1062,11 @@ impl Shell {
     fn shutdown(&mut self, ui: &DeskWindow) {
         self.exiting = true;
         self.exit_after_direction = false;
+        self.library_review = None;
+        self.library.revoke(ui);
         self.stop_activity(ui);
+        if !self.smoke { self.monitor.revoke_context(ui); }
+        self.evaluation.stop(ui);
         ui.global::<Desk>().set_confirming(false);
     }
 
@@ -768,6 +1131,64 @@ impl Shell {
     }
 
     fn dispatch(&mut self, ui: &DeskWindow, op: &str, value: &str) {
+        // Emergency stop bypasses confirmations and in-flight write guards.
+        if op == "emergency" && value.is_empty() {
+            self.emergency_stop(ui);
+            return;
+        }
+        if !self.smoke && op == "unlock-emergency" && value.is_empty() && self.runtime_failed {
+            if self.bind_runtime().is_err() {
+                say(ui, "The local stop channel could not be verified. Emergency lock remains active.",
+                    "The local stop channel could not be verified. Emergency lock remains active.",
+                    "無法核實本機停止通道。緊急鎖定仍然生效。", "無法核實本機停止通道。緊急鎖定仍然生效。",
+                    "无法核实本地停止通道。紧急锁定仍然生效。");
+                return;
+            }
+        }
+        if op == "unlock-emergency" && self.stop_publish_pending { return; }
+        let blocked = self.check_runtime(ui);
+        let exit_confirmation = op == "confirm"
+            && self.pending.as_ref().is_some_and(|(operation, _)| operation == "exit");
+        // Revocation and exit must remain available while the channel is busy.
+        if blocked && !(matches!(op, "exit" | "decline" | "stop" | "blur")
+            || exit_confirmation || (op == "panel-close" && matches!(value, "compact" | "compact-2" | "overlay")))
+        {
+            if self.runtime_busy && op != "eval-poll" {
+                say(ui, "The stop channel is busy. No new action was started.",
+                    "The stop channel is busy. No new action was started.",
+                    "停止通道暫忙，未啟動新操作。", "停止通道暫忙，未啟動新操作。", "停止通道暂忙，未启动新操作。");
+            }
+            return;
+        }
+        // Closing a detached panel never grants access or starts work.
+        if !self.smoke && op == "panel-close" && matches!(value, "compact" | "compact-2" | "overlay") {
+            self.panels.handle(ui, op, value);
+            return;
+        }
+        let desk = ui.global::<Desk>();
+        if desk.get_emergency() {
+            if op == "unlock-emergency" && value.is_empty() {
+                desk.set_emergency(false);
+                say(ui, "Unlocked. Start each task manually.", "Unlocked. Start each task manually.",
+                    "已解除鎖定。請逐項手動啟動任務。", "已解除鎖定。請逐項手動啟動任務。", "已解锁。请逐项手动启动任务。");
+                return;
+            }
+            // Exit and its own confirmation remain available while locked.
+            let exit_confirmation = op == "confirm"
+                && self.pending.as_ref().is_some_and(|(operation, _)| operation == "exit");
+            if !emergency_allows(op, value, exit_confirmation) { return; }
+        }
+        // Timer polling must not cancel neutral waits or consume confirmations.
+        if op == "eval-poll" {
+            if !self.smoke && value.is_empty() && desk.get_consented()
+                && !desk.get_emergency() && !desk.get_confirming() && desk.get_page() == 9
+                && desk.get_game_key().as_str() == self.game_key
+            {
+                self.evaluation.handle(ui, op, "");
+            }
+            return;
+        }
+        self.reconcile_game(ui);
         if self.exiting || self.exit_after_direction {
             return;
         }
@@ -892,6 +1313,11 @@ impl Shell {
                         self.profile.refresh(ui);
                     }
                     self.workspace.refresh_language(ui);
+                    if !self.smoke {
+                        self.library.sync(ui);
+                        self.evaluation.sync(ui);
+                        self.sync_extensions(ui);
+                    }
                 }
             }
             return;
@@ -930,7 +1356,8 @@ impl Shell {
         }
         if op == "page" {
             let Ok(page) = value.parse::<i32>() else { return };
-            if !(0..8).contains(&page) || page == desk.get_page() {
+            let page_limit = if self.smoke { 8 } else { 11 };
+            if !(0..page_limit).contains(&page) || page == desk.get_page() {
                 return;
             }
             if !self.smoke { self.monitor.cancel_direction(ui); }
@@ -942,6 +1369,13 @@ impl Shell {
                 self.workspace.handle(ui, "discard", "", true);
             }
             if desk.get_dirty() || desk.get_record_dirty() { return; }
+            if !self.smoke && desk.get_page() == 8 && self.library_review.take().is_some() {
+                self.library.handle(ui, "lib-cancel", "");
+            }
+            if !self.smoke && desk.get_page() == 0 {
+                // Leaving the home page discards the uncommitted layout draft.
+                self.preferences.stop(ui);
+            }
             self.stop_interaction(ui, false);
             if !self.smoke && desk.get_page() == 5 {
                 // Revoke unsubmitted plans before leaving the workspace.
@@ -949,15 +1383,91 @@ impl Shell {
                 self.workspace.stop(ui);
             }
             if !self.smoke {
+                if page == 0 { self.guidance.sync(ui); }
                 // Revoke update confirmation synchronously before leaving the page.
                 self.profile.page_changed(ui);
             }
             desk.set_page(page);
+            if !self.smoke {
+                if page == 8 { self.library.sync(ui); }
+                if page == 9 { self.evaluation.sync(ui); }
+                if page == 1 || page == 6 { self.panels.sync(ui); }
+                if page == 6 { self.preferences.sync(ui); }
+                if page == 10 { self.data_centre.sync(ui); }
+                self.reconcile_game(ui);
+            }
             self.sync_practice(ui);
             say(ui, "Ready.", "Ready.", "已就緒。", "已就緒。", "已就绪。");
             return;
         }
         if desk.get_confirming() {
+            return;
+        }
+        if !self.smoke && desk.get_consented() && !desk.get_emergency() {
+            if op.starts_with("guidance-") && desk.get_page() == 0 {
+                if op == "guidance-go" {
+                    if let Some(page) = self.guidance.destination(value) {
+                        self.dispatch(ui, "page", &page.to_string());
+                    }
+                } else {
+                    self.guidance.handle(ui, op, value);
+                }
+                return;
+            }
+            if matches!(op, "panel-command" | "panel-compact" | "panel-overlay")
+                && matches!(desk.get_page(), 1 | 6) {
+                self.panels.handle(ui, op, value);
+                return;
+            }
+            if op.starts_with("data-") && desk.get_page() == 10 {
+                self.data_centre.handle(ui, op, value);
+                return;
+            }
+            if preferences_route(op, desk.get_page()) {
+                self.preferences.handle(ui, op, value);
+                return;
+            }
+        }
+        if !self.smoke && op.starts_with("lib-") {
+            if desk.get_page() != 8 { return; }
+            let changing = changes_game(op, self.library_review);
+            // Opening or cancelling a review must not interrupt current work.
+            if changing && (self.workspace.write_pending() || desk.get_dirty()
+                    || desk.get_record_dirty() || desk.get_visual_dirty())
+            {
+                say(ui, "Resolve unsaved work before changing the game context.",
+                    "Resolve unsaved work before changing the game context.",
+                    "切換遊戲前請先處理未儲存的工作。", "切換遊戲前請先處理未儲存的工作。",
+                    "切换游戏前请先处理未保存的工作。");
+                return;
+            }
+            if changing {
+                self.stop_interaction(ui, false);
+                self.monitor.revoke_context(ui);
+                self.workspace.stop(ui);
+                self.evaluation.stop(ui);
+                self.stop_extensions(ui);
+            }
+            self.library.handle(ui, op, value);
+            let reviewing = ui.global::<crate::LibraryState>().get_review();
+            if !reviewing {
+                self.library_review = None;
+            } else if self.library_review.is_none() {
+                self.library_review = match op {
+                    "lib-select" => Some("lib-select"),
+                    "lib-load" => Some("lib-load"),
+                    "lib-save" => Some("lib-save"),
+                    _ => None,
+                };
+            }
+            self.reconcile_game(ui);
+            return;
+        }
+        if !self.smoke && op.starts_with("eval-") {
+            // Legacy Practice rows have no verified Signal Catch game identity.
+            // An empty value lets the controller explain the manual import path.
+            let value = if op == "eval-import-practice" { "" } else { value };
+            if desk.get_page() == 9 { self.evaluation.handle(ui, op, value); }
             return;
         }
         match op {
@@ -1141,6 +1651,10 @@ impl Shell {
             return;
         }
         if let Some(rows) = self.workspace.take_model() {
+            if ui.global::<Desk>().get_emergency() {
+                self.workspace.reject_model();
+                return;
+            }
             if self.practice.install_model(&rows) {
                 self.workspace.sync_model(rows);
                 self.sync_practice(ui);
@@ -1153,6 +1667,9 @@ impl Shell {
     }
 
     fn tick(&mut self, ui: &DeskWindow) -> bool {
+        if self.stop_publish_pending { self.publish_stop(ui); }
+        self.check_runtime(ui);
+        self.reconcile_game(ui);
         if self.exit_after_direction {
             self.monitor.tick(ui);
             if !self.monitor.direction_pending() {
@@ -1168,6 +1685,12 @@ impl Shell {
             } else {
                 return true;
             }
+        }
+        if self.runtime_busy {
+            // Drain submitted writes and paired releases without advancing other work.
+            if !self.smoke && self.workspace.write_pending() { self.workspace.tick(ui); }
+            if !self.smoke && self.monitor.direction_pending() { self.monitor.tick(ui); }
+            return true;
         }
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_millis().min(250) as u64;
@@ -1199,7 +1722,7 @@ impl Shell {
                     self.workspace.cancel_zip_prompt(&path);
                 }
             }
-            self.profile.tick(ui);
+            if !desk.get_emergency() { self.profile.tick(ui); }
             // OpenAI-Codex_ResetUiAS: An expired reset prompt cannot consume another answer.
             if reset_prompt(self.pending.as_ref()) && !self.profile.ready {
                 self.pending = None;
@@ -1301,6 +1824,7 @@ impl Shell {
             self.sync_practice(ui);
         }
         self.update_busy(ui);
+        if !self.smoke { self.panels.sync(ui); }
         self.needs_timer(ui)
     }
 
@@ -1330,6 +1854,11 @@ fn discard_queued_teach_controls(actions: &Actions) {
 // Queue actions emitted by property changes until the current transition ends.
 fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
     loop {
+        if shell.revocation_pending_queue_clear {
+            shell.revocation_pending_queue_clear = false;
+            actions.borrow_mut().retain(|(op, _)| matches!(op.as_str(),
+                "emergency" | "exit" | "decline" | "stop" | "blur" | "panel-close"));
+        }
         let next = actions.borrow_mut().pop_front();
         let Some((op, value)) = next else {
             let before = shell.practice.snapshot();
@@ -1341,7 +1870,7 @@ fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
             if actions.borrow().is_empty() { break; }
             continue;
         };
-        if op == "stop" || op == "blur" {
+        if op == "emergency" || op == "stop" || op == "blur" {
             // Preserve a valid revocation while dropping stale confirmations.
             actions.borrow_mut().retain(|(op, value)| is_settings_revocation(ui, op, value));
         } else {
@@ -1358,6 +1887,7 @@ fn drain_actions(shell: &mut Shell, ui: &DeskWindow, actions: &Actions) {
         if op != "pointer" {
             let before = shell.practice.snapshot();
             shell.dispatch(ui, &op, &value);
+            if !shell.smoke { shell.panels.sync(ui); }
             let after = shell.practice.snapshot();
             if (before.running, before.paused) != (after.running, after.paused) {
                 // Input queued before a pause or resume cannot authorize a new hold.
@@ -1393,7 +1923,13 @@ fn select_delay(active: Option<u64>, idle: Option<u64>) -> Option<u64> {
 
 fn next_delay_ms(shell: &Shell, ui: &DeskWindow) -> Option<u64> {
     let active = shell.needs_timer(ui).then(|| poll_ms(shell, ui));
-    let idle = if !shell.smoke && active.is_none() { shell.profile.idle_delay_ms() } else { None };
+    let idle = if !shell.smoke && active.is_none() {
+        let profile = shell.profile.idle_delay_ms();
+        if shell.runtime.is_some() || shell.stop_publish_pending
+            || (ui.global::<Desk>().get_consented() && !ui.global::<Desk>().get_emergency()) {
+            Some(profile.map_or(250, |n| n.min(250)))
+        } else { profile }
+    } else { None };
     select_delay(active, idle)
 }
 
@@ -1502,6 +2038,10 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
         ui.global::<Desk>().on_action(move |op, value| {
             if let Some(ui) = weak_ui.upgrade() {
                 let event = (op.to_string(), value.to_string());
+                // A reentrant stop must never displace an already queued emergency.
+                if event.0 != "emergency" && actions.borrow().iter().any(|(op, _)| op == "emergency") {
+                    return;
+                }
                 if event.0 == "pointer" {
                     // Stop signals can revoke immediately, including during a reentrant callback.
                     let desk = ui.global::<Desk>();
@@ -1541,7 +2081,13 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                     }
                     return;
                 }
-                if event.0 == "stop" || event.0 == "blur" {
+                if event.0 == "emergency" {
+                    #[cfg(target_os = "linux")]
+                    pen_probe.borrow_mut().revoke();
+                    let mut queue = actions.borrow_mut();
+                    queue.clear();
+                    queue.push_front(event);
+                } else if event.0 == "stop" || event.0 == "blur" {
                     #[cfg(target_os = "linux")]
                     pen_probe.borrow_mut().revoke();
                     let mut queue = actions.borrow_mut();
@@ -1606,10 +2152,12 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
             } else if let winit::event::WindowEvent::DroppedFile(path) = event {
                 if let Some(ui) = weak_ui.upgrade() {
                     let desk = ui.global::<Desk>();
-                    if window_focused.get() && desk.get_page() == 5 && !desk.get_confirming()
+                    if window_focused.get() && desk.get_consented() && !desk.get_emergency()
+                        && desk.get_page() == 5 && !desk.get_confirming()
                         && actions.try_borrow().is_ok_and(|q| q.is_empty()) {
                         if let Ok(mut shell) = state.try_borrow_mut() {
-                            if !shell.smoke && !shell.exiting && !shell.exit_after_direction
+                            if !shell.smoke && !shell.check_runtime(&ui)
+                                && !shell.exiting && !shell.exit_after_direction
                                 && shell.pending.is_none() {
                                 if shell.workspace.append_video_drop(&ui, path) {
                                     // Use the existing draft notification; do not enqueue a file operation.

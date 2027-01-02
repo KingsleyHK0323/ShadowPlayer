@@ -1,6 +1,7 @@
 """Verify a complete, bounded ShadowPlayer GitHub Pages artifact."""
 
 # Modified by: OpenAI-Codex_verify_pages45
+# Modified by: OpenAI-Codex_GitHubREPOManager02
 
 from __future__ import annotations
 
@@ -372,6 +373,17 @@ def _verify_inventory(
         if info.st_size < 0 or info.st_size > EXTRA_FILE_LIMITS[path]:
             raise VerificationError("generated_file_size_invalid")
     return by_path, planned_total + extra_total
+
+
+def _verify_preview_inventory(paths: set[str]) -> None:
+    """Check the optional preview bundle without changing the canonical page inventory."""
+    required = pages_output.PREVIEW_PAGES | pages_output.PREVIEW_ASSETS
+    actual = {
+        path for path in paths
+        if path.startswith("app-ui/preview/") or path == "app-ui/preview-entry.js"
+    }
+    if actual and (actual != required or pages_output.PREVIEW_BRAND not in paths):
+        raise VerificationError("preview_inventory_mismatch")
 
 
 def _read_json_file(output: Path, relative: str, limit: int = MAX_JSON_BYTES) -> object:
@@ -852,6 +864,7 @@ def verify_output(out: Path, source: Path, site: Path) -> VerificationReport:
 
     files, directories = _scan_tree(output_root)
     by_path, total_bytes = _verify_inventory(output_root, plans, files, directories)
+    _verify_preview_inventory(set(by_path))
     for relative, plan in by_path.items():
         size, digest = _hash_regular(
             output_root.joinpath(*PurePosixPath(relative).parts),

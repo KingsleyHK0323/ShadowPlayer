@@ -1,0 +1,368 @@
+// OpenAI-Codex_SC02
+import { Desk } from "state.slint";
+import { DeskButton } from "home.slint";
+import { ScrollView, LineEdit } from "std-widgets.slint";
+
+export global PreferencesState {
+    in-out property <int> category: 0;
+    in-out property <bool> scope-game: false;
+    in-out property <bool> game-available: false;
+    in-out property <bool> storage-enabled: false;
+    in-out property <bool> can-undo: false;
+    in-out property <bool> favorites-only: false;
+    in-out property <bool> modified-only: false;
+    in-out property <[bool]> favorites: [];
+    in-out property <[bool]> modified: [];
+    in-out property <int> scale: 100;
+    in-out property <bool> light: false;
+    in-out property <bool> shortcuts-enabled: false;
+    in-out property <[int]> shortcut-keys: [-1, -1, -1, -1];
+    in-out property <int> shortcut-target: 0;
+    in-out property <int> nav-index: 0;
+    in-out property <int> status-code: 0;
+    in-out property <int> locale-preview: 0;
+    in-out property <bool> app-notifications: false;
+    in-out property <bool> quiet: false;
+    in-out property <[bool]> notice-categories: [false, false, false, false];
+    in-out property <int> preview-category: 0;
+    in-out property <int> preview-result: 0;
+    in-out property <bool> banner-visible: false;
+    in-out property <bool> banner-preview: false;
+    in-out property <int> banner-category: 0;
+    public pure function notice-label(i: int) -> string {
+        if (i == 0) { return Desk.tx("Safety", "Safety", "安全", "安全", "安全"); }
+        if (i == 1) { return Desk.tx("Privacy", "Privacy", "私隱", "隱私", "隐私"); }
+        if (i == 2) { return Desk.tx("Errors", "Errors", "錯誤", "錯誤", "错误"); }
+        return Desk.tx("Work status", "Work status", "工作狀態", "工作狀態", "工作状态");
+    }
+    public function publish-notice(category: int, preview: bool) {
+        if (banner-visible && !banner-preview && preview) {
+            preview-result = 3;
+        } else if (banner-visible && !banner-preview && !preview && banner-category < category) {
+            // Keep a higher-priority notice until the user dismisses it.
+        } else if (category >= 0 && category < 4 && app-notifications && !quiet && notice-categories[category]) {
+            banner-category = category;
+            banner-preview = preview;
+            banner-visible = true;
+            if (preview) { preview-result = 1; }
+        } else if (preview) { preview-result = 2; }
+    }
+    public pure function notice-message(category: int, preview: bool) -> string {
+        if (preview) { return Desk.tx("Preview", "Preview", "預覽", "預覽", "预览") + " · " + notice-label(category); }
+        if (category == 0) { return Desk.tx("Emergency stop is active.", "Emergency stop is active.", "緊急停止已啟用。", "緊急停止已啟用。", "紧急停止已启用。"); }
+        if (category == 1) { return Desk.tx("Privacy consent changed.", "Privacy consent changed.", "私隱同意已變更。", "隱私同意已變更。", "隐私同意已更改。"); }
+        if (category == 2) { return Desk.tx("An operation reported an error. Open status details.", "An operation reported an error. Open status details.", "操作回報錯誤。請開啟狀態詳情。", "操作回報錯誤。請開啟狀態詳情。", "操作报告错误。请打开状态详情。"); }
+        return Desk.tx("Work status changed. Open status details.", "Work status changed. Open status details.", "工作狀態已變更。請開啟狀態詳情。", "工作狀態已變更。請開啟狀態詳情。", "工作状态已更改。请打开状态详情。");
+    }
+    in-out property <bool> legacy: false;
+    in-out property <string> legacy-query: "";
+    public pure function category-name(i: int) -> string {
+        if (i == 0) { return Desk.tx("Appearance", "Appearance", "外觀", "外觀", "外观"); }
+        if (i == 1) { return Desk.tx("Navigation", "Navigation", "導覽", "導覽", "导航"); }
+        if (i == 2) { return Desk.tx("Accessibility", "Accessibility", "無障礙", "無障礙", "无障碍"); }
+        if (i == 3) { return Desk.tx("Language", "Language", "語言", "語言", "语言"); }
+        if (i == 4) { return Desk.tx("Workspace", "Workspace", "工作區", "工作區", "工作区"); }
+        if (i == 5) { return Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
+        if (i == 6) { return Desk.tx("Game library", "Game library", "遊戲庫", "遊戲庫", "游戏库"); }
+        if (i == 7) { return Desk.tx("Shortcuts", "Shortcuts", "快捷鍵", "快捷鍵", "快捷键"); }
+        if (i == 8) { return Desk.tx("Notifications", "Notifications", "通知", "通知", "通知"); }
+        if (i == 9) { return Desk.tx("Privacy", "Privacy", "私隱", "隱私", "隐私"); }
+        if (i == 10) { return Desk.tx("Network", "Network", "網絡", "網路", "网络"); }
+        if (i == 11) { return Desk.tx("Updates", "Updates", "更新", "更新", "更新"); }
+        if (i == 12) { return Desk.tx("Components", "Components", "元件", "元件", "组件"); }
+        if (i == 13) { return Desk.tx("Data", "Data", "資料", "資料", "数据"); }
+        if (i == 14) { return Desk.tx("Learning", "Learning", "學習", "學習", "学习"); }
+        if (i == 15) { return Desk.tx("Evaluation", "Evaluation", "評估", "評估", "评估"); }
+        if (i == 16) { return Desk.tx("Monitoring", "Monitoring", "監控", "監控", "监控"); }
+        if (i == 17) { return Desk.tx("Performance", "Performance", "效能", "效能", "性能"); }
+        if (i == 18) { return Desk.tx("Recovery", "Recovery", "復原", "復原", "恢复"); }
+        if (i == 19) { return Desk.tx("AI and extensions", "AI and extensions", "AI 與擴充", "AI 與擴充", "AI 与扩展"); }
+        return "";
+    }
+    public pure function category-help(i: int) -> string {
+        if (i == 0) { return Desk.tx("Colour scheme for the application shell and settings.", "Colour scheme for the application shell and settings.", "應用程式外殼與設定的配色。", "應用程式外殼與設定的配色。", "應用程式外殼與設定的配色。"); }
+        if (i == 1) { return Desk.tx("Arrange, pin and hide navigation pages. Emergency stop remains available.", "Arrange, pin and hide navigation pages. Emergency stop remains available.", "排列、釘選及隱藏導覽頁。緊急停止持續可用。", "排列、釘選及隱藏導覽頁。緊急停止持續可用。", "排列、釘選及隱藏導覽頁。緊急停止持續可用。"); }
+        if (i == 2) { return Desk.tx("Adjust interface text size. Screen reader and system scaling require platform verification.", "Adjust interface text size. Screen reader and system scaling require platform verification.", "調整介面字級。螢幕閱讀器及系統縮放須分平台驗證。", "調整介面字級。螢幕閱讀器及系統縮放須分平台驗證。", "調整介面字級。螢幕閱讀器及系統縮放須分平台驗證。"); }
+        if (i == 3) { return Desk.tx("Preview Japanese or Korean in supported interface labels. Use the original language settings for other text.", "Preview Japanese or Korean in supported interface labels. Use the original language settings for other text.", "在支援的介面標籤預覽日文或韓文。其他文字可使用原有語言設定。", "在支援的介面標籤預覽日文或韓文。其他文字可使用原有語言設定。", "在支持的界面标签预览日文或韩文。其他文字可使用原有语言设置。"); }
+        if (i == 4) { return Desk.tx("Show the professional context panel in wide windows. Floating panels are managed in Game Monitor.", "Show the professional context panel in wide windows. Floating panels are managed in Game Monitor.", "寬視窗可顯示專業工作區面板。浮動面板由遊戲監控管理。", "寬視窗可顯示專業工作區面板。浮動面板由遊戲監控管理。", "寬視窗可顯示專業工作區面板。浮動面板由遊戲監控管理。"); }
+        if (i == 5) { return Desk.tx("Open the home guide or edit optional widgets on Home. Safety controls remain available.", "Open the home guide or edit optional widgets on Home. Safety controls remain available.", "開啟首頁指南或在首頁編輯選用小工具。安全控制持續可用。", "開啟首頁指南或在首頁編輯選用小工具。安全控制持續可用。", "打开首页指南或在首页编辑可选小工具。安全控制持续可用。"); }
+        if (i == 6) { return Desk.tx("Manage game entries, sources and covers in the library.", "Manage game entries, sources and covers in the library.", "在遊戲庫管理遊戲、來源及封面。", "在遊戲庫管理遊戲、來源及封面。", "在遊戲庫管理遊戲、來源及封面。"); }
+        if (i == 7) { return Desk.tx("Configure in-app function keys. Escape and emergency stop cannot be reassigned.", "Configure in-app function keys. Escape and emergency stop cannot be reassigned.", "設定應用程式內功能鍵。Esc 及緊急停止不可重新指定。", "設定應用程式內功能鍵。Esc 及緊急停止不可重新指定。", "設定應用程式內功能鍵。Esc 及緊急停止不可重新指定。"); }
+        if (i == 8) { return Desk.tx("App notices and categories are optional. Quiet mode suppresses notices. Safety and privacy status remain visible. System, floating, sound and speech channels are unavailable.", "App notices and categories are optional. Quiet mode suppresses notices. Safety and privacy status remain visible. System, floating, sound and speech channels are unavailable.", "App 內通知及分類可選用。勿擾會暫停通知。安全與私隱狀態仍可查看。系統、浮動、音效及語音通道尚未支援。", "App 內通知及分類可選用。勿擾會暫停通知。安全與隱私狀態仍可查看。系統、浮動、音效及語音通道尚未支援。", "应用内通知及分类可选。勿扰会暂停通知。安全与隐私状态仍可查看。系统、浮动、声音及语音通道尚未支持。"); }
+        if (i == 9) { return Desk.tx("Review notice consent and preference storage. Full privacy profiles require additional enforcement.", "Review notice consent and preference storage. Full privacy profiles require additional enforcement.", "檢視告示同意及偏好儲存。完整私隱配置仍需底層執行。", "檢視告示同意及偏好儲存。完整私隱配置仍需底層執行。", "檢視告示同意及偏好儲存。完整私隱配置仍需底層執行。"); }
+        if (i == 10) { return Desk.tx("Network policy profiles are not connected. Update permissions are available in Updates.", "Network policy profiles are not connected. Update permissions are available in Updates.", "網絡政策配置尚未接線。更新權限可在更新頁調整。", "網絡政策配置尚未接線。更新權限可在更新頁調整。", "網絡政策配置尚未接線。更新權限可在更新頁調整。"); }
+        if (i == 11) { return Desk.tx("Review update permissions, sources and installation confirmation.", "Review update permissions, sources and installation confirmation.", "檢視更新權限、來源及安裝確認。", "檢視更新權限、來源及安裝確認。", "檢視更新權限、來源及安裝確認。"); }
+        if (i == 12) { return Desk.tx("Component installation and removal are not connected. Review available records in Data centre.", "Component installation and removal are not connected. Review available records in Data centre.", "元件安裝及移除尚未接線。可在資料中心檢視現有紀錄。", "元件安裝及移除尚未接線。可在資料中心檢視現有紀錄。", "元件安裝及移除尚未接線。可在資料中心檢視現有紀錄。"); }
+        if (i == 13) { return Desk.tx("Inspect local data and available recovery operations in Data centre.", "Inspect local data and available recovery operations in Data centre.", "在資料中心檢視本機資料及可用復原操作。", "在資料中心檢視本機資料及可用復原操作。", "在資料中心檢視本機資料及可用復原操作。"); }
+        if (i == 14) { return Desk.tx("Open the existing teaching and training controls.", "Open the existing teaching and training controls.", "開啟現有示範與訓練控制。", "開啟現有示範與訓練控制。", "開啟現有示範與訓練控制。"); }
+        if (i == 15) { return Desk.tx("Review game-scoped evaluation and recorded results.", "Review game-scoped evaluation and recorded results.", "檢視按遊戲分隔的評估與紀錄。", "檢視按遊戲分隔的評估與紀錄。", "檢視按遊戲分隔的評估與紀錄。"); }
+        if (i == 16) { return Desk.tx("Review the active monitor and its available panels.", "Review the active monitor and its available panels.", "檢視目前監控及可用面板。", "檢視目前監控及可用面板。", "檢視目前監控及可用面板。"); }
+        if (i == 17) { return Desk.tx("Adjust analysis target rates. Measured rates are shown when available.", "Adjust analysis target rates. Measured rates are shown when available.", "調整分析目標速率。有量測結果時才顯示實測速率。", "調整分析目標速率。有量測結果時才顯示實測速率。", "調整分析目標速率。有量測結果時才顯示實測速率。"); }
+        if (i == 18) { return Desk.tx("Review data records and recovery operations in Data centre. Full recovery centre remains unavailable.", "Review data records and recovery operations in Data centre. Full recovery centre remains unavailable.", "在資料中心檢視資料及復原操作。完整復原中心尚未提供。", "在資料中心檢視資料及復原操作。完整復原中心尚未提供。", "在資料中心檢視資料及復原操作。完整復原中心尚未提供。"); }
+        if (i == 19) { return Desk.tx("AI providers and extension settings are not connected. Core learning remains available without AI.", "AI providers and extension settings are not connected. Core learning remains available without AI.", "AI 供應商及擴充設定尚未接線。核心學習無須 AI。", "AI 供應商及擴充設定尚未接線。核心學習無須 AI。", "AI 供應商及擴充設定尚未接線。核心學習無須 AI。"); }
+        return "";
+    }
+}
+
+component CategoryEntry inherits Rectangle {
+    in property <int> index;
+    in property <string> query;
+    property <string> name: PreferencesState.category-name(root.index);
+    property <string> haystack: (root.name + " " + PreferencesState.category-help(root.index)).to-lowercase();
+    property <bool> matches: (root.query == "" || root.haystack.replace-all(root.query.to-lowercase(), "") != root.haystack)
+        && (!PreferencesState.favorites-only || PreferencesState.favorites[root.index])
+        && (!PreferencesState.modified-only || PreferencesState.modified[root.index]);
+    min-height: root.matches ? max(44px, 32px * Desk.ui-scale / 100 + 12px) : 0px;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
+    if root.matches: DeskButton {
+        caption: root.name + (PreferencesState.favorites[root.index] ? " ★" : "");
+        selected: PreferencesState.category == root.index;
+        activated => { Desk.action("prefs-category", "\{root.index}"); }
+    }
+}
+
+component CategoryList inherits Rectangle {
+    background: Desk.surface-nav;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        search := LineEdit {
+            placeholder-text: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
+            accessible-label: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
+        }
+        DeskButton {
+            caption: Desk.tx("Favorites only", "Favorites only", "只顯示收藏", "只顯示收藏", "仅显示收藏");
+            selected: PreferencesState.favorites-only;
+            activated => { PreferencesState.favorites-only = !PreferencesState.favorites-only; }
+        }
+        DeskButton {
+            caption: Desk.tx("Modified only", "Modified only", "只顯示已修改", "只顯示已修改", "仅显示已修改");
+            selected: PreferencesState.modified-only;
+            activated => { PreferencesState.modified-only = !PreferencesState.modified-only; }
+        }
+        list := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, entries.preferred-height);
+            entries := VerticalLayout {
+                width: list.width - 8px;
+                spacing: 3px;
+                for i in 20: CategoryEntry { index: i; query: search.text; }
+            }
+        }
+    }
+}
+
+component PreferencesControls inherits Rectangle {
+    background: Desk.surface;
+    property <int> category: PreferencesState.category;
+    property <bool> scoped: root.category == 0 || root.category == 2;
+    scroll := ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, body.preferred-height);
+        body := VerticalLayout {
+            width: scroll.width - 8px;
+            padding: 12px; spacing: 8px;
+            Text {
+                text: PreferencesState.category-name(root.category);
+                color: Desk.ink; font-size: 22px * Desk.ui-scale / 100; font-weight: 700; wrap: word-wrap;
+            }
+            DeskButton {
+                caption: PreferencesState.favorites[root.category]
+                    ? Desk.tx("Remove favorite", "Remove favorite", "移除收藏", "移除收藏", "移除收藏")
+                    : Desk.tx("Add favorite", "Add favorite", "加入收藏", "加入收藏", "加入收藏");
+                selected: PreferencesState.favorites[root.category];
+                activated => { Desk.action("prefs-favorite", "\{root.category}"); }
+            }
+            if root.scoped: HorizontalLayout {
+                spacing: 6px;
+                DeskButton {
+                    caption: Desk.tx("Global", "Global", "全域", "全域", "全局");
+                    selected: !PreferencesState.scope-game;
+                    activated => { Desk.action("prefs-scope", "global"); }
+                }
+                DeskButton {
+                    caption: Desk.tx("Current game", "Current game", "目前遊戲", "目前遊戲", "当前游戏");
+                    enabled: PreferencesState.game-available;
+                    selected: PreferencesState.scope-game;
+                    activated => { Desk.action("prefs-scope", "game"); }
+                }
+            }
+            if !root.scoped: Text {
+                text: Desk.tx("Global setting", "Global setting", "全域設定", "全域設定", "全局设置");
+                color: Desk.muted-ink; wrap: word-wrap;
+            }
+            if root.category == 0: VerticalLayout {
+                spacing: 6px;
+                DeskButton { caption: Desk.tx("Dark", "Dark", "深色", "深色", "深色"); selected: !PreferencesState.light; activated => { Desk.action("prefs-set", "light:0"); } }
+                DeskButton { caption: Desk.tx("Light", "Light", "淺色", "淺色", "浅色"); selected: PreferencesState.light; activated => { Desk.action("prefs-set", "light:1"); } }
+            }
+            if root.category == 1: VerticalLayout {
+                spacing: 6px;
+                DeskButton { caption: Desk.sidebar-hidden ? Desk.tx("Show sidebar", "Show sidebar", "顯示側欄", "顯示側欄", "显示侧栏") : Desk.tx("Hide sidebar", "Hide sidebar", "隱藏側欄", "隱藏側欄", "隐藏侧栏"); activated => { Desk.action("prefs-set", "sidebar:toggle"); } }
+                for page[index] in Desk.nav-order: DeskButton {
+                    caption: Desk.page-caption(page) + (Desk.nav-pinned == page ? " · " + Desk.tx("Pinned", "Pinned", "已釘選", "已固定", "已固定") : "");
+                    selected: PreferencesState.nav-index == index;
+                    activated => { PreferencesState.nav-index = index; }
+                }
+                HorizontalLayout {
+                    spacing: 4px;
+                    DeskButton { caption: Desk.tx("Up", "Up", "上移", "上移", "上移"); activated => { Desk.action("prefs-move", "\{PreferencesState.nav-index}:-1"); } }
+                    DeskButton { caption: Desk.tx("Down", "Down", "下移", "下移", "下移"); activated => { Desk.action("prefs-move", "\{PreferencesState.nav-index}:1"); } }
+                    DeskButton { caption: Desk.tx("Pin / unpin", "Pin / unpin", "釘選／取消", "釘選／取消", "固定／取消"); activated => { Desk.action("prefs-pin", "\{PreferencesState.nav-index}"); } }
+                }
+            }
+            if root.category == 2: VerticalLayout {
+                spacing: 6px;
+                Text { text: Desk.tx("Text size", "Text size", "字級", "字級", "字号") + " · \{PreferencesState.scale}%"; color: Desk.ink; }
+                for size in [75, 100, 125, 150, 175, 200]: DeskButton {
+                    caption: "\{size}%";
+                    selected: PreferencesState.scale == size;
+                    activated => { Desk.action("prefs-set", "scale:\{size}"); }
+                }
+            }
+            if root.category == 3: VerticalLayout {
+                spacing: 6px;
+                for locale in 3: DeskButton {
+                    caption: locale == 0 ? Desk.tx("Use the original five languages", "Use the original five languages", "使用原有五種語言", "使用原有五種語言", "使用原有五种语言") : locale == 1 ? "日本語" : "한국어";
+                    selected: PreferencesState.locale-preview == (locale == 0 ? 0 : locale + 4);
+                    activated => { Desk.action("prefs-set", locale == 0 ? "locale:0" : locale == 1 ? "locale:5" : "locale:6"); }
+                }
+                Text {
+                    text: Desk.tx("Japanese and Korean are partial interface previews. Untranslated text uses English. Restore the five-language setting to return to the original language.", "Japanese and Korean are partial interface previews. Untranslated text uses English. Restore the five-language setting to return to the original language.", "日文及韓文為局部介面預覽。未翻譯文字使用英文。選擇五語設定可返回原語言。", "日文及韓文為局部介面預覽。未翻譯文字使用英文。選擇五語設定可返回原語言。", "日文及韩文为局部界面预览。未翻译文字使用英文。选择五语设置可返回原语言。");
+                    color: Desk.muted-ink; wrap: word-wrap;
+                }
+            }
+            if root.category == 4: VerticalLayout {
+                spacing: 6px;
+                DeskButton { caption: Desk.tx("General", "General", "一般", "一般", "一般"); selected: !Desk.professional; activated => { Desk.action("prefs-set", "professional:0"); } }
+                DeskButton { caption: Desk.tx("Professional", "Professional", "專業", "專業", "专业"); selected: Desk.professional; activated => { Desk.action("prefs-set", "professional:1"); } }
+            }
+            if root.category == 7: VerticalLayout {
+                spacing: 6px;
+                DeskButton {
+                    caption: PreferencesState.shortcuts-enabled ? Desk.tx("Disable shortcuts", "Disable shortcuts", "停用快捷鍵", "停用快捷鍵", "停用快捷键") : Desk.tx("Enable shortcuts", "Enable shortcuts", "啟用快捷鍵", "啟用快捷鍵", "启用快捷键");
+                    activated => { Desk.action("prefs-set", "shortcuts:toggle"); }
+                }
+                for action in 4: DeskButton {
+                    caption: action == 0 ? Desk.tx("Search", "Search", "搜尋", "搜尋", "搜索") : Desk.page-caption(action == 1 ? 6 : action == 2 ? 8 : 9);
+                    selected: PreferencesState.shortcut-target == action;
+                    activated => { PreferencesState.shortcut-target = action; }
+                }
+                for key in 5: DeskButton {
+                    caption: key == 4 ? Desk.tx("Unassigned", "Unassigned", "未指定", "未指定", "未指定") : "F\{key + 6}";
+                    selected: PreferencesState.shortcut-keys[PreferencesState.shortcut-target] == (key == 4 ? -1 : key);
+                    activated => { Desk.action("prefs-shortcut", "\{PreferencesState.shortcut-target}:\{key == 4 ? -1 : key}"); }
+                }
+            }
+            if root.category == 3 || root.category == 9 || root.category == 11 || root.category == 17: DeskButton {
+                caption: Desk.tx("Open existing controls", "Open existing controls", "開啟現有控制", "開啟現有控制", "打开现有控制");
+                activated => {
+                    PreferencesState.legacy-query = root.category == 3 ? "language" : root.category == 9 ? "privacy" : root.category == 11 ? "updates" : "analysis";
+                    PreferencesState.legacy = true;
+                }
+            }
+            if root.category == 5 || root.category == 6 || root.category == 12 || root.category == 13 || root.category == 14 || root.category == 15 || root.category == 16 || root.category == 18: DeskButton {
+                caption: Desk.page-caption(root.category == 5 ? 0 : root.category == 6 ? 8 : root.category == 14 ? 2 : root.category == 15 ? 9 : root.category == 16 ? 1 : 10);
+                activated => { Desk.action("page", "\{root.category == 5 ? 0 : root.category == 6 ? 8 : root.category == 14 ? 2 : root.category == 15 ? 9 : root.category == 16 ? 1 : 10}"); }
+            }
+            if root.category == 8: VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: Desk.tx("Startup and tray integration remain off and are unavailable.", "Startup and tray integration remain off and are unavailable.", "開機啟動及系統匣整合維持關閉，尚未支援。", "開機啟動及系統匣整合維持關閉，尚未支援。", "开机启动及系统托盘集成保持关闭，尚未支持。");
+                    color: Desk.muted-ink; wrap: word-wrap;
+                }
+                DeskButton {
+                    caption: PreferencesState.app-notifications ? Desk.tx("App notices: On", "App notices: On", "App 內通知：開", "App 內通知：開", "应用内通知：开") : Desk.tx("App notices: Off", "App notices: Off", "App 內通知：關", "App 內通知：關", "应用内通知：关");
+                    selected: PreferencesState.app-notifications;
+                    activated => { Desk.action("prefs-set", "notice:toggle"); }
+                }
+                DeskButton {
+                    caption: PreferencesState.quiet ? Desk.tx("Quiet mode: On", "Quiet mode: On", "勿擾：開", "勿擾：開", "勿扰：开") : Desk.tx("Quiet mode: Off", "Quiet mode: Off", "勿擾：關", "勿擾：關", "勿扰：关");
+                    selected: PreferencesState.quiet;
+                    activated => { Desk.action("prefs-set", "quiet:toggle"); }
+                }
+                for category in 4: VerticalLayout {
+                    spacing: 3px;
+                    DeskButton {
+                        caption: PreferencesState.notice-label(category) + (PreferencesState.notice-categories[category] ? " · " + Desk.tx("On", "On", "開", "開", "开") : " · " + Desk.tx("Off", "Off", "關", "關", "关"));
+                        selected: PreferencesState.notice-categories[category];
+                        activated => { Desk.action("prefs-notice-category", "\{category}"); }
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Select for preview", "Select for preview", "選作預覽", "選作預覽", "选择预览");
+                        selected: PreferencesState.preview-category == category;
+                        activated => { PreferencesState.preview-category = category; PreferencesState.preview-result = 0; }
+                    }
+                }
+                DeskButton {
+                    caption: Desk.tx("Test notice", "Test notice", "測試通知", "測試通知", "测试通知");
+                    activated => { PreferencesState.publish-notice(PreferencesState.preview-category, true); }
+                }
+                if PreferencesState.preview-result != 0: Text {
+                    text: PreferencesState.preview-result == 1 ? Desk.tx("Preview displayed.", "Preview displayed.", "已顯示預覽。", "已顯示預覽。", "已显示预览。") : PreferencesState.preview-result == 3 ? Desk.tx("Dismiss the current notice before previewing.", "Dismiss the current notice before previewing.", "請先關閉目前通知再預覽。", "請先關閉目前通知再預覽。", "请先关闭当前通知再预览。") : Desk.tx("Suppressed by app, category or quiet settings.", "Suppressed by app, category or quiet settings.", "已由 App、分類或勿擾設定抑制。", "已由 App、分類或勿擾設定抑制。", "已由应用、分类或勿扰设置抑制。");
+                    color: Desk.muted-ink; wrap: word-wrap;
+                }
+            }
+            if root.category == 0 || root.category == 1 || root.category == 2 || root.category == 3 || root.category == 4 || root.category == 7 || root.category == 8: DeskButton {
+                caption: Desk.tx("Reset category", "Reset category", "重設分類", "重設分類", "重置分类");
+                activated => { Desk.action("prefs-reset", "\{root.category}"); }
+            }
+        }
+    }
+}
+
+component PreferencesDetails inherits Rectangle {
+    background: Desk.surface-panel;
+    scroll := ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, body.preferred-height);
+        body := VerticalLayout {
+            width: scroll.width - 8px;
+            padding: 12px; spacing: 8px;
+            Text { text: Desk.tx("Setting details", "Setting details", "設定說明", "設定說明", "设置说明"); color: Desk.accent-ink; font-size: 18px * Desk.ui-scale / 100; font-weight: 600; wrap: word-wrap; }
+            Text { text: PreferencesState.category-help(PreferencesState.category); color: Desk.ink; font-size: 15px * Desk.ui-scale / 100; wrap: word-wrap; }
+            Text {
+                text: PreferencesState.scope-game ? Desk.tx("Scope: current game", "Scope: current game", "範圍：目前遊戲", "範圍：目前遊戲", "范围：当前游戏") : Desk.tx("Scope: global", "Scope: global", "範圍：全域", "範圍：全域", "范围：全局");
+                color: Desk.muted-ink; wrap: word-wrap;
+            }
+            DeskButton {
+                caption: PreferencesState.storage-enabled ? Desk.tx("Stop saving locally", "Stop saving locally", "停止本機儲存", "停止本機儲存", "停止本地保存") : Desk.tx("Load and save locally", "Load and save locally", "載入並在本機儲存", "載入並在本機儲存", "加载并在本地保存");
+                activated => { Desk.action("prefs-storage", PreferencesState.storage-enabled ? "off" : "on"); }
+            }
+            Text { text: Desk.tx("Local saving is optional. Loading applies the latest saved preferences. Existing files are preserved.", "Local saving is optional. Loading applies the latest saved preferences. Existing files are preserved.", "本機儲存為選用。載入會套用最近儲存的偏好，既有檔案會保留。", "本機儲存為選用。載入會套用最近儲存的偏好，既有檔案會保留。", "本地保存为选用。加载会应用最近保存的偏好，保留现有文件。"); color: Desk.muted-ink; wrap: word-wrap; }
+            DeskButton { caption: Desk.tx("Undo last change", "Undo last change", "復原上次變更", "復原上次變更", "撤销上次更改"); enabled: PreferencesState.can-undo; activated => { Desk.action("prefs-undo", ""); } }
+            DeskButton { caption: Desk.tx("Reset current scope", "Reset current scope", "重設目前範圍", "重設目前範圍", "重置当前范围"); activated => { Desk.action("prefs-reset-scope", ""); } }
+            Text {
+                text: PreferencesState.status-code == 1 ? Desk.tx("Saved locally.", "Saved locally.", "已在本機儲存。", "已在本機儲存。", "已在本地保存。") :
+                    PreferencesState.status-code == 2 ? Desk.tx("Storage unavailable or changed. Existing files were preserved.", "Storage unavailable or changed. Existing files were preserved.", "儲存位置無法使用或已變更。已保留既有檔案。", "儲存位置無法使用或已變更。已保留既有檔案。", "存储位置不可用或已更改。已保留现有文件。") :
+                    PreferencesState.status-code == 3 ? Desk.tx("Invalid or conflicting setting. No change applied.", "Invalid or conflicting setting. No change applied.", "設定無效或衝突。未套用變更。", "設定無效或衝突。未套用變更。", "设置无效或冲突。未应用更改。") : "";
+                color: Desk.warning-ink; wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component PreferencesPage inherits Rectangle {
+    background: Desk.surface;
+    property <bool> wide: self.width >= 880px;
+    property <int> tab: 0;
+    VerticalLayout {
+        spacing: 4px;
+        if !root.wide: HorizontalLayout {
+            spacing: 4px;
+            DeskButton { caption: Desk.tx("Categories", "Categories", "分類", "分類", "分类"); selected: root.tab == 0; activated => { root.tab = 0; } }
+            DeskButton { caption: Desk.tx("Controls", "Controls", "控制", "控制", "控制"); selected: root.tab == 1; activated => { root.tab = 1; } }
+            DeskButton { caption: Desk.tx("Details", "Details", "說明", "說明", "说明"); selected: root.tab == 2; activated => { root.tab = 2; } }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            if root.wide || root.tab == 0: CategoryList { width: root.wide ? 220px : root.width; }
+            if root.wide || root.tab == 1: PreferencesControls { horizontal-stretch: 1; }
+            if root.wide || root.tab == 2: PreferencesDetails { width: root.wide ? 250px : root.width; }
+        }
+    }
+}

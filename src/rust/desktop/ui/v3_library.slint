@@ -1,0 +1,257 @@
+// OpenAI-Codex_SourceCode05
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export global LibraryState {
+    in-out property <string> query: "";
+    in-out property <string> filter: "";
+    in-out property <string> edition: "";
+    in-out property <string> name: "";
+    in-out property <string> genre: "";
+    in-out property <string> category: "";
+    in-out property <string> folder: "";
+    in-out property <string> platform: "";
+    in-out property <string> locator: "";
+    in-out property <string> inner: "";
+    in-out property <string> region: "";
+    in-out property <string> evidence: "";
+    in-out property <string> path: "";
+    in-out property <string> cover-path: "";
+    in-out property <string> scan-path: "";
+    in-out property <string> kind: "installed";
+    in-out property <string> owner: "";
+    in-out property <string> compatibility: "";
+    in-out property <string> status: "";
+    in-out property <string> review-detail: "";
+    in-out property <[string]> games: [];
+    in-out property <[image]> covers: [];
+    in-out property <[string]> source-rows: [];
+    in-out property <[string]> scan-rows: [];
+    in-out property <int> selected-row: -1;
+    in-out property <int> source-row: -1;
+    in-out property <int> layout: 0;
+    in-out property <bool> favorites: false;
+    in-out property <bool> favorite: false;
+    in-out property <bool> review: false;
+    in-out property <bool> auto-scan: false;
+}
+export component LibraryButton inherits FocusScope {
+    in property <string> caption;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback activated();
+    enabled: root.available;
+    min-height: max(44px, label.preferred-height + 14px);
+    min-width: 80px;
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选中") : "";
+    property <string> down-key: "";
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    Rectangle {
+        background: hit.pressed || root.down-key != "" ? Desk.surface-hover :
+            root.selected ? Desk.surface-selected : hit.has-hover ? Desk.surface-hover : Desk.surface-panel;
+        border-color: root.has-focus || root.selected ? Desk.accent-ink : Desk.border-ink;
+        border-width: root.has-focus ? 2px : 1px; border-radius: 5px;
+    }
+    label := Text {
+        x: 8px; width: parent.width - 16px; height: parent.height;
+        text: root.caption; color: root.available ? Desk.ink : Desk.muted-ink;
+        font-size: 14px; wrap: word-wrap; vertical-alignment: center; horizontal-alignment: center;
+    }
+    hit := TouchArea { enabled: root.available; clicked => { root.focus(); root.activated(); } }
+    key-pressed(event) => {
+        if (root.available && (event.text == Key.Return || event.text == " ")) {
+            if (!event.repeat) { root.down-key = event.text; } return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = ""; if (root.available && root.has-focus) { root.activated(); } return accept;
+        }
+        return reject;
+    }
+}
+export component LibraryField inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> value;
+    in property <bool> blocked: false;
+    callback edited(string);
+    spacing: 4px;
+    Text { text: root.caption; color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+    Rectangle {
+        min-height: 44px; preferred-height: 44px;
+        background: Desk.surface-input; border-radius: 5px;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Desk.accent-ink : Desk.border-ink;
+        input := TextInput {
+            x: 10px; width: parent.width - 20px; height: parent.height;
+            text: root.value; color: Desk.ink; font-size: 15px;
+            single-line: true; vertical-alignment: center;
+            accessible-label: root.caption;
+            read-only: root.blocked;
+            edited => { root.edited(self.text); }
+        }
+    }
+}
+component GameTile inherits Rectangle {
+    in property <string> caption;
+    in property <image> cover;
+    in property <bool> selected;
+    in property <int> display-mode;
+    callback activated();
+    background: root.selected ? Desk.surface-selected : Desk.surface-panel;
+    border-color: root.selected ? Desk.accent-ink : Desk.border-ink;
+    border-width: 1px; border-radius: 6px;
+    min-height: root.display-mode == 1 ? 56px : root.display-mode == 2 ? 210px : 150px;
+    VerticalLayout {
+        padding: 8px; spacing: 6px;
+        if root.display-mode != 1: Rectangle {
+            vertical-stretch: 1; background: Desk.surface-nav;
+            Image { width: parent.width; height: parent.height; source: root.cover; image-fit: contain; }
+        }
+        LibraryButton {
+            caption: root.caption; selected: root.selected;
+            activated => { root.activated(); }
+        }
+    }
+}
+export component LibraryPage inherits Rectangle {
+    property <int> columns: width < 700px ? 1 : LibraryState.layout == 2 ? 2 : 3;
+    Timer {
+        interval: 30s;
+        running: LibraryState.auto-scan && !LibraryState.review;
+        triggered => { Desk.action("lib-scan-tick", ""); }
+    }
+    property <int> rows: ((LibraryState.games.length + root.columns - 1) / root.columns) as int;
+    background: Desk.surface-nav;
+    ScrollView {
+        width: parent.width; height: parent.height;
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            Text { text: Desk.tx("Game library", "Game library", "遊戲庫", "遊戲庫", "游戏库"); color: Desk.ink; font-size: 24px; font-weight: 600; }
+            Text { text: Desk.tx("Games and sources", "Games and sources", "遊戲及來源", "遊戲及來源", "游戏及来源"); color: Desk.accent-ink; font-size: 16px; }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Search name or game ID", "Search name or game ID", "搜尋名稱或遊戲 ID", "搜尋名稱或遊戲 ID", "搜索名称或游戏 ID"); value: LibraryState.query; edited(v) => { Desk.action("lib-edit-query", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Filter category or folder", "Filter category or folder", "篩選分類或資料夾", "篩選分類或資料夾", "筛选分类或文件夹"); value: LibraryState.filter; edited(v) => { Desk.action("lib-edit-filter", v); } }
+            HorizontalLayout {
+                spacing: 6px;
+                LibraryButton { caption: Desk.tx("Grid", "Grid", "網格", "網格", "網格"); selected: LibraryState.layout == 0; activated => { Desk.action("lib-layout", "0"); } }
+                LibraryButton { caption: Desk.tx("List", "List", "列表", "列表", "列表"); selected: LibraryState.layout == 1; activated => { Desk.action("lib-layout", "1"); } }
+                LibraryButton { caption: Desk.tx("Large covers", "Large covers", "大型封面", "大型封面", "大型封面"); selected: LibraryState.layout == 2; activated => { Desk.action("lib-layout", "2"); } }
+                LibraryButton { caption: Desk.tx("Favorites", "Favorites", "收藏", "收藏", "收藏"); selected: LibraryState.favorites; activated => { Desk.action("lib-favorites", ""); } }
+            }
+            if LibraryState.games.length == 0: Text { text: Desk.tx("No matching games. Add a game or change the filter.", "No matching games. Add a game or change the filter.", "沒有符合的遊戲。請新增遊戲或變更篩選。", "沒有符合的遊戲。請新增遊戲或變更篩選。", "沒有符合的遊戲。請新增遊戲或變更篩選。"); color: Desk.muted-ink; wrap: word-wrap; }
+            if LibraryState.layout == 1: VerticalLayout {
+                spacing: 6px;
+                for game[i] in LibraryState.games: GameTile {
+                    caption: game; cover: LibraryState.covers[i]; selected: LibraryState.selected-row == i;
+                    display-mode: 1; activated => { Desk.action("lib-row", "\{i}"); }
+                }
+            }
+            if LibraryState.layout != 1: VerticalLayout {
+                spacing: 6px;
+                for row in root.rows: HorizontalLayout {
+                    spacing: 6px;
+                    for col in root.columns: cell := Rectangle {
+                        property <int> item-index: row * root.columns + col;
+                        min-height: LibraryState.layout == 2 ? 210px : 150px;
+                        background: transparent;
+                        if cell.item-index < LibraryState.games.length: GameTile {
+                            width: parent.width; height: parent.height;
+                            caption: LibraryState.games[cell.item-index]; cover: LibraryState.covers[cell.item-index];
+                            selected: LibraryState.selected-row == cell.item-index; display-mode: LibraryState.layout;
+                            activated => { Desk.action("lib-row", "\{cell.item-index}"); }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Desk.border-ink; }
+            Text { text: Desk.tx("Add a game", "Add a game", "新增遊戲", "新增遊戲", "新增遊戲"); color: Desk.ink; font-size: 20px; font-weight: 600; }
+            Text { text: Desk.tx("Each game receives a permanent local ID. Use an edition label to distinguish names.", "Each game receives a permanent local ID. Use an edition label to distinguish names.", "每款遊戲獲分配永久本機 ID。可用版本標籤區分同名遊戲。", "每款遊戲獲分配永久本機 ID。可用版本標籤區分同名遊戲。", "每款游戏获分配永久本地 ID。可用版本标签区分同名游戏。"); color: Desk.muted-ink; wrap: word-wrap; }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Edition label (optional)", "Edition label (optional)", "版本標籤（選填）", "版本標籤（選填）", "版本标签（选填）"); value: LibraryState.edition; edited(v) => { Desk.action("lib-edit-edition", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Game name", "Game name", "遊戲名稱", "遊戲名稱", "游戏名称"); value: LibraryState.name; edited(v) => { Desk.action("lib-edit-name", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Genre", "Genre", "遊戲類型", "遊戲類型", "游戏类型"); value: LibraryState.genre; edited(v) => { Desk.action("lib-edit-genre", v); } }
+LibraryButton { caption: Desk.tx("Add game", "Add game", "新增遊戲", "新增遊戲", "新增遊戲"); activated => { Desk.action("lib-add", ""); } }
+            Text { text: Desk.tx("Optional folder scan", "Optional folder scan", "選擇性資料夾掃描", "選擇性資料夾掃描", "可选文件夹扫描"); color: Desk.accent-ink; font-size: 18px; }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Local folder to scan", "Local folder to scan", "掃描本機資料夾", "掃描本機資料夾", "扫描本地文件夹"); value: LibraryState.scan-path; edited(v) => { Desk.action("lib-edit-scan-path", v); } }
+            LibraryButton { caption: Desk.tx("Scan folder", "Scan folder", "掃描資料夾", "掃描資料夾", "扫描文件夹"); activated => { Desk.action("lib-scan", ""); } }
+            LibraryButton { caption: Desk.tx("Automatic scanning", "Automatic scanning", "自動掃描", "自動掃描", "自动扫描"); selected: LibraryState.auto-scan; activated => { Desk.action("lib-auto", ""); } }
+            for entry[i] in LibraryState.scan-rows: LibraryButton {
+                caption: entry; activated => { Desk.action("lib-scan-row", "\{i}"); }
+            }
+            if LibraryState.selected-row >= 0: VerticalLayout {
+                spacing: 8px;
+                Text { text: Desk.tx("Selected game", "Selected game", "選取的遊戲", "選取的遊戲", "選取的遊戲"); color: Desk.accent-ink; font-size: 18px; font-weight: 600; }
+                Text { text: LibraryState.owner; color: Desk.muted-ink; wrap: char-wrap; accessible-label: LibraryState.owner; }
+                LibraryButton { caption: Desk.tx("Toggle favorite", "Toggle favorite", "切換收藏", "切換收藏", "切換收藏"); selected: LibraryState.favorite; activated => { Desk.action("lib-favorite", ""); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Category", "Category", "分類", "分類", "分类"); value: LibraryState.category; edited(v) => { Desk.action("lib-edit-category", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Library folder", "Library folder", "遊戲庫資料夾", "遊戲庫資料夾", "游戏库文件夹"); value: LibraryState.folder; edited(v) => { Desk.action("lib-edit-folder", v); } }
+LibraryButton { caption: Desk.tx("Apply organization", "Apply organization", "套用分類", "套用分類", "套用分類"); activated => { Desk.action("lib-organize", ""); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Local PNG or JPEG cover path", "Local PNG or JPEG cover path", "本機 PNG 或 JPEG 封面路徑", "本機 PNG 或 JPEG 封面路徑", "本地 PNG 或 JPEG 封面路径"); value: LibraryState.cover-path; edited(v) => { Desk.action("lib-edit-cover-path", v); } }
+LibraryButton { caption: Desk.tx("Import cover", "Import cover", "匯入封面", "匯入封面", "匯入封面"); activated => { Desk.action("lib-cover", ""); } }
+                Text { text: Desk.tx("Sources", "Sources", "來源", "來源", "來源"); color: Desk.ink; font-size: 18px; font-weight: 600; }
+                for source[i] in LibraryState.source-rows: LibraryButton {
+                    caption: source; selected: LibraryState.source-row == i;
+                    activated => { Desk.action("lib-source-row", "\{i}"); }
+                }
+                Text { text: Desk.tx("Capture / learning / control compatibility", "Capture / learning / control compatibility", "擷取／學習／控制相容性", "擷取／學習／控制相容性", "擷取／學習／控制相容性"); color: Desk.muted-ink; wrap: word-wrap; }
+                LibraryField { blocked: LibraryState.review; caption: Desk.tx("Version and evidence (user reported)", "Version and evidence (user reported)", "版本及證據（使用者填報）", "版本及證據（使用者填報）", "版本及证据（用户填报）"); value: LibraryState.evidence; edited(v) => { Desk.action("lib-edit-evidence", v); } }
+                if LibraryState.source-row >= 0: VerticalLayout {
+                    spacing: 4px;
+                    LibraryButton { caption: Desk.tx("Cycle capture status", "Cycle capture status", "切換擷取狀態", "切換擷取狀態", "切换捕获状态"); activated => { Desk.action("lib-compat", "capture"); } }
+                    LibraryButton { caption: Desk.tx("Cycle learning status", "Cycle learning status", "切換學習狀態", "切換學習狀態", "切换学习状态"); activated => { Desk.action("lib-compat", "learning"); } }
+                    LibraryButton { caption: Desk.tx("Cycle control status", "Cycle control status", "切換控制狀態", "切換控制狀態", "切换控制状态"); activated => { Desk.action("lib-compat", "control"); } }
+                }
+                Text { text: LibraryState.compatibility; color: Desk.ink; wrap: word-wrap; }
+                Text {
+                    text: Desk.locale-preview == 5 ? "審査用草案" : Desk.locale-preview == 6 ? "검토용 초안" :
+                        Desk.tx("Review draft", "Review draft", "審閱草案", "審閱草案", "审阅草案");
+                    color: Desk.warning-ink; font-size: 16px; font-weight: 600; wrap: word-wrap;
+                }
+                Text {
+                    text: Desk.locale-preview == 5 ? "ShadowPlayer を使用する前に、ゲームおよびプラットフォームの利用規約とルールを確認してください。自動操作を禁止しているゲームもあります。技術的に互換性があっても、開発元や運営元が使用を許可しているとは限りません。使用するかどうかはご自身で判断し、適用されるルールを守る責任を負います。ルールに従わない場合、アカウントが制限、停止、または永久停止される可能性があります。ShadowPlayer はアカウントに影響がないことを保証できず、アンチチートやゲームの保護を回避する機能も提供しません。本通知は、法令上除外または制限できない責任を除外または制限するものではありません。" :
+                        Desk.locale-preview == 6 ? "ShadowPlayer를 사용하기 전에 게임과 플랫폼의 서비스 이용약관 및 규칙을 확인하세요. 일부 게임은 자동 조작을 금지합니다. 기술적으로 호환되더라도 개발사나 운영사가 사용을 허용한다는 뜻은 아닙니다. 사용 여부는 스스로 결정하며 적용되는 규칙을 준수할 책임이 있습니다. 이를 따르지 않으면 계정이 제한, 정지 또는 영구 차단될 수 있습니다. ShadowPlayer는 계정이 영향을 받지 않을 것이라고 보장할 수 없으며, 안티치트나 게임 보호 기능을 우회하는 방법을 제공하지 않습니다. 이 안내는 법적으로 배제하거나 제한할 수 없는 책임을 배제하거나 제한하지 않습니다." :
+                        Desk.tx("Before using ShadowPlayer, check the game's terms of service and rules. Some games prohibit automation. Technical compatibility does not imply permission from the game's developer or operator. You decide whether to use ShadowPlayer and are responsible for following the applicable rules. If you disregard this guidance, your account may be restricted, suspended or banned. ShadowPlayer cannot guarantee that your account will remain unaffected and does not provide ways to bypass anti-cheat or game protections. Nothing in this notice excludes or limits liability that cannot lawfully be excluded or limited.",
+                            "Before using ShadowPlayer, check the game's terms of service and rules. Some games prohibit automation. Technical compatibility does not imply permission from the game's developer or operator. You decide whether to use ShadowPlayer and are responsible for following the applicable rules. If you disregard this guidance, your account may be restricted, suspended or banned. ShadowPlayer cannot guarantee that your account will remain unaffected and does not provide ways to bypass anti-cheat or game protections. Nothing in this notice excludes or limits liability that cannot lawfully be excluded or limited.",
+                            "使用 ShadowPlayer 前，請查閱遊戲及平台的服務條款與規則。部分遊戲禁止自動操作。技術相容不代表開發商或營運方允許使用。你可自行決定是否使用，並須遵守適用規則。違規可能導致帳戶受限、暫停或封禁。ShadowPlayer 無法保證帳戶不受影響，也不提供繞過反作弊或遊戲保護的功能。本提示不排除或限制依法不得排除或限制的責任。",
+                            "使用 ShadowPlayer 前，請查閱遊戲及平台的服務條款與規則。部分遊戲禁止自動操作。技術相容不代表開發商或營運方允許使用。你可自行決定是否使用，並須遵守適用規則。違規可能導致帳戶受限、暫停或封禁。ShadowPlayer 無法保證帳戶不受影響，也不提供繞過反作弊或遊戲保護的功能。本提示不排除或限制依法不得排除或限制的責任。",
+                            "使用 ShadowPlayer 前，请查阅游戏及平台的服务条款与规则。部分游戏禁止自动操作。技术兼容不代表开发商或运营方允许使用。你可自行决定是否使用，并须遵守适用规则。违规可能导致账户受限、暂停或封禁。ShadowPlayer 无法保证账户不受影响，也不提供绕过反作弊或游戏保护的功能。本提示不排除或限制依法不得排除或限制的责任。");
+                    color: Desk.ink; wrap: word-wrap;
+                }
+                if LibraryState.source-row >= 0: LibraryButton {
+                    caption: Desk.tx("Review authorization", "Review authorization", "檢視授權", "檢視授權", "檢視授權"); activated => { Desk.action("lib-select", ""); }
+                }
+                Text { text: Desk.tx("Add source", "Add source", "新增來源", "新增來源", "新增來源"); color: Desk.ink; font-size: 18px; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 4px;
+                    LibraryButton { caption: Desk.tx("Installed", "Installed", "已安裝", "已安裝", "已安裝"); selected: LibraryState.kind == "installed"; activated => { Desk.action("lib-kind", "installed"); } }
+                    LibraryButton { caption: Desk.tx("Window", "Window", "視窗", "視窗", "視窗"); selected: LibraryState.kind == "window"; activated => { Desk.action("lib-kind", "window"); } }
+                    LibraryButton { caption: Desk.tx("Link", "Link", "連結", "連結", "連結"); selected: LibraryState.kind == "link"; activated => { Desk.action("lib-kind", "link"); } }
+                    LibraryButton { caption: Desk.tx("Custom", "Custom", "自訂", "自訂", "自訂"); selected: LibraryState.kind == "custom"; activated => { Desk.action("lib-kind", "custom"); } }
+                }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Platform label", "Platform label", "平台名稱", "平台名稱", "平台名称"); value: LibraryState.platform; edited(v) => { Desk.action("lib-edit-platform", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Source location or identifier", "Source location or identifier", "來源位置或識別碼", "來源位置或識別碼", "来源位置或标识"); value: LibraryState.locator; edited(v) => { Desk.action("lib-edit-locator", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Inner target or window context", "Inner target or window context", "內層目標或視窗情境", "內層目標或視窗情境", "内层目标或窗口情境"); value: LibraryState.inner; edited(v) => { Desk.action("lib-edit-inner", v); } }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Region", "Region", "區域", "區域", "区域"); value: LibraryState.region; edited(v) => { Desk.action("lib-edit-region", v); } }
+LibraryButton { caption: Desk.tx("Add source", "Add source", "新增來源", "新增來源", "新增來源"); activated => { Desk.action("lib-add-source", ""); } }
+            }
+            Rectangle { height: 1px; background: Desk.border-ink; }
+            Text { text: Desk.tx("Local library files", "Local library files", "本機遊戲庫檔案", "本機遊戲庫檔案", "本機遊戲庫檔案"); color: Desk.ink; font-size: 20px; font-weight: 600; }
+            LibraryField { blocked: LibraryState.review; caption: Desk.tx("Absolute library file path", "Absolute library file path", "遊戲庫檔案絕對路徑", "遊戲庫檔案絕對路徑", "游戏库文件绝对路径"); value: LibraryState.path; edited(v) => { Desk.action("lib-edit-path", v); } }
+            HorizontalLayout {
+                spacing: 6px;
+                LibraryButton { caption: Desk.tx("Save new file", "Save new file", "儲存新檔", "儲存新檔", "儲存新檔"); activated => { Desk.action("lib-save", ""); } }
+                LibraryButton { caption: Desk.tx("Load file", "Load file", "載入檔案", "載入檔案", "載入檔案"); activated => { Desk.action("lib-load", ""); } }
+            }
+            Text { text: LibraryState.status; color: Desk.warning-ink; wrap: word-wrap; accessible-label: LibraryState.status; }
+            if LibraryState.review: Text { text: LibraryState.review-detail; color: Desk.ink; wrap: char-wrap; }
+            if LibraryState.review: HorizontalLayout {
+                spacing: 6px;
+                LibraryButton { caption: Desk.tx("Confirm", "Confirm", "確認", "確認", "確認"); activated => { Desk.action("lib-confirm", ""); } }
+                LibraryButton { caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消"); activated => { Desk.action("lib-cancel", ""); } }
+            }
+            LibraryButton { caption: Desk.tx("Revoke library authorization", "Revoke library authorization", "撤銷遊戲庫授權", "撤銷遊戲庫授權", "撤銷遊戲庫授權"); activated => { Desk.action("lib-revoke", ""); } }
+        }
+    }
+}

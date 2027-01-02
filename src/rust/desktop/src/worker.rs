@@ -5,7 +5,9 @@
 //! OpenAI-Codex_FrameWire
 //! OpenAI-Codex_SourceCode03
 //! OpenAI-Codex_TimingWireX
+//! OpenAI-Codex_SourceCode01_Runtime
 
+use crate::shell::v3_runtime::{InputLease, RuntimeBus};
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -99,7 +101,29 @@ struct Pending {
     deadline: Instant,
     response_limit: usize,
     direction: Option<Arc<AtomicU8>>,
+    direction_authority: Option<Arc<dyn DirectionAuthority>>,
     rgb: bool,
+}
+
+// The original lease stays alive through the bounded paired release and receipt.
+trait DirectionAuthority: Send + Sync {
+    fn current(&self) -> bool;
+}
+
+struct OwnedDirection {
+    lease: InputLease,
+    bus: RuntimeBus,
+}
+
+impl DirectionAuthority for OwnedDirection {
+    fn current(&self) -> bool { self.lease.is_current(&self.bus) == Ok(true) }
+}
+
+#[cfg(test)]
+struct TestDirectionAuthority;
+#[cfg(test)]
+impl DirectionAuthority for TestDirectionAuthority {
+    fn current(&self) -> bool { true }
 }
 
 enum CommandMessage {
@@ -170,6 +194,20 @@ impl Worker {
     }
 
     pub fn submit(&mut self, op: &str, params: Value) -> Result<u64, &'static str> {
+        // Direction requests require the original ownership lease.
+        if op == "monitor_direction" { return Err("direction_ownership_required"); }
+        self.submit_inner(op, params, None)
+    }
+
+    pub(crate) fn submit_direction(&mut self, params: Value, lease: &InputLease,
+                                   bus: &RuntimeBus) -> Result<u64, &'static str> {
+        if lease.is_current(bus) != Ok(true) { return Err("direction_ownership_unavailable"); }
+        let authority = OwnedDirection { lease: lease.clone(), bus: bus.clone() };
+        self.submit_inner("monitor_direction", params, Some(Arc::new(authority)))
+    }
+
+    fn submit_inner(&mut self, op: &str, params: Value,
+                    direction_authority: Option<Arc<dyn DirectionAuthority>>) -> Result<u64, &'static str> {
         if self.closed {
             return Err("worker_closed");
         }
@@ -202,6 +240,7 @@ impl Worker {
             deadline: started + timeout,
             response_limit: response_limit(op),
             direction: direction.clone(),
+            direction_authority,
             rgb,
         };
         self.sender.as_ref().ok_or("worker_unavailable")?
@@ -852,11 +891,11 @@ impl DirectionHandshake {
         Self { permit, stage: DirectionStage::Focus }
     }
 
-    fn marker(&mut self, bytes: &[u8]) -> Option<&'static [u8]> {
+    fn marker(&mut self, bytes: &[u8], authorized: bool) -> Option<&'static [u8]> {
         match (self.stage, bytes) {
             (DirectionStage::Focus, DIRECTION_FOCUS) => {
                 self.stage = DirectionStage::Press;
-                Some(if self.permit.load(Ordering::Acquire) == DIRECTION_LIVE {
+                Some(if authorized && self.permit.load(Ordering::Acquire) == DIRECTION_LIVE {
                     DIRECTION_GO
                 } else {
                     self.stage = DirectionStage::Final;
@@ -865,6 +904,11 @@ impl DirectionHandshake {
             }
             (DirectionStage::Press, DIRECTION_PRESS) => {
                 self.stage = DirectionStage::Final;
+                if !authorized {
+                    let _ = self.permit.compare_exchange(DIRECTION_LIVE, DIRECTION_REVOKED,
+                        Ordering::AcqRel, Ordering::Acquire);
+                    return Some(DIRECTION_STOP);
+                }
                 // This is the sole linearization point for a press. Revocation after
                 // this point must not interrupt the child's paired release.
                 Some(match self.permit.compare_exchange(
@@ -906,7 +950,11 @@ fn receive_frame(
     direction: &mut Option<DirectionHandshake>,
 ) -> Result<FrameAction, String> {
     if let Some(handshake) = direction.as_mut() {
-        if let Some(answer) = handshake.marker(bytes) {
+        let authorized = if bytes == DIRECTION_FOCUS || bytes == DIRECTION_PRESS {
+            !request.token.load(Ordering::Acquire)
+                && request.direction_authority.as_ref().is_some_and(|owner| owner.current())
+        } else { false };
+        if let Some(answer) = handshake.marker(bytes, authorized) {
             return Ok(FrameAction::Send(answer));
         }
     }
@@ -1117,6 +1165,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             response_limit: RESPONSE_LIMIT,
             direction: permit,
+            direction_authority: Some(Arc::new(TestDirectionAuthority)),
             rgb: false,
         }
     }
@@ -1147,6 +1196,24 @@ mod tests {
         assert!(receive_frame(DIRECTION_PRESS, &request, &mut gate).is_err());
         assert!(matches!(receive_frame(success, &request, &mut gate),
             Ok(FrameAction::Complete(Ok(_)))));
+    }
+
+    #[test]
+    fn direction_refuses_lost_authority_at_the_final_checkpoint() {
+        struct Revocable(Arc<AtomicBool>);
+        impl DirectionAuthority for Revocable {
+            fn current(&self) -> bool { self.0.load(Ordering::Acquire) }
+        }
+        let valid = Arc::new(AtomicBool::new(true));
+        let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+        let mut request = direction_request(Some(Arc::clone(&permit)));
+        request.direction_authority = Some(Arc::new(Revocable(Arc::clone(&valid))));
+        let mut gate = Some(DirectionHandshake::new(Arc::clone(&permit)));
+        sent(receive_frame(DIRECTION_FOCUS, &request, &mut gate), DIRECTION_GO);
+        valid.store(false, Ordering::Release);
+        sent(receive_frame(DIRECTION_PRESS, &request, &mut gate), DIRECTION_STOP);
+        assert_eq!(permit.load(Ordering::Acquire), DIRECTION_REVOKED);
+        assert!(!gate.as_ref().unwrap().committed());
     }
 
     #[test]
@@ -1679,6 +1746,7 @@ sys.stdout.buffer.flush()
             deadline,
             response_limit: RESPONSE_LIMIT,
             direction: Some(Arc::clone(&permit)),
+            direction_authority: Some(Arc::new(TestDirectionAuthority)),
             rgb: false,
         };
         let mut worker = Worker::default();

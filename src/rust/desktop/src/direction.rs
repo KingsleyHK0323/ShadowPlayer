@@ -3,6 +3,7 @@
 //! OpenAI-Codex_DirectionRevoke
 //! OpenAI-Codex_FrameWire
 //! OpenAI-Codex_LiveStatus
+//! OpenAI-Codex_SourceCode04
 
 use crate::messages::tr;
 use crate::worker::{Reply, Worker};
@@ -80,6 +81,10 @@ fn classify(id: u64, reply: Reply) -> Outcome {
         Some("rejected") => Outcome::Rejected,
         Some("unknown") | _ => Outcome::Unknown,
     }
+}
+
+pub(super) fn receipt_released(id: u64, reply: Reply) -> bool {
+    classify(id, reply) != Outcome::Unknown
 }
 
 #[derive(Default)]
@@ -177,8 +182,10 @@ impl DirectionGate {
         self.waiting.is_some()
     }
 
-    pub(super) fn poll(&mut self, ui: &DeskWindow) {
-        let Some(waiting) = self.waiting.as_mut() else { return };
+    // Some(true) means an exact paired-release or rejection receipt was received.
+    // Some(false) leaves ownership with the caller until the worker is reaped.
+    pub(super) fn poll(&mut self, ui: &DeskWindow) -> Option<bool> {
+        let waiting = self.waiting.as_mut()?;
         let outcome = if waiting.started.elapsed() >= RECEIPT_WINDOW {
             // Reject any late checkpoint before closing the bounded receipt channel.
             waiting.worker.revoke_direction();
@@ -186,12 +193,12 @@ impl DirectionGate {
         } else {
             waiting.worker.poll().map(|reply| classify(waiting.id, reply))
         };
-        let Some(outcome) = outcome else { return };
-        let Some(mut waiting) = self.waiting.take() else { return };
+        let outcome = outcome?;
+        let mut waiting = self.waiting.take()?;
         waiting.worker.close();
         let desk = ui.global::<Desk>();
         if !waiting.visible || desk.get_page() != 1 || desk.get_confirming() {
-            return;
+            return Some(outcome != Outcome::Unknown);
         }
         crate::messages::publish_status(ui, |lang| match outcome {
             Outcome::Queued => tr(lang,
@@ -213,6 +220,7 @@ impl DirectionGate {
                 "方向結果不明。提出新要求前請檢查目標。",
                 "方向结果不明。提出新请求前请检查目标。"),
         });
+        Some(outcome != Outcome::Unknown)
     }
 }
 

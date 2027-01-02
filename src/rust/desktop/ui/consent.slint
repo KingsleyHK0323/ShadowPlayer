@@ -1,3 +1,4 @@
+// OpenAI-Codex_SC02
 import { Desk } from "state.slint";
 import { ScrollView, CheckBox } from "std-widgets.slint";
 import { SettingsAction, SettingsText, SettingsHeading, LanguageChoices } from "settings.slint";
@@ -11,9 +12,9 @@ export component ContrastCheck inherits Rectangle {
     min-height: max(44px, label_text.preferred-height + 12px);
     preferred-height: self.min-height;
     // OpenAI-Codex_ConsentLanguageAR: Show pointer states on the caption without replacing the native indicator.
-    background: !root.available ? #182128 : caption-hit.pressed ? #31515a : caption-hit.has-hover ? #243b44 : #141c22;
+    background: !root.available ? Desk.surface-panel : caption-hit.pressed ? Desk.surface-hover : caption-hit.has-hover ? Desk.surface-hover : Desk.surface-panel;
     border-width: !root.available || caption-hit.has-hover || caption-hit.pressed ? 1px : 0px;
-    border-color: !root.available ? #354650 : #8eeaf1;
+    border-color: !root.available ? Desk.border-ink : Desk.accent-ink;
     border-radius: 5px;
     Rectangle {
         x: 0px;
@@ -38,8 +39,8 @@ export component ContrastCheck inherits Rectangle {
         width: max(0px, parent.width - 60px);
         height: parent.height;
         text: root.caption;
-        color: root.available ? #eef5fa : #a8bbc5;
-        font-size: 14px;
+        color: root.available ? Desk.ink : Desk.muted-ink;
+        font-size: 14px * Desk.ui-scale / 100;
         wrap: word-wrap;
         vertical-alignment: center;
     }
@@ -54,7 +55,7 @@ export component ContrastCheck inherits Rectangle {
 // Consent and local reset are separate decisions. Opening the notice grants no permission.
 // OpenAI-Codex_ControlStates
 export component ConsentPage inherits Rectangle {
-    background: #0c1014;
+    background: Desk.surface;
     property <bool> language-open: false;
     property <bool> notice-open: false;
     property <bool> terms-checked: false;
@@ -120,14 +121,14 @@ export component ConsentPage inherits Rectangle {
                 spacing: 10px;
                 SettingsHeading {
                     text: Desk.tx("Reset required for version 1.1.1", "Reset required for version 1.1.1", "版本 1.1.1 需要重設", "版本 1.1.1 需要重設", "版本 1.1.1 需要重置");
-                    color: #ffca72;
+                    color: Desk.warning-ink;
                 }
                 SettingsText {
                     text: Desk.tx("Reset clears this account's app preferences and/or remembered notice decision. Workspaces and exports are kept. The installer handles the old application separately.", "Reset clears this account's app preferences and/or remembered notice decision. Workspaces and exports are kept. The installer handles the old application separately.", "重設會清除此帳戶的程式偏好設定及／或記住的告知決定。工作區與匯出檔會保留。舊版程式由安裝程式另行處理。", "重設會清除此帳戶的程式偏好設定及／或記住的告知決定。工作區與匯出檔會保留。舊版程式由安裝程式另行處理。", "重置会清除此账户的程序偏好设置及／或记住的告知决定。工作区和导出文件会保留。旧版程序由安装程序另行处理。");
                 }
                 SettingsText {
                     text: Desk.tx("Back up anything you need before continuing. Cancel to leave everything as it is.", "Back up anything you need before continuing. Cancel to leave everything as it is.", "繼續前請自行備份所需資料。取消可保留現狀。", "繼續前請自行備份所需資料。取消可保留現狀。", "继续前请自行备份所需数据。取消可保留现状。");
-                    color: #ffca72;
+                    color: Desk.warning-ink;
                 }
                 ContrastCheck {
                     caption: Desk.tx("I understand what will be removed", "I understand what will be removed", "我了解將移除的內容", "我了解將移除的內容", "我了解将移除的内容");
@@ -179,14 +180,14 @@ export component ConsentPage inherits Rectangle {
                     notice-panel := Rectangle {
                         min-height: max(144px, notice-measure.preferred-height + 24px);
                         preferred-height: self.min-height;
-                        background: #101a20;
+                        background: Desk.surface-input;
                         border-width: notice-input.has-focus ? 2px : 1px;
-                        border-color: notice-input.has-focus ? #8eeaf1 : #354650;
+                        border-color: notice-input.has-focus ? Desk.accent-ink : Desk.border-ink;
                         border-radius: 5px;
                         notice-measure := Text {
                             width: parent.width - 24px;
                             text: Desk.notice-text;
-                            font-size: 14px;
+                            font-size: 14px * Desk.ui-scale / 100;
                             wrap: word-wrap;
                             visible: false;
                         }
@@ -196,8 +197,8 @@ export component ConsentPage inherits Rectangle {
                             width: parent.width - 24px;
                             height: parent.height - 24px;
                             text: Desk.notice-text;
-                            color: #eef5fa;
-                            font-size: 14px;
+                            color: Desk.ink;
+                            font-size: 14px * Desk.ui-scale / 100;
                             wrap: word-wrap;
                             single-line: false;
                             read-only: true;

@@ -105,6 +105,20 @@ The issue #2 correction is absent from the official 1.1.1 downloads. With the co
 Back up learning data and workspaces first. The check does not prove installation will succeed on every Windows 11 device. See the [installer guide](packaging/windows/beta/installer/README.md#issue-2-unpublished-preflight-candidate) for result codes and safe troubleshooting.
 <!-- OpenAI-Codex_issue02_docs -->
 
+## Unreleased / local review candidate
+
+The game library can describe installed games, windows, links and custom sources. Add entries manually without scanning or requiring a recognized platform. A game can have multiple sources. Source entries do not launch applications or grant capture, learning or control permission. Review each permission and its evidence for the selected source. Changing the selection clears the active grant. <!-- OpenAI-Codex_GitHub01 -->
+
+The local evaluation workspace includes manual sample entry, training and evaluation without an additional AI provider. Review the selected game and source before using samples. Manual observations and scores do not establish independent acceptance. Settings and data management provide separate review steps for local copies and recovery. Keep backups of original data. <!-- OpenAI-Codex_GitHub01 -->
+
+Compact and overlay windows receive state from the main window and send commands back for handling. A stop generation can revoke active work across same-user instances. A notification cannot grant permission or resume work. Platform behavior, physical input and real-game acceptance remain unverified. The established display-language baseline is English (US and UK), Traditional Chinese (Hong Kong and Taiwan), and Simplified Chinese. Japanese and Korean translations remain in progress. <!-- OpenAI-Codex_GitHub01 -->
+
+Edit optional Home cards on Home. Settings handles the other preferences. After consent, the optional ten-lesson guide can be skipped or reopened. Its diagnostic preview includes only the selected categories of fixed local status information and sends nothing. <!-- OpenAI-Codex_GitHub01 -->
+
+Companion layouts can be kept per game for the current session. The two compact windows have separate layouts. Evaluation checkpoints are enabled by default at ten-minute intervals of eligible activity, with three rolling and up to three locked checkpoints per game. Restoring a checkpoint leaves tasks stopped until you start them again. <!-- OpenAI-Codex_GitHub01 -->
+
+The data centre checks for changes before committing a reviewed operation. If another save changes the data, review the operation again. Private drag bindings apply to the current data view, with move controls available when dragging is unavailable. Japanese and Korean preview only supported labels and fall back to English for unlisted text. Switch back to an established language in Settings. <!-- OpenAI-Codex_GitHub01 -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

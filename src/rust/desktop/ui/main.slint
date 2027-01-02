@@ -1,12 +1,24 @@
+// OpenAI-Codex_SC02
 // OpenAI-Codex_AboutBalanceAS
-import { AboutSlint, Palette, ScrollView } from "std-widgets.slint";
+import { AboutSlint, Palette, ScrollView, LineEdit } from "std-widgets.slint";
 import { Desk } from "state.slint";
 import { HomePage, DeskButton } from "home.slint";
+export { HomeLayoutState } from "home.slint";
+export { GuidanceState } from "v3_guidance.slint";
 import { MonitorPage } from "monitor.slint";
 import { PracticePage } from "practice.slint";
 import { Studio, StudioPanel } from "studio_panel.slint";
 import { SettingsPage } from "settings.slint";
 import { ConsentPage } from "consent.slint";
+import { LibraryPage, LibraryState } from "v3_library.slint";
+import { EvaluationPage, EvaluationState } from "v3_evaluation.slint";
+import { DataPage, DataState } from "v3_data.slint";
+import { PreferencesState } from "v3_preferences.slint";
+export { DataState }
+export { PreferencesState }
+export { CompactPanel, OverlayPanel } from "v3_panels.slint";
+export { LibraryState }
+export { EvaluationState }
 export { Desk }
 export { Studio }
 export { KnowledgeGame, KnowledgeRow, KnowledgeField } from "game_knowledge.slint";
@@ -18,8 +30,8 @@ export { VideoClip, VideoEntry, VideoStorageItem } from "video_learning.slint";
 component PageLinks inherits Rectangle {
     in property <int> item;
     in property <string> caption;
-    min-height: 44px;
-    preferred-height: 44px;
+    min-height: max(44px, 46px * Desk.ui-scale / 100 + 12px);
+    preferred-height: self.min-height;
     background: transparent;
     DeskButton {
         width: parent.width;
@@ -31,37 +43,86 @@ component PageLinks inherits Rectangle {
 }
 
 component PageNavigation inherits Rectangle {
-    in property <bool> compact;
-    background: #10171d;
-    min-height: compact ? 100px : 0px;
-    if !root.compact: VerticalLayout {
+    background: Desk.surface-nav;
+    VerticalLayout {
         padding: 6px;
         spacing: 2px;
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
-        Rectangle { vertical-stretch: 1; background: transparent; }
-        Rectangle { height: 1px; background: #26323b; }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
-        PageLinks { vertical-stretch: 0; max-height: 48px; item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
-    }
-    if root.compact: GridLayout {
-        padding: 4px;
-        spacing: 4px;
-        Row {
-            PageLinks { item: 0; caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
-            PageLinks { item: 1; caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
-            PageLinks { item: 2; caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
-            PageLinks { item: 3; caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
+        for page_id in Desk.nav-order: PageLinks {
+            vertical-stretch: 0;
+            max-height: self.min-height;
+            item: page_id;
+            caption: Desk.page-caption(page_id);
         }
-        Row {
-            PageLinks { item: 4; caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
-            PageLinks { item: 5; caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
-            PageLinks { item: 6; caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
-            PageLinks { item: 7; caption: Desk.tx("About", "About", "關於", "關於", "关于"); }
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+}
+
+// Search only destinations that exist in the desktop shell.
+component SearchDestination inherits Rectangle {
+    in property <string> caption;
+    in property <string> terms;
+    in property <string> query;
+    in property <int> page;
+    callback selected(int);
+    property <string> needle: root.query.to-lowercase();
+    property <string> haystack: (root.caption + " " + root.terms).to-lowercase();
+    out property <bool> matches: root.needle == "" || root.haystack.replace-all(root.needle, "") != root.haystack;
+    visible: root.matches;
+    min-height: root.matches ? 44px : 0px;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
+    if root.matches: DeskButton {
+        caption: root.caption;
+        selected: Desk.page == root.page;
+        activated => { root.selected(root.page); }
+    }
+}
+
+component ShellSearch inherits Rectangle {
+    callback selected(int);
+    callback close();
+    background: Desk.surface;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            search_input := LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: Desk.tx("Search pages and settings", "Search pages and settings", "搜尋頁面及設定", "搜尋頁面及設定", "搜索页面和设置");
+                accessible-label: Desk.tx("Search pages and settings", "Search pages and settings", "搜尋頁面及設定", "搜尋頁面及設定", "搜索页面和设置");
+                init => { self.focus(); }
+            }
+            DeskButton {
+                caption: Desk.tx("Close search", "Close search", "關閉搜尋", "關閉搜尋", "关闭搜索");
+                activated => { root.close(); }
+            }
+        }
+        results := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, result_list.preferred-height);
+            result_list := VerticalLayout {
+                width: results.width - 8px;
+                spacing: 4px;
+                search_result_0 := SearchDestination { caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); terms: "home 首頁 首页"; page: 0; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_1 := SearchDestination { caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); terms: "monitor capture 遊戲監察 遊戲監控 游戏监控 擷取"; page: 1; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_2 := SearchDestination { caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); terms: "teach training 示範 教學 訓練"; page: 2; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_3 := SearchDestination { caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); terms: "imitate model 模型"; page: 3; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_4 := SearchDestination { caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); terms: "AI"; page: 4; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_5 := SearchDestination { caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); terms: "data files export 學習資料 檔案 匯出"; page: 5; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_6 := SearchDestination { caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); terms: "settings language preferences updates rates layout 語言 更新 分析速率 工作區"; page: 6; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_7 := SearchDestination { caption: Desk.tx("About", "About", "關於", "關於", "关于"); terms: "about version 版本"; page: 7; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_8 := SearchDestination { caption: Desk.tx("Game library", "Game library", "遊戲庫", "遊戲庫", "游戏库"); terms: "games library 遊戲庫 游戏库"; page: 8; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_9 := SearchDestination { caption: Desk.tx("Learning evaluation", "Learning evaluation", "學習評估", "學習評估", "学习评估"); terms: "evaluation results 評估 结果"; page: 9; query: search_input.text; selected(p) => { root.selected(p); } }
+                search_result_10 := SearchDestination { caption: Desk.page-caption(10); terms: "data centre recovery 資料中心 数据中心 復原"; page: 10; query: search_input.text; selected(p) => { root.selected(p); } }
+                Text {
+                    visible: !(search_result_0.matches || search_result_1.matches || search_result_2.matches || search_result_3.matches || search_result_4.matches || search_result_5.matches || search_result_6.matches || search_result_7.matches || search_result_8.matches || search_result_9.matches || search_result_10.matches);
+                    text: Desk.tx("No matching pages. Clear the search to see all pages.", "No matching pages. Clear the search to see all pages.", "沒有符合的頁面。清除搜尋可查看所有頁面。", "沒有符合的頁面。清除搜尋可查看所有頁面。", "没有匹配的页面。清除搜索可查看所有页面。");
+                    color: Desk.muted-ink;
+                    wrap: word-wrap;
+                }
+            }
         }
     }
 }
@@ -69,22 +130,22 @@ component PageNavigation inherits Rectangle {
 // OpenAI-Codex_ConsentContrastAE
 // Confirmation replaces the workspace so hidden controls cannot receive input.
 component ConfirmationPage inherits Rectangle {
-    background: #0c1014;
+    background: Desk.surface;
     init => { cancel_focus.focus(); }
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
         Text {
             text: Desk.prompt;
-            color: #eef5fa;
-            font-size: 23px;
+            color: Desk.ink;
+            font-size: 23px * Desk.ui-scale / 100;
             font-weight: 700;
             wrap: word-wrap;
         }
         if Desk.page == 6 && Desk.busy: Text {
             text: Desk.tx("Checking settings", "Checking settings", "正在核對設定", "正在核對設定", "正在核对设置");
-            color: #ffce8d;
-            font-size: 14px;
+            color: Desk.warning-ink;
+            font-size: 14px * Desk.ui-scale / 100;
             wrap: word-wrap;
         }
         confirm_scroll := ScrollView {
@@ -96,8 +157,8 @@ component ConfirmationPage inherits Rectangle {
                 height: self.preferred-height;
                 Text {
                     text: Desk.prompt-detail;
-                    color: #a8bbc5;
-                    font-size: 16px;
+                    color: Desk.muted-ink;
+                    font-size: 16px * Desk.ui-scale / 100;
                     wrap: word-wrap;
                 }
             }
@@ -132,16 +193,16 @@ component ConfirmationPage inherits Rectangle {
                 Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    background: (cancel_touch.pressed || cancel_focus.down-key != "") ? #31515a :
-                                cancel_touch.has-hover ? #24343d : #141c22;
+                    background: (cancel_touch.pressed || cancel_focus.down-key != "") ? Desk.surface-hover :
+                                cancel_touch.has-hover ? Desk.surface-hover : Desk.surface-panel;
                     border-radius: 5px;
                     border-width: cancel_focus.has-focus ? 2px : 1px;
-                    border-color: cancel_focus.has-focus ? #eef5fa : #26323b;
+                    border-color: cancel_focus.has-focus ? Desk.ink : Desk.border-ink;
                     Text {
                         width: parent.width;
                         height: parent.height;
                         text: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
-                        color: #eef5fa;
+                        color: Desk.ink;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -171,7 +232,7 @@ component ConfirmationPage inherits Rectangle {
 
 // OpenAI-Codex_AboutFitAI
 component AboutPage inherits Rectangle {
-    background: #0c1014;
+    background: Desk.surface;
     about_scroll := ScrollView {
         width: parent.width;
         height: parent.height;
@@ -186,24 +247,24 @@ component AboutPage inherits Rectangle {
             spacing: 12px;
             Text {
                 text: Desk.tx("About ShadowPlayer", "About ShadowPlayer", "關於 ShadowPlayer", "關於 ShadowPlayer", "关于 ShadowPlayer");
-                color: #eef5fa;
-                font-size: 24px;
+                color: Desk.ink;
+                font-size: 24px * Desk.ui-scale / 100;
                 font-weight: 700;
                 wrap: word-wrap;
             }
             Text {
                 text: Desk.tx("ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1", "ShadowPlayer Snapshot 1.1.1");
-                color: #eef5fa;
+                color: Desk.ink;
                 wrap: word-wrap;
             }
             Text {
                 text: Desk.tx("KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial", "KingsleyHK0323 · PolyForm Noncommercial");
-                color: #a8bbc5;
+                color: Desk.muted-ink;
                 wrap: word-wrap;
             }
             Text {
                 text: Desk.tx("Made with Slint", "Made with Slint", "使用 Slint 製作", "使用 Slint 製作", "使用 Slint 制作");
-                color: #a8bbc5;
+                color: Desk.muted-ink;
                 wrap: word-wrap;
             }
             // OpenAI-Codex_AboutBalanceAS: Keep the complete standard widget at a readable width.
@@ -224,7 +285,7 @@ component AboutPage inherits Rectangle {
 }
 
 component DeskContent inherits Rectangle {
-    background: #0c1014;
+    background: Desk.surface;
     if Desk.page == 0: home_scroll := ScrollView {
         content-width: self.width;
         content-height: max(self.height, home_content.preferred-height);
@@ -240,13 +301,13 @@ component DeskContent inherits Rectangle {
         spacing: 12px;
         Text {
             text: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助");
-            color: #eef5fa;
-            font-size: 24px;
+            color: Desk.ink;
+            font-size: 24px * Desk.ui-scale / 100;
             font-weight: 700;
         }
         Text {
             text: Desk.tx("Coming soon", "Coming soon", "即將推出", "即將推出", "即将推出");
-            color: #a8bbc5;
+            color: Desk.muted-ink;
             wrap: word-wrap;
         }
         Rectangle { vertical-stretch: 1; background: transparent; }
@@ -254,6 +315,9 @@ component DeskContent inherits Rectangle {
     StudioPanel { width: parent.width; height: parent.height; visible: Desk.page == 5; }
     if Desk.page == 6: SettingsPage { }
     if Desk.page == 7: AboutPage { }
+    if Desk.page == 8: LibraryPage { }
+    if Desk.page == 9: EvaluationPage { }
+    if Desk.page == 10: DataPage { }
 }
 
 // Read-only status occupies the content area only after an explicit request.
@@ -261,7 +325,7 @@ component DeskContent inherits Rectangle {
 component StatusDetailPage inherits Rectangle {
     in property <string> status-text;
     callback close();
-    background: #0c1014;
+    background: Desk.surface;
     init => { detail_input.focus(); }
     VerticalLayout {
         padding: 12px;
@@ -270,8 +334,8 @@ component StatusDetailPage inherits Rectangle {
             spacing: 8px;
             Text {
                 text: Desk.tx("Status details", "Status details", "狀態詳情", "狀態詳情", "状态详情");
-                color: #eef5fa;
-                font-size: 20px;
+                color: Desk.ink;
+                font-size: 20px * Desk.ui-scale / 100;
                 font-weight: 700;
                 horizontal-stretch: 1;
                 vertical-alignment: center;
@@ -286,13 +350,13 @@ component StatusDetailPage inherits Rectangle {
         }
         Text {
             text: Desk.tx("This view is read-only. Activity may continue. Use Stop to end it.", "This view is read-only. Activity may continue. Use Stop to end it.", "此處僅供閱讀。活動可能繼續，可按停止結束。", "此處僅供閱讀。活動可能繼續，可按停止結束。", "此处仅供阅读。活动可能继续，可按停止结束。");
-            color: #a8bbc5;
-            font-size: 14px;
+            color: Desk.muted-ink;
+            font-size: 14px * Desk.ui-scale / 100;
             wrap: word-wrap;
         }
         if root.status-text == "": Text {
             text: Desk.tx("No status details yet.", "No status details yet.", "尚無狀態詳情。", "尚無狀態詳情。", "暂无状态详情。");
-            color: #a8bbc5;
+            color: Desk.muted-ink;
             wrap: word-wrap;
         }
         detail_scroll := ScrollView {
@@ -302,7 +366,7 @@ component StatusDetailPage inherits Rectangle {
             detail_measure := Text {
                 width: detail_scroll.width - 24px;
                 text: root.status-text;
-                font-size: 16px;
+                font-size: 16px * Desk.ui-scale / 100;
                 wrap: word-wrap;
                 visible: false;
             }
@@ -311,18 +375,18 @@ component StatusDetailPage inherits Rectangle {
                 y: 4px;
                 width: detail_scroll.width - 8px;
                 height: max(detail_scroll.height - 8px, detail_measure.preferred-height + 16px);
-                background: #101a20;
+                background: Desk.surface-input;
                 border-radius: 5px;
                 border-width: detail_input.has-focus ? 2px : 1px;
-                border-color: detail_input.has-focus ? #8eeaf1 : #354650;
+                border-color: detail_input.has-focus ? Desk.accent-ink : Desk.border-ink;
                 detail_input := TextInput {
                     x: 8px;
                     y: 8px;
                     width: parent.width - 16px;
                     height: parent.height - 16px;
                     text: root.status-text;
-                    color: #eef5fa;
-                    font-size: 16px;
+                    color: Desk.ink;
+                    font-size: 16px * Desk.ui-scale / 100;
                     wrap: word-wrap;
                     single-line: false;
                     read-only: true;
@@ -356,14 +420,15 @@ export component DeskWindow inherits Window {
     preferred-height: 760px;
     min-width: 624px;
     min-height: 320px;
-    background: #0c1014;
+    background: Desk.surface;
     // The platform window keeps its native decorations.
     // Window focus changes are handled by the native host.
     property <bool> confirming: Desk.confirming;
     property <bool> status-open: false;
     // Short windows use an explicitly opened panel without unmounting the page.
-    property <bool> short-shell: root.height < 480px;
+    property <bool> short-shell: root.height < 480px || root.width < max(900px, 720px + 196px * Desk.ui-scale / 100);
     property <bool> navigation-open: false;
+    property <bool> search-open: false;
     out property <bool> compact-shell-active: root.short-shell;
     out property <bool> navigation-panel-open: root.navigation-open;
     out property <bool> navigation-trigger-focused: navigation_trigger.keyboard-focused;
@@ -408,8 +473,17 @@ export component DeskWindow inherits Window {
         root.dismiss-status-on-context-change();
         if (!root.video-review-visible) { root.restore-shell-focus(); }
     }
+    property <bool> observed-emergency: Desk.emergency;
+    property <bool> observed-consent: Desk.consented;
+    property <bool> observed-error: Desk.error;
+    property <bool> observed-running: Desk.running;
+    changed observed-emergency => { if (root.observed-emergency) { PreferencesState.publish-notice(0, false); } }
+    changed observed-consent => { PreferencesState.publish-notice(1, false); }
+    changed observed-error => { if (root.observed-error) { PreferencesState.publish-notice(2, false); } }
+    changed observed-running => { PreferencesState.publish-notice(3, false); }
     property <string> status-line: Desk.busy ? Desk.tx("Please wait", "Please wait", "請稍候", "請稍候", "请稍候") + " · " + Desk.status : Desk.status;
     changed status-page => {
+        root.search-open = false;
         root.navigation-open = false;
         root.dismiss-status-on-context-change();
         if (!root.video-review-visible) { root.restore-shell-focus(); }
@@ -419,11 +493,12 @@ export component DeskWindow inherits Window {
         root.restore-shell-focus();
     }
     function toggle-navigation() {
-        if (!root.short-shell || !root.workspace-allowed || Desk.confirming) { return; }
+if ((!root.short-shell && !Desk.sidebar-hidden) || !root.workspace-allowed || Desk.confirming) { return; }
         if (root.navigation-open) { root.close-navigation(); }
         else {
             root.language_open = false;
             root.status-open = false;
+            root.search-open = false;
             root.navigation-open = true;
             navigation_focus.focus();
         }
@@ -431,6 +506,22 @@ export component DeskWindow inherits Window {
     function navigate(page: int) {
         root.close-navigation();
         Desk.action("page", "\{page}");
+    }
+    function run-shortcut(key: int) -> bool {
+        if (!root.workspace-allowed || Desk.confirming || Desk.emergency || !Desk.shortcuts-enabled) { return false; }
+        if (key == Desk.shortcut-search) {
+            root.navigation-open = false;
+            root.status-open = false;
+            root.language_open = false;
+            root.search-open = true;
+            return true;
+        }
+        if (key == Desk.shortcut-settings || key == Desk.shortcut-library || key == Desk.shortcut-evaluation) {
+            root.search-open = false;
+            root.navigate(key == Desk.shortcut-settings ? 6 : key == Desk.shortcut-library ? 8 : 9);
+            return true;
+        }
+        return false;
     }
     changed short-shell => {
         if (root.navigation-open || root.language_open) {
@@ -449,12 +540,13 @@ export component DeskWindow inherits Window {
         else {
             language_open = false;
             root.navigation-open = false;
+            root.search-open = false;
             root.status-open = true;
         }
     }
     property <bool> workspace-allowed: Desk.consented && !Desk.reset-required;
     changed confirming => {
-        if (root.confirming) { language_open = false; root.status-open = false; root.navigation-open = false; }
+        if (root.confirming) { language_open = false; root.status-open = false; root.navigation-open = false; root.search-open = false; }
         else { root.restore-shell-focus(); }
     }
     shell_focus := FocusScope {
@@ -464,6 +556,10 @@ export component DeskWindow inherits Window {
         width: parent.width;
         height: parent.height;
         key-pressed(event) => {
+            if (!event.modifiers.alt && !event.modifiers.control && !event.modifiers.shift && !event.modifiers.meta) {
+                let key = event.text == Key.F6 ? 0 : event.text == Key.F7 ? 1 : event.text == Key.F8 ? 2 : event.text == Key.F9 ? 3 : -1;
+                if (key >= 0 && !event.repeat && root.run-shortcut(key)) { return accept; }
+            }
             if (event.text == Key.Escape) {
                 if (!event.repeat) {
                     if (Desk.confirming) {
@@ -477,6 +573,9 @@ export component DeskWindow inherits Window {
                             root.restore-shell-focus();
                         }
                         Desk.action("stop", "");
+                    } else if (root.search-open) {
+                        root.search-open = false;
+                        root.restore-shell-focus();
                     } else if (root.navigation-open) {
                         root.close-navigation();
                     } else if (root.language_open) {
@@ -500,8 +599,8 @@ export component DeskWindow inherits Window {
             height: parent.height;
             spacing: 0px;
             Rectangle {
-                height: root.short-shell ? 48px : 56px;
-                background: #141c22;
+                height: max(root.short-shell ? 48px : 56px, 30px * Desk.ui-scale / 100 + 16px);
+                background: Desk.surface-panel;
                 HorizontalLayout {
                     padding: root.short-shell ? 2px : 6px;
                     spacing: 0px;
@@ -514,24 +613,24 @@ export component DeskWindow inherits Window {
                     Rectangle { width: 8px; background: transparent; }
                     Text {
                         text: "ShadowPlayer";
-                        color: #eef5fa;
-                        font-size: 19px;
+                        color: Desk.ink;
+                        font-size: 19px * Desk.ui-scale / 100;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
                     Rectangle { width: 8px; background: transparent; }
                     navigation_trigger := DeskButton {
-                        width: root.short-shell && root.workspace-allowed && !Desk.confirming ? 112px : 0px;
-                        visible: root.short-shell && root.workspace-allowed && !Desk.confirming;
-                        enabled: root.short-shell && root.workspace-allowed && !Desk.confirming;
+width: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming ? 112px : 0px;
+visible: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming;
+enabled: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming;
                         selected: root.navigation-open;
                         caption: root.navigation-open
                             ? Desk.tx("Close pages", "Close pages", "收合頁面", "收合頁面", "收起页面")
                             : Desk.tx("Pages", "Pages", "頁面", "頁面", "页面");
                         activated => { root.toggle-navigation(); }
                     }
-                    if root.short-shell && root.workspace-allowed && !Desk.confirming:
+if (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming:
                         Rectangle { width: 8px; background: transparent; }
                     language_trigger := DeskButton {
                         changed keyboard-focused => {
@@ -543,21 +642,40 @@ export component DeskWindow inherits Window {
                         caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
                         activated => {
                             if (root.language_open) { root.close-language(); }
-                            else { root.navigation-open = false; root.status-open = false; root.language_open = true; if (root.short-shell) { language_focus.focus(); } }
+                            else { root.navigation-open = false; root.status-open = false; root.search-open = false; root.language_open = true; if (root.short-shell) { language_focus.focus(); } }
                         }
                     }
                     if !Desk.confirming: Rectangle { width: 8px; background: transparent; }
+                    if root.workspace-allowed && !Desk.confirming: DeskButton {
+                        width: 84px;
+                        selected: root.search-open;
+                        caption: Desk.tx("Search", "Search", "搜尋", "搜尋", "搜索");
+                        activated => {
+                            root.search-open = !root.search-open;
+                            root.navigation-open = false;
+                            root.status-open = false;
+                            root.language_open = false;
+                            if (!root.search-open) { root.restore-shell-focus(); }
+                        }
+                    }
+                    if root.workspace-allowed && !Desk.confirming: Rectangle { width: 8px; background: transparent; }
                     stop_trigger := DeskButton {
                         changed keyboard-focused => { if (self.keyboard-focused && root.navigation-open) { root.navigation-open = false; } }
-                        width: 112px;
-                        caption: Desk.tx("Stop · Esc", "Stop · Esc", "停止 · Esc", "停止 · Esc", "停止 · Esc");
-                        activated => { Desk.action("stop", ""); }
+                        width: 148px;
+                        selected: Desk.emergency;
+                        caption: Desk.emergency
+                            ? Desk.tx("Unlock stop", "Unlock stop", "解除急停", "解除急停", "解除急停")
+                            : Desk.tx("Emergency stop", "Emergency stop", "緊急停止", "緊急停止", "紧急停止");
+                        activated => {
+                            if (Desk.emergency) { Desk.action("unlock-emergency", ""); }
+                            else { Desk.action("emergency", ""); }
+                        }
                     }
                 }
             }
             if root.language_open && !root.short-shell && !Desk.confirming: Rectangle {
                 height: 100px;
-                background: #141c22;
+                background: Desk.surface-panel;
                 GridLayout {
                     padding: 4px;
                     spacing: 4px;
@@ -574,29 +692,67 @@ export component DeskWindow inherits Window {
             }
             if root.language_open && !root.short-shell && !Desk.confirming && root.language-save-wait: Text {
                 text: Desk.tx("Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "账户设置忙碌或尚未就绪时无法保存语言偏好。请在就绪后重试。");
-                color: #ffca72;
-                font-size: 14px;
+                color: Desk.warning-ink;
+                font-size: 14px * Desk.ui-scale / 100;
                 wrap: word-wrap;
-            }
-            if !root.short-shell && !Desk.confirming && !root.status-open && root.workspace-allowed && root.width < 900px: PageNavigation {
-                compact: true;
-                height: 100px;
             }
             Rectangle {
                 vertical-stretch: 1;
-                background: #0c1014;
+                background: Desk.surface;
                 // Keep the workspace mounted while confirmation is open.
                 if root.workspace-allowed: Rectangle {
                     width: parent.width;
                     height: parent.height;
-                    visible: !Desk.confirming && !root.status-open && !root.navigation-open && !(root.short-shell && root.language_open);
+                    visible: !Desk.confirming && !root.status-open && !root.navigation-open && !root.search-open && !(root.short-shell && root.language_open);
                     HorizontalLayout {
                         spacing: 0px;
-                        if !root.short-shell && root.width >= 900px: PageNavigation {
-                            min-width: 196px;
-                            max-width: 196px;
+if !root.short-shell && !Desk.sidebar-hidden: nav_scroll := ScrollView {
+                            min-width: 196px * Desk.ui-scale / 100;
+                            max-width: 196px * Desk.ui-scale / 100;
+                            content-width: self.width;
+                            content-height: max(self.height, 520px * Desk.ui-scale / 100 + 180px);
+                            PageNavigation {
+                                width: nav_scroll.width;
+                                height: max(nav_scroll.height, 520px * Desk.ui-scale / 100 + 180px);
+                            }
                         }
                         DeskContent { horizontal-stretch: 1; }
+                        if Desk.professional && root.width >= 1200px: Rectangle {
+                            width: 220px;
+                            background: Desk.surface-nav;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                Text {
+                                    text: Desk.tx("Workspace context", "Workspace context", "工作區狀態", "工作區狀態", "工作区状态");
+                                    color: Desk.accent-ink;
+                                    font-size: 17px * Desk.ui-scale / 100;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.game-key != "" ? Desk.game-name : Desk.tx("No confirmed game", "No confirmed game", "尚未確認遊戲", "尚未確認遊戲", "尚未确认游戏");
+                                    color: Desk.ink;
+                                    wrap: word-wrap;
+                                }
+                                DeskButton { caption: Desk.tx("Game library", "Game library", "遊戲庫", "遊戲庫", "游戏库"); activated => { root.navigate(8); } }
+                                DeskButton { caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); activated => { root.navigate(1); } }
+                                DeskButton { caption: Desk.tx("Learning evaluation", "Learning evaluation", "學習評估", "學習評估", "学习评估"); activated => { root.navigate(9); } }
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+                            }
+                        }
+                    }
+                }
+                if root.search-open && root.workspace-allowed && !Desk.confirming: ShellSearch {
+                    width: parent.width;
+                    height: parent.height;
+                    selected(p) => {
+                        root.search-open = false;
+                        root.navigate(p);
+                    }
+                    close => {
+                        root.search-open = false;
+                        root.restore-shell-focus();
                     }
                 }
                 if !Desk.confirming && !root.workspace-allowed: ConsentPage {
@@ -607,37 +763,17 @@ export component DeskWindow inherits Window {
                 navigation_focus := FocusScope {
                     width: parent.width;
                     height: parent.height;
-                    visible: root.short-shell && root.navigation-open && root.workspace-allowed && !Desk.confirming;
-                    enabled: root.short-shell && root.navigation-open && root.workspace-allowed && !Desk.confirming;
-                    Rectangle { width: parent.width; height: parent.height; background: #10171d; }
+                    visible: (root.short-shell || Desk.sidebar-hidden) && root.navigation-open && root.workspace-allowed && !Desk.confirming;
+                    enabled: (root.short-shell || Desk.sidebar-hidden) && root.navigation-open && root.workspace-allowed && !Desk.confirming;
+                    Rectangle { width: parent.width; height: parent.height; background: Desk.surface-nav; }
                     navigation_scroll := ScrollView {
                         width: parent.width;
                         height: parent.height;
                         content-width: self.width;
-                        content-height: max(self.height, 196px);
-                        GridLayout {
-                            x: 0px;
-                            y: 0px;
+                        content-height: max(self.height, 520px * Desk.ui-scale / 100 + 180px);
+                        PageNavigation {
                             width: navigation_scroll.width;
-                            height: 196px;
-                            padding: 4px;
-                            spacing: 4px;
-                            Row {
-                                DeskButton { caption: Desk.tx("Home", "Home", "首頁", "首頁", "首页"); selected: Desk.page == 0; activated => { root.navigate(0); } }
-                                DeskButton { caption: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); selected: Desk.page == 1; activated => { root.navigate(1); } }
-                            }
-                            Row {
-                                DeskButton { caption: Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); selected: Desk.page == 2; activated => { root.navigate(2); } }
-                                DeskButton { caption: Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); selected: Desk.page == 3; activated => { root.navigate(3); } }
-                            }
-                            Row {
-                                DeskButton { caption: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); selected: Desk.page == 4; activated => { root.navigate(4); } }
-                                DeskButton { caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); selected: Desk.page == 5; activated => { root.navigate(5); } }
-                            }
-                            Row {
-                                DeskButton { caption: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); selected: Desk.page == 6; activated => { root.navigate(6); } }
-                                DeskButton { caption: Desk.tx("About", "About", "關於", "關於", "关于"); selected: Desk.page == 7; activated => { root.navigate(7); } }
-                            }
+                            height: max(navigation_scroll.height, 520px * Desk.ui-scale / 100 + 180px);
                         }
                     }
                 }
@@ -646,7 +782,7 @@ export component DeskWindow inherits Window {
                     height: parent.height;
                     visible: root.short-shell && root.language_open && !Desk.confirming;
                     enabled: root.short-shell && root.language_open && !Desk.confirming;
-                    Rectangle { width: parent.width; height: parent.height; background: #141c22; }
+                    Rectangle { width: parent.width; height: parent.height; background: Desk.surface-panel; }
                     language_scroll := ScrollView {
                         width: parent.width;
                         height: parent.height;
@@ -660,8 +796,8 @@ export component DeskWindow inherits Window {
                             spacing: 4px;
                             if root.language-save-wait: Text {
                                 text: Desk.tx("Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "Language preferences cannot be saved while the profile is busy or not ready. Try again when it is ready.", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "帳戶設定忙碌或尚未就緒時無法儲存語言偏好。請在就緒後重試。", "账户设置忙碌或尚未就绪时无法保存语言偏好。请在就绪后重试。");
-                                color: #ffca72;
-                                font-size: 14px;
+                                color: Desk.warning-ink;
+                                font-size: 14px * Desk.ui-scale / 100;
                                 wrap: word-wrap;
                             }
                             GridLayout {
@@ -694,9 +830,26 @@ export component DeskWindow inherits Window {
                     height: parent.height;
                 }
             }
+            if PreferencesState.banner-visible && root.workspace-allowed && !Desk.confirming: Rectangle {
+                background: Desk.surface-selected;
+                HorizontalLayout {
+                    padding: 6px; spacing: 6px;
+                    Text {
+                        text: PreferencesState.notice-message(PreferencesState.banner-category, PreferencesState.banner-preview);
+                        color: Desk.ink; wrap: word-wrap; horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                        vertical-alignment: center;
+                    }
+                    DeskButton {
+                        caption: Desk.tx("Dismiss", "Dismiss", "關閉", "關閉", "关闭");
+                        activated => { PreferencesState.banner-visible = false; }
+                    }
+                }
+            }
             Rectangle {
-                height: root.short-shell ? 48px : 36px;
-                background: #141c22;
+                height: max(root.short-shell ? 48px : 36px, 28px * Desk.ui-scale / 100 + 8px);
+                background: Desk.surface-panel;
                 HorizontalLayout {
                     padding: 2px;
                     spacing: 6px;
@@ -704,8 +857,8 @@ export component DeskWindow inherits Window {
                         text: root.status-line;
                         accessible-role: text;
                         accessible-label: root.status-line;
-                        color: #a8bbc5;
-                        font-size: 12px;
+                        color: Desk.muted-ink;
+                        font-size: 12px * Desk.ui-scale / 100;
                         horizontal-stretch: 1;
                         wrap: word-wrap;
                         vertical-alignment: center;
@@ -728,9 +881,9 @@ export component DeskWindow inherits Window {
                         Rectangle {
                             width: parent.width;
                             height: parent.height;
-                            background: status_hit.pressed || status_toggle.down-key != "" ? #31515a : status_hit.has-hover ? #24343d : #141c22;
+                            background: status_hit.pressed || status_toggle.down-key != "" ? Desk.surface-hover : status_hit.has-hover ? Desk.surface-hover : Desk.surface-panel;
                             border-width: status_toggle.has-focus ? 2px : 1px;
-                            border-color: status_toggle.has-focus ? #eef5fa : #354650;
+                            border-color: status_toggle.has-focus ? Desk.ink : Desk.border-ink;
                             border-radius: 5px;
                         }
                         Text {
@@ -740,8 +893,8 @@ export component DeskWindow inherits Window {
                             text: root.status-open
                                 ? Desk.tx("Hide details", "Hide details", "收合詳情", "收合詳情", "收起详情")
                                 : Desk.tx("Details", "Details", "詳情", "詳情", "详情");
-                            color: #eef5fa;
-                            font-size: 14px;
+                            color: Desk.ink;
+                            font-size: 14px * Desk.ui-scale / 100;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }

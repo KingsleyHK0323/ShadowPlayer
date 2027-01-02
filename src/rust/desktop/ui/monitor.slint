@@ -7,6 +7,7 @@
 // OpenAI-Codex_Design02
 // OpenAI-Codex_ReadbackUI
 // OpenAI-Codex_DesignFix02
+// OpenAI-Codex_SourceCode04
 import { Desk } from "state.slint";
 import { ScrollView } from "std-widgets.slint";
 
@@ -19,7 +20,7 @@ component MonitorHeading inherits VerticalLayout {
     spacing: root.compact ? 2px : 10px;
     Text {
         text: Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控");
-        color: #eef5fa;
+        color: Desk.ink;
         font-size: root.compact ? 20px : 24px;
         font-weight: 700;
         wrap: word-wrap;
@@ -30,7 +31,7 @@ component MonitorHeading inherits VerticalLayout {
             width: 10px;
             height: 10px;
             border-radius: 5px;
-            background: Desk.error ? #ffce8d : Desk.authorized ? #8eeaf1 : #81949e;
+            background: Desk.error ? Desk.warning-ink : Desk.authorized ? Desk.accent-ink : Desk.muted-ink;
         }
         Text {
             text: Desk.error
@@ -40,7 +41,7 @@ component MonitorHeading inherits VerticalLayout {
                     : Desk.authorized
                         ? Desk.tx("Authorized", "Authorised", "已授權", "已授權", "已授权")
                         : Desk.tx("Not authorized", "Not authorised", "尚未授權", "尚未授權", "尚未授权");
-            color: #eef5fa;
+            color: Desk.ink;
             font-size: 15px;
             font-weight: 600;
             wrap: word-wrap;
@@ -49,7 +50,7 @@ component MonitorHeading inherits VerticalLayout {
 }
 
 export component MonitorPage inherits Rectangle {
-    background: #0c1014;
+    background: Desk.surface;
     // Use the actual page height, after the shell has reserved its own rows.
     property <bool> compact-header: root.height < 420px;
     property <bool> flow-controls: root.width < 900px || (root.compact-header && !Desk.authorized);
@@ -259,7 +260,7 @@ export component MonitorPage inherits Rectangle {
         if !root.compact-header : MonitorHeading {}
         if !root.compact-header && Desk.status != "" : Text {
             text: Desk.status;
-            color: #a8bbc5;
+            color: Desk.muted-ink;
             font-size: 14px;
             wrap: word-wrap;
         }
@@ -292,7 +293,7 @@ export component MonitorPage inherits Rectangle {
                             spacing: 12px;
                             Text {
                                 text: Desk.tx("Start monitoring", "Start monitoring", "開始監察", "開始監控", "开始监控");
-                                color: #eef5fa;
+                                color: Desk.ink;
                                 font-size: 20px;
                                 font-weight: 700;
                                 wrap: word-wrap;
@@ -301,14 +302,14 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 3px;
                                 Text {
                                     text: Desk.tx("1 · List sources", "1 · List sources", "1 · 列出來源", "1 · 列出來源", "1 · 列出来源") + " · " + (Desk.source-index < 0 ? Desk.tx("Current", "Current", "目前步驟", "目前步驟", "当前步骤") : Desk.tx("Selected", "Selected", "已選", "已選", "已选"));
-                                    color: Desk.source-index < 0 ? #8eeaf1 : #94f8bf;
+                                    color: Desk.source-index < 0 ? Desk.accent-ink : Desk.accent-ink;
                                     font-size: 16px;
                                     font-weight: 600;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("Open the list and choose the window to monitor.", "Open the list and choose the window to monitor.", "開啟清單，選擇要監察的視窗。", "開啟清單，選擇要監控的視窗。", "打开列表，选择要监控的窗口。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     font-weight: 400;
                                     wrap: word-wrap;
@@ -318,14 +319,14 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 3px;
                                 Text {
                                     text: Desk.tx("2 · Review permission", "2 · Review permission", "2 · 檢閱授權", "2 · 檢閱授權", "2 · 查看授权") + " · " + (Desk.source-index >= 0 ? Desk.tx("Current", "Current", "目前步驟", "目前步驟", "当前步骤") : Desk.tx("Next", "Next", "下一步", "下一步", "下一步"));
-                                    color: Desk.source-index >= 0 ? #8eeaf1 : #a8bbc5;
+                                    color: Desk.source-index >= 0 ? Desk.accent-ink : Desk.muted-ink;
                                     font-size: 16px;
                                     font-weight: 600;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("Read the details. Grant access only if you agree.", "Read the details. Grant access only if you agree.", "閱讀詳情，僅在同意後授予存取權。", "閱讀詳情，僅在同意後授予存取權。", "阅读详情，仅在同意后授予访问权限。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     font-weight: 400;
                                     wrap: word-wrap;
@@ -335,14 +336,14 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 3px;
                                 Text {
                                     text: Desk.tx("3 · Capture one frame / Live preview", "3 · Capture one frame / Live preview", "3 · 擷取單張／連續預覽", "3 · 擷取單張／連續預覽", "3 · 捕获单帧／连续预览") + " · " + Desk.tx("Next", "Next", "下一步", "下一步", "下一步");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 16px;
                                     font-weight: 600;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("After permission, choose one image or a continuously updated preview.", "After permission, choose one image or a continuously updated preview.", "授權後，自行選擇單幅畫面或持續更新的預覽。", "授權後，自行選擇單幅畫面或持續更新的預覽。", "授权后，自行选择单幅画面或持续更新的预览。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     font-weight: 400;
                                     wrap: word-wrap;
@@ -350,7 +351,7 @@ export component MonitorPage inherits Rectangle {
                             }
                             Text {
                                 text: Desk.tx("No capture occurs without your permission.", "No capture occurs without your permission.", "未經你授權，不會擷取畫面。", "未經你授權，不會擷取畫面。", "未经你授权，不会捕获画面。");
-                                color: #ffce8d;
+                                color: Desk.warning-ink;
                                 font-size: 14px;
                                 font-weight: 400;
                                 wrap: word-wrap;
@@ -363,8 +364,8 @@ export component MonitorPage inherits Rectangle {
                         visible: Desk.authorized;
                         height: !Desk.authorized ? 0px : root.width < 900px
                             ? max(100px, min(body-scroll.height * 0.65, 240px)) : max(1px, body-scroll.height);
-                        background: #101a21;
-                        border-color: #26323b;
+                        background: Desk.surface-input;
+                        border-color: Desk.border-ink;
                         border-width: 1px;
                         border-radius: 6px;
                         if !Desk.authorized : Text {
@@ -372,7 +373,7 @@ export component MonitorPage inherits Rectangle {
                             width: parent.width - 32px;
                             height: parent.height - 24px;
                             text: Desk.source-index < 0 ? Desk.tx("Select List sources, then choose a window.", "Select List sources, then choose a window.", "請先選「列出來源」，再選擇視窗。", "請先選「列出來源」，再選擇視窗。", "请先选择“列出来源”，再选择窗口。") : Desk.tx("Source selected. Review permission before capturing.", "Source selected. Review permission before capturing.", "已選來源。請先檢閱授權，再擷取。", "已選來源。請先檢閱授權，再擷取。", "已选来源。请先查看授权，再捕获。");
-                            color: #a8bbc5;
+                            color: Desk.muted-ink;
                             font-size: 16px;
                             wrap: word-wrap;
                             horizontal-alignment: center;
@@ -383,7 +384,7 @@ export component MonitorPage inherits Rectangle {
                             width: parent.width - 32px;
                             height: parent.height - 24px;
                             text: Desk.tx("Permission granted. Choose Capture one frame or Live preview in the controls.", "Permission granted. Choose Capture one frame or Live preview in the controls.", "已獲授權。請在控制欄選擇「擷取單張」或「連續預覽」。", "已獲授權。請在控制欄選擇「擷取單張」或「連續預覽」。", "已获授权。请在控制栏选择“捕获单帧”或“连续预览”。");
-                            color: #a8bbc5;
+                            color: Desk.muted-ink;
                             font-size: 16px;
                             wrap: word-wrap;
                             horizontal-alignment: center;
@@ -397,7 +398,7 @@ export component MonitorPage inherits Rectangle {
                             height: self.image-h * self.scale-factor;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
-                            background: #0c1014;
+                            background: Desk.surface;
                             Image {
                                 width: parent.width;
                                 height: parent.height;
@@ -413,18 +414,18 @@ export component MonitorPage inherits Rectangle {
                                 y: Desk.visual-top * picture.scale-factor * 1px;
                                 width: (Desk.visual-right - Desk.visual-left) * picture.scale-factor * 1px;
                                 height: (Desk.visual-bottom - Desk.visual-top) * picture.scale-factor * 1px;
-                                background: #ffce8d22;
+                                background: Desk.warning-ink.with-alpha(0.13);
                                 border-width: 2px;
-                                border-color: #ffce8d;
+                                border-color: Desk.warning-ink;
                             }
                             if (root.draft || root.selecting) && root.valid-box : Rectangle {
                                 x: root.box-left * picture.scale-factor * 1px;
                                 y: root.box-top * picture.scale-factor * 1px;
                                 width: (root.box-right - root.box-left) * picture.scale-factor * 1px;
                                 height: (root.box-bottom - root.box-top) * picture.scale-factor * 1px;
-                                background: root.selection-kind == 5 ? #ffce8d33 : #8eeaf133;
+                                background: root.selection-kind == 5 ? Desk.warning-ink.with-alpha(0.2) : Desk.accent-ink.with-alpha(0.2);
                                 border-width: 2px;
-                                border-color: root.selection-kind == 5 ? #ffce8d : #8eeaf1;
+                                border-color: root.selection-kind == 5 ? Desk.warning-ink : Desk.accent-ink;
                             }
                             drag-area := TouchArea {
                                 enabled: root.selection-usable && root.selection-kind != 0;
@@ -466,14 +467,20 @@ export component MonitorPage inherits Rectangle {
                         width: root.width < 900px ? parent.width : !Desk.authorized ? min(root.compact-header ? 640px : 480px, parent.width) : 286px;
                         // Narrow layouts scroll once; desktop controls scroll in place.
                         height: root.flow-controls ? controls-content.preferred-height + 12px : body-scroll.height;
-                        background: #111a20;
-                        border-color: #26323b;
+                        background: Desk.surface-panel;
+                        border-color: Desk.border-ink;
                         border-width: 1px;
                         border-radius: 6px;
                         ScrollView {
                             width: parent.width;
                             height: parent.height;
                             controls-content := VerticalLayout {
+                                if Desk.locale-preview == 5 || Desk.locale-preview == 6 : Text {
+                                    text: Desk.tx("Preview language covers interface labels. Live messages and names may use the original language.", "Preview language covers interface labels. Live messages and names may use the original language.", "預覽語言適用於介面標籤。即時訊息及名稱可能沿用原語言。", "預覽語言適用於介面標籤。即時訊息及名稱可能沿用原語言。", "预览语言适用于界面标签。实时消息及名称可能沿用原语言。");
+                                    color: Desk.muted-ink;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
                                 width: controls.width - 12px;
                                 height: self.preferred-height;
                             padding: 12px;
@@ -482,22 +489,53 @@ export component MonitorPage inherits Rectangle {
                                 text: Desk.authorized
                                     ? Desk.tx("Capture authorized", "Capture authorised", "已授權擷取", "已授權擷取", "已授权捕获")
                                     : Desk.tx("Capture not authorized", "Capture not authorised", "尚未授權擷取", "尚未授權擷取", "尚未授权捕获");
-                                color: Desk.authorized ? #8eeaf1 : #ffce8d;
+                                color: Desk.authorized ? Desk.accent-ink : Desk.warning-ink;
                                 font-size: 15px;
                                 font-weight: 600;
                                 wrap: word-wrap;
                             }
                             if !Desk.authorized && Desk.source-index < 0 && !root.sources-open : Text {
                                 text: Desk.tx("Select List sources, then choose a window.", "Select List sources, then choose a window.", "請先選「列出來源」，再選擇視窗。", "請先選「列出來源」，再選擇視窗。", "请先选择“列出来源”，再选择窗口。");
-                                color: #a8bbc5;
+                                color: Desk.muted-ink;
                                 font-size: 14px;
                                 wrap: word-wrap;
+                            }
+                            if !Desk.authorized : Text {
+                                text: Desk.tx(
+                                    "Choose a library game context or use a window only. Verify the actual game before granting access.",
+                                    "Choose a library game context or use a window only. Verify the actual game before granting access.",
+                                    "選擇遊戲庫情境或僅使用視窗。授權前請核對實際遊戲。",
+                                    "選擇遊戲庫情境或僅使用視窗。授權前請核對實際遊戲。",
+                                    "选择游戏库情境或仅使用窗口。授权前请核对实际游戏。");
+                                color: Desk.muted-ink;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Use window only", "Use window only", "僅使用視窗", "僅使用視窗", "仅使用窗口");
+                                enabled: !Desk.emergency && !Desk.confirming;
+                                activated => {
+                                    root.sources-open = false;
+                                    root.reset-reader-draft();
+                                    root.reset-selection();
+                                    Desk.action("monitor-context-window", "");
+                                }
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Use library game", "Use library game", "使用遊戲庫項目", "使用遊戲庫項目", "使用游戏库项目");
+                                enabled: !Desk.emergency && !Desk.confirming;
+                                activated => {
+                                    root.sources-open = false;
+                                    root.reset-reader-draft();
+                                    root.reset-selection();
+                                    Desk.action("monitor-context-library", "");
+                                }
                             }
                             DeskButton {
                                 caption: root.sources-open
                                     ? Desk.tx("Hide sources", "Hide sources", "收起來源", "收起來源", "收起来源")
                                     : Desk.tx("List sources", "List sources", "列出來源", "列出來源", "列出来源");
-                                enabled: !Desk.busy && !Desk.confirming;
+                                enabled: !Desk.emergency && !Desk.busy && !Desk.confirming;
                                 activated => { root.sources-open = !root.sources-open; if (root.sources-open) { Desk.action("sources", ""); } }
                             }
                             if root.sources-open : VerticalLayout {
@@ -505,7 +543,7 @@ export component MonitorPage inherits Rectangle {
                                     spacing: 4px;
                                     if !Desk.busy && Desk.sources.length == 0 : Text {
                                         text: Desk.tx("No sources found. Open the target window, then refresh the list.", "No sources found. Open the target window, then refresh the list.", "找不到來源。請開啟目標視窗，再重新列出來源。", "找不到來源。請開啟目標視窗，再重新列出來源。", "找不到来源。请打开目标窗口，再重新列出来源。");
-                                        color: #ffce8d;
+                                        color: Desk.warning-ink;
                                         font-size: 14px;
                                         wrap: word-wrap;
                                     }
@@ -516,7 +554,7 @@ export component MonitorPage inherits Rectangle {
                                     }
                                     if !Desk.busy && Desk.sources.length > 0 && !Desk.authorized : Text {
                                         text: Desk.tx("Choose a source from the list.", "Choose a source from the list.", "請從清單選擇來源。", "請從清單選擇來源。", "请从列表选择来源。");
-                                        color: #a8bbc5;
+                                        color: Desk.muted-ink;
                                         font-size: 14px;
                                         wrap: word-wrap;
                                     }
@@ -547,9 +585,33 @@ export component MonitorPage inherits Rectangle {
                                     "擷取會先在本機讀取完整所選視窗，再裁切或遮罩。新視窗初始沒有範圍或遮罩。先擷取單張以設定；套用變更會結束存取，須重新列出來源並授權。",
                                     "擷取會先在本機讀取完整所選視窗，再裁切或遮罩。新視窗初始沒有範圍或遮罩。先擷取單張以設定；套用變更會結束存取，須重新列出來源並授權。",
                                     "捕获会先在本地读取完整所选窗口，再裁剪或遮罩。新窗口初始没有范围或遮罩。先捕获单帧以设置；应用更改会结束访问，须重新列出来源并授权。");
-                                color: #a8bbc5;
+                                color: Desk.muted-ink;
                                 font-size: 14px;
                                 wrap: word-wrap;
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: Desk.locale-preview == 5 ? "リスクに関する注意 · レビュー草案"
+                                        : Desk.locale-preview == 6 ? "위험 안내 · 검토 초안"
+                                        : Desk.tx("Risk notice · Review draft", "Risk notice · Review draft", "風險提示 · 審閱草案", "風險提示 · 審閱草案", "风险提示 · 审阅草案");
+                                    color: Desk.warning-ink;
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: Desk.locale-preview == 5 ? "ShadowPlayer を使用する前に、ゲームの利用規約とルールを確認してください。一部のゲームでは自動操作が禁止されています。技術的に互換性があっても、ゲームの開発元や運営元が使用を許可しているとは限りません。使用するかどうかは自分で判断し、適用されるルールを守る責任があります。この注意に従わない場合、アカウントが制限、停止、または禁止される可能性があります。ShadowPlayer はアカウントに影響がないことを保証できず、アンチチートやゲームの保護を回避する方法も提供しません。この注意書きは、法令上除外または制限できない責任を除外または制限するものではありません。"
+                                        : Desk.locale-preview == 6 ? "ShadowPlayer를 사용하기 전에 게임의 이용 약관과 규칙을 확인하세요. 일부 게임은 자동 조작을 금지합니다. 기술적으로 호환되더라도 게임 개발사나 운영사가 사용을 허용한다는 뜻은 아닙니다. 사용 여부는 직접 결정하며 적용되는 규칙을 준수할 책임이 있습니다. 이 안내를 따르지 않으면 계정이 제한, 정지 또는 차단될 수 있습니다. ShadowPlayer는 계정에 영향이 없을 것이라고 보장할 수 없으며 안티 치트나 게임 보호를 우회하는 방법을 제공하지 않습니다. 이 안내는 법적으로 배제하거나 제한할 수 없는 책임을 배제하거나 제한하지 않습니다."
+                                        : Desk.tx("Before using ShadowPlayer, check the game's terms of service and rules. Some games prohibit automation. Technical compatibility does not imply permission from the game's developer or operator. You decide whether to use ShadowPlayer and are responsible for following the applicable rules. If you disregard this guidance, your account may be restricted, suspended or banned. ShadowPlayer cannot guarantee that your account will remain unaffected and does not provide ways to bypass anti-cheat or game protections. Nothing in this notice excludes or limits liability that cannot lawfully be excluded or limited.",
+                                            "Before using ShadowPlayer, check the game's terms of service and rules. Some games prohibit automation. Technical compatibility does not imply permission from the game's developer or operator. You decide whether to use ShadowPlayer and are responsible for following the applicable rules. If you disregard this guidance, your account may be restricted, suspended or banned. ShadowPlayer cannot guarantee that your account will remain unaffected and does not provide ways to bypass anti-cheat or game protections. Nothing in this notice excludes or limits liability that cannot lawfully be excluded or limited.",
+                                            "使用 ShadowPlayer 前，請查閱遊戲及平台的服務條款與規則。部分遊戲禁止自動操作。技術相容不代表開發商或營運方允許使用。你可自行決定是否使用，並須遵守適用規則。違規可能導致帳戶受限、暫停或封禁。ShadowPlayer 無法保證帳戶不受影響，也不提供繞過反作弊或遊戲保護的功能。本提示不排除或限制依法不得排除或限制的責任。",
+                                            "使用 ShadowPlayer 前，請查閱遊戲及平台的服務條款與規則。部分遊戲禁止自動操作。技術相容不代表開發商或營運方允許使用。你可自行決定是否使用，並須遵守適用規則。違規可能導致帳戶受限、暫停或封禁。ShadowPlayer 無法保證帳戶不受影響，也不提供繞過反作弊或遊戲保護的功能。本提示不排除或限制依法不得排除或限制的責任。",
+                                            "使用 ShadowPlayer 前，请查阅游戏及平台的服务条款与规则。部分游戏禁止自动操作。技术兼容不代表开发商或运营方允许使用。你可自行决定是否使用，并须遵守适用规则。违规可能导致账户受限、暂停或封禁。ShadowPlayer 无法保证账户不受影响，也不提供绕过反作弊或游戏保护的功能。本提示不排除或限制依法不得排除或限制的责任。");
+                                    color: Desk.ink;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                }
                             }
                             DeskButton {
                                 caption: Desk.tx("Review permission", "Review permission", "檢閱授權", "檢閱授權", "查看授权");
@@ -563,8 +625,40 @@ export component MonitorPage inherits Rectangle {
                                 activated => { root.reset-reader-draft(); root.reset-selection(); Desk.action("revoke", ""); }
                             }
                             if Desk.authorized : Text {
+                                text: Desk.locale-preview == 5 ? "配信や録画にこのウィンドウが映る場合があります。共有前にアクセスを取り消してプレビューを非表示にしてください。"
+                                    : Desk.locale-preview == 6 ? "방송이나 녹화에 이 창이 포함될 수 있습니다. 공유 전에 접근 권한을 취소하여 미리보기를 숨기세요."
+                                    : Desk.tx("Live streams or recordings may include this window. Revoke access to clear the preview before sharing.",
+                                        "Live streams or recordings may include this window. Revoke access to clear the preview before sharing.",
+                                        "直播或錄影可能包含此視窗。分享前請撤銷授權以清除預覽。",
+                                        "直播或錄影可能包含此視窗。分享前請撤銷授權以清除預覽。",
+                                        "直播或录制可能包含此窗口。分享前请撤销授权以清除预览。");
+                                color: Desk.warning-ink;
+                                wrap: word-wrap;
+                            }
+                            if Desk.authorized : Text {
+                                text: Desk.tx(
+                                    "A window can contain different games or tabs. End access before switching them.",
+                                    "A window can contain different games or tabs. End access before switching them.",
+                                    "同一視窗可能包含不同遊戲或分頁。切換前請結束存取。",
+                                    "同一視窗可能包含不同遊戲或分頁。切換前請結束存取。",
+                                    "同一窗口可能包含不同游戏或标签页。切换前请结束访问。");
+                                color: Desk.warning-ink;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Game or tab changed", "Game or tab changed", "遊戲或分頁已變更", "遊戲或分頁已變更", "游戏或标签页已更改");
+                                visible: Desk.authorized;
+                                enabled: !Desk.emergency;
+                                activated => {
+                                    root.reset-reader-draft();
+                                    root.reset-selection();
+                                    Desk.action("monitor-target-changed", "");
+                                }
+                            }
+                            if Desk.authorized : Text {
                                 text: Desk.tx("One frame shows one image. Live preview updates continuously.", "One frame shows one image. Live preview updates continuously.", "單張只顯示一幅畫面。連續預覽會持續更新。", "單張只顯示一幅畫面。連續預覽會持續更新。", "单帧只显示一幅画面。连续预览会持续更新。");
-                                color: #a8bbc5;
+                                color: Desk.muted-ink;
                                 font-size: 14px;
                                 wrap: word-wrap;
                             }
@@ -578,6 +672,22 @@ export component MonitorPage inherits Rectangle {
                             enabled: Desk.authorized && !Desk.busy && !Desk.confirming;
                             activated => { root.reset-reader-draft(); if (root.selection-kind == 5) { root.reset-selection(); } Desk.action("capture", "live"); }
                         }
+                            // Companion windows use the current main-window state and start closed.
+                            DeskButton {
+                                caption: Desk.tx("Open or close compact window 1", "Open or close compact window 1", "開啟或關閉精簡視窗 1", "開啟或關閉精簡視窗 1", "打开或关闭精简窗口 1");
+                                enabled: Desk.consented && !Desk.emergency && !Desk.confirming;
+                                activated => { Desk.action("panel-compact", ""); }
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Open or close compact window 2", "Open or close compact window 2", "開啟或關閉精簡視窗 2", "開啟或關閉精簡視窗 2", "打开或关闭精简窗口 2");
+                                enabled: Desk.consented && !Desk.emergency && !Desk.confirming;
+                                activated => { Desk.action("panel-compact", "2"); }
+                            }
+                            DeskButton {
+                                caption: Desk.tx("Open or close overlay", "Open or close overlay", "開啟或關閉浮動視窗", "開啟或關閉浮動視窗", "打开或关闭浮动窗口");
+                                enabled: Desk.consented && !Desk.emergency && !Desk.confirming;
+                                activated => { Desk.action("panel-overlay", ""); }
+                            }
                             // Manual direction requests require the shell's final confirmation.
                             DeskButton {
                                 caption: root.direction-open
@@ -589,43 +699,43 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 8px;
                                 Text {
                                     text: Desk.tx("After confirmation, focus may switch to the selected window. The game may not accept the direction. Each request revokes capture access.", "After confirmation, focus may switch to the selected window. The game may not accept the direction. Each request revokes capture access.", "確認後焦點可能切換至所選視窗。遊戲未必接受方向。每次請求都會撤銷擷取授權。", "確認後焦點可能切換至所選視窗。遊戲未必接受方向。每次請求都會撤銷擷取授權。", "确认后焦点可能切换至所选窗口。游戏未必接受方向。每次请求都会撤销捕获授权。");
-                                    color: #ffce8d;
+                                    color: Desk.warning-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if !Desk.authorized && Desk.source-index < 0 : Text {
                                     text: Desk.tx("List sources, choose a window, then review permission.", "List sources, choose a window, then review permission.", "請列出來源、選擇視窗，再檢閱授權。", "請列出來源、選擇視窗，再檢閱授權。", "请列出来源、选择窗口，再查看授权。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if Desk.authorized && !Desk.running && (!Desk.visual-fresh || root.frame-width < 1 || root.frame-height < 1) : Text {
                                     text: Desk.tx("Capture one frame before requesting a direction. Live preview cannot be used.", "Capture one frame before requesting a direction. Live preview cannot be used.", "請先擷取單張畫面，再請求方向。連續預覽不可使用。", "請先擷取單張畫面，再請求方向。連續預覽不可使用。", "请先捕获单帧画面，再请求方向。连续预览不可使用。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if Desk.running : Text {
                                     text: Desk.tx("Stop the current activity first.", "Stop the current activity first.", "請先停止目前活動。", "請先停止目前活動。", "请先停止当前活动。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if Desk.busy || Desk.confirming : Text {
                                     text: Desk.tx("Finish or cancel the current request first.", "Finish or cancel the current request first.", "請先完成或取消目前請求。", "請先完成或取消目前請求。", "请先完成或取消当前请求。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if !Desk.authorized && Desk.source-index >= 0 : Text {
                                     text: Desk.tx("Review permission for the selected window first.", "Review permission for the selected window first.", "請先檢閱所選視窗的授權。", "請先檢閱所選視窗的授權。", "请先查看所选窗口的授权。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("Choose a direction to review. Cancel sends nothing.", "Choose a direction to review. Cancel sends nothing.", "選擇方向以檢閱請求。取消不會送出。", "選擇方向以檢閱請求。取消不會送出。", "选择方向以查看请求。取消不会发送。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
@@ -657,7 +767,7 @@ export component MonitorPage inherits Rectangle {
                                 }
                                 Text {
                                     text: Desk.tx("Queued does not confirm that the game acted. If the result is unknown, check the window before making another request.", "Queued does not confirm that the game acted. If the result is unknown, check the window before making another request.", "已排隊不代表遊戲已執行。若結果不明，請先查看視窗再決定是否再次請求。", "已排隊不代表遊戲已執行。若結果不明，請先查看視窗再決定是否再次請求。", "已排队不代表游戏已执行。若结果不明，请先查看窗口再决定是否再次请求。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
@@ -669,7 +779,7 @@ export component MonitorPage inherits Rectangle {
                             }
                             if Desk.visual-dirty : Text {
                                 text: Desk.tx("Unexported labels and confirmed directions are lost on close. Export a ZIP to keep them. Visual labels are not sent to the game.", "Unexported labels and confirmed directions are lost on close. Export a ZIP to keep them. Visual labels are not sent to the game.", "未匯出的標籤與已確認方向會在關閉時遺失。關閉前請另行匯出 ZIP 保留。視覺標籤不會傳送至遊戲。", "未匯出的標籤與已確認方向會在關閉時遺失。關閉前請另外匯出 ZIP 保留。視覺標籤不會傳送至遊戲。", "未导出的标签和已确认方向会在关闭时丢失。关闭前请单独导出 ZIP 保留。视觉标签不会发送至游戏。"); // OpenAI-Codex_VS_Designer01
-                                color: #ffce8d;
+                                color: Desk.warning-ink;
                                 font-size: 14px;
                                 wrap: word-wrap;
                             }
@@ -687,19 +797,19 @@ export component MonitorPage inherits Rectangle {
                                 spacing: 8px;
                                 Text {
                                     text: Desk.tx("Use a single authorized frame. Select only the visible bar or fixed-width digits.", "Use a single authorised frame. Select only the visible bar or fixed-width digits.", "使用已授權單張畫面，僅框選可見長條或定寬數字。", "使用已授權單張畫面，僅框選可見長條或定寬數字。", "使用已授权单帧，仅框选可见条形或等宽数字。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("Masked areas cannot be used. Review the selection before confirming.", "Masked areas cannot be used. Review the selection before confirming.", "不可使用遮罩範圍。確認前請檢閱選區。", "不可使用遮罩範圍。確認前請檢閱選區。", "不可使用遮罩范围。确认前请检查选区。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
                                 if !root.reader-usable : Text {
                                     text: Desk.tx("A ready, authorized single frame is required.", "A ready, authorised single frame is required.", "需要已就緒且獲授權的單張畫面。", "需要已就緒且獲授權的單張畫面。", "需要已就绪且获授权的单帧画面。");
-                                    color: #ffce8d;
+                                    color: Desk.warning-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
@@ -717,7 +827,7 @@ export component MonitorPage inherits Rectangle {
                                     spacing: 6px;
                                     Text {
                                         text: Desk.tx("Mark the visible area on the preview or start with the center box.", "Mark the visible area on the preview or start with the centre box.", "在預覽框選可見範圍，或使用中央方框。", "在預覽框選可見範圍，或使用中央方框。", "在预览框选可见范围，或使用中央方框。");
-                                        color: #a8bbc5;
+                                        color: Desk.muted-ink;
                                         font-size: 14px;
                                         wrap: word-wrap;
                                     }
@@ -725,7 +835,7 @@ export component MonitorPage inherits Rectangle {
                                         spacing: 4px;
                                         Text {
                                             text: Desk.tx("Choose the fill direction", "Choose the fill direction", "選擇填充方向", "選擇填充方向", "选择填充方向");
-                                            color: #eef5fa;
+                                            color: Desk.ink;
                                             font-size: 14px;
                                         }
                                         DeskButton {
@@ -758,8 +868,8 @@ export component MonitorPage inherits Rectangle {
                                         Text {
                                             text: root.digit-count == 0
                                                 ? Desk.tx("Enter 1–8 digits as shown, including leading zeros.", "Enter 1–8 digits as shown, including leading zeros.", "依畫面輸入 1–8 位數字，保留前置零。", "依畫面輸入 1–8 位數字，保留前置零。", "按画面输入 1–8 位数字，保留前导零。")
-                                                : Desk.tx("Digits: \{root.digit-label}", "Digits: \{root.digit-label}", "數字：\{root.digit-label}", "數字：\{root.digit-label}", "数字：\{root.digit-label}");
-                                            color: #eef5fa;
+                                                : Desk.tx("Digits: ", "Digits: ", "數字：", "數字：", "数字：") + root.digit-label;
+                                            color: Desk.ink;
                                             font-size: 15px;
                                             wrap: word-wrap;
                                         }
@@ -896,13 +1006,13 @@ export component MonitorPage inherits Rectangle {
                                     text: Desk.reading-result == ""
                                         ? Desk.tx("No readback result yet.", "No readback result yet.", "尚無讀值結果。", "尚無讀值結果。", "暂无读值结果。")
                                         : Desk.reading-result;
-                                    color: #eef5fa;
+                                    color: Desk.ink;
                                     font-size: 15px;
                                     wrap: word-wrap;
                                 }
                                 Text {
                                     text: Desk.tx("If the result is unknown, select the visible area again and recalibrate.", "If the result is unknown, select the visible area again and recalibrate.", "若結果未知，請重新選取可見範圍並校準。", "若結果未知，請重新選取可見範圍並校準。", "若结果未知，请重新选择可见范围并校准。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
@@ -935,7 +1045,7 @@ export component MonitorPage inherits Rectangle {
                                             "請先在上方控制欄選「擷取單張」或「連續預覽」，再框選並套用。",
                                             "请先在上方控制栏选择“捕获单帧”或“连续预览”，再框选并应用。")
                                         : Desk.tx("Drag on the preview to mark a rectangle, then apply it.", "Drag on the preview to mark a rectangle, then apply it.", "在預覽上拖曳框選矩形，再套用。", "在預覽上拖曳框選矩形，再套用。", "在预览上拖动框选矩形，再应用。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }
@@ -1000,13 +1110,13 @@ export component MonitorPage inherits Rectangle {
                                     spacing: 6px;
                                     Text {
                                         text: Desk.tx("Amber marks the visual area. Select at least 16 × 16 pixels, up to 262144 pixels total. Avoid masked areas.", "Amber marks the visual area. Select at least 16 × 16 pixels, up to 262144 pixels total. Avoid masked areas.", "琥珀色框標示視覺選區。至少選取 16 × 16 像素，總數最多 262144 像素，並避開遮罩。", "琥珀色框標示視覺選區。至少選取 16 × 16 像素，總數最多 262144 像素，並避開遮罩。", "琥珀色框标示视觉选区。至少选择 16 × 16 像素，总数最多 262144 像素，并避开遮罩。");
-                                        color: #ffce8d;
+                                        color: Desk.warning-ink;
                                         font-size: 14px;
                                         wrap: word-wrap;
                                     }
                                     if !Desk.visual-fresh: Text {
                                         text: Desk.tx("Capture a fresh single frame to confirm. Your selection draft is kept.", "Capture a fresh single frame to confirm. Your selection draft is kept.", "請擷取新的單張畫面以確認。選區草稿會保留。", "請擷取新的單張畫面以確認。選區草稿會保留。", "请捕获新的单帧画面以确认。选区草稿会保留。");
-                                        color: #ffce8d;
+                                        color: Desk.warning-ink;
                                         font-size: 14px;
                                         wrap: word-wrap;
                                     }
@@ -1027,20 +1137,20 @@ export component MonitorPage inherits Rectangle {
                                     }
                                 }
                                 if Desk.details : Text {
-                                    text: Desk.tx("Target key analysis / full frame: \{Desk.key-rate} / \{Desk.full-rate} Hz", "Target key analysis / full frame: \{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵分析／完整影格：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目標關鍵分析／完整影格：\{Desk.key-rate} / \{Desk.full-rate} Hz", "目标关键分析／完整帧：\{Desk.key-rate} / \{Desk.full-rate} Hz");
-                                    color: #eef5fa;
+                                    text: Desk.tx("Target key analysis / full frame: ", "Target key analysis / full frame: ", "目標關鍵分析／完整影格：", "目標關鍵分析／完整影格：", "目标关键分析／完整帧：") + "\{Desk.key-rate} / \{Desk.full-rate} Hz";
+                                    color: Desk.ink;
                                     wrap: word-wrap;
                                 }
                                 if Desk.details : Text {
                                     text: Desk.rate-fresh
-                                        ? Desk.tx("Measured key analysis / full frame: \{Desk.actual-key} / \{Desk.actual-full} Hz", "Measured key analysis / full frame: \{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵分析／完整影格：\{Desk.actual-key} / \{Desk.actual-full} Hz", "實測關鍵分析／完整影格：\{Desk.actual-key} / \{Desk.actual-full} Hz", "实测关键分析／完整帧：\{Desk.actual-key} / \{Desk.actual-full} Hz")
+                                        ? Desk.tx("Measured key analysis / full frame: ", "Measured key analysis / full frame: ", "實測關鍵分析／完整影格：", "實測關鍵分析／完整影格：", "实测关键分析／完整帧：") + "\{Desk.actual-key} / \{Desk.actual-full} Hz"
                                         : Desk.tx("No recent measurement", "No recent measurement", "沒有近期量測", "沒有近期量測", "暂无近期测量");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     wrap: word-wrap;
                                 }
                                 if Desk.details : Text {
                                     text: Desk.tx("Targets apply to this session. Changing pages stops monitoring.", "Targets apply to this session. Changing pages stops monitoring.", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目标速率仅用于本次会话。切换页面会停止监控。");
-                                    color: #a8bbc5;
+                                    color: Desk.muted-ink;
                                     font-size: 14px;
                                     wrap: word-wrap;
                                 }

@@ -1,5 +1,16 @@
 # Change Log
 
+## Unreleased / local review candidate
+
+- Add manual game and source entries with separate capture, learning and control reviews. Allow multiple sources per game and clear the active grant when the selection changes.
+- Add local manual sample entry and evaluation without an additional AI provider. Keep manual observations distinct from independent acceptance.
+- Add settings and local data review controls, companion windows that route commands through the main window, and same-user stop generation checks. A stop notification cannot grant permission or resume work.
+- Retain the five established display-language variants. Japanese and Korean translations remain in progress. Platform and real-game acceptance remain unverified. <!-- OpenAI-Codex_GitHub01 -->
+- Route Home card editing through Home and other preferences through Settings. Add the optional ten-lesson guide and a local, category-based diagnostic preview after consent.
+- Keep optional per-game companion layouts for the session, including two separately configured compact windows. Set evaluation checkpoints to ten minutes by default, with three rolling and up to three locked per game. Restored tasks remain stopped until explicitly started.
+- Reject stale data-centre saves and require another review. Bind private dragging to the current data view and retain move controls as a fallback.
+- Preview supported Japanese and Korean labels with English fallback for unlisted text. The established language settings remain available for switching back. <!-- OpenAI-Codex_GitHub01 -->
+
 ## Unreleased — Windows installer preflight for issue #2
 
 - Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.

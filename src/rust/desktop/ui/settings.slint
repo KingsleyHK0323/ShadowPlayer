@@ -1,7 +1,9 @@
+// OpenAI-Codex_SC02
 // OpenAI-Codex_SettingsSelectionFix
 // OpenAI-Codex_UpdateView
 import { Desk } from "state.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
+import { PreferencesPage, PreferencesState } from "v3_preferences.slint";
 
 // Shared keyboard-accessible controls for settings and consent.
 // OpenAI-Codex_ControlStates
@@ -26,9 +28,9 @@ export component SettingsAction inherits FocusScope {
     Rectangle {
         width: parent.width;
         height: parent.height;
-        background: !root.available ? #182128 : hit.pressed || root.down-key != "" ? #31515a : hit.has-hover ? #223b43 : root.primary && !root.selected ? #8eeaf1 : #182229;
+        background: !root.available ? Desk.surface-panel : hit.pressed || root.down-key != "" ? Desk.surface-hover : hit.has-hover ? Desk.surface-hover : root.primary && !root.selected ? #8eeaf1 : Desk.surface-panel;
         border-width: root.has-focus || root.selected ? 2px : 1px;
-        border-color: root.has-focus ? #eef5fa : root.selected ? #8eeaf1 : #354650;
+        border-color: root.has-focus ? Desk.ink : root.selected ? Desk.accent-ink : Desk.border-ink;
         border-radius: 5px;
     }
     caption-text := Text {
@@ -36,8 +38,8 @@ export component SettingsAction inherits FocusScope {
         width: parent.width - 16px;
         height: parent.height;
         text: root.caption;
-        color: !root.available ? #a8bbc5 : root.primary && !root.selected && !hit.has-hover && !hit.pressed && root.down-key == "" ? #0c1014 : #eef5fa;
-        font-size: 14px;
+        color: !root.available ? Desk.muted-ink : root.primary && !root.selected && !hit.has-hover && !hit.pressed && root.down-key == "" ? #0c1014 : Desk.ink;
+        font-size: 14px * Desk.ui-scale / 100;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -64,14 +66,14 @@ export component SettingsAction inherits FocusScope {
     }
 }
 export component SettingsText inherits Text {
-    color: #a8bbc5;
-    font-size: 14px;
+    color: Desk.muted-ink;
+    font-size: 14px * Desk.ui-scale / 100;
     wrap: word-wrap;
 }
 
 export component SettingsHeading inherits Text {
-    color: #eef5fa;
-    font-size: 20px;
+    color: Desk.ink;
+    font-size: 20px * Desk.ui-scale / 100;
     font-weight: 700;
     wrap: word-wrap;
 }
@@ -85,7 +87,7 @@ component LanguageChoice inherits SettingsAction {
         height: 12px;
         border-radius: 6px;
         border-width: 1px;
-        border-color: #a8bbc5;
+        border-color: Desk.muted-ink;
         background: transparent;
         Rectangle {
             x: 3px;
@@ -187,8 +189,13 @@ component RatePreset inherits SettingsAction {
     }
 }
 
-export component SettingsPage inherits Rectangle {
-    background: #0c1014;
+component LegacySettingsPage inherits Rectangle {
+    // Filtering never changes the stored settings.
+    property <string> section-query: PreferencesState.legacy-query;
+    pure function section-matches(terms: string) -> bool {
+        return root.section-query == "" || terms.to-lowercase().replace-all(root.section-query.to-lowercase(), "") != terms.to-lowercase();
+    }
+    background: Desk.surface;
     property <string> applied-rate-state: "\{Desk.mode}:\{Desk.key-rate}:\{Desk.full-rate}";
     property <bool> rates-pending: Desk.rate-key-draft != "\{Desk.key-rate}" || Desk.rate-full-draft != "\{Desk.full-rate}";
     property <float> key-value: Desk.rate-key-draft.to-float();
@@ -231,6 +238,21 @@ export component SettingsPage inherits Rectangle {
             padding: 16px;
             spacing: 10px;
             SettingsHeading { text: Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.section-query;
+                    placeholder-text: Desk.tx("Search settings", "Search settings", "搜尋設定", "搜尋設定", "搜索设置");
+                    accessible-label: Desk.tx("Search settings", "Search settings", "搜尋設定", "搜尋設定", "搜索设置");
+                }
+                if root.section-query != "": SettingsAction {
+                    caption: Desk.tx("Clear", "Clear", "清除", "清除", "清除");
+                    activated => { root.section-query = ""; }
+                }
+            }
+            if root.section-matches("language preferences storage 語言 语言 偏好 儲存 存储"): VerticalLayout {
+            spacing: 8px;
             SettingsHeading { text: Desk.tx("Language", "Language", "語言", "語言", "语言"); }
             LanguageChoices {
                 applied => {
@@ -240,7 +262,7 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
             }
-            Rectangle { height: 1px; background: #26323b; }
+            Rectangle { height: 1px; background: Desk.border-ink; }
             SettingsHeading { text: Desk.tx("Preference storage", "Preference storage", "偏好設定儲存", "偏好設定儲存", "偏好设置存储"); }
             SettingsText {
                 text: Desk.tx("Choose whether to remember display preferences for this account. This is separate from notice consent and network permission.", "Choose whether to remember display preferences for this account. This is separate from notice consent and network permission.", "選擇是否為此帳戶記住顯示偏好。此選擇與告示同意及網絡權限分開。", "選擇是否為此帳戶記住顯示偏好。此選擇與告知同意及網路權限分開。", "选择是否为此账户记住显示偏好。此选择与告知同意及网络权限分开。");
@@ -262,15 +284,18 @@ export component SettingsPage inherits Rectangle {
                 selected: !Desk.remember-preferences;
                 activated => { Desk.action("preferences", Desk.preference-payload(false)); }
             }
-            Rectangle { height: 1px; background: #26323b; }
+            Rectangle { height: 1px; background: Desk.border-ink; }
+            }
+            if root.section-matches("analysis rates performance 分析 速率 頻率 性能 效能"): VerticalLayout {
+            spacing: 8px;
             SettingsHeading { text: Desk.tx("Analysis rates", "Analysis rates", "分析速率", "分析速率", "分析速率"); }
             SettingsText {
                 text: Desk.tx("Choose target rates for key analysis and full-frame analysis. Measured rates are shown separately.", "Choose target rates for key analysis and full-frame analysis. Measured rates are shown separately.", "選擇關鍵分析及完整影格分析的目標速率。實測速率另行顯示。", "選擇關鍵分析與完整影格分析的目標速率。實測速率另行顯示。", "选择关键分析和完整帧分析的目标速率。实测速率单独显示。");
             }
             SettingsText { text: Desk.tx("Target key analysis", "Target key analysis", "目標關鍵分析", "目標關鍵分析", "目标关键分析"); }
-            Text { text: "\{Desk.key-rate} Hz"; color: #eef5fa; }
+            Text { text: "\{Desk.key-rate} Hz"; color: Desk.ink; }
             SettingsText { text: Desk.tx("Target full-frame analysis", "Target full-frame analysis", "目標完整影格分析", "目標完整影格分析", "目标完整帧分析"); }
-            Text { text: "\{Desk.full-rate} Hz"; color: #eef5fa; }
+            Text { text: "\{Desk.full-rate} Hz"; color: Desk.ink; }
             SettingsText {
                 text: Desk.tx("Targets apply to this session. Changing pages stops monitoring.", "Targets apply to this session. Changing pages stops monitoring.", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目標速率僅用於本次工作階段。切換頁面會停止監控。", "目标速率仅用于本次会话。切换页面会停止监控。");
             }
@@ -278,9 +303,9 @@ export component SettingsPage inherits Rectangle {
                 text: Desk.tx("No recent measurement", "No recent measurement", "沒有近期量測", "沒有近期量測", "暂无近期测量");
             }
             if Desk.rate-fresh : SettingsText { text: Desk.tx("Measured key analysis", "Measured key analysis", "實測關鍵分析", "實測關鍵分析", "实测关键分析"); }
-            if Desk.rate-fresh : Text { text: "\{Desk.actual-key} Hz"; color: #8eeaf1; }
+            if Desk.rate-fresh : Text { text: "\{Desk.actual-key} Hz"; color: Desk.accent-ink; }
             if Desk.rate-fresh : SettingsText { text: Desk.tx("Measured full-frame analysis", "Measured full-frame analysis", "實測完整影格分析", "實測完整影格分析", "实测完整帧分析"); }
-            if Desk.rate-fresh : Text { text: "\{Desk.actual-full} Hz"; color: #8eeaf1; }
+            if Desk.rate-fresh : Text { text: "\{Desk.actual-full} Hz"; color: Desk.accent-ink; }
             SettingsText { text: Desk.tx("Preset target rates: key analysis / full frame (Hz)", "Preset target rates: key analysis / full frame (Hz)", "預設目標速率：關鍵分析／完整影格（Hz）", "預設目標速率：關鍵分析／完整影格（Hz）", "预设目标速率：关键分析／完整帧（Hz）"); }
             RatePreset { value: 0; key-target: "30"; full-target: "30"; caption: Desk.tx("30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz", "30 / 30 Hz"); }
             RatePreset { value: 1; key-target: "60"; full-target: "30"; caption: Desk.tx("60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz", "60 / 30 Hz"); }
@@ -307,7 +332,7 @@ export component SettingsPage inherits Rectangle {
                 }
                 if root.rates-pending: SettingsText {
                     text: Desk.tx("Not applied", "Not applied", "尚未套用", "尚未套用", "尚未应用");
-                    color: #ffca72;
+                    color: Desk.warning-ink;
                 }
                 if root.rates-pending: SettingsAction {
                     caption: Desk.tx("Restore current values", "Restore current values", "還原目前值", "還原目前值", "还原当前值");
@@ -316,7 +341,7 @@ export component SettingsPage inherits Rectangle {
                 }
                 if !root.valid-rates: Text {
                     text: Desk.tx("Check both rates before applying.", "Check both rates before applying.", "套用前請檢查兩項速率。", "套用前請檢查兩項速率。", "应用前请检查两项速率。");
-                    color: #ffca72;
+                    color: Desk.warning-ink;
                     wrap: word-wrap;
                 }
                 SettingsAction {
@@ -331,7 +356,10 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
             }
-            Rectangle { height: 1px; background: #26323b; }
+            Rectangle { height: 1px; background: Desk.border-ink; }
+            }
+            if root.section-matches("updates check download install 更新 檢查 下載 安裝 检查"): VerticalLayout {
+            spacing: 8px;
             SettingsHeading { text: Desk.tx("Updates", "Updates", "更新", "更新", "更新"); }
             SettingsText {
                 text: Desk.tx("Automatic checks require your permission. You can check manually at any time. Downloads and installation require separate confirmation.", "Automatic checks require your permission. You can check manually at any time. Downloads and installation require separate confirmation.", "自動檢查需要你的同意。你可隨時手動檢查。下載及安裝各需另行確認。", "自動檢查需要你的同意。你可隨時手動檢查。下載與安裝須分別確認。", "自动检查需要你的同意。你可随时手动检查。下载和安装须分别确认。");
@@ -358,7 +386,7 @@ export component SettingsPage inherits Rectangle {
             if Desk.has-update || Desk.downloaded: VerticalLayout {
                 spacing: 8px;
                 SettingsText { text: Desk.tx("Update source and checksum", "Update source and checksum", "更新來源與校驗碼", "更新來源與雜湊值", "更新来源与校验值"); }
-                if !Desk.manual-update : Text { text: Desk.update-info; color: #eef5fa; wrap: word-wrap; }
+                if !Desk.manual-update : Text { text: Desk.update-info; color: Desk.ink; wrap: word-wrap; }
                 if Desk.manual-update : VerticalLayout {
                     spacing: 8px;
                     SettingsText {
@@ -367,14 +395,14 @@ export component SettingsPage inherits Rectangle {
                     Rectangle {
                         min-height: max(48px, info-measure.preferred-height + 16px);
                         preferred-height: self.min-height;
-                        background: #141c22;
-                        border-color: #354650;
+                        background: Desk.surface-panel;
+                        border-color: Desk.border-ink;
                         border-width: 1px;
                         border-radius: 5px;
                         info-measure := Text {
                             width: parent.width - 16px;
                             text: Desk.update-info;
-                            font-size: 14px;
+                            font-size: 14px * Desk.ui-scale / 100;
                             wrap: char-wrap;
                             visible: false;
                         }
@@ -386,8 +414,8 @@ export component SettingsPage inherits Rectangle {
                             read-only: true;
                             single-line: false;
                             wrap: char-wrap;
-                            color: #eef5fa;
-                            font-size: 14px;
+                            color: Desk.ink;
+                            font-size: 14px * Desk.ui-scale / 100;
                             accessible-label: Desk.tx("Update version, source and checksum", "Update version, source and checksum", "更新版本、來源與校驗碼", "更新版本、來源與雜湊值", "更新版本、来源与校验值");
                         }
                     }
@@ -395,14 +423,14 @@ export component SettingsPage inherits Rectangle {
                     Rectangle {
                         min-height: max(48px, link-measure.preferred-height + 16px);
                         preferred-height: self.min-height;
-                        background: #141c22;
-                        border-color: #354650;
+                        background: Desk.surface-panel;
+                        border-color: Desk.border-ink;
                         border-width: 1px;
                         border-radius: 5px;
                         link-measure := Text {
                             width: parent.width - 16px;
                             text: "https://github.com/KingsleyHK0323/ShadowPlayer/releases";
-                            font-size: 14px;
+                            font-size: 14px * Desk.ui-scale / 100;
                             wrap: char-wrap;
                             visible: false;
                         }
@@ -414,8 +442,8 @@ export component SettingsPage inherits Rectangle {
                             read-only: true;
                             single-line: false;
                             wrap: char-wrap;
-                            color: #eef5fa;
-                            font-size: 14px;
+                            color: Desk.ink;
+                            font-size: 14px * Desk.ui-scale / 100;
                             accessible-label: Desk.tx("Official Releases address", "Official Releases address", "官方發佈頁網址", "官方發佈頁網址", "官方发布页网址");
                         }
                     }
@@ -437,7 +465,10 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
             }
-            Rectangle { height: 1px; background: #26323b; }
+            Rectangle { height: 1px; background: Desk.border-ink; }
+            }
+            if root.section-matches("privacy consent notice revoke 私隱 隱私 隐私 同意 撤銷"): VerticalLayout {
+            spacing: 8px;
             SettingsHeading { text: Desk.tx("Privacy and consent", "Privacy and consent", "私隱與同意", "隱私與同意", "隐私与同意"); }
             SettingsAction {
                 caption: Desk.tx("Revoke notice consent", "Revoke notice consent", "撤銷告示同意", "撤銷告知同意", "撤销告知同意");
@@ -447,9 +478,21 @@ export component SettingsPage inherits Rectangle {
             SettingsText {
                 text: Desk.tx("Revoking consent removes the remembered notice decision and ends this session's consent. Preferences and workspaces are kept.", "Revoking consent removes the remembered notice decision and ends this session's consent. Preferences and workspaces are kept.", "撤銷同意會移除記住的告示決定，並結束本次同意。偏好設定與工作區會保留。", "撤銷同意會移除記住的告知決定，並結束本次同意。偏好設定與工作區會保留。", "撤销同意会移除记住的告知决定，并结束本次同意。偏好设置和工作区会保留。");
             }
+            }
             SettingsHeading { text: Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
             SettingsText { text: Desk.tx("Coming soon", "Coming soon", "即將推出", "即將推出", "即将推出"); }
         }
+    }
+}
+// OpenAI-Codex_SC02: Keep the existing profile and update controls reachable.
+export component SettingsPage inherits Rectangle {
+    if !PreferencesState.legacy: PreferencesPage { width: parent.width; height: parent.height; }
+    if PreferencesState.legacy: VerticalLayout {
+        SettingsAction {
+            caption: Desk.tx("Back to settings centre", "Back to settings centre", "返回設定中心", "返回設定中心", "返回设置中心");
+            activated => { PreferencesState.legacy = false; }
+        }
+        LegacySettingsPage { vertical-stretch: 1; }
     }
 }
 // OpenAI-Codex_Focus49P
