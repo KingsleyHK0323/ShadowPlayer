@@ -1,0 +1,334 @@
+// OpenAI-Codex_SourceCode05
+// OpenAI-Codex_main_regression
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+import { LibraryButton, LibraryField } from "v3_library.slint";
+
+export global DataState {
+    pure callback id-transfer(string) -> data-transfer;
+    pure callback read-transfer(data-transfer) -> string;
+    pure callback accepts-transfer(data-transfer) -> bool;
+    in-out property <int> area: 0;
+    in-out property <int> sort: 0;
+    in-out property <int> state-filter: 0;
+    in-out property <int> focus-row: -1;
+    in-out property <int> package-kind: 0;
+    in-out property <int> selected-count: 0;
+    in-out property <bool> duplicates: false;
+    in-out property <bool> pending: false;
+    in-out property <bool> processing: false;
+    in-out property <bool> cancellable: false;
+    in-out property <string> receipt: "";
+    in-out property <bool> conflict: false;
+    in-out property <bool> ready: false;
+    in-out property <bool> peer-ready: false;
+    in-out property <bool> has-history: false;
+    in-out property <[string]> history: [];
+    in-out property <[int]> history-bars: [];
+    in-out property <string> scope-path: "";
+    in-out property <[string]> rows: [];
+    in-out property <[string]> row-payloads: [];
+    in-out property <[bool]> checked: [];
+    in-out property <string> query: "";
+    in-out property <string> owner-filter: "";
+    in-out property <string> root-path: "";
+    in-out property <string> input-path: "";
+    in-out property <string> peer-path: "";
+    in-out property <string> package-path: "";
+    in-out property <string> name: "";
+    in-out property <string> owner: "";
+    in-out property <string> source: "";
+    in-out property <string> project: "";
+    in-out property <string> dependencies: "";
+    in-out property <string> days: "";
+    in-out property <string> global-mb: "";
+    in-out property <string> game-mb: "";
+    in-out property <string> free-mb: "";
+    in-out property <string> detail: "";
+    in-out property <string> usage: "";
+    in-out property <string> status: "";
+    in-out property <string> review-detail: "";
+    in-out property <string> result-path: "";
+}
+
+export component DataPage inherits Rectangle {
+    background: Desk.surface-nav;
+    VerticalLayout {
+        if DataState.processing: HorizontalLayout {
+            padding: 12px; spacing: 12px;
+            Text { text: DataState.status; color: Desk.accent-ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+            if DataState.cancellable && Desk.consented && !Desk.emergency: LibraryButton {
+                caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消");
+                activated => { Desk.action("data-cancel", ""); }
+            }
+        }
+        if !DataState.processing && (!Desk.consented || Desk.emergency): Text {
+            text: Desk.locale-preview == 5 ? "データセンターはロックされています。" :
+                Desk.locale-preview == 6 ? "데이터 센터가 잠겨 있습니다." :
+                Desk.tx("Data centre locked.", "Data centre locked.", "資料中心已鎖定。", "資料中心已鎖定。", "数据中心已锁定。");
+            color: Desk.warning-ink; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+        }
+        if Desk.consented && !Desk.emergency: ScrollView {
+            vertical-stretch: 1;
+        VerticalLayout {
+            padding: 16px; spacing: 12px;
+            Text { text: Desk.tx("Data centre", "Data centre", "資料中心", "資料中心", "数据中心"); color: Desk.ink; font-size: 24px; font-weight: 600; wrap: word-wrap; }
+            if !DataState.processing: Text { text: DataState.status; color: Desk.accent-ink; wrap: word-wrap; }
+            if DataState.receipt != "": Text { text: DataState.receipt; color: Desk.ink; wrap: word-wrap; }
+            if DataState.pending && !DataState.processing: Rectangle {
+                background: Desk.surface-panel; border-color: Desk.warning-ink; border-width: 2px; border-radius: 6px;
+                VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    Text { text: Desk.tx("Review operation", "Review operation", "核對操作", "核對操作", "核对操作"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                    Text { text: Desk.tx("Confirm only after reviewing the scope and copies. Original files are retained.", "Confirm only after reviewing the scope and copies. Original files are retained.", "請核對範圍及副本後確認。原檔會保留。", "請核對範圍及副本後確認。原檔會保留。", "请核对范围及副本后确认。原文件会保留。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+                    Text { text: DataState.review-detail; color: Desk.ink; wrap: word-wrap; }
+                    if !DataState.conflict: LibraryButton { caption: Desk.tx("Confirm", "Confirm", "確認", "確認", "确认"); selected: false; available: true; activated => { Desk.action("data-confirm", ""); } }
+                    if DataState.conflict: VerticalLayout {
+                        spacing: 6px;
+                        LibraryButton { caption: Desk.tx("Keep local", "Keep local", "保留本機", "保留本機", "保留本地"); selected: false; available: true; activated => { Desk.action("data-resolve", "local"); } }
+                        LibraryButton { caption: Desk.tx("Use newer, retain previous copy", "Use newer, retain previous copy", "採用較新版本並保留舊副本", "採用較新版本並保留舊副本", "采用较新版本并保留旧副本"); selected: false; available: true; activated => { Desk.action("data-resolve", "newer"); } }
+                        LibraryButton { caption: Desk.tx("Keep both copies", "Keep both copies", "保留兩份副本", "保留兩份副本", "保留两份副本"); selected: false; available: true; activated => { Desk.action("data-resolve", "both"); } }
+                    }
+                    LibraryButton { caption: Desk.tx("Cancel", "Cancel", "取消", "取消", "取消"); selected: false; available: true; activated => { Desk.action("data-cancel", ""); } }
+                }
+            }
+            HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Overview", "Overview", "總覽", "總覽", "总览"); selected: DataState.area == 0; available: !DataState.pending; activated => { Desk.action("data-area", "0"); } }
+LibraryButton { caption: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据"); selected: DataState.area == 1; available: !DataState.pending; activated => { Desk.action("data-area", "1"); } }
+LibraryButton { caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); selected: DataState.area == 2; available: !DataState.pending; activated => { Desk.action("data-area", "2"); } } }
+            HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("AI models", "AI models", "AI 模型", "AI 模型", "AI 模型"); selected: DataState.area == 3; available: !DataState.pending; activated => { Desk.action("data-area", "3"); } }
+LibraryButton { caption: Desk.tx("Profiles", "Profiles", "配置檔", "設定檔", "配置文件"); selected: DataState.area == 4; available: !DataState.pending; activated => { Desk.action("data-area", "4"); } }
+LibraryButton { caption: Desk.tx("Backup and restore", "Backup and restore", "備份與還原", "備份與復原", "备份与恢复"); selected: DataState.area == 5; available: !DataState.pending; activated => { Desk.action("data-area", "5"); } } }
+            HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Sync", "Sync", "同步管理", "同步管理", "同步管理"); selected: DataState.area == 6; available: !DataState.pending; activated => { Desk.action("data-area", "6"); } }
+LibraryButton { caption: Desk.tx("Temporary data", "Temporary data", "暫存資料", "暫存資料", "临时数据"); selected: DataState.area == 7; available: !DataState.pending; activated => { Desk.action("data-area", "7"); } }
+LibraryButton { caption: Desk.tx("Recycle bin", "Recycle bin", "回收站", "回收站", "回收站"); selected: DataState.area == 8; available: !DataState.pending; activated => { Desk.action("data-area", "8"); } } }
+            if DataState.area == 0: VerticalLayout {
+                spacing: 8px;
+                Text { text: Desk.tx("Managed local folder", "Managed local folder", "本機管理資料夾", "本機管理資料夾", "本地管理文件夹"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                Text { text: Desk.tx("Enter an existing local parent to create a new folder, or a managed folder to open or recover.", "Enter an existing local parent to create a new folder, or a managed folder to open or recover.", "輸入現有本機上層資料夾以建立新資料夾，或輸入管理資料夾以開啟或復原。", "輸入現有本機上層資料夾以建立新資料夾，或輸入管理資料夾以開啟或復原。", "输入现有本地上级文件夹以创建新文件夹，或输入管理文件夹以打开或恢复。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+                LibraryField { caption: Desk.tx("Local folder path", "Local folder path", "本機資料夾路徑", "本機資料夾路徑", "本地文件夹路径"); value: DataState.root-path; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-root-path", v); } }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Create new", "Create new", "建立新資料夾", "建立新資料夾", "创建新文件夹"); selected: false; available: !DataState.pending; activated => { Desk.action("data-create", ""); } }
+LibraryButton { caption: Desk.tx("Open", "Open", "開啟", "開啟", "打开"); selected: false; available: !DataState.pending; activated => { Desk.action("data-open", ""); } }
+LibraryButton { caption: Desk.tx("Recover index", "Recover index", "復原索引", "復原索引", "恢复索引"); selected: false; available: !DataState.pending; activated => { Desk.action("data-recover", ""); } } }
+                Text { text: Desk.tx("Capacity", "Capacity", "容量", "容量", "容量"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                Text { text: DataState.usage; color: Desk.ink; wrap: word-wrap; }
+                Text { text: Desk.tx("Manual capacity checks", "Manual capacity checks", "手動容量查核", "手動容量查核", "手动容量检查"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; }
+                Text { text: Desk.tx("Scope: current managed folder only", "Scope: current managed folder only", "範圍：僅目前管理資料夾", "範圍：僅目前管理資料夾", "范围：仅当前管理文件夹"); color: Desk.muted-ink; wrap: word-wrap; }
+                if DataState.ready: Text { text: DataState.scope-path; color: Desk.ink; wrap: word-wrap; }
+                Text { text: Desk.tx("Automatic cleanup, periodic checks and background analysis are off.", "Automatic cleanup, periodic checks and background analysis are off.", "自動清理、定期查核及背景分析均已關閉。", "自動清理、定期查核及背景分析均已關閉。", "自动清理、定期检查和后台分析均已关闭。"); color: Desk.muted-ink; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    LibraryButton { caption: Desk.tx("Check capacity now", "Check capacity now", "立即查核容量", "立即查核容量", "立即检查容量"); available: DataState.ready && !DataState.pending; activated => { Desk.action("data-check-capacity", ""); } }
+                    LibraryButton { caption: Desk.tx("Clear session history", "Clear session history", "清空本次工作階段歷史", "清空本次工作階段歷史", "清空本次会话历史"); available: DataState.has-history && !DataState.pending; activated => { Desk.action("data-clear-history", ""); } }
+                }
+                Text { text: Desk.tx("Bars compare managed bytes across these checks.", "Bars compare managed bytes across these checks.", "長條比較各次查核的管理位元組數。", "長條比較各次查核的管理位元組數。", "条形比较各次检查的管理字节数。"); color: Desk.muted-ink; wrap: word-wrap; }
+                for sample[i] in DataState.history: VerticalLayout {
+                    spacing: 3px;
+                    Text { text: sample; color: Desk.ink; wrap: word-wrap; }
+                    Rectangle {
+                        height: 6px; background: Desk.surface-panel;
+                        Rectangle { width: DataState.history-bars[i] * 1px; height: parent.height; background: Desk.accent-ink; }
+                    }
+                }
+
+                Text { text: Desk.tx("Limits use MiB. Leave blank for no additional limit. The application retains its fixed safety limits.", "Limits use MiB. Leave blank for no additional limit. The application retains its fixed safety limits.", "上限以 MiB 計。留空表示沒有額外限制，程式仍保留安全上限。", "上限以 MiB 計。留空表示沒有額外限制，程式仍保留安全上限。", "上限以 MiB 计。留空表示没有额外限制，程序仍保留安全上限。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+                LibraryField { caption: Desk.tx("Total limit (MiB)", "Total limit (MiB)", "總容量上限（MiB）", "總容量上限（MiB）", "总容量上限（MiB）"); value: DataState.global-mb; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-global-mb", v); } }
+                LibraryField { caption: Desk.tx("Per-game limit (MiB)", "Per-game limit (MiB)", "每款遊戲上限（MiB）", "每款遊戲上限（MiB）", "每款游戏上限（MiB）"); value: DataState.game-mb; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-game-mb", v); } }
+                LibraryField { caption: Desk.tx("Free-space reserve (MiB)", "Free-space reserve (MiB)", "預留空間（MiB）", "預留空間（MiB）", "预留空间（MiB）"); value: DataState.free-mb; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-free-mb", v); } }
+                LibraryButton { caption: Desk.tx("Save limits", "Save limits", "儲存上限", "儲存上限", "保存上限"); selected: false; available: DataState.ready && !DataState.pending; activated => { Desk.action("data-limits", ""); } }
+            }
+            if DataState.area == 6: VerticalLayout {
+                spacing: 8px;
+                Text { text: Desk.tx("Local peer", "Local peer", "本機對端", "本機對端", "本地对端"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                Text { text: Desk.tx("Each incoming difference requires a separate decision. No files are sent to a network.", "Each incoming difference requires a separate decision. No files are sent to a network.", "每項傳入差異均須個別確認。不會透過網絡傳送檔案。", "每項傳入差異均須個別確認。不會透過網路傳送檔案。", "每项传入差异均须单独确认。不会通过网络发送文件。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+                LibraryField { caption: Desk.tx("Peer folder or new copy parent", "Peer folder or new copy parent", "對端資料夾或新副本上層", "對端資料夾或新副本上層", "对端文件夹或新副本上级"); value: DataState.peer-path; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-peer-path", v); } }
+                LibraryButton { caption: Desk.tx("Open peer", "Open peer", "開啟對端", "開啟對端", "打开对端"); selected: false; available: DataState.ready && !DataState.pending; activated => { Desk.action("data-peer", ""); } }
+                LibraryButton { caption: Desk.tx("Review differences again", "Review differences again", "重新核對差異", "重新核對差異", "重新核对差异"); available: DataState.peer-ready && !DataState.pending; activated => { Desk.action("data-sync-start", ""); } }
+                LibraryButton { caption: Desk.tx("Review next difference", "Review next difference", "核對下一項差異", "核對下一項差異", "核对下一项差异"); selected: false; available: DataState.peer-ready && !DataState.pending; activated => { Desk.action("data-sync-next", ""); } }
+                LibraryButton { caption: Desk.tx("Copy store to new folder", "Copy store to new folder", "複製管理資料至新資料夾", "複製管理資料至新資料夾", "复制管理数据到新文件夹"); selected: false; available: DataState.ready && !DataState.pending; activated => { Desk.action("data-copy-store", ""); } }
+            }
+            if DataState.result-path != "": Text { text: DataState.result-path; color: Desk.ink; wrap: word-wrap; }
+            if DataState.ready && (DataState.area == 1 || DataState.area == 2 || DataState.area == 3 || DataState.area == 4 || DataState.area == 7): VerticalLayout {
+                spacing: 8px;
+                Text { text: Desk.tx("Import a local copy", "Import a local copy", "匯入本機副本", "匯入本機副本", "导入本地副本"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                Text { text: Desk.tx("Select a single regular file by its absolute path. The original is read only. Maximum 64 MiB.", "Select a single regular file by its absolute path. The original is read only. Maximum 64 MiB.", "以絕對路徑指定單一一般檔案。原檔僅供讀取。上限 64 MiB。", "以絕對路徑指定單一一般檔案。原檔僅供讀取。上限 64 MiB。", "以绝对路径指定单一普通文件。原文件仅供读取。上限 64 MiB。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+                LibraryField { caption: Desk.tx("Absolute file path", "Absolute file path", "檔案絕對路徑", "檔案絕對路徑", "文件绝对路径"); value: DataState.input-path; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-input-path", v); } }
+                LibraryField { caption: Desk.tx("Copy name", "Copy name", "副本名稱", "副本名稱", "副本名称"); value: DataState.name; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-name", v); } }
+                LibraryField { caption: Desk.tx("Game ID", "Game ID", "遊戲 ID", "遊戲 ID", "游戏 ID"); value: DataState.owner; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-owner", v); } }
+                LibraryField { caption: Desk.tx("Source ID (optional)", "Source ID (optional)", "來源 ID（選填）", "來源 ID（選填）", "来源 ID（选填）"); value: DataState.source; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-source", v); } }
+                LibraryButton { caption: Desk.tx("Use confirmed game and source", "Use confirmed game and source", "使用已確認的遊戲及來源", "使用已確認的遊戲及來源", "使用已确认的游戏及来源"); selected: false; available: !DataState.pending; activated => { Desk.action("data-use-game", ""); } }
+                LibraryField { caption: Desk.tx("Project", "Project", "專案", "專案", "项目"); value: DataState.project; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-project", v); } }
+                LibraryField { caption: Desk.tx("Dependency copy IDs, comma separated", "Dependency copy IDs, comma separated", "相依副本 ID，以逗號分隔", "相依副本 ID，以逗號分隔", "依赖副本 ID，以逗号分隔"); value: DataState.dependencies; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-dependencies", v); } }
+                LibraryButton { caption: Desk.tx("Preview import", "Preview import", "預覽匯入", "預覽匯入", "预览导入"); selected: false; available: !DataState.pending; activated => { Desk.action("data-import", ""); } }
+            }
+            if DataState.ready: VerticalLayout {
+                spacing: 8px;
+                Text { text: Desk.tx("Search and manage copies", "Search and manage copies", "搜尋及管理副本", "搜尋及管理副本", "搜索及管理副本"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                LibraryField { caption: Desk.tx("Search name, ID, project or SHA-256", "Search name, ID, project or SHA-256", "搜尋名稱、ID、專案或 SHA-256", "搜尋名稱、ID、專案或 SHA-256", "搜索名称、ID、项目或 SHA-256"); value: DataState.query; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-query", v); } }
+                LibraryField { caption: Desk.tx("Filter by game ID", "Filter by game ID", "按遊戲 ID 篩選", "按遊戲 ID 篩選", "按游戏 ID 筛选"); value: DataState.owner-filter; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-owner-filter", v); } }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Name", "Name", "名稱", "名稱", "名称"); selected: DataState.sort == 0; available: !DataState.pending; activated => { Desk.action("data-sort", "0"); } }
+LibraryButton { caption: Desk.tx("Size", "Size", "大小", "大小", "大小"); selected: DataState.sort == 1; available: !DataState.pending; activated => { Desk.action("data-sort", "1"); } }
+LibraryButton { caption: Desk.tx("Modified", "Modified", "修改時間", "修改時間", "修改时间"); selected: DataState.sort == 2; available: !DataState.pending; activated => { Desk.action("data-sort", "2"); } } }
+                if DataState.area != 8: VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Active", "Active", "使用中", "使用中", "使用中"); selected: DataState.state-filter == 0; available: !DataState.pending; activated => { Desk.action("data-state-filter", "0"); } }
+LibraryButton { caption: Desk.tx("Archived", "Archived", "已封存", "已封存", "已归档"); selected: DataState.state-filter == 1; available: !DataState.pending; activated => { Desk.action("data-state-filter", "1"); } } }
+                    HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Recycle bin", "Recycle bin", "回收站", "回收站", "回收站"); selected: DataState.state-filter == 2; available: !DataState.pending; activated => { Desk.action("data-state-filter", "2"); } }
+LibraryButton { caption: Desk.tx("All", "All", "全部", "全部", "全部"); selected: DataState.state-filter == 3; available: !DataState.pending; activated => { Desk.action("data-state-filter", "3"); } } }
+                }
+                if DataState.area == 8: VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("In bin", "In bin", "回收站內", "回收站內", "回收站内"); selected: DataState.state-filter == 0; available: !DataState.pending; activated => { Desk.action("data-state-filter", "0"); } }
+LibraryButton { caption: Desk.tx("Removed", "Removed", "已移出", "已移出", "已移出"); selected: DataState.state-filter == 1; available: !DataState.pending; activated => { Desk.action("data-state-filter", "1"); } } }
+                    HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Both", "Both", "兩者", "兩者", "两者"); selected: DataState.state-filter == 2; available: !DataState.pending; activated => { Desk.action("data-state-filter", "2"); } }
+LibraryButton { caption: Desk.tx("All inactive", "All inactive", "所有停用副本", "所有停用副本", "所有停用副本"); selected: DataState.state-filter == 3; available: !DataState.pending; activated => { Desk.action("data-state-filter", "3"); } } }
+                }
+                LibraryButton { caption: Desk.tx("Duplicates only", "Duplicates only", "只顯示重複項目", "只顯示重複項目", "只显示重复项"); selected: DataState.duplicates; available: !DataState.pending; activated => { Desk.action("data-duplicates", ""); } }
+                LibraryButton { caption: Desk.tx("Select or clear visible", "Select or clear visible", "全選或清除目前清單", "全選或清除目前清單", "全选或清除当前列表"); selected: false; available: !DataState.pending; activated => { Desk.action("data-all", ""); } }
+                Text { text: Desk.tx("Versioned local packages", "Versioned local packages", "版本化本機封裝", "版本化本機封裝", "版本化本地封装"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; }
+                Text { text: Desk.tx("Packages contain unencrypted copies and metadata. Check the selected files before exporting. Import creates new copies only. Contents are not executed.", "Packages contain unencrypted copies and metadata. Check the selected files before exporting. Import creates new copies only. Contents are not executed.", "封裝包含未加密副本及中繼資料。匯出前請核對選取檔案。匯入只建立新副本，不會執行內容。", "封裝包含未加密副本及中繼資料。匯出前請核對選取檔案。匯入只建立新副本，不會執行內容。", "封装包含未加密副本及元数据。导出前请核对所选文件。导入只创建新副本，不会执行内容。"); color: Desk.muted-ink; wrap: word-wrap; }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx(".spdata", ".spdata", ".spdata", ".spdata", ".spdata"); selected: DataState.package-kind == 0; available: !DataState.pending; activated => { Desk.action("data-package-kind", "0"); } }
+LibraryButton { caption: Desk.tx(".spmodel", ".spmodel", ".spmodel", ".spmodel", ".spmodel"); selected: DataState.package-kind == 1; available: !DataState.pending; activated => { Desk.action("data-package-kind", "1"); } }
+LibraryButton { caption: Desk.tx(".spconfig", ".spconfig", ".spconfig", ".spconfig", ".spconfig"); selected: DataState.package-kind == 2; available: !DataState.pending; activated => { Desk.action("data-package-kind", "2"); } } }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx(".spbackup", ".spbackup", ".spbackup", ".spbackup", ".spbackup"); selected: DataState.package-kind == 3; available: !DataState.pending; activated => { Desk.action("data-package-kind", "3"); } }
+LibraryButton { caption: Desk.tx(".spproject", ".spproject", ".spproject", ".spproject", ".spproject"); selected: DataState.package-kind == 4; available: !DataState.pending; activated => { Desk.action("data-package-kind", "4"); } } }
+                LibraryField { caption: Desk.tx("Absolute package file path", "Absolute package file path", "封裝檔案絕對路徑", "封裝檔案絕對路徑", "封装文件绝对路径"); value: DataState.package-path; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-package-path", v); } }
+                HorizontalLayout { spacing: 6px;
+                    LibraryButton { caption: Desk.tx("Preview export", "Preview export", "預覽匯出", "預覽匯出", "预览导出"); selected: false; available: !DataState.pending; activated => { Desk.action("data-export", ""); } }
+                    LibraryButton { caption: Desk.tx("Preview import", "Preview import", "預覽匯入", "預覽匯入", "预览导入"); selected: false; available: !DataState.pending; activated => { Desk.action("data-import-package", ""); } }
+                }
+                Text { text: "\{DataState.selected-count}"; color: Desk.muted-ink; }
+                Text { text: Desk.tx("Drag a copy handle to a category to review moving its record.", "Drag a copy handle to a category to review moving its record.", "將副本的拖曳把手拖至分類，以核對記錄移動。", "將副本的拖曳把手拖至分類，以核對記錄移動。", "将副本的拖动手柄拖至分类，以核对记录移动。"); color: Desk.muted-ink; wrap: word-wrap; }
+                HorizontalLayout { spacing: 6px; Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; border-radius: 5px; border-width: 1px;
+                        border-color: Desk.border-ink; background: drop-1.has-drag ? Desk.surface-selected : Desk.surface-panel;
+                        Text { text: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据"); color: Desk.ink; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        drop-1 := DropArea {
+                            enabled: !DataState.pending;
+                            can-drop(event) => { return DataState.accepts-transfer(event.data) ? DragAction.copy : DragAction.none; }
+                            dropped(event) => {
+                                Desk.action("data-drop", "1|" + DataState.read-transfer(event.data));
+                                return DragAction.copy;
+                            }
+                        }
+                    }
+Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; border-radius: 5px; border-width: 1px;
+                        border-color: Desk.border-ink; background: drop-2.has-drag ? Desk.surface-selected : Desk.surface-panel;
+                        Text { text: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); color: Desk.ink; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        drop-2 := DropArea {
+                            enabled: !DataState.pending;
+                            can-drop(event) => { return DataState.accepts-transfer(event.data) ? DragAction.copy : DragAction.none; }
+                            dropped(event) => {
+                                Desk.action("data-drop", "2|" + DataState.read-transfer(event.data));
+                                return DragAction.copy;
+                            }
+                        }
+                    }
+Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; border-radius: 5px; border-width: 1px;
+                        border-color: Desk.border-ink; background: drop-3.has-drag ? Desk.surface-selected : Desk.surface-panel;
+                        Text { text: Desk.tx("AI models", "AI models", "AI 模型", "AI 模型", "AI 模型"); color: Desk.ink; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        drop-3 := DropArea {
+                            enabled: !DataState.pending;
+                            can-drop(event) => { return DataState.accepts-transfer(event.data) ? DragAction.copy : DragAction.none; }
+                            dropped(event) => {
+                                Desk.action("data-drop", "3|" + DataState.read-transfer(event.data));
+                                return DragAction.copy;
+                            }
+                        }
+                    } }
+                HorizontalLayout { spacing: 6px; Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; border-radius: 5px; border-width: 1px;
+                        border-color: Desk.border-ink; background: drop-4.has-drag ? Desk.surface-selected : Desk.surface-panel;
+                        Text { text: Desk.tx("Profiles", "Profiles", "配置檔", "設定檔", "配置文件"); color: Desk.ink; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        drop-4 := DropArea {
+                            enabled: !DataState.pending;
+                            can-drop(event) => { return DataState.accepts-transfer(event.data) ? DragAction.copy : DragAction.none; }
+                            dropped(event) => {
+                                Desk.action("data-drop", "4|" + DataState.read-transfer(event.data));
+                                return DragAction.copy;
+                            }
+                        }
+                    }
+Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; border-radius: 5px; border-width: 1px;
+                        border-color: Desk.border-ink; background: drop-7.has-drag ? Desk.surface-selected : Desk.surface-panel;
+                        Text { text: Desk.tx("Temporary data", "Temporary data", "暫存資料", "暫存資料", "临时数据"); color: Desk.ink; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        drop-7 := DropArea {
+                            enabled: !DataState.pending;
+                            can-drop(event) => { return DataState.accepts-transfer(event.data) ? DragAction.copy : DragAction.none; }
+                            dropped(event) => {
+                                Desk.action("data-drop", "7|" + DataState.read-transfer(event.data));
+                                return DragAction.copy;
+                            }
+                        }
+                    } }
+                for entry[i] in DataState.rows: HorizontalLayout {
+                    spacing: 6px;
+                    LibraryButton { caption: DataState.checked[i] ? "✓" : "□"; selected: DataState.checked[i]; available: !DataState.pending; activated => { Desk.action("data-toggle", "\{i}"); } }
+                    Rectangle {
+                        width: 44px; min-height: 44px;
+                        background: Desk.surface-panel; border-color: Desk.border-ink; border-width: 1px; border-radius: 5px;
+                        Text { text: "↕"; color: Desk.muted-ink; horizontal-alignment: center; vertical-alignment: center; }
+                        DragArea {
+                            enabled: !DataState.pending && DataState.row-payloads[i] != "";
+                            data: DataState.id-transfer(DataState.row-payloads[i]);
+                            allow-copy: true;
+                            drag-finished(action) => {
+                                if action == DragAction.none { Desk.action("data-drag-ended", ""); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; min-height: 44px; background: transparent;
+                        ContextMenuArea {
+                            enabled: !DataState.pending;
+                            Menu {
+                                MenuItem { title: Desk.tx("Details", "Details", "詳情", "詳情", "详情"); activated => { Desk.action("data-context", "\{i}|details"); } }
+                                MenuItem { title: Desk.tx("Verify", "Verify", "驗證", "驗證", "验证"); activated => { Desk.action("data-context", "\{i}|verify"); } }
+                                MenuSeparator {}
+                                MenuItem { title: Desk.tx("Archive", "Archive", "封存", "封存", "归档"); activated => { Desk.action("data-context", "\{i}|archive"); } }
+                                MenuItem { title: Desk.tx("Move to bin", "Move to bin", "移至回收站", "移至回收站", "移至回收站"); activated => { Desk.action("data-context", "\{i}|trash"); } }
+                                MenuItem { title: Desk.tx("Restore", "Restore", "復原", "復原", "恢复"); activated => { Desk.action("data-context", "\{i}|restore"); } }
+                                MenuItem { title: Desk.tx("Managed folder", "Managed folder", "管理資料夾", "管理資料夾", "管理文件夹"); activated => { Desk.action("data-folder", ""); } }
+                            }
+                            LibraryButton {
+                                width: parent.width; height: parent.height; caption: entry; selected: DataState.focus-row == i;
+                                available: !DataState.pending; activated => { Desk.action("data-focus", "\{i}"); }
+                            }
+                        }
+                    }
+                }
+                if DataState.focus-row >= 0: Rectangle {
+                    background: Desk.surface-panel; border-color: Desk.border-ink; border-width: 1px; border-radius: 6px;
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Text { text: Desk.tx("Copy details", "Copy details", "副本詳情", "副本詳情", "副本详情"); color: Desk.accent-ink; font-size: 17px; font-weight: 600; wrap: word-wrap; }
+                        Text { text: Desk.tx("Move focused copy or selection to category", "Move focused copy or selection to category", "將目前副本或選取項目移至分類", "將目前副本或選取項目移至分類", "将当前副本或所选项移至分类"); color: Desk.muted-ink; wrap: word-wrap; }
+                        HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Game data", "Game data", "遊戲資料", "遊戲資料", "游戏数据"); available: !DataState.pending; activated => { Desk.action("data-move", "1"); } }
+LibraryButton { caption: Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); available: !DataState.pending; activated => { Desk.action("data-move", "2"); } }
+LibraryButton { caption: Desk.tx("AI models", "AI models", "AI 模型", "AI 模型", "AI 模型"); available: !DataState.pending; activated => { Desk.action("data-move", "3"); } } }
+                        HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Profiles", "Profiles", "配置檔", "設定檔", "配置文件"); available: !DataState.pending; activated => { Desk.action("data-move", "4"); } }
+LibraryButton { caption: Desk.tx("Temporary data", "Temporary data", "暫存資料", "暫存資料", "临时数据"); available: !DataState.pending; activated => { Desk.action("data-move", "7"); } } }
+                        Text { text: DataState.detail; color: Desk.ink; wrap: word-wrap; }
+                    }
+                }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Verify copies", "Verify copies", "驗證副本", "驗證副本", "验证副本"); selected: false; available: !DataState.pending; activated => { Desk.action("data-verify", ""); } }
+LibraryButton { caption: Desk.tx("Back up selected", "Back up selected", "備份選取項目", "備份選取項目", "备份所选项"); selected: false; available: !DataState.pending; activated => { Desk.action("data-backup", ""); } } }
+                LibraryButton { caption: Desk.tx("Restore focused backup as new copy", "Restore focused backup as new copy", "將目前備份復原為新副本", "將目前備份復原為新副本", "将当前备份恢复为新副本"); selected: false; available: !DataState.pending; activated => { Desk.action("data-restore-backup", ""); } }
+                LibraryField { caption: (Desk.locale-preview == 5 ? "現在のフォルダー内の中断記録" : Desk.locale-preview == 6 ? "현재 폴더의 중단된 가져오기 기록" : Desk.tx("Interrupted import record in the current folder", "Interrupted import record in the current folder", "目前資料夾內中斷匯入的記錄", "目前資料夾內中斷匯入的記錄", "当前文件夹内中断导入的记录")); value: DataState.input-path; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-input-path", v); } }
+                LibraryButton { caption: (Desk.locale-preview == 5 ? "中断したインポートを確認" : Desk.locale-preview == 6 ? "중단된 가져오기 검토" : Desk.tx("Review interrupted import", "Review interrupted import", "核對中斷的匯入", "核對中斷的匯入", "核对中断的导入")); available: DataState.ready && !DataState.pending; activated => { Desk.action("data-recover-import", ""); } }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Archive selected", "Archive selected", "封存選取項目", "封存選取項目", "归档所选项"); selected: false; available: !DataState.pending; activated => { Desk.action("data-archive", ""); } }
+LibraryButton { caption: Desk.tx("Move to bin", "Move to bin", "移至回收站", "移至回收站", "移至回收站"); selected: false; available: !DataState.pending; activated => { Desk.action("data-trash", ""); } } }
+                HorizontalLayout { spacing: 6px; LibraryButton { caption: Desk.tx("Restore selected", "Restore selected", "復原選取項目", "復原選取項目", "恢复所选项"); selected: false; available: !DataState.pending; activated => { Desk.action("data-restore", ""); } }
+LibraryButton { caption: Desk.tx("Remove from bin, retain copy", "Remove from bin, retain copy", "移出回收站並保留副本", "移出回收站並保留副本", "移出回收站并保留副本"); selected: false; available: !DataState.pending; activated => { Desk.action("data-remove", ""); } } }
+                LibraryField { caption: Desk.tx("New name for focused copy", "New name for focused copy", "目前副本的新名稱", "目前副本的新名稱", "当前副本的新名称"); value: DataState.name; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-name", v); } }
+                LibraryButton { caption: Desk.tx("Rename focused copy", "Rename focused copy", "重新命名目前副本", "重新命名目前副本", "重命名当前副本"); selected: false; available: !DataState.pending; activated => { Desk.action("data-rename", ""); } }
+                LibraryField { caption: Desk.tx("Retention days, blank for unset", "Retention days, blank for unset", "保留天數，留空為未設定", "保留天數，留空為未設定", "保留天数，留空为未设置"); value: DataState.days; blocked: DataState.pending; edited(v) => { Desk.action("data-edit-days", v); } }
+                LibraryButton { caption: Desk.tx("Set retention on focused copy", "Set retention on focused copy", "設定目前副本保留期", "設定目前副本保留期", "设置当前副本保留期"); selected: false; available: !DataState.pending; activated => { Desk.action("data-retention", ""); } }
+                Text { text: Desk.tx("Retention is recorded for review. Copies are never automatically deleted.", "Retention is recorded for review. Copies are never automatically deleted.", "保留期僅供核對。程式不會自動刪除副本。", "保留期僅供核對。程式不會自動刪除副本。", "保留期仅供核对。程序不会自动删除副本。"); color: Desk.muted-ink; font-size: 14px; wrap: word-wrap; }
+            }
+        }
+        }
+    }
+}

@@ -15,6 +15,7 @@
 //! OpenAI-Codex_EditorConfirmAO
 //! OpenAI-Codex_StepWireAQ
 //! OpenAI-Codex_WorkspacePathAR
+//! OpenAI-Codex_main_regression
 
 use crate::{messages::tr, worker::Worker, workspace_pages::{PageToken, WorkspacePages}, Desk, DeskWindow};
 use serde::Deserialize;
@@ -1584,7 +1585,6 @@ impl Workspace {
             desk.set_can_save(false);
             desk.set_dirty(self.dirty());
             if desk.get_page() == 5 {
-                let lang = desk.get_lang();
                 set_status(ui, true, |lang| tr(lang,
                     "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
                     "Copy outcome is unknown. Reopen the workspace and inspect the destination before trying again.",
@@ -1685,14 +1685,12 @@ impl Workspace {
                 desk.set_record_dirty(self.record_editing() && self.record_draft_active);
                 desk.set_can_save(self.can_save());
                 if self.draft.len() > MAX_DOCUMENT {
-                    let lang = desk.get_lang();
                     set_status(ui, true, |lang| tr(lang,
                         "The draft exceeds the 4 MiB document limit. Your draft is retained.",
                         "The draft exceeds the 4 MiB document limit. Your draft is retained.",
                         "草稿超出 4 MiB 文件上限。草稿已保留。", "草稿超出 4 MiB 文件上限。草稿已保留。",
                         "草稿超出 4 MiB 文档上限。草稿已保留。"));
                 } else if previously_oversized {
-                    let lang = desk.get_lang();
                     set_status(ui, false, |lang| tr(lang,
                         "The draft is within the document limit.", "The draft is within the document limit.",
                         "草稿已符合文件大小上限。", "草稿已符合文件大小上限。", "草稿已符合文档大小上限。"));
@@ -2609,6 +2607,9 @@ mod tests {
         assert!(workspace.renew_page());
         assert!(!workspace.page_id_matches(&first_id));
         assert!(workspace.dirty() && workspace.can_save());
+        // A local edit must leave the last engine snapshot untouched.
+        let snapshot = workspace.snapshot.as_ref().unwrap();
+        assert!(!snapshot.dirty && !snapshot.can_save);
         assert_eq!(workspace.current_draft(), format!("{original}!"));
         assert!(workspace.accepts_full_save(&original)); // Last published full document.
         assert!(workspace.accepts_full_save(workspace.current_draft()));
@@ -2729,6 +2730,7 @@ mod tests {
     fn only_submitted_storage_writes_must_drain() {
         let mut workspace = Workspace::default();
         assert!(!workspace.write_pending());
+        assert!(!workspace.transfer_committing());
         for op in ["transfer-apply", "save", "export", "root-create", "new-json", "new-db",
             "trash", "restore", "record-create", "record-save", "record-delete"]
         {
@@ -2737,12 +2739,14 @@ mod tests {
                 draft_revision: 0, recover_file: None,
             });
             assert!(workspace.write_pending(), "{op}");
+            assert_eq!(workspace.transfer_committing(), op == "transfer-apply", "{op}");
         }
         for op in ["import-plan", "export-plan", "transfer-cancel", "reload-file",
             "root-open", "root-switch", "files", "file-open", "load", "review-recovery"]
         {
             workspace.pending.as_mut().unwrap().op = op.into();
             assert!(!workspace.write_pending(), "{op}");
+            assert!(!workspace.transfer_committing(), "{op}");
         }
     }
 

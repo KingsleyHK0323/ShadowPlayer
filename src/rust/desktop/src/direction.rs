@@ -3,6 +3,7 @@
 //! OpenAI-Codex_DirectionRevoke
 //! OpenAI-Codex_FrameWire
 //! OpenAI-Codex_LiveStatus
+//! OpenAI-Codex_SourceCode04
 
 use crate::messages::tr;
 use crate::worker::{Reply, Worker};
@@ -60,7 +61,7 @@ struct Waiting {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
+pub(super) enum Outcome {
     Queued,
     Rejected,
     Unknown,
@@ -80,6 +81,10 @@ fn classify(id: u64, reply: Reply) -> Outcome {
         Some("rejected") => Outcome::Rejected,
         Some("unknown") | _ => Outcome::Unknown,
     }
+}
+
+pub(super) fn receipt_released(id: u64, reply: Reply) -> bool {
+    classify(id, reply) != Outcome::Unknown
 }
 
 #[derive(Default)]
@@ -177,8 +182,14 @@ impl DirectionGate {
         self.waiting.is_some()
     }
 
-    pub(super) fn poll(&mut self, ui: &DeskWindow) {
-        let Some(waiting) = self.waiting.as_mut() else { return };
+    // A focus handoff can be expected. Hide its result without interrupting paired release.
+    pub(super) fn hide_result(&mut self) {
+        if let Some(waiting) = self.waiting.as_mut() { waiting.visible = false; }
+    }
+
+    // The caller decides whether the original context still permits displaying the result.
+    pub(super) fn poll(&mut self) -> Option<(Outcome, bool)> {
+        let waiting = self.waiting.as_mut()?;
         let outcome = if waiting.started.elapsed() >= RECEIPT_WINDOW {
             // Reject any late checkpoint before closing the bounded receipt channel.
             waiting.worker.revoke_direction();
@@ -186,13 +197,13 @@ impl DirectionGate {
         } else {
             waiting.worker.poll().map(|reply| classify(waiting.id, reply))
         };
-        let Some(outcome) = outcome else { return };
-        let Some(mut waiting) = self.waiting.take() else { return };
+        let outcome = outcome?;
+        let mut waiting = self.waiting.take()?;
         waiting.worker.close();
-        let desk = ui.global::<Desk>();
-        if !waiting.visible || desk.get_page() != 1 || desk.get_confirming() {
-            return;
-        }
+        Some((outcome, waiting.visible))
+    }
+
+    pub(super) fn publish_outcome(ui: &DeskWindow, outcome: Outcome) {
         crate::messages::publish_status(ui, |lang| match outcome {
             Outcome::Queued => tr(lang,
                 "Direction request queued. Window action is not confirmed.",
@@ -283,6 +294,21 @@ mod tests {
         assert!(!gate.arm(bad, "left", now));
         let mut bad = frame(); bad.name = "Window\nOther".into();
         assert!(!gate.arm(bad, "left", now));
+    }
+
+    #[test]
+    fn focus_handoff_hides_result_without_discarding_the_receipt() {
+        let now = Instant::now();
+        let still = frame();
+        let mut gate = DirectionGate::default();
+        assert!(gate.arm(still.clone(), "left", now));
+        assert!(gate.take_params(&still, "left", now).is_some());
+        assert!(gate.wait(Worker::default(), 7).is_ok());
+        gate.hide_result();
+        let waiting = gate.waiting.as_ref().unwrap();
+        assert_eq!(waiting.id, 7);
+        assert!(!waiting.visible);
+        assert!(gate.busy());
     }
 
     #[test]

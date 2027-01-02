@@ -1,0 +1,392 @@
+// OpenAI-Codex_SourceCode03
+// All displayed results are supplied by the game-scoped local controller.
+import { Desk } from "state.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export global EvaluationState {
+    in-out property <bool> enabled: false;
+    in-out property <bool> running: false;
+    in-out property <bool> capture: false;
+    in-out property <bool> test-unlocked: false;
+    in-out property <bool> skill-locked: false;
+    in-out property <bool> timed-out: false;
+    in-out property <string> history: "";
+    in-out property <string> observations: "";
+    in-out property <string> knowledge-title: "";
+    in-out property <string> knowledge-reference: "";
+    in-out property <string> knowledge-content: "";
+    in-out property <string> knowledge-status: "";
+    in-out property <string> knowledge-revision: "";
+    in-out property <string> replay-text: "";
+    in-out property <string> prediction: "";
+    in-out property <string> correction-action: "";
+    in-out property <string> correction-history: "";
+    in-out property <bool> checkpoint-enabled: true;
+    in-out property <bool> checkpoint-working: false;
+    in-out property <string> checkpoint-minutes: "10";
+    in-out property <string> checkpoint-preview: "";
+    in-out property <string> x: "";
+    in-out property <string> y: "";
+    in-out property <string> action-value: "";
+    in-out property <string> success-rule: "";
+    in-out property <string> failure-rule: "";
+    in-out property <string> limits-rule: "";
+    in-out property <string> timeout-rule: "";
+    in-out property <string> retry-rule: "";
+    in-out property <string> progress: "";
+    in-out property <string> revision-label: "—";
+    in-out property <string> game: "";
+    in-out property <string> goal: "";
+    in-out property <string> rows-text: "[]";
+    in-out property <string> segment: "";
+    in-out property <int> split: 0;
+    in-out property <int> priority: 0;
+    in-out property <string> environment: "";
+    in-out property <string> scenario: "";
+    in-out property <int> kind: 0;
+    in-out property <int> outcome: 0;
+    in-out property <string> elapsed: "";
+    in-out property <bool> violation: false;
+    in-out property <string> summary: "";
+    in-out property <string> results: "";
+    in-out property <string> queue: "";
+    in-out property <string> notice: "";
+    in-out property <string> version-label: "—";
+    in-out property <string> baseline-label: "—";
+}
+
+component EvalAction inherits FocusScope {
+    in property <string> caption;
+    in property <bool> selected: false;
+    in property <bool> available: true;
+    callback activated();
+    property <string> down-key: "";
+    enabled: root.available;
+    min-height: max(44px, label.preferred-height + 12px);
+    min-width: 48px;
+    accessible-role: button;
+    accessible-label: root.caption;
+    accessible-description: root.selected ? Desk.tx("Selected", "Selected", "已選取", "已選取", "已选择") : "";
+    changed has-focus => { if (!root.has-focus) { root.down-key = ""; } }
+    changed available => { if (!root.available) { root.down-key = ""; } }
+    Rectangle {
+        background: hit.pressed || root.down-key != "" || root.selected ? Desk.surface-selected
+            : hit.has-hover && root.available ? Desk.surface-hover : Desk.surface-panel;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus || root.selected ? Desk.accent-ink : Desk.border-ink;
+        border-radius: 5px;
+    }
+    label := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.caption;
+        color: root.available ? Desk.ink : Desk.muted-ink;
+        font-size: 14px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    hit := TouchArea {
+        enabled: root.available;
+        clicked => { root.down-key = ""; root.focus(); root.activated(); }
+    }
+    key-pressed(event) => {
+        if (root.available && (event.text == " " || event.text == Key.Return)) {
+            if (!event.repeat && root.down-key == "") { root.down-key = event.text; }
+            return accept;
+        }
+        return reject;
+    }
+    key-released(event) => {
+        if (root.down-key != "" && event.text == root.down-key) {
+            root.down-key = "";
+            if (root.available && root.has-focus) { root.activated(); }
+            return accept;
+        }
+        return reject;
+    }
+}
+
+component EvalButton inherits EvalAction {
+    in property <string> op;
+    available: EvaluationState.enabled && !Desk.emergency && !Desk.busy && !Desk.confirming && Desk.transfer-review == "";
+    activated => { Desk.action(root.op, ""); }
+}
+component EvalField inherits VerticalLayout {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> op;
+    in property <bool> multiline: false;
+    in property <bool> locked: false;
+    spacing: 4px;
+    Text {
+        text: root.caption;
+        color: Desk.muted-ink;
+        font-size: 14px;
+        wrap: word-wrap;
+    }
+    Rectangle {
+        min-height: root.multiline ? 120px : 44px;
+        background: Desk.surface-input;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Desk.accent-ink : Desk.border-ink;
+        border-radius: 5px;
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.value;
+            single-line: !root.multiline;
+            wrap: word-wrap;
+            vertical-alignment: root.multiline ? top : center;
+            color: Desk.ink;
+            font-size: 15px;
+            accessible-label: root.caption;
+            read-only: root.locked || !EvaluationState.enabled || Desk.emergency || Desk.busy || Desk.confirming;
+            edited => { if (!self.read-only) { Desk.action(root.op, self.text); } }
+        }
+    }
+}
+component EvalHeading inherits Text {
+    in property <string> caption;
+    text: root.caption;
+    color: Desk.ink;
+    font-size: 20px;
+    font-weight: 600;
+    wrap: word-wrap;
+}
+
+component EvalNote inherits Text {
+    in property <string> caption;
+    text: root.caption;
+    color: Desk.muted-ink;
+    font-size: 15px;
+    wrap: word-wrap;
+}
+
+export component EvaluationPage inherits Rectangle {
+    background: Desk.surface-nav;
+    property <int> section: 0;
+    property <string> split-label: EvaluationState.split == 0 ? Desk.tx("Training", "Training", "訓練", "訓練", "训练")
+        : EvaluationState.split == 1 ? Desk.tx("Validation", "Validation", "驗證", "驗證", "验证")
+        : Desk.tx("Test", "Test", "測試", "測試", "测试");
+    property <string> priority-label: EvaluationState.priority == 0 ? Desk.tx("Low", "Low", "低", "低", "低")
+        : EvaluationState.priority == 1 ? Desk.tx("Normal", "Normal", "中", "中", "中")
+        : EvaluationState.priority == 2 ? Desk.tx("High", "High", "高", "高", "高")
+        : Desk.tx("Immediate", "Immediate", "立即", "立即", "立即");
+    property <string> kind-label: EvaluationState.kind == 0 ? Desk.tx("Quick", "Quick", "快速", "快速", "快速")
+        : EvaluationState.kind == 1 ? Desk.tx("Full", "Full", "完整", "完整", "完整")
+        : EvaluationState.kind == 2 ? Desk.tx("Skill", "Skill", "技能", "技能", "技能")
+        : EvaluationState.kind == 3 ? Desk.tx("Regression", "Regression", "回歸", "回歸", "回归")
+        : EvaluationState.kind == 4 ? Desk.tx("Generalisation", "Generalisation", "泛化", "泛化", "泛化")
+        : EvaluationState.kind == 5 ? Desk.tx("Stress", "Stress", "壓力", "壓力", "压力")
+        : EvaluationState.kind == 6 ? "A/B" : Desk.tx("Custom", "Custom", "自訂", "自訂", "自定义");
+    property <string> outcome-label: EvaluationState.outcome == 0 ? Desk.tx("Success", "Success", "成功", "成功", "成功")
+        : EvaluationState.outcome == 1 ? Desk.tx("Failure", "Failure", "失敗", "失敗", "失败")
+        : EvaluationState.outcome == 2 ? Desk.tx("Unknown", "Unknown", "未知", "未知", "未知")
+        : EvaluationState.outcome == 3 ? Desk.tx("Assisted", "Assisted", "人工協助", "人工協助", "人工协助")
+        : EvaluationState.outcome == 4 ? Desk.tx("Interrupted", "Interrupted", "中斷", "中斷", "中断")
+        : Desk.tx("Invalid", "Invalid", "無效", "無效", "无效");
+    property <bool> checkpoint-paused: Desk.emergency || Desk.confirming || Desk.busy || Desk.transfer-review != "";
+    init => {
+        if (EvaluationState.enabled && !root.checkpoint-paused) { Desk.action("eval-checkpoint-reset", ""); }
+    }
+    changed checkpoint-paused => {
+        if (!root.checkpoint-paused && EvaluationState.enabled) { Desk.action("eval-checkpoint-reset", ""); }
+    }
+    Timer {
+        interval: 1s;
+        running: EvaluationState.enabled && (EvaluationState.checkpoint-enabled || EvaluationState.checkpoint-working) && !root.checkpoint-paused;
+        triggered => { Desk.action("eval-poll", ""); }
+    }
+    Timer {
+        interval: 200ms;
+        running: EvaluationState.enabled && EvaluationState.running && !root.checkpoint-paused;
+        triggered => { Desk.action("eval-poll", ""); }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        EvalHeading { caption: Desk.tx("Learning and evaluation", "Learning and evaluation", "學習與評估", "學習與評估", "学习与评估"); }
+        EvalNote { caption: EvaluationState.game == "" ? Desk.tx("No confirmed game", "No confirmed game", "尚未確認遊戲", "尚未確認遊戲", "尚未确认游戏") : EvaluationState.game; }
+        HorizontalLayout {
+            spacing: 6px;
+            EvalAction {
+                caption: Desk.tx("Data", "Data", "資料", "資料", "数据");
+                selected: root.section == 0;
+                activated => { root.section = 0; }
+            }
+            EvalAction {
+                caption: Desk.tx("Queue", "Queue", "佇列", "佇列", "队列");
+                selected: root.section == 1;
+                activated => { root.section = 1; }
+            }
+            EvalAction {
+                caption: Desk.tx("Compare", "Compare", "比較", "比較", "比较");
+                selected: root.section == 2;
+                activated => { root.section = 2; }
+            }
+            EvalAction {
+                caption: Desk.tx("Knowledge / replay", "Knowledge / replay", "知識／回放", "知識／回放", "知识／回放");
+                selected: root.section == 4;
+                activated => { root.section = 4; }
+            }
+            EvalAction {
+                caption: Desk.tx("Results", "Results", "結果", "結果", "结果");
+                selected: root.section == 3;
+                activated => { root.section = 3; }
+            }
+        }
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            content-width: self.width;
+            content-height: max(self.height, body.preferred-height);
+            body := VerticalLayout {
+                width: max(0px, scroll.width - 8px);
+                height: self.preferred-height;
+                spacing: 10px;
+                EvalNote { caption: EvaluationState.summary; }
+                if EvaluationState.notice != "" : EvalNote { caption: EvaluationState.notice; }
+                if root.section == 0 : VerticalLayout {
+                    spacing: 8px;
+                    EvalHeading { caption: Desk.tx("Game objective", "Game objective", "遊戲目標", "遊戲目標", "游戏目标"); }
+                    EvalField {
+                        caption: Desk.tx("Objective", "Objective", "目標", "目標", "目标");
+                        value: EvaluationState.goal; op: "eval-goal";
+                    }
+                    EvalField { caption: Desk.tx("Success condition", "Success condition", "成功條件", "成功條件", "成功条件"); value: EvaluationState.success-rule; op: "eval-success-rule"; }
+                    EvalField { caption: Desk.tx("Failure condition", "Failure condition", "失敗條件", "失敗條件", "失败条件"); value: EvaluationState.failure-rule; op: "eval-failure-rule"; }
+                    EvalField { caption: Desk.tx("Required limits", "Required limits", "必要限制", "必要限制", "必要限制"); value: EvaluationState.limits-rule; op: "eval-limits-rule"; }
+                    EvalField { caption: Desk.tx("Time limit in milliseconds", "Time limit in milliseconds", "時限毫秒", "時限毫秒", "时限毫秒"); value: EvaluationState.timeout-rule; op: "eval-timeout-rule"; }
+                    EvalField { caption: Desk.tx("Retry limit", "Retry limit", "重試上限", "重試上限", "重试上限"); value: EvaluationState.retry-rule; op: "eval-retry-rule"; }
+                    EvalNote { caption: Desk.tx("Local numeric samples. Each JSON row needs segment, split (Train, Validation or Test), x, y and action from -1 to 1. Keep each segment in one partition.", "Local numeric samples. Each JSON row needs segment, split (Train, Validation or Test), x, y and action from -1 to 1. Keep each segment in one partition.", "本機數值樣本。每列 JSON 需有 segment、split（Train、Validation 或 Test）、x、y 及 -1 至 1 的 action。每段只可屬於一組。", "本機數值樣本。每列 JSON 需有 segment、split（Train、Validation 或 Test）、x、y 及 -1 至 1 的 action。每段只可屬於一組。", "本地数值样本。每列 JSON 需有 segment、split（Train、Validation 或 Test）、x、y 及 -1 至 1 的 action。每段只能属于一组。"); }
+                    EvalField {
+                        caption: Desk.tx("Sample JSON", "Sample JSON", "樣本 JSON", "樣本 JSON", "样本 JSON");
+                        value: EvaluationState.rows-text; op: "eval-rows"; multiline: true; locked: EvaluationState.capture;
+                    }
+                    EvalNote { caption: Desk.tx("Format example only: [{\"segment\":\"demo-1\",\"split\":\"Train\",\"x\":0,\"y\":0,\"action\":-1}]. Training needs at least 12 samples with different actions. Use distinct segments and features for validation and test. A segment in both Train and Test is rejected.", "Format example only: [{\"segment\":\"demo-1\",\"split\":\"Train\",\"x\":0,\"y\":0,\"action\":-1}]. Training needs at least 12 samples with different actions. Use distinct segments and features for validation and test. A segment in both Train and Test is rejected.", "格式示例：[{\"segment\":\"demo-1\",\"split\":\"Train\",\"x\":0,\"y\":0,\"action\":-1}]。訓練至少需要 12 筆不同操作樣本。驗證及測試須使用獨立片段與特徵。同一片段同時出現在 Train 和 Test 會被拒絕。", "格式示例：[{\"segment\":\"demo-1\",\"split\":\"Train\",\"x\":0,\"y\":0,\"action\":-1}]。訓練至少需要 12 筆不同操作樣本。驗證及測試須使用獨立片段與特徵。同一片段同時出現在 Train 和 Test 會被拒絕。", "格式示例：[{\"segment\":\"demo-1\",\"split\":\"Train\",\"x\":0,\"y\":0,\"action\":-1}]。训练至少需要 12 笔不同操作样本。验证和测试须使用独立片段与特征。同一片段同时出现在 Train 和 Test 会被拒绝。"); }
+                    EvalButton { caption: EvaluationState.test-unlocked ? Desk.tx("Lock test data", "Lock test data", "鎖定測試資料", "鎖定測試資料", "锁定测试数据") : Desk.tx("Unlock test data", "Unlock test data", "解鎖測試資料", "解鎖測試資料", "解锁测试数据"); op: "eval-test-lock"; }
+                    EvalButton { caption: Desk.tx("Apply dataset", "Apply dataset", "套用資料集", "套用資料集", "应用数据集"); op: "eval-apply"; }
+                    EvalButton { caption: Desk.tx("Check applied samples", "Check applied samples", "檢查已套用樣本", "檢查已套用樣本", "检查已应用样本"); op: "eval-overlap"; }
+                    EvalNote { caption: Desk.tx("Near matches are cross-partition pairs within 1% of the normalized feature range. Review adjacent samples manually.", "Near matches are cross-partition pairs within 1% of the normalized feature range. Review adjacent samples manually.", "近似配對為正規化特徵範圍內距離不超過 1% 的跨組樣本。相鄰樣本仍須人工審查。", "近似配對為正規化特徵範圍內距離不超過 1% 的跨組樣本。相鄰樣本仍須人工審查。", "近似配对为归一化特征范围内距离不超过 1% 的跨组样本。相邻样本仍须人工审查。"); }
+                    EvalButton { caption: Desk.tx("Discard draft", "Discard draft", "捨棄草稿", "捨棄草稿", "放弃草稿"); op: "eval-discard"; }
+                    EvalNote { caption: Desk.tx("Practice has no verified game binding. Enter samples manually.", "Practice has no verified game binding. Enter samples manually.", "練習資料沒有可信遊戲綁定，請手動輸入樣本。", "練習資料沒有可信遊戲綁定，請手動輸入樣本。", "练习数据没有可信游戏绑定，请手动输入样本。"); }
+                    EvalField {
+                        caption: Desk.tx("Segment name", "Segment name", "片段名稱", "片段名稱", "片段名称");
+                        value: EvaluationState.segment; op: "eval-segment"; locked: EvaluationState.capture;
+                    }
+                    EvalButton { caption: root.split-label; op: "eval-split"; }
+                    if EvaluationState.capture : EvalNote { caption: Desk.tx("Manual entry active", "Manual entry active", "手動輸入中", "手動輸入中", "手动输入中"); }
+                    EvalHeading { caption: Desk.tx("Manual sample entry", "Manual sample entry", "手動輸入樣本", "手動輸入樣本", "手动输入样本"); }
+                    EvalNote { caption: Desk.tx("Enter observed numeric features and the demonstrated action. Start a new segment, add each sample, then stop.", "Enter observed numeric features and the demonstrated action. Start a new segment, add each sample, then stop.", "輸入觀察數值及示範操作。開始新片段後逐筆新增，再停止。", "輸入觀察數值及示範操作。開始新片段後逐筆新增，再停止。", "输入观察数值及示范操作。开始新片段后逐笔新增，再停止。"); }
+                    EvalField { caption: "X"; value: EvaluationState.x; op: "eval-x"; }
+                    EvalField { caption: "Y"; value: EvaluationState.y; op: "eval-y"; }
+                    EvalField { caption: Desk.tx("Action (−1 to 1)", "Action (−1 to 1)", "操作（−1 至 1）", "操作（−1 至 1）", "操作（−1 至 1）"); value: EvaluationState.action-value; op: "eval-action-value"; }
+                    EvalButton { caption: Desk.tx("Start segment", "Start segment", "開始片段", "開始片段", "开始片段"); op: "eval-capture-start"; }
+                    EvalButton { caption: Desk.tx("Add sample", "Add sample", "新增樣本", "新增樣本", "新增样本"); op: "eval-capture-add"; }
+                    EvalButton { caption: Desk.tx("Stop entry", "Stop entry", "停止輸入", "停止輸入", "停止输入"); op: "eval-capture-stop"; }
+                    EvalHeading { caption: Desk.tx("Automatic checkpoints", "Automatic checkpoints", "自動檢查點", "自動檢查點", "自动检查点"); }
+                    EvalNote { caption: Desk.tx("The timer runs only on this page while the game is confirmed and no dialog is active. It resets when the page or confirmation state changes. Unchanged data is not written.", "The timer runs only on this page while the game is confirmed and no dialog is active. It resets when the page or confirmation state changes. Unchanged data is not written.", "計時只在本頁、遊戲已確認且沒有對話框時運作。離開頁面或確認狀態變更會重設計時。資料未變更時不寫入。", "計時只在本頁、遊戲已確認且沒有對話框時運作。離開頁面或確認狀態變更會重設計時。資料未變更時不寫入。", "计时仅在本页、游戏已确认且没有对话框时运行。离开页面或确认状态变更会重置计时。数据未变更时不写入。"); }
+                    EvalNote { caption: Desk.tx("A checkpoint is written only with valid goals and rules, no running task or manual entry, and no unapplied drafts.", "A checkpoint is written only with valid goals and rules, no running task or manual entry, and no unapplied drafts.", "只有目標及規則有效、沒有執行中工作或手動輸入，且沒有未套用草稿時才會寫入檢查點。", "只有目標及規則有效、沒有執行中工作或手動輸入，且沒有未套用草稿時才會寫入檢查點。", "只有目标和规则有效、没有运行中任务或手动输入，且没有未应用草稿时才会写入检查点。"); }
+                    EvalButton { caption: EvaluationState.checkpoint-enabled ? Desk.tx("Disable checkpoints", "Disable checkpoints", "關閉檢查點", "關閉檢查點", "关闭检查点") : Desk.tx("Enable checkpoints", "Enable checkpoints", "開啟檢查點", "開啟檢查點", "开启检查点"); op: "eval-checkpoint-toggle"; }
+                    EvalField { caption: Desk.tx("Checkpoint interval in minutes", "Checkpoint interval in minutes", "檢查點間隔分鐘", "檢查點間隔分鐘", "检查点间隔分钟"); value: EvaluationState.checkpoint-minutes; op: "eval-checkpoint-minutes"; }
+                    EvalButton { caption: Desk.tx("Apply checkpoint interval", "Apply checkpoint interval", "套用檢查點間隔", "套用檢查點間隔", "应用检查点间隔"); op: "eval-checkpoint-apply"; }
+                    EvalNote { caption: Desk.tx("Keep the latest 3 unlocked checkpoints and up to 3 locked checkpoints. Save a manual snapshot to retain policy settings.", "Keep the latest 3 unlocked checkpoints and up to 3 locked checkpoints. Save a manual snapshot to retain policy settings.", "保留最近 3 份未鎖定檢查點及最多 3 份鎖定檢查點。請手動保存快照以保留設定。", "保留最近 3 份未鎖定檢查點及最多 3 份鎖定檢查點。請手動保存快照以保留設定。", "保留最近 3 份未锁定检查点及最多 3 份锁定检查点。请手动保存快照以保留设置。"); }
+                    EvalButton { caption: Desk.tx("Review next checkpoint", "Review next checkpoint", "檢視下一個檢查點", "檢視下一個檢查點", "查看下一个检查点"); op: "eval-checkpoint-browse"; }
+                    EvalNote { caption: EvaluationState.checkpoint-preview; }
+                    EvalButton { caption: Desk.tx("Toggle checkpoint lock", "Toggle checkpoint lock", "切換檢查點鎖定", "切換檢查點鎖定", "切换检查点锁定"); op: "eval-checkpoint-lock"; }
+                    EvalButton { caption: Desk.tx("Restore reviewed checkpoint", "Restore reviewed checkpoint", "還原已檢視的檢查點", "還原已檢視的檢查點", "还原已查看的检查点"); op: "eval-checkpoint-restore"; }
+                    EvalNote { caption: Desk.tx("Restoring replaces the current workspace after confirmation. Tasks stay stopped. Unlocking may remove the oldest unlocked checkpoint.", "Restoring replaces the current workspace after confirmation. Tasks stay stopped. Unlocking may remove the oldest unlocked checkpoint.", "還原須確認，會取代目前工作區。工作保持停止。解鎖可能移除最舊的未鎖定檢查點。", "還原須確認，會取代目前工作區。工作保持停止。解鎖可能移除最舊的未鎖定檢查點。", "还原须确认，会替换当前工作区。工作保持停止。解锁可能移除最旧的未锁定检查点。"); }
+                    EvalButton { caption: Desk.tx("Snapshot", "Snapshot", "快照", "快照", "快照") + " " + EvaluationState.revision-label; op: "eval-revision"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        EvalButton { caption: Desk.tx("Save new snapshot", "Save new snapshot", "保存新快照", "保存新快照", "保存新快照"); op: "eval-save"; }
+                        EvalButton { caption: Desk.tx("Load snapshot", "Load snapshot", "載入快照", "載入快照", "载入快照"); op: "eval-load"; }
+                    }
+                }
+                if root.section == 1 : VerticalLayout {
+                    spacing: 8px;
+                    EvalHeading { caption: Desk.tx("Local task queue", "Local task queue", "本機工作佇列", "本機工作佇列", "本地工作队列"); }
+                    EvalNote { caption: Desk.tx("Tasks run only when you select Run next. Higher priority tasks run first. Stopping cancels queued tasks.", "Tasks run only when you select Run next. Higher priority tasks run first. Stopping cancels queued tasks.", "工作只會在選擇執行下一項後執行。較高優先級先執行。停止會取消待辦。", "工作只會在選擇執行下一項後執行。較高優先級先執行。停止會取消待辦。", "工作只会在选择执行下一项后执行。较高优先级先执行。停止会取消待办。"); }
+                    EvalButton { caption: root.priority-label; op: "eval-priority"; }
+                    EvalButton { caption: Desk.tx("Queue training", "Queue training", "排入訓練", "排入訓練", "排入训练"); op: "eval-train"; }
+                    EvalButton { caption: Desk.tx("Queue validation", "Queue validation", "排入驗證", "排入驗證", "排入验证"); op: "eval-validate"; }
+                    EvalButton { caption: Desk.tx("Queue test", "Queue test", "排入測試", "排入測試", "排入测试"); op: "eval-test"; }
+                    EvalNote { caption: EvaluationState.queue; }
+                    EvalNote { caption: EvaluationState.history; }
+                    EvalButton { caption: Desk.tx("Next history page", "Next history page", "下一頁歷史", "下一頁歷史", "下一页历史"); op: "eval-history-page"; }
+                    EvalButton { caption: Desk.tx("Cancel current or next task", "Cancel current or next task", "取消目前或下一項工作", "取消目前或下一項工作", "取消当前或下一项工作"); op: "eval-cancel"; }
+                    if EvaluationState.running && EvaluationState.progress != "" : EvalNote {
+                        caption: Desk.tx("Evaluated rows", "Evaluated rows", "已評估資料列", "已評估資料列", "已评估数据行") + " " + EvaluationState.progress;
+                    }
+                    EvalButton { caption: Desk.tx("Run next", "Run next", "執行下一項", "執行下一項", "执行下一项"); op: "eval-run"; }
+                    EvalButton { caption: Desk.tx("Pause or resume queue", "Pause or resume queue", "暫停或恢復佇列", "暫停或恢復佇列", "暂停或恢复队列"); op: "eval-pause"; }
+                    EvalButton { caption: Desk.tx("Stop and cancel queue", "Stop and cancel queue", "停止並取消佇列", "停止並取消佇列", "停止并取消队列"); op: "eval-stop"; }
+                }
+                if root.section == 2 : VerticalLayout {
+                    spacing: 8px;
+                    EvalHeading { caption: Desk.tx("Version comparison", "Version comparison", "版本比較", "版本比較", "版本比较"); }
+                    EvalButton { caption: Desk.tx("Candidate", "Candidate", "候選版本", "候選版本", "候选版本") + " " + EvaluationState.version-label; op: "eval-version"; }
+                    EvalButton { caption: Desk.tx("Baseline", "Baseline", "基準版本", "基準版本", "基准版本") + " " + EvaluationState.baseline-label; op: "eval-baseline"; }
+                    EvalNote { caption: EvaluationState.results; }
+                    EvalNote { caption: Desk.tx("Selection is local. It does not authorise game control. Adoption requires locally rerun held-out results, comparable versions, no locked-skill regression and no recorded limit violations.", "Selection is local. It does not authorise game control. Adoption requires locally rerun held-out results, comparable versions, no locked-skill regression and no recorded limit violations.", "選用只在本機生效，不授權遊戲控制。採用需要在本機重新執行保留測試、比較版本、確保鎖定技能未退化及沒有已記錄的限制違規。", "選用只在本機生效，不授權遊戲控制。採用需要在本機重新執行保留測試、比較版本、確保鎖定技能未退化及沒有已記錄的限制違規。", "选用仅在本地生效，不授权游戏控制。采用需要可比较的保留测试结果，且无已记录的限制违规。"); }
+                    EvalHeading { caption: Desk.tx("Local prediction preview", "Local prediction preview", "本機預測預覽", "本機預測預覽", "本地预测预览"); }
+                    EvalField { caption: "X"; value: EvaluationState.x; op: "eval-x"; }
+                    EvalField { caption: "Y"; value: EvaluationState.y; op: "eval-y"; }
+                    EvalButton { caption: Desk.tx("Preview selected model", "Preview selected model", "預覽所選模型", "預覽所選模型", "预览所选模型"); op: "eval-predict"; }
+                    EvalNote { caption: EvaluationState.prediction; }
+                    EvalButton { caption: EvaluationState.skill-locked ? Desk.tx("Unlock skill", "Unlock skill", "解鎖技能", "解鎖技能", "解锁技能") : Desk.tx("Lock candidate skill", "Lock candidate skill", "鎖定候選技能", "鎖定候選技能", "锁定候选技能"); op: "eval-skill-lock"; }
+                    EvalButton { caption: Desk.tx("Select candidate locally", "Select candidate locally", "在本機選用候選", "在本機選用候選", "在本地选用候选"); op: "eval-adopt"; }
+                    EvalButton { caption: Desk.tx("Roll back to previous version", "Roll back to previous version", "回退至上一版本", "回退至上一版本", "回退至上一版本"); op: "eval-rollback"; }
+                }
+                if root.section == 4 : VerticalLayout {
+                    spacing: 8px;
+                    EvalHeading { caption: Desk.tx("Game knowledge", "Game knowledge", "遊戲知識", "遊戲知識", "游戏知识"); }
+                    EvalNote { caption: Desk.tx("Knowledge is entered and reviewed by you. Revisions are saved with the next snapshot.", "Knowledge is entered and reviewed by you. Revisions are saved with the next snapshot.", "知識由使用者輸入及審閱。下次保存快照時會保存版本。", "知識由使用者輸入及審閱。下次保存快照時會保存版本。", "知识由用户输入及审阅。下次保存快照时会保存版本。"); }
+                    EvalNote { caption: EvaluationState.knowledge-revision; }
+                    EvalField { caption: Desk.tx("Title", "Title", "標題", "標題", "标题"); value: EvaluationState.knowledge-title; op: "eval-knowledge-title"; }
+                    EvalField { caption: Desk.tx("Source reference", "Source reference", "來源說明", "來源說明", "来源说明"); value: EvaluationState.knowledge-reference; op: "eval-knowledge-reference"; }
+                    EvalField { caption: Desk.tx("Knowledge", "Knowledge", "知識內容", "知識內容", "知识内容"); value: EvaluationState.knowledge-content; op: "eval-knowledge-content"; multiline: true; }
+                    EvalButton { caption: EvaluationState.knowledge-status; op: "eval-knowledge-status"; }
+                    EvalButton { caption: Desk.tx("New entry", "New entry", "新增項目", "新增項目", "新增项目"); op: "eval-knowledge-new"; }
+                    EvalButton { caption: Desk.tx("Next revision", "Next revision", "下一版本", "下一版本", "下一版本"); op: "eval-knowledge-next"; }
+                    EvalButton { caption: Desk.tx("Save knowledge revision", "Save knowledge revision", "保存知識版本", "保存知識版本", "保存知识版本"); op: "eval-knowledge-save"; }
+                    EvalHeading { caption: Desk.tx("Demonstration replay", "Demonstration replay", "示範回放", "示範回放", "示范回放"); }
+                    EvalNote { caption: Desk.tx("Step through manually entered numeric samples in their stored order. No video or game input is captured.", "Step through manually entered numeric samples in their stored order. No video or game input is captured.", "依保存順序逐筆查看手動輸入的數值樣本。不會擷取影片或遊戲輸入。", "依保存順序逐筆查看手動輸入的數值樣本。不會擷取影片或遊戲輸入。", "依保存顺序逐笔查看手动输入的数值样本。不会采集视频或游戏输入。"); }
+                    EvalNote { caption: EvaluationState.replay-text; }
+                    EvalButton { caption: Desk.tx("Select next segment", "Select next segment", "選擇下一片段", "選擇下一片段", "选择下一片段"); op: "eval-replay-select"; }
+                    EvalButton { caption: Desk.tx("Previous sample", "Previous sample", "上一筆樣本", "上一筆樣本", "上一笔样本"); op: "eval-replay-previous"; }
+                    EvalField { caption: Desk.tx("Corrected action", "Corrected action", "修正操作", "修正操作", "修正操作"); value: EvaluationState.correction-action; op: "eval-correction-action"; }
+                    EvalButton { caption: Desk.tx("Record correction", "Record correction", "記錄修正", "記錄修正", "记录修正"); op: "eval-correct"; }
+                    EvalNote { caption: Desk.tx("Corrections update the selected dataset sample only. Retrain to create a new model version.", "Corrections update the selected dataset sample only. Retrain to create a new model version.", "修正只更新所選資料樣本。重新訓練可建立新模型版本。", "修正只更新所選資料樣本。重新訓練可建立新模型版本。", "修正只更新所选数据样本。重新训练可创建新模型版本。"); }
+                    EvalNote { caption: EvaluationState.correction-history; }
+                    EvalButton { caption: Desk.tx("Next sample", "Next sample", "下一筆樣本", "下一筆樣本", "下一笔样本"); op: "eval-replay-next"; }
+                }
+                if root.section == 3 : VerticalLayout {
+                    spacing: 8px;
+                    EvalHeading { caption: Desk.tx("Recorded observations", "Recorded observations", "已記錄觀察", "已記錄觀察", "已记录观察"); }
+                    EvalNote { caption: Desk.tx("Enter observed outcomes manually for the selected version. These records are not automatic game measurements.", "Enter observed outcomes manually for the selected version. These records are not automatic game measurements.", "手動輸入所選版本的觀察結果。此紀錄不會自動量測遊戲。", "手動輸入所選版本的觀察結果。此紀錄不會自動量測遊戲。", "手动输入所选版本的观察结果。此记录不会自动测量游戏。"); }
+                    EvalButton { caption: Desk.tx("Version", "Version", "版本", "版本", "版本") + " " + EvaluationState.version-label; op: "eval-version"; }
+                    EvalField { caption: Desk.tx("Environment", "Environment", "環境", "環境", "环境"); value: EvaluationState.environment; op: "eval-environment"; }
+                    EvalField { caption: Desk.tx("Scenario", "Scenario", "情境", "情境", "情境"); value: EvaluationState.scenario; op: "eval-scenario"; }
+                    EvalButton { caption: root.kind-label; op: "eval-kind"; }
+                    EvalButton { caption: root.outcome-label; op: "eval-outcome"; }
+                    EvalField { caption: Desk.tx("Elapsed milliseconds", "Elapsed milliseconds", "經過毫秒", "經過毫秒", "经过毫秒"); value: EvaluationState.elapsed; op: "eval-elapsed"; }
+                    EvalButton {
+                        caption: (EvaluationState.violation ? Desk.tx("Limit violated", "Limit violated", "限制已違反", "限制已違反", "限制已违反") : Desk.tx("No limit violation", "No limit violation", "沒有限制違規", "沒有限制違規", "没有限制违规"));
+                        op: "eval-violation";
+                    }
+                    EvalButton { caption: EvaluationState.timed-out ? Desk.tx("Timed out", "Timed out", "已逾時", "已逾時", "已超时") : Desk.tx("No timeout", "No timeout", "未逾時", "未逾時", "未超时"); op: "eval-timeout"; }
+                    EvalButton { caption: Desk.tx("Record observation", "Record observation", "記錄觀察", "記錄觀察", "记录观察"); op: "eval-record"; }
+                    EvalNote { caption: EvaluationState.results; }
+                    EvalNote { caption: EvaluationState.observations; }
+                    EvalButton { caption: Desk.tx("Next observations page", "Next observations page", "下一頁觀察", "下一頁觀察", "下一页观察"); op: "eval-observation-page"; }
+                    EvalButton { caption: Desk.tx("Save new snapshot", "Save new snapshot", "保存新快照", "保存新快照", "保存新快照"); op: "eval-save"; }
+                }
+            }
+        }
+    }
+}

@@ -10,9 +10,12 @@
 //! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_RateTruthW
 //! OpenAI-Codex_MonitorScopeAP
+//! OpenAI-Codex_SourceCode04
+//! OpenAI-Codex_main_regression
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
+use crate::shell::v3_runtime::{InputLease, RuntimeBus, RuntimeError};
 use crate::worker::Worker;
 use crate::{Desk, DeskWindow};
 use serde_json::{json, Value};
@@ -133,6 +136,12 @@ struct Analysis {
 // Fixed messages only. Labels, paths and numeric results are never translated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MonitorText {
+    ContextChanged,
+    Emergency,
+    WindowMode,
+    LibraryMode,
+    NoGame,
+    CaptureUnavailable,
     AccessEnded,
     ScopeChanged,
     SourceChanged,
@@ -148,6 +157,7 @@ enum MonitorText {
     WindowSelected,
     DirectionRefused,
     DirectionUnknown,
+    ReleaseUncertain,
     DirectionWaiting,
     VisualConsumed,
     Ready,
@@ -159,6 +169,12 @@ enum MonitorText {
 impl MonitorText {
     fn words(self) -> [&'static str; 5] {
         match self {
+            Self::ContextChanged => ["Game or window context changed. Access ended. Select the source and review permission again.", "Game or window context changed. Access ended. Select the source and review permission again.", "遊戲或視窗情境已變更，存取已停止。請重新選取來源並檢閱授權。", "遊戲或視窗情境已變更，存取已停止。請重新選取來源並檢閱授權。", "游戏或窗口情境已更改，访问已停止。请重新选择来源并查看授权。"],
+            Self::Emergency => ["Emergency stop is active. Unlock it before requesting new access.", "Emergency stop is active. Unlock it before requesting new access.", "緊急停止已啟用。解除後須重新要求授權。", "緊急停止已啟用。解除後須重新要求授權。", "紧急停止已启用。解除后须重新请求授权。"],
+            Self::WindowMode => ["Window-only mode. Choose and verify the actual window yourself.", "Window-only mode. Choose and verify the actual window yourself.", "僅視窗模式。請自行選取並核對實際視窗。", "僅視窗模式。請自行選取並核對實際視窗。", "仅窗口模式。请自行选择并核对实际窗口。"],
+            Self::LibraryMode => ["Library context selected. Verify the game in the chosen window before granting access.", "Library context selected. Verify the game in the chosen window before granting access.", "已選遊戲庫情境。授權前請核對所選視窗內的遊戲。", "已選遊戲庫情境。授權前請核對所選視窗內的遊戲。", "已选择游戏库情境。授权前请核对所选窗口内的游戏。"],
+            Self::NoGame => ["No valid library game is selected. Select a game in the library or use window-only mode.", "No valid library game is selected. Select a game in the library or use window-only mode.", "尚未選取有效的遊戲庫項目。請先選取遊戲，或使用僅視窗模式。", "尚未選取有效的遊戲庫項目。請先選取遊戲，或使用僅視窗模式。", "尚未选择有效的游戏库项目。请先选择游戏，或使用仅窗口模式。"],
+            Self::CaptureUnavailable => ["Capture is unavailable. Access ended. Check the window and platform support before authorizing again.", "Capture is unavailable. Access ended. Check the window and platform support before authorising again.", "無法擷取，存取已停止。請檢查視窗及平台支援，再重新授權。", "無法擷取，存取已停止。請檢查視窗及平台支援，再重新授權。", "无法捕获，访问已停止。请检查窗口及平台支持，再重新授权。"],
             Self::AccessEnded => ["Monitor access ended. List sources and review permission again.", "Monitor access ended. List sources and review permission again.", "監控存取已停止。請重新列出來源並檢閱授權。", "監控存取已停止。請重新列出來源並檢閱授權。", "监控访问已停止。请重新列出来源并查看授权。"],
             Self::SourceChanged => ["The window source changed. Select it again and review the region, masks and permission.", "The window source changed. Select it again and review the region, masks and permission.", "視窗來源已變更。請重新選取並檢查範圍、遮罩及授權。", "視窗來源已變更。請重新選取並檢查範圍、遮罩及授權。", "窗口来源已更改。请重新选择并检查范围、遮罩及授权。"],
             Self::ScopeChanged => ["Scope changed. List sources, select the window and review permission again.", "Scope changed. List sources, select the window and review permission again.", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "範圍已變更。請重新列出來源、選取視窗並檢閱授權。", "范围已更改。请重新列出来源、选择窗口并查看授权。"],
@@ -175,6 +191,7 @@ impl MonitorText {
             Self::VisualConsumed => ["This still was used. Capture another single frame before a direction or visual request.", "This still was used. Capture another single frame before a direction or visual request.", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此单帧已使用。请求方向或视觉读值前，请重新捕获单帧。"],
             Self::DirectionWaiting => ["Direction requested. Waiting for the receipt; access is revoked.", "Direction requested. Waiting for the receipt; access is revoked.", "已要求方向輸入。正在等候回條；存取已撤銷。", "已要求方向輸入。正在等候回條；存取已撤銷。", "已请求方向输入。正在等待回执，访问已撤销。"],
             Self::DirectionUnknown => ["Direction outcome is unknown. Check the target before making a new request.", "Direction outcome is unknown. Check the target before making a new request.", "方向結果不明。提出新要求前請檢查目標。", "方向結果不明。提出新要求前請檢查目標。", "方向结果不明。发出新请求前请检查目标。"],
+            Self::ReleaseUncertain => ["Access ended, but input release could not be confirmed. Check the target and release any held input before requesting access again.", "Access ended, but input release could not be confirmed. Check the target and release any held input before requesting access again.", "存取已停止，但無法確認輸入已釋放。請檢查目標並放開任何仍按住的輸入，再重新要求授權。", "存取已停止，但無法確認輸入已釋放。請檢查目標並放開任何仍按住的輸入，再重新要求授權。", "访问已停止，但无法确认输入已释放。请检查目标并松开任何仍按住的输入，再重新请求授权。"],
             Self::WindowSelected => ["Window selected. Review the scope before authorizing access.", "Window selected. Review the scope before authorising access.", "已選取視窗。請先檢閱範圍，再授權存取。", "已選取視窗。請先檢閱範圍，再授權存取。", "已选择窗口。请先查看范围，再授权访问。"],
             Self::Ready => ["Ready.", "Ready.", "已就緒。", "已就緒。", "已就绪。"],
             Self::Stopped => ["Stopped.", "Stopped.", "已停止。", "已停止。", "已停止。"],
@@ -574,6 +591,32 @@ struct Scope {
     size: Option<(u32, u32)>,
 }
 
+// OpenAI-Codex_SourceCode04: library identity and OS window identity are separate.
+// A library selection cannot prove which game is currently inside a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GameContext {
+    key: String,
+    name: String,
+}
+
+impl GameContext {
+    fn from_desk(ui: &DeskWindow) -> Self {
+        let desk = ui.global::<Desk>();
+        Self { key: desk.get_game_key().to_string(), name: desk.get_game_name().to_string() }
+    }
+
+    fn valid(&self) -> bool {
+        !self.key.is_empty() && self.key.len() <= 512 && !self.key.chars().any(char::is_control)
+            && !self.name.trim().is_empty() && self.name.chars().count() <= 256
+            && !self.name.chars().any(char::is_control)
+    }
+}
+
+// A receipt can be displayed only for its original context. This never authorizes input.
+fn receipt_context_matches(original: &GameContext, current: &GameContext, emergency: bool) -> bool {
+    !emergency && original == current
+}
+
 // A stamp identifies the displayed single capture without retaining pixels in a prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadingStamp {
@@ -671,6 +714,17 @@ fn direction_confirmation_current(expected: &DirectionFrame, current: Option<&Di
     current == Some(expected) && age.is_some_and(|elapsed| elapsed < Duration::from_secs(10))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimeState { Current, Busy, Invalid }
+
+fn runtime_state(expected: Option<u64>, observed: Result<u64, RuntimeError>) -> RuntimeState {
+    match (expected, observed) {
+        (Some(a), Ok(b)) if a == b => RuntimeState::Current,
+        (Some(_), Err(RuntimeError::Busy)) => RuntimeState::Busy,
+        _ => RuntimeState::Invalid,
+    }
+}
+
 pub struct Monitor {
     worker: Worker,
     analyzer: Analyzer,
@@ -686,6 +740,8 @@ pub struct Monitor {
     authorization_prompt: Option<(u64, String, String)>,
     index: Option<usize>,
     scope: Scope,
+    game_context: Option<GameContext>,
+    library_context: bool,
     authorized: bool,
     live: bool,
     once: bool,
@@ -698,7 +754,13 @@ pub struct Monitor {
     visual: VisualProject,
     direction: DirectionGate,
     direction_prompt: Option<(DirectionFrame, Instant)>,
-    direction_drain: Option<(Instant, bool)>,
+    // Keep receipt identity independent of capture, which is cleared on focus loss.
+    receipt_context: Option<GameContext>,
+    direction_drain: Option<(Instant, bool, u64)>,
+    runtime: Option<RuntimeBus>,
+    runtime_generation: Option<u64>,
+    input_lease: Option<InputLease>,
+    release_uncertain: bool,
     pending_visual: Option<VisualFrame>,
     consumed_still: Option<ReadingStamp>,
     pending_preview: Option<Preview>,
@@ -722,11 +784,12 @@ impl Default for Monitor {
             cadence: Cadence::new(rates), rate_truth: RateTruth::default(), origin: Instant::now(), generation: 0,
             authorization: AuthorizationGeneration::default(),
             request: None, sources: Vec::new(), source_ids: Vec::new(), authorization_prompt: None,
-            index: None, scope: Scope::default(),
+            index: None, scope: Scope::default(), game_context: None, library_context: false,
             authorized: false, live: false, once: false, details: false,
             image_size: None, previous: None, previous_started_ns: None, displayed_started_ns: None,
             displayed_stamp: None,
-            visual: VisualProject::default(), direction: DirectionGate::default(), direction_prompt: None, direction_drain: None,
+            visual: VisualProject::default(), direction: DirectionGate::default(), direction_prompt: None, receipt_context: None, direction_drain: None,
+            runtime: None, runtime_generation: None, input_lease: None, release_uncertain: false,
             pending_visual: None, consumed_still: None, pending_preview: None, last_preview_ns: None,
             displayed_capture_ns: None, preview_expired: 0, waiting_fresh: false,
             last_grid: None, info: None, frame_gaps: 0, paint_skips: 0, last_frame: None,
@@ -736,6 +799,73 @@ impl Default for Monitor {
 }
 
 impl Monitor {
+    fn runtime_state(&self) -> RuntimeState {
+        match self.runtime.as_ref() {
+            Some(bus) => runtime_state(self.runtime_generation, bus.generation()),
+            None => RuntimeState::Invalid,
+        }
+    }
+
+    fn bind_runtime(&mut self) -> Result<(), RuntimeError> {
+        if self.input_lease.is_some() { return Err(RuntimeError::Busy); }
+        let bus = RuntimeBus::open()?;
+        let generation = bus.generation()?;
+        self.runtime = Some(bus);
+        self.runtime_generation = Some(generation);
+        Ok(())
+    }
+
+    fn acquire_direction(&mut self) -> Result<u64, RuntimeError> {
+        if self.input_lease.is_some() { return Err(RuntimeError::Busy); }
+        let generation = self.runtime_generation.ok_or(RuntimeError::InvalidState)?;
+        let bus = self.runtime.as_ref().ok_or(RuntimeError::Unavailable)?;
+        if bus.generation()? != generation { return Err(RuntimeError::InvalidState); }
+        let lease = bus.try_acquire_input()?;
+        if !lease.is_current(bus)? || bus.generation()? != generation {
+            return Err(RuntimeError::InvalidState);
+        }
+        self.input_lease = Some(lease);
+        Ok(generation)
+    }
+
+    fn runtime_busy(ui: &DeskWindow) {
+        crate::messages::publish_status(ui, |lang| tr(lang,
+            "Input ownership is temporarily busy. No new request was sent.",
+            "Input ownership is temporarily busy. No new request was sent.",
+            "輸入所有權暫時忙碌。未送出新請求。", "輸入所有權暫時忙碌。未送出新請求。",
+            "输入所有权暂时繁忙。未发送新请求。"));
+    }
+
+    fn runtime_message(ui: &DeskWindow) {
+        crate::messages::publish_status(ui, |lang| tr(lang,
+            "Stop generation changed or input ownership is unavailable. Review and authorize again after the prior request is released.",
+            "Stop generation changed or input ownership is unavailable. Review and authorise again after the prior request is released.",
+            "停止世代已變更或無法確認輸入所有權。先確認先前請求已釋放，再重新檢閱及授權。",
+            "停止世代已變更或無法確認輸入所有權。請先確認先前請求已釋放，再重新檢閱及授權。",
+            "停止代次已变更或无法确认输入所有权。请先确认先前请求已释放，再重新查看及授权。"));
+    }
+
+    fn context_current(&self, ui: &DeskWindow) -> bool {
+        !ui.global::<Desk>().get_emergency()
+            && self.game_context.as_ref().is_some_and(|context| {
+                *context == GameContext::from_desk(ui) && (!self.library_context || context.valid())
+            })
+    }
+
+    /// Revoke only monitor-owned state. Keep the bounded receipt channel alive
+    /// when a direction request may already have reached the target.
+    pub fn revoke_context(&mut self, ui: &DeskWindow) {
+        let owned_prompt = self.authorization_prompt.is_some() || self.direction_prompt.is_some();
+        self.invalidate(ui, true);
+        self.scope = Scope::default();
+        if owned_prompt { ui.global::<Desk>().set_confirming(false); }
+        if ui.global::<Desk>().get_page() == 1 {
+            Self::message(ui, if ui.global::<Desk>().get_emergency() {
+                MonitorText::Emergency
+            } else { MonitorText::ContextChanged });
+        }
+    }
+
     fn now(&self) -> u64 {
         self.origin.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
     }
@@ -775,6 +905,8 @@ impl Monitor {
     // A submitted direction owns its worker until the bounded receipt is drained.
     fn invalidate_capture(&mut self, ui: &DeskWindow, clear_sources: bool) {
         self.authorization_prompt = None;
+        self.runtime_generation = None;
+        self.game_context = None;
         self.clear_rate(ui);
         self.visual.invalidate(ui);
         self.pending_visual = None;
@@ -867,7 +999,8 @@ impl Monitor {
     // The shell must keep ticking for still-frame expiry without marking the UI busy.
     pub fn needs_tick(&self) -> bool {
         self.busy() || self.displayed_started_ns.is_some() || self.direction_prompt.is_some()
-            || self.rate_truth.completed_ns.is_some()
+            || self.rate_truth.completed_ns.is_some() || self.game_context.is_some()
+            || self.input_lease.is_some()
     }
 
     pub fn stop(&mut self, ui: &DeskWindow) {
@@ -882,6 +1015,7 @@ impl Monitor {
     pub fn focus_lost(&mut self, ui: &DeskWindow) {
         // A submitted request may still need its paired release. Keep only its receipt.
         self.cancel_direction_prompt(ui);
+        self.direction.hide_result();
         self.invalidate_capture(ui, true);
         self.scope = Scope::default();
     }
@@ -953,8 +1087,28 @@ impl Monitor {
             Self::message(ui, MonitorText::DirectionRefused);
             return;
         };
+        // The stop generation was bound at authorization, never at submission.
+        // Ownership is held through the exact receipt or confirmed worker shutdown.
+        match self.acquire_direction() {
+            Ok(_) => (),
+            Err(RuntimeError::Busy) => {
+                self.direction.cancel();
+                Self::runtime_busy(ui);
+                return;
+            }
+            Err(_) => {
+                self.direction.cancel();
+                self.invalidate_capture(ui, true);
+                Self::runtime_message(ui);
+                return;
+            }
+        }
         // Submit only to the current worker, then transfer that same worker to the gate.
-        let submitted = self.worker.submit("monitor_direction", params);
+        let submitted = match (self.input_lease.as_ref(), self.runtime.as_ref()) {
+            (Some(lease), Some(bus)) => self.worker.submit_direction(params, lease, bus),
+            _ => Err("runtime_unavailable"),
+        };
+        let submission_failed = submitted.is_err();
         let transferred = match submitted {
             Ok(id) => {
                 let worker = std::mem::take(&mut self.worker);
@@ -962,19 +1116,27 @@ impl Monitor {
                     // The request may already be in flight. Drain without resubmitting or cancelling it.
                     worker.revoke_direction();
                     self.worker = worker;
-                    self.direction_drain = Some((Instant::now(), false));
+                    self.direction_drain = Some((Instant::now(), false, id));
                     self.direction.cancel();
                     false
                 } else { true }
             }
             Err(_) => {
+                self.input_lease = None;
                 self.direction.cancel();
                 false
             }
         };
+        let context = self.game_context.clone();
         self.invalidate_capture(ui, true);
+        // A submitted request remains bound to its game until its receipt drains.
+        if transferred || self.direction_drain.is_some() {
+            self.receipt_context = context.clone();
+            self.game_context = context;
+        }
         self.scope = Scope::default();
-        Self::message(ui, if transferred { MonitorText::DirectionWaiting } else { MonitorText::DirectionUnknown });
+        Self::message(ui, if submission_failed { MonitorText::DirectionRefused }
+            else if transferred { MonitorText::DirectionWaiting } else { MonitorText::DirectionUnknown });
     }
 
     fn reading_context(&self, ui: &DeskWindow) -> Option<(ReadingStamp, (u32, u32), Vec<Rect>)> {
@@ -1108,8 +1270,21 @@ impl Monitor {
         let masks = self.scope.masks.iter().copied().map(rect).collect::<Vec<_>>().join("; ");
         let labels = tr(lang, "Region / masks (x,y,width,height)", "Region / masks (x,y,width,height)",
             "範圍／遮罩（x,y,寬,高）", "範圍／遮罩（x,y,寬,高）", "范围／遮罩（x,y,宽,高）");
-        desk.set_prompt_detail(format!("{}\n{}\n{}: {} / {}",
-            self.scope.name, detail, labels, region, masks).into());
+        let context = if self.library_context {
+            let label = tr(lang, "Selected library game", "Selected library game", "所選遊戲庫項目", "所選遊戲庫項目", "所选游戏库项目");
+            let name = self.game_context.as_ref().map_or("", |c| c.name.as_str());
+            format!("{label}: {name}")
+        } else {
+            tr(lang, "Window-only mode", "Window-only mode", "僅視窗模式", "僅視窗模式", "仅窗口模式").to_string()
+        };
+        let target = tr(lang, "Actual capture window", "Actual capture window", "實際擷取視窗", "實際擷取視窗", "实际捕获窗口");
+        let warning = tr(lang,
+            "Verify the game inside this window yourself. Window identity cannot identify a game inside a browser or emulator. Revoke before switching games or tabs.",
+            "Verify the game inside this window yourself. Window identity cannot identify a game inside a browser or emulator. Revoke before switching games or tabs.",
+            "請自行核對視窗內的遊戲。視窗識別無法確認瀏覽器或模擬器內的遊戲。切換遊戲或分頁前請撤銷授權。",
+            "請自行核對視窗內的遊戲。視窗識別無法確認瀏覽器或模擬器內的遊戲。切換遊戲或分頁前請撤銷授權。",
+            "请自行核对窗口内的游戏。窗口识别无法确认浏览器或模拟器内的游戏。切换游戏或标签页前请撤销授权。");
+        desk.set_prompt_detail(format!("{context}\n{target}: {}\n{warning}\n{detail}\n{labels}: {region} / {masks}", self.scope.name).into());
         desk.set_confirm_label(tr(lang, "Authorize", "Authorise", "授權", "授權", "授权"));
         desk.set_confirming(true);
     }
@@ -1177,6 +1352,47 @@ impl Monitor {
     }
 
     pub fn handle(&mut self, ui: &DeskWindow, op: &str, value: &str, confirmed: bool) -> bool {
+        if self.runtime_generation.is_some() {
+            match self.runtime_state() {
+                RuntimeState::Current => (),
+                RuntimeState::Busy if !matches!(op, "revoke" | "monitor-target-changed") => {
+                    Self::runtime_busy(ui);
+                    return true;
+                }
+                RuntimeState::Busy => (),
+                RuntimeState::Invalid => {
+                    self.revoke_context(ui);
+                    Self::runtime_message(ui);
+                    return true;
+                }
+            }
+        }
+        if op == "monitor-target-changed" && value.is_empty() {
+            self.revoke_context(ui);
+            return true;
+        }
+        if matches!(op, "monitor-context-window" | "monitor-context-library") && value.is_empty() {
+            if ui.global::<Desk>().get_emergency() { Self::message(ui, MonitorText::Emergency); return true; }
+            let context = GameContext::from_desk(ui);
+            let library = op == "monitor-context-library";
+            self.invalidate(ui, true);
+            self.scope = Scope::default();
+            self.library_context = library;
+            Self::message(ui, if library && !context.valid() { MonitorText::NoGame }
+                else if library { MonitorText::LibraryMode } else { MonitorText::WindowMode });
+            return true;
+        }
+        if self.game_context.is_some() && !self.context_current(ui) {
+            self.revoke_context(ui);
+            return true;
+        }
+        if ui.global::<Desk>().get_emergency() {
+            if matches!(op, "sources" | "source" | "authorize" | "capture" | "monitor-direction"
+                | "region" | "mask" | "revoke") || op.starts_with("visual-") {
+                Self::message(ui, MonitorText::Emergency);
+                return true;
+            }
+        }
         if op == "monitor-direction" {
             self.direction_action(ui, value, confirmed);
             return true;
@@ -1223,6 +1439,13 @@ impl Monitor {
                 self.reading_action(ui, op, value, confirmed),
             "sources" if value.is_empty() => {
                 self.invalidate(ui, true);
+                let context = GameContext::from_desk(ui);
+                if self.library_context && !context.valid() {
+                    self.scope = Scope::default();
+                    Self::message(ui, MonitorText::NoGame);
+                    return true;
+                }
+                self.game_context = Some(context);
                 if !self.submit("monitor_sources", json!({"scope_ids": true}), Request::Sources(self.generation)) {
                     self.failed(ui);
                 } else { Self::message(ui, MonitorText::Listing); }
@@ -1255,10 +1478,20 @@ impl Monitor {
                         || self.source_ids.get(index) != Some(&self.scope.scope_id) { return true; }
                     let identity = (self.generation, self.scope.name.clone(), self.scope.scope_id.clone());
                     if !confirmed {
+                        match self.bind_runtime() {
+                            Ok(()) => (),
+                            Err(RuntimeError::Busy) => { Self::runtime_busy(ui); return true; }
+                            Err(_) => { Self::runtime_message(ui); return true; }
+                        }
                         self.authorization_prompt = Some(identity);
                         self.prompt(ui);
                     } else {
                         if self.authorization_prompt.take().as_ref() != Some(&identity) { return true; }
+                        if self.runtime_state() != RuntimeState::Current {
+                            self.invalidate(ui, true);
+                            Self::runtime_message(ui);
+                            return true;
+                        }
                         let params = json!({"index": index, "scope_id": self.scope.scope_id,
                             "region": self.scope.region.map(Rect::value),
                             "masks": self.scope.masks.iter().copied().map(Rect::value).collect::<Vec<_>>(),
@@ -1363,6 +1596,20 @@ impl Monitor {
     }
 
     pub fn tick(&mut self, ui: &DeskWindow) {
+        if self.runtime_generation.is_some() && self.runtime_state() == RuntimeState::Invalid {
+            self.revoke_context(ui);
+            Self::runtime_message(ui);
+        }
+        if self.input_lease.as_ref().is_some_and(|lease|
+            !matches!(self.runtime.as_ref(), Some(bus)
+                if matches!(lease.is_current(bus), Ok(true) | Err(RuntimeError::Busy))))
+        {
+            // Do not drop the lease while the worker may still owe a release.
+            self.cancel_direction(ui);
+        }
+        if self.game_context.is_some() && !self.context_current(ui) {
+            self.revoke_context(ui);
+        }
         let now = self.now();
         if self.rate_truth.expire(now) { self.clear_rate(ui); }
         if let Some((frame, opened)) = self.direction_prompt.as_ref() {
@@ -1372,22 +1619,61 @@ impl Monitor {
                 self.cancel_direction_prompt(ui);
             }
         }
+        // Receipt identity survives capture invalidation but never grants access.
+        let receipt_current = self.receipt_context.as_ref().is_some_and(|context| {
+            receipt_context_matches(context, &GameContext::from_desk(ui), ui.global::<Desk>().get_emergency())
+        });
+        if self.receipt_context.is_some() && !receipt_current {
+            self.cancel_direction(ui);
+            self.receipt_context = None;
+        }
         // Poll independently of capture authorization, including after a focus change.
-        self.direction.poll(ui);
-        if let Some((started, revoked)) = self.direction_drain.as_mut() {
+        if let Some((outcome, visible)) = self.direction.poll() {
+            if outcome == direction::Outcome::Unknown {
+                self.release_uncertain = true;
+                Self::message(ui, MonitorText::ReleaseUncertain);
+                ui.global::<Desk>().set_error(true);
+            } else {
+                self.input_lease = None;
+                let desk = ui.global::<Desk>();
+                if visible && receipt_current && desk.get_page() == 1 && !desk.get_confirming() {
+                    DirectionGate::publish_outcome(ui, outcome);
+                }
+            }
+            self.receipt_context = None;
+        }
+        if let Some((started, revoked, id)) = self.direction_drain.as_mut() {
             // Revoke at the receipt deadline, but never close an active paired release.
             // The worker request has its own bounded deadline and returns on expiry.
             if !*revoked && started.elapsed() >= Duration::from_secs(5) {
                 self.worker.revoke_direction();
                 *revoked = true;
             }
-            if self.worker.poll().is_some() {
+            if let Some(reply) = self.worker.poll() {
+                if direction::receipt_released(*id, reply) { self.input_lease = None; }
+                else {
+                    self.release_uncertain = true;
+                    Self::message(ui, MonitorText::ReleaseUncertain);
+                    ui.global::<Desk>().set_error(true);
+                }
                 self.worker.close();
                 self.worker = Worker::default();
                 self.direction_drain = None;
+                self.receipt_context = None;
             } else { return; }
         }
-        self.tick_inner(ui);
+        if self.release_uncertain && crate::worker::wait_for_engine_shutdown(Duration::ZERO) {
+            self.input_lease = None;
+            self.release_uncertain = false;
+        }
+        if !self.direction_pending() && !self.authorized && self.request.is_none()
+            && self.sources.is_empty()
+        {
+            self.game_context = None;
+        }
+        if self.runtime_generation.is_none() || self.runtime_state() != RuntimeState::Busy {
+            self.tick_inner(ui);
+        }
         let frame = self.visual_frame(ui);
         self.visual.tick(ui, frame.as_ref());
         if self.consumed_still.is_some() && self.consumed_still == self.displayed_stamp {
@@ -1413,7 +1699,18 @@ impl Monitor {
                 let frame_rgb = reply.frame_rgb;
                 let generation = match kind { Request::Sources(g) | Request::Authorize(g) | Request::Frame(g, _, _) | Request::Visual(g) => g };
                 if generation == self.generation && desk.get_page() == 1 {
-                    let Ok(mut value) = reply.result else { self.failed(ui); return };
+                    let mut value = match reply.result {
+                        Ok(value) => value,
+                        Err(code) => {
+                            self.failed(ui);
+                            if code == "source_changed" {
+                                Self::message(ui, MonitorText::SourceChanged);
+                            } else if matches!(code.as_str(), "capture_failed" | "unsupported" | "unavailable") {
+                                Self::message(ui, MonitorText::CaptureUnavailable);
+                            }
+                            return;
+                        }
+                    };
                     match kind {
                         Request::Sources(_) => {
                             let Some((names, ids)) = source_list(&value) else { self.failed(ui); return };
@@ -1432,6 +1729,11 @@ impl Monitor {
                                 else if self.sources.is_empty() { MonitorText::NoSources } else { MonitorText::SourcesListed });
                         }
                         Request::Authorize(_) => {
+                            if self.runtime_state() != RuntimeState::Current {
+                                self.invalidate(ui, true);
+                                Self::runtime_message(ui);
+                                return;
+                            }
                             let name = value.get("name").and_then(Value::as_str);
                             let w = value.get("width").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
                             let h = value.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
@@ -1593,9 +1895,55 @@ impl Monitor {
     }
 }
 
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.direction.cancel();
+        self.worker.revoke_direction();
+        if let Some(lease) = self.input_lease.take() {
+            // A detached supervisor may still owe a paired release. Keep the
+            // process-owned lock until exit when no reliable receipt exists.
+            std::mem::forget(lease);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_translation_does_not_reclassify_status_or_user_digits() {
+        for message in [MonitorText::ReadRefused, MonitorText::Taught, MonitorText::SingleExpired] {
+            for text in message.words() {
+                assert_eq!(MonitorText::from_reading(text), Some(message));
+            }
+        }
+        for status in [MonitorText::Ready, MonitorText::Stopped, MonitorText::FocusLost] {
+            for text in status.words() {
+                assert_eq!(MonitorText::from_reading(text), None);
+            }
+        }
+        assert_eq!(MonitorText::from_reading("0017"), None);
+    }
+
+    #[test]
+    fn receipt_context_rejects_game_source_changes_and_emergency() {
+        let original = GameContext { key: "game/source-a".into(), name: "Game".into() };
+        let other = GameContext { key: "game/source-b".into(), ..original.clone() };
+        assert!(receipt_context_matches(&original, &original, false));
+        assert!(!receipt_context_matches(&original, &other, false));
+        assert!(!receipt_context_matches(&original, &original, true));
+    }
+
+    #[test]
+    fn runtime_generation_distinguishes_busy_from_stop() {
+        assert_eq!(runtime_state(Some(7), Ok(7)), RuntimeState::Current);
+        assert_eq!(runtime_state(Some(7), Ok(8)), RuntimeState::Invalid);
+        assert_eq!(runtime_state(Some(7), Err(RuntimeError::Busy)), RuntimeState::Busy);
+        assert_eq!(runtime_state(Some(7), Err(RuntimeError::Unavailable)), RuntimeState::Invalid);
+        assert_eq!(runtime_state(Some(7), Err(RuntimeError::InvalidState)), RuntimeState::Invalid);
+        assert_eq!(runtime_state(None, Ok(7)), RuntimeState::Invalid);
+    }
 
     #[test]
     fn source_identity_requires_aligned_unique_lowercase_ids() {
@@ -1956,6 +2304,19 @@ mod analysis_reference_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn library_context_requires_a_complete_bounded_identity() {
+        let context = |key: &str, name: &str| GameContext {
+            key: key.to_owned(), name: name.to_owned(),
+        };
+        assert!(context("game/source", "Example").valid());
+        assert!(!context("", "Example").valid());
+        assert!(!context("game/source", " ").valid());
+        assert!(!context("game\nsource", "Example").valid());
+        assert!(!context("game/source", &"x".repeat(257)).valid());
+        assert_ne!(context("game/source", "Example"), context("other/source", "Example"));
     }
 
     #[test]

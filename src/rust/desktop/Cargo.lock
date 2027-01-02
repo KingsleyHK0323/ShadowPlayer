@@ -3716,6 +3716,8 @@ dependencies = [
 name = "shadowplayer-desktop"
 version = "1.1.1"
 dependencies = [
+ "image",
+ "libc",
  "serde",
  "serde_json",
  "slint",

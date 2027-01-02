@@ -2,10 +2,12 @@
 
 # Modified by: OpenAI-Codex_pages_output45
 # Modified by: OpenAI-Codex_GitHubREPOManager01
+# Modified by: OpenAI-Codex_GitHubREPOManager02
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html.parser
 import json
@@ -74,6 +76,46 @@ FEATURE_PAGES = frozenset(
         "features/scope-select.html",
     }
 )
+# Interactive fixtures are published separately from the canonical SEO inventory.
+PREVIEW_PAGES = frozenset({
+    "app-ui/preview/index.html",
+    "app-ui/preview/release/index.html",
+    "app-ui/preview/design/index.html",
+})
+PREVIEW_BRAND = "assets/brand/shadowplayer-app-icon-96.png"
+PREVIEW_ASSETS = frozenset({
+    "app-ui/preview-entry.js",
+    "app-ui/preview/copy.js",
+    "app-ui/preview/preview.css",
+    "app-ui/preview/preview.js",
+    "app-ui/preview/release/release.css",
+    "app-ui/preview/release/release.js",
+    "app-ui/preview/design/style.css",
+    "app-ui/preview/design/sources.css",
+    "app-ui/preview/design/shell.js",
+    "app-ui/preview/design/player.js",
+    "app-ui/preview/design/settings.js",
+    "app-ui/preview/design/data.js",
+    "app-ui/preview/design/studio.js",
+    "app-ui/preview/design/lessons.js",
+    "app-ui/preview/design/options.js",
+    "app-ui/preview/design/safety.js",
+})
+PREVIEW_PAGE_RESOURCES = {
+    "app-ui/preview/index.html": frozenset({
+        "app-ui/preview/copy.js", "app-ui/preview/preview.css", "app-ui/preview/preview.js",
+    }),
+    "app-ui/preview/release/index.html": frozenset({
+        "app-ui/preview/release/release.css", "app-ui/preview/release/release.js",
+    }),
+    "app-ui/preview/design/index.html": frozenset({
+        "app-ui/preview/design/style.css", "app-ui/preview/design/sources.css",
+        "app-ui/preview/design/shell.js", "app-ui/preview/design/player.js",
+        "app-ui/preview/design/settings.js", "app-ui/preview/design/data.js",
+        "app-ui/preview/design/studio.js", "app-ui/preview/design/lessons.js",
+        "app-ui/preview/design/options.js", "app-ui/preview/design/safety.js",
+    }),
+}
 REQUIRED_SITE_FILES = frozenset(
     {
         "404.html",
@@ -610,9 +652,195 @@ def resolve_local_reference(parent_path: str, reference: str) -> str | None:
     return resolved
 
 
+class _PreviewParser(html.parser.HTMLParser):
+    """Inspect the static boundaries of the three isolated preview documents."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.resources: list[str] = []
+        self.links: list[str] = []
+        self.robots: list[str] = []
+        self.policies: list[str] = []
+        self.brand_images: list[str] = []
+        self.in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.casefold(): value or "" for key, value in attrs}
+        tag = tag.casefold()
+        if len(values) != len(attrs) or any(key.startswith("on") for key in values):
+            raise OutputError("Preview contains duplicate attributes or inline event handlers")
+        if tag in {"base", "object", "embed", "form", "iframe"}:
+            raise OutputError("Preview contains an unsupported embedded or form element")
+        if tag == "meta":
+            if values.get("name", "").casefold() == "robots":
+                self.robots.append(values.get("content", ""))
+            if values.get("http-equiv", "").casefold() == "content-security-policy":
+                self.policies.append(values.get("content", ""))
+            if values.get("http-equiv", "").casefold() == "refresh":
+                raise OutputError("Preview redirects are not permitted")
+        if tag == "script":
+            if not values.get("src") or not urlsplit(values["src"]).path.endswith(".js"):
+                raise OutputError("Preview scripts must be external local files")
+            self.in_script = True
+            self.resources.append(values["src"])
+        if tag == "link":
+            if (values.get("rel", "").casefold() != "stylesheet" or not values.get("href")
+                    or not urlsplit(values["href"]).path.endswith(".css")):
+                raise OutputError("Preview links must be local stylesheets")
+            self.resources.append(values["href"])
+        if tag == "img" and values.get("src"):
+            if not values["src"].startswith("data:image/png;base64,"):
+                raise OutputError("Preview images must be embedded PNG data")
+            self.brand_images.append(values["src"].removeprefix("data:image/png;base64,"))
+        if tag == "a" and values.get("href"):
+            self.links.append(values["href"])
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "script":
+            self.in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_script and data.strip():
+            raise OutputError("Preview inline scripts are not permitted")
+
+
+class _PreviewEntryParser(html.parser.HTMLParser):
+    """Read only the entry anchors and script sources of the existing public pages."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.anchors: list[str] = []
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {key.casefold(): value or "" for key, value in attrs}
+        if tag.casefold() == "a" and "data-preview-entry" in values:
+            self.anchors.append(values.get("href", ""))
+        if tag.casefold() == "script" and values.get("src"):
+            self.scripts.append(values["src"])
+
+
+def preview_inventory(site: Path, tracked: set[str]) -> frozenset[str]:
+    """Require the complete preview contract when either entry or any known file exists."""
+    known = PREVIEW_PAGES | PREVIEW_ASSETS
+    entry_pages = ("index.html", "app-ui/index.html")
+    entries = {}
+    for relative in entry_pages:
+        if relative not in tracked:
+            continue
+        raw = _read_regular_file(_site_file(site, relative), MAX_FILE_BYTES)
+        entries[relative] = raw.decode("utf-8-sig", errors="strict")
+    has_entry = any(
+        "data-preview-entry" in text or "preview-entry.js" in text
+        or "app-ui/preview/" in text or "preview/index.html" in text
+        for text in entries.values()
+    )
+    if not has_entry and not known.intersection(tracked):
+        return frozenset()
+    missing = sorted(known - tracked)
+    if missing:
+        raise OutputError("Preview files are not tracked: " + ", ".join(missing))
+    if PREVIEW_BRAND not in tracked:
+        raise OutputError("Preview brand image is not tracked")
+    brand = _read_regular_file(_site_file(site, PREVIEW_BRAND), 1024 * 1024)
+    if not brand.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise OutputError("Preview brand image is not PNG")
+    for relative in entry_pages:
+        text = entries.get(relative, "")
+        parser = _PreviewEntryParser()
+        parser.feed(text)
+        parser.close()
+        scripts = {resolve_local_reference(relative, ref) for ref in parser.scripts}
+        anchors = {resolve_local_reference(relative, ref) for ref in parser.anchors}
+        if anchors != {"app-ui/preview/index.html"} or not {
+            "app-ui/preview-entry.js", "app-ui/preview/copy.js"
+        }.issubset(scripts):
+            raise OutputError("Preview entry is incomplete: " + relative)
+    for relative in sorted(PREVIEW_PAGES):
+        raw = _read_regular_file(_site_file(site, relative), MAX_FILE_BYTES)
+        parser = _PreviewParser()
+        parser.feed(raw.decode("utf-8-sig", errors="strict"))
+        parser.close()
+        if len(parser.brand_images) != 1:
+            raise OutputError("Preview must include one embedded brand image: " + relative)
+        encoded = parser.brand_images[0]
+        if len(encoded) > 1400000:
+            raise OutputError("Preview brand image exceeds its size limit: " + relative)
+        try:
+            image = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise OutputError("Preview brand image is invalid: " + relative) from None
+        if image != brand:
+            raise OutputError("Preview brand image differs from the tracked image: " + relative)
+        if len(parser.robots) != 1 or parser.robots[0].strip().casefold() != "noindex":
+            raise OutputError("Preview must declare noindex: " + relative)
+        if len(parser.policies) != 1:
+            raise OutputError("Preview must declare one CSP: " + relative)
+        directives: dict[str, tuple[str, ...]] = {}
+        for directive in parser.policies[0].split(";"):
+            words = directive.casefold().split()
+            if not words:
+                continue
+            if words[0] in directives:
+                raise OutputError("Preview contains duplicate CSP directives: " + relative)
+            directives[words[0]] = tuple(words[1:])
+        for key, expected in {
+            "default-src": ("'none'",), "script-src": ("'self'",),
+            "script-src-attr": ("'none'",), "connect-src": ("'none'",),
+            "object-src": ("'none'",), "base-uri": ("'none'",),
+            "form-action": ("'none'",),
+        }.items():
+            if directives.get(key) != expected:
+                raise OutputError("Preview CSP is invalid: " + relative + " " + key)
+        allowed_directives = {
+            "default-src": {("'none'",)}, "script-src": {("'self'",)},
+            "script-src-attr": {("'none'",)}, "connect-src": {("'none'",)},
+            "object-src": {("'none'",)}, "base-uri": {("'none'",)},
+            "form-action": {("'none'",)}, "worker-src": {("'none'",)},
+            "media-src": {("'none'",)}, "font-src": {("'none'",)},
+            "img-src": {("data:",)}, "style-src": {("'self'", "'unsafe-inline'")},
+            "frame-src": {("'none'",), ("'self'", "about:")},
+        }
+        if any(key not in allowed_directives or value not in allowed_directives[key]
+               for key, value in directives.items()):
+            raise OutputError("Preview CSP contains an unsupported directive: " + relative)
+        if relative == "app-ui/preview/index.html" and directives.get("frame-src") != ("'self'", "about:"):
+            raise OutputError("Preview wrapper must permit only its isolated frames")
+        resolved = []
+        for reference in parser.resources:
+            target = resolve_local_reference(relative, reference)
+            if target is None or target not in PREVIEW_PAGE_RESOURCES[relative]:
+                raise OutputError("Preview resource is not allowed: " + relative)
+            resolved.append(target)
+        if len(resolved) != len(set(resolved)) or set(resolved) != PREVIEW_PAGE_RESOURCES[relative]:
+            raise OutputError("Preview resource references are incomplete: " + relative)
+        for reference in parser.links:
+            if reference.startswith("#"):
+                continue
+            target = resolve_local_reference(relative, reference)
+            if target is None or target not in tracked or target not in (
+                PREVIEW_PAGES | ROOT_PAGES | APP_UI_PAGES
+            ):
+                raise OutputError("Preview navigation is not allowed: " + relative)
+    for relative in sorted(PREVIEW_ASSETS):
+        raw = _read_regular_file(_site_file(site, relative), MAX_FILE_BYTES)
+        text = raw.decode("utf-8-sig", errors="strict")
+        references = (_extract_css_references(text) if relative.endswith(".css")
+                      else _extract_js_references(text, relative))
+        for reference in references:
+            if reference.startswith(("#", "data:")):
+                continue
+            target = resolve_local_reference(relative, reference)
+            if target is None or target not in PREVIEW_ASSETS:
+                raise OutputError("Preview asset reference is not allowed: " + relative)
+    return known
+
+
 def _is_publishable_resource_path(relative: str) -> bool:
     if not is_safe_relative_path(relative):
         return False
+    if relative.startswith("app-ui/preview/") or relative == "app-ui/preview-entry.js":
+        return relative in PREVIEW_ASSETS
     if relative in FUTURE_INSTALLED_FILES:
         return True
     parts = PurePosixPath(relative).parts
@@ -1253,8 +1481,13 @@ def build_plan(site: Path, source: Path, output: Path) -> tuple[str, str, tuple[
     if not required_video_ids.issubset(video_ids):
         raise OutputError("The video manifest does not include the four captioned films")
 
-    site_resource_roots = set(page_paths) | {"404.html"}
+    preview_files = preview_inventory(site, site_tracked)
+    preview_pages = preview_files & PREVIEW_PAGES
+    site_resource_roots = set(page_paths) | {"404.html"} | preview_pages
     site_resources = _collect_asset_closure(site, site_tracked, site_resource_roots, allowed_video_paths=allowed_video_paths)
+    site_resources.update(preview_files - PREVIEW_PAGES)
+    if preview_files:
+        site_resources.add(PREVIEW_BRAND)
     site_resources.update(locale_files.values())
     site_resources.update(policy_files.values())
     site_resources.update(FUTURE_INSTALLED_FILES.intersection(site_tracked) - {"installed-files.html"})
@@ -1297,7 +1530,7 @@ def build_plan(site: Path, source: Path, output: Path) -> tuple[str, str, tuple[
         if relative == "sitemap.xml":
             continue
         plans.append(_source_plan(site, relative, relative, MAX_FILE_BYTES))
-    for relative in page_paths:
+    for relative in sorted(set(page_paths) | preview_pages):
         plans.append(_source_plan(site, relative, relative))
     for relative in sorted(site_resources):
         limit = MAX_VIDEO_CAPTION_BYTES if relative.startswith("assets/film-captions/") else MAX_FILE_BYTES

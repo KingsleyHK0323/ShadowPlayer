@@ -3,6 +3,7 @@
 //! OpenAI-Codex_DecoderReasonAE
 //! OpenAI-Codex_SizeProbeU
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_main_rules
 //! OpenAI-Codex_CenterDecodeAN
 //! OpenAI-Codex_ClipBoundAL
 //! OpenAI-Codex_ClipBoundAL_Timebase
@@ -12,6 +13,9 @@
 //! Build and run with the pinned tools and fixtures produced by build_video_tools.py.
 //! Frames are provisional until Finished. No source pixels or paths are logged.
 
+#[cfg(windows)]
+#[path = "../src/windows_file_info.rs"]
+mod windows_file_info;
 #[path = "../src/video_features.rs"]
 mod video_features;
 #[path = "../src/video_decoder.rs"]

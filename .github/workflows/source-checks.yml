@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex
+# Modified by: OpenAI-Codex_main_catalog
 name: Source repository checks
 
 on:
@@ -57,3 +58,263 @@ jobs:
             echo "- Whitespace and conflict markers: checked."
             echo "- The Windows beta packaging workflow candidate defines the application build and tests; this Ubuntu job checks repository hygiene only."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  desktop-pr:
+    # OpenAI-Codex_GitHub02: Run native checks only for same-repository PRs.
+    name: Desktop PR (${{ matrix.os }})
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'Source_Code' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify hosted runner and preinstalled Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $sha = (& git rev-parse --verify HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$' -or $sha -cne $env:GITHUB_SHA) { throw 'PR checkout SHA mismatch.' }
+          Write-Output "Desktop checkout and build commit $sha"
+          $installed = & rustup toolchain list
+          if ($LASTEXITCODE -ne 0 -or -not ($installed -match '^stable-')) { throw 'Preinstalled stable Rust is required.' }
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw 'Cannot identify stable rustc.' }
+          if ([version]$Matches[1] -lt [version]'1.95.0') { throw 'Rust 1.95 or newer is required.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("CARGO_HOME=$env:RUNNER_TEMP/shadowplayer-pr-cargo", "CARGO_TARGET_DIR=$env:RUNNER_TEMP/shadowplayer-pr-target")
+      - name: Verify approved desktop manifest and lock
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (Get-Content -LiteralPath 'src/rust/desktop/Cargo.toml' -Raw).Replace(([string][char]13 + [char]10), [string][char]10)
+          $approved = (Get-Content -LiteralPath '.github/desktop/Cargo.toml' -Raw).Replace(([string][char]13 + [char]10), [string][char]10)
+          if ($actual -cne $approved) { throw 'Desktop manifest differs from the approved blueprint.' }
+          foreach ($dir in @('.', 'src', 'src/rust', 'src/rust/desktop')) {
+            foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
+              if (Test-Path -LiteralPath (Join-Path $dir $name)) { throw 'Repository Cargo configuration is not permitted.' }
+            }
+          }
+          $lock = Get-Content -LiteralPath 'src/rust/desktop/Cargo.lock' -Raw
+          $packages = [regex]::Matches($lock, '(?ms)^\[\[package\]\]\r?\n(.*?)(?=^\[\[package\]\]|\z)')
+          if ($packages.Count -lt 2) { throw 'Invalid lockfile package list.' }
+          $roots = 0
+          foreach ($package in $packages) {
+            $body = $package.Groups[1].Value
+            $sources = [regex]::Matches($body, '(?m)^source = "([^"]+)"\r?$')
+            $checksums = [regex]::Matches($body, '(?m)^checksum = "([0-9a-f]{64})"\r?$')
+            if ($sources.Count -eq 0) {
+              if ($body -notmatch '(?m)^name = "shadowplayer-desktop"\r?$' -or $body -notmatch '(?m)^version = "1\.1\.1"\r?$' -or $checksums.Count -ne 0) { throw 'Unexpected local package.' }
+              $roots++
+            } elseif ($sources.Count -ne 1 -or $sources[0].Groups[1].Value -cne 'registry+https://github.com/rust-lang/crates.io-index' -or $checksums.Count -ne 1) {
+              throw 'Only checksummed crates.io packages are permitted.'
+            }
+          }
+          if ($roots -ne 1) { throw 'Exactly one desktop package is required.' }
+      - name: Install Ubuntu desktop build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libxcb1 libxcb-res0 \
+            xvfb xauth libxkbcommon-x11-0 fonts-noto-cjk
+          pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
+      - name: Fetch locked desktop dependencies
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Locked fetch failed.' }
+      - name: Compile Slint desktop and run debug unit tests
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo test --locked --offline --bin shadowplayer-desktop
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed.' }
+      - name: Test preview Pages contract
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: python3 -B -m unittest discover -s .github/sync -p test_preview_pages.py -v
+
+      - name: Build the debug desktop and three QA examples
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo build --locked --offline --bin shadowplayer-desktop --example first_journey --example video_decode_qa --example v3_interaction
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop or example compilation failed.' }
+
+      - name: Verify desktop identity and synthetic startup at 100% and 150%
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/shadowplayer-desktop'
+          if ($IsWindows) { $binary += '.exe' }
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Debug desktop binary missing.' }
+
+          function Invoke-DesktopProbe([string]$Mode, [string]$Scale) {
+            $selfCheck = $Mode -ceq '--self-check'
+            $start = [System.Diagnostics.ProcessStartInfo]::new()
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $selfCheck
+            $start.FileName = $binary
+            $null = $start.Environment.Remove('SLINT_SCALE_FACTOR')
+            if (-not $selfCheck) {
+              $start.Environment['SLINT_SCALE_FACTOR'] = $Scale
+              if ($IsLinux) {
+                $start.FileName = '/usr/bin/xvfb-run'
+                foreach ($item in @('-a', '-s', '-screen 0 2560x1600x24 -nolisten tcp', $binary)) {
+                  $start.ArgumentList.Add($item)
+                }
+              }
+            }
+            $start.ArgumentList.Add($Mode)
+            Write-Output "Synthetic desktop check $Mode at scale $Scale"
+            $process = [System.Diagnostics.Process]::Start($start)
+            try {
+              if ($selfCheck) { $stdout = $process.StandardOutput.ReadToEndAsync() }
+              if (-not $process.WaitForExit(90000)) {
+                $process.Kill($true)
+                $null = $process.WaitForExit(5000)
+                throw "Desktop $Mode timed out at scale $Scale."
+              }
+              if ($process.ExitCode -ne 0) { throw "Desktop $Mode failed at scale $Scale." }
+              if ($selfCheck) {
+                $expected = '{"schema":1,"app":"ShadowPlayer","commit":"' + $env:GITHUB_SHA + '","languages":5,"notice":true,"workspace":true}'
+                if (-not $stdout.Wait(5000) -or $stdout.Result.Trim() -cne $expected) { throw 'Desktop identity or self-check mismatch.' }
+                Write-Output $expected
+              }
+            } finally { $process.Dispose() }
+          }
+          Invoke-DesktopProbe '--self-check' 'default'
+          foreach ($scale in @('1', '1.5')) { Invoke-DesktopProbe '--smoke-test' $scale }
+
+      - name: Check synthetic V3 keyboard interaction and rendered pages
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Only the synthetic probe runs. The journey and video examples are compile-only.
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/v3_interaction'
+          if ($IsWindows) { $binary += '.exe' }
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'V3 interaction probe missing.' }
+          $start = [System.Diagnostics.ProcessStartInfo]::new()
+          $start.UseShellExecute = $false
+          $start.CreateNoWindow = $true
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $null = $start.Environment.Remove('SLINT_SCALE_FACTOR')
+          if ($IsLinux) {
+            $start.FileName = '/usr/bin/xvfb-run'
+            foreach ($item in @('-a', '-s', '-screen 0 2560x1600x24 -nolisten tcp', $binary)) {
+              $start.ArgumentList.Add($item)
+            }
+          } elseif ($IsWindows) {
+            $start.FileName = $binary
+            $start.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+          } else { throw 'Unexpected interaction probe platform.' }
+          $process = [System.Diagnostics.Process]::Start($start)
+          try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            # Allow startup and shutdown outside the probe's internal 120-second deadline.
+            if (-not $process.WaitForExit(150000)) {
+              $process.Kill($true)
+              $null = $process.WaitForExit(5000)
+              throw 'v3-interaction: process-timeout'
+            }
+            if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'v3-interaction: output-timeout' }
+            # Accept only fixed diagnostic names and step numbers. Never print raw process output.
+            $codes = 'window-create|window-show|event-loop|step-contract|deadline|' +
+              'confirm-cancel-focus|confirm-state|stop-bounds|stop-focus|stop-action|unlock-focus|unlock-action|' +
+              'menu-focus|menu-open|menu-close|menu-escape-focus|menu-reopen-focus|menu-reopen|menu-item-focus|' +
+              'menu-same-action|menu-same-close|menu-same-focus|search-focus|search-open|search-mount|' +
+              'search-result-focus|search-destination|category-anchor|settings-category|page-state|' +
+              'snapshot-unavailable|snapshot-empty|snapshot-content|page-content-identical'
+            $pattern = '(?m)^v3-interaction: ((?:' + $codes + ')-step-(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-3][0-9]|240))\r?$'
+            foreach ($stream in @($stdout.Result, $stderr.Result)) {
+              $failure = [regex]::Match($stream, $pattern)
+              if ($failure.Success) { throw "v3-interaction: $($failure.Groups[1].Value)" }
+            }
+            if ($process.ExitCode -ne 0) { throw "v3-interaction: exit-code $($process.ExitCode)" }
+            if ($stdout.Result -cnotmatch '\Av3-interaction: passed \(240 steps\)\r?\n\z') { throw 'v3-interaction: unexpected-output' }
+            Write-Output 'v3-interaction: passed (240 steps)'
+          } finally { $process.Dispose() }
+
+  pages-pr:
+    name: Static Pages package (${{ matrix.website }})
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'Source_Code' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only this source PR also requires the reviewed Website PR #4 snapshot.
+        website: >-
+          ${{ fromJSON(github.event.pull_request.number == 3 &&
+          github.head_ref == 'review/v3-source-code-20270102' &&
+          '["Website","review/v3-website-20270102"]' || '["Website"]') }}
+    steps:
+      - name: Check out the exact source PR head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Website as data only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/${{ matrix.website }}
+          path: site
+          # The sitemap uses the most recent Git modification date for each page.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check the static package in an isolated temporary directory
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          SITE_BRANCH: ${{ matrix.website }}
+          PAIRED_SITE_SHA: 898fbd390c0d1208aa9026f85ef5ef4e0b1841db
+          GIT_NO_LAZY_FETCH: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          for root in source site; do
+            [[ -d "$root" && ! -L "$root" ]]
+            link="$(find "$root" -path "$root/.git" -prune -o -type l -print -quit)"
+            [[ -z "$link" ]] || { echo 'Linked checkout content is not allowed.' >&2; exit 1; }
+          done
+          python3 -EsB source/.github/sync/check_pages_pr.py | tee -a "$GITHUB_STEP_SUMMARY"

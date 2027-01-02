@@ -1,3 +1,4 @@
+// OpenAI-Codex_SC02
 // OpenAI-Codex_UpdateView
 // OpenAI-Codex_VisualRegion
 // Shared desktop state and localization contract.
@@ -5,6 +6,52 @@
 // OpenAI-Codex_native111_controlsync
 // OpenAI-Codex_LiveStatus
 export global Desk {
+    // Preview locales affect interface text only. The legacy language remains 0 through 4.
+    in-out property <int> locale-preview: 0;
+    pure callback locale-text(int, string) -> string;
+    in-out property <int> ui-scale: 100;
+    in-out property <bool> shortcuts-enabled: false;
+    in-out property <int> shortcut-search: -1;
+    in-out property <int> shortcut-settings: -1;
+    in-out property <int> shortcut-library: -1;
+    in-out property <int> shortcut-evaluation: -1;
+    // OpenAI-Codex_SC02: Session appearance. Semantic colours keep warnings distinct.
+    in-out property <bool> light-appearance: false;
+    out property <color> surface: light-appearance ? #f1f5f7 : #0c1014;
+    out property <color> surface-panel: light-appearance ? #e7eef2 : #141c22;
+    out property <color> surface-nav: light-appearance ? #dce7ed : #10171d;
+    out property <color> surface-input: light-appearance ? #ffffff : #101a20;
+    out property <color> surface-hover: light-appearance ? #d2e4ea : #24343d;
+    out property <color> surface-selected: light-appearance ? #c4e3e7 : #1a3038;
+    out property <color> border-ink: light-appearance ? #90a6b2 : #354650;
+    out property <color> ink: light-appearance ? #14232c : #eef5fa;
+    out property <color> muted-ink: light-appearance ? #405966 : #a8bbc5;
+    out property <color> accent-ink: light-appearance ? #00616b : #8eeaf1;
+    out property <color> warning-ink: light-appearance ? #804400 : #ffca72;
+    // Shared shell state. Only the host may set the confirmed game identity.
+    in-out property <bool> emergency: false;
+    in-out property <string> game-key: "";
+    in-out property <string> game-name: "";
+    // Presentation preference for this session.
+    in-out property <bool> professional: false;
+    // Session-only navigation layout. Page identifiers remain stable.
+    in-out property <[int]> nav-order: [0, 8, 1, 2, 3, 9, 4, 5, 10, 6, 7];
+    in-out property <int> nav-pinned: -1;
+    in-out property <bool> sidebar-hidden: false;
+    public pure function page-caption(page: int) -> string {
+        if (page == 0) { return Desk.tx("Home", "Home", "首頁", "首頁", "首页"); }
+        if (page == 1) { return Desk.tx("Game Monitor", "Game Monitor", "遊戲監察", "遊戲監控", "游戏监控"); }
+        if (page == 2) { return Desk.tx("Teach", "Teach", "示範教學", "示範教學", "示范教学"); }
+        if (page == 3) { return Desk.tx("Imitate", "Imitate", "模仿", "模仿", "模仿"); }
+        if (page == 4) { return Desk.tx("AI assist", "AI assist", "AI 輔助", "AI 輔助", "AI 辅助"); }
+        if (page == 5) { return Desk.tx("Learning data", "Learning data", "學習資料", "學習資料", "学习数据"); }
+        if (page == 6) { return Desk.tx("Settings", "Settings", "設定", "設定", "设置"); }
+        if (page == 7) { return Desk.tx("About", "About", "關於", "關於", "关于"); }
+        if (page == 8) { return Desk.tx("Game library", "Game library", "遊戲庫", "遊戲庫", "游戏库"); }
+        if (page == 9) { return Desk.tx("Learning evaluation", "Learning evaluation", "學習評估", "學習評估", "学习评估"); }
+        if (page == 10) { return Desk.tx("Data centre", "Data centre", "資料中心", "資料中心", "数据中心"); }
+        return "";
+    }
     in-out property <int> page: 0;
     in-out property <int> lang: 0;
     in-out property <int> mode: 1;
@@ -58,7 +105,7 @@ export global Desk {
     // messages use five rows and follow the current language reactively.
     in-out property <[string]> status-variants: [];
     in-out property <string> status: status-variants.length == 5
-        ? status-variants[(lang >= 0 && lang < 5) ? lang : 0]
+        ? tx(status-variants[0], status-variants[1], status-variants[2], status-variants[3], status-variants[4])
         : status-variants.length == 1 ? status-variants[0] : "";
     in-out property <string> notice-text;
     in-out property <string> info;
@@ -173,6 +220,7 @@ export global Desk {
     }
 
     public pure function tx(us: string, gb: string, hk: string, tw: string, cn: string) -> string {
+        if (locale-preview == 5 || locale-preview == 6) { return locale-text(locale-preview, us); }
         if (lang == 1) { return gb; }
         if (lang == 2) { return hk; }
         if (lang == 3) { return tw; }

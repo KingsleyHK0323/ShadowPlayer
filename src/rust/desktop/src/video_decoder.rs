@@ -11,6 +11,7 @@
 //! OpenAI-Codex_ClipBoundAL_Timebase
 //! OpenAI-Codex_TimestampAP
 //! OpenAI-Codex_TraceOriginAZ
+//! OpenAI-Codex_main_rules
 //!
 //! Input is passed as an already-open, seekable stdin handle. Only the fd
 //! input protocol and explicit demuxers are allowed. Output uses pipe:1.
@@ -347,19 +348,12 @@ fn verify_local_handle(file: &File, _: &Path) -> VideoResult<()> {
 #[cfg(windows)]
 fn verify_local_handle(file: &File, path: &Path) -> VideoResult<()> {
     use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Info { attrs: u32, creation: [u32; 2], access: [u32; 2], write: [u32; 2],
-        volume: u32, size_hi: u32, size_lo: u32, links: u32, index_hi: u32, index_lo: u32 }
+
     #[link(name = "kernel32")]
-    unsafe extern "system" { fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
-        fn GetFinalPathNameByHandleW(handle: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32;
+    unsafe extern "system" { fn GetFinalPathNameByHandleW(handle: *mut std::ffi::c_void, path: *mut u16, len: u32, flags: u32) -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32; }
-    let mut info = std::mem::MaybeUninit::<Info>::uninit();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return Err("unsafe_path");
-    }
-    let info = unsafe { info.assume_init() };
-    if info.links != 1 || info.attrs & 0x400 != 0 { return Err("unsafe_path"); }
+    let info = crate::windows_file_info::file_information(file).map_err(|_| "unsafe_path")?;
+    if info.number_of_links != 1 || info.attributes & 0x400 != 0 { return Err("unsafe_path"); }
     let mut name = [0u16; 1024];
     let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), 1024, 0) };
     if n == 0 || n >= 1024 || name[0..4] != [92, 92, 63, 92] || name[5] != 58 {
@@ -976,21 +970,10 @@ fn source_identity(file: &File, path: &Path) -> VideoResult<SourceIdentity> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        #[repr(C)]
-        struct Info { attrs: u32, creation: [u32; 2], access: [u32; 2], write: [u32; 2],
-            volume: u32, size_hi: u32, size_lo: u32, links: u32, index_hi: u32, index_lo: u32 }
-        #[link(name = "kernel32")]
-        unsafe extern "system" { fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut Info) -> i32; }
-        let mut info = std::mem::MaybeUninit::<Info>::uninit();
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-            return Err("source_changed");
-        }
-        let info = unsafe { info.assume_init() };
-        let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
-        return Ok(SourceIdentity([u64::from(info.volume), pair(info.index_hi, info.index_lo),
-            pair(info.size_hi, info.size_lo), u64::from(info.links), pair(info.write[1], info.write[0]),
-            pair(info.creation[1], info.creation[0]), u64::from(info.attrs), 0]));
+        let info = crate::windows_file_info::file_information(file).map_err(|_| "source_changed")?;
+        return Ok(SourceIdentity([u64::from(info.volume_serial), info.file_index(),
+            info.file_size(), u64::from(info.number_of_links), info.last_write_ticks(),
+            info.creation_ticks(), u64::from(info.attributes), 0]));
     }
     #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
     Err("unsupported_platform")

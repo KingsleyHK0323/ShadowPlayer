@@ -1,6 +1,7 @@
 //! Synthetic, bounded analysis-cost measurements for the Monitor.
 //! OpenAI-Codex_native111_frame_metrics
 //! OpenAI-Codex_FrameProof
+//! OpenAI-Codex_main_regression
 //!
 //! Run the parent test with cargo test --release -- --nocapture. These numbers
 //! cover JSON decoding and analysis only, excluding capture, I/O and display.
@@ -165,7 +166,7 @@ fn check_fixture(f: &Fixture, due: Due) {
             let blue = ((x * 11 + y) % 256) as u8;
             assert_eq!(&f.previous[i..i + 3], &[red, green, blue]);
             assert_eq!(&result.rgb[i..i + 3], &[if x % 4 == 0 { red + 128 } else { red }, green, blue]);
-            let changed = (if x % 4 == 0 { 1u64 } else { 0u64 });
+            let changed = if x % 4 == 0 { 1u64 } else { 0u64 };
             let cell = Cell { pixels: 1, changed, intensity: changed * 128 };
             let expected_cell = &mut expected_grid[y_cells[y as usize] * cols as usize + x_cells[x as usize]];
             expected_cell.pixels += cell.pixels;

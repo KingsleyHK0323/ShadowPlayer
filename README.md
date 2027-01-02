@@ -105,6 +105,32 @@ The issue #2 correction is absent from the official 1.1.1 downloads. With the co
 Back up learning data and workspaces first. The check does not prove installation will succeed on every Windows 11 device. See the [installer guide](packaging/windows/beta/installer/README.md#issue-2-unpublished-preflight-candidate) for result codes and safe troubleshooting.
 <!-- OpenAI-Codex_issue02_docs -->
 
+## Unreleased / local review candidate
+
+The game library can describe installed games, windows, links and custom sources. Add entries manually without scanning or requiring a recognized platform. A game can have multiple sources, including sources with the same locator on different platforms. Platform names are compared after trimming surrounding whitespace. Source entries do not launch applications or grant capture, learning or control permission. Review each permission and its evidence for the selected source. Changing the game or source clears the active grant. Selecting the same entry again preserves it. A newly added source still requires review. <!-- OpenAI-Codex_GitHub01 --> <!-- OpenAI-Codex_main_rules -->
+
+Debug smoke mode includes a synthetic game-library check for source selection and authorization. It does not launch games or verify capture, learning or control on a device. <!-- OpenAI-Codex_main_rules -->
+
+The local evaluation workspace includes manual sample entry, training and evaluation without an additional AI provider. Review the selected game and source before using samples. Manual observations and scores do not establish independent acceptance. Settings and data management provide separate review steps for local copies and recovery. Keep backups of original data. <!-- OpenAI-Codex_GitHub01 -->
+
+If the game library or any game's learning workspace, record draft, visual labels or evaluation has unsaved changes, ShadowPlayer prompts before exiting. Choose **Cancel** to return to editing or explicitly discard and exit. Stopped drafts from another game remain included in the exit warning. The app does not save them automatically. <!-- OpenAI-Codex_main_catalog --> <!-- OpenAI-Codex_main_rules -->
+
+Compact and overlay windows receive state from the main window and send commands back for handling. A stop generation can revoke active work across same-user instances. A notification cannot grant permission or resume work. Platform behavior, physical input and real-game acceptance remain unverified. The established display-language baseline is English (US and UK), Traditional Chinese (Hong Kong and Taiwan), and Simplified Chinese. Japanese and Korean translations remain in progress. <!-- OpenAI-Codex_GitHub01 -->
+
+Edit optional Home cards on Home. Settings handles the other preferences. After consent, the optional ten-lesson guide can be skipped or reopened. Its diagnostic preview includes only the selected categories of fixed local status information and sends nothing. <!-- OpenAI-Codex_GitHub01 -->
+
+Companion layouts can be kept per game for the current session. The two compact windows have separate layouts. Evaluation checkpoints are enabled by default at ten-minute intervals of eligible activity, with three rolling and up to three locked checkpoints per game. Restoring a checkpoint leaves tasks stopped until you start them again. <!-- OpenAI-Codex_GitHub01 -->
+
+The data centre runs one background check or operation at a time. Cancel while checking, before the first write. Once writing begins, the app waits for the result or rollback before closing or changing context. Withdrawing consent retires the request and hides its receipt path. A completed write cannot reopen the old view or restore permission. If the data changes before a reviewed operation commits, review the conflict again for each attempt. Private drag bindings apply to the current data view, with move controls available when dragging is unavailable. Japanese and Korean preview only supported labels and fall back to English for unlisted text. Switch back to an established language in Settings. <!-- OpenAI-Codex_GitHub01 --> <!-- OpenAI-Codex_main_rules -->
+
+Stop remains active locally if notification to other instances fails. Retry notification before unlocking. Old direction receipts cannot restore access, and evaluation evidence is scoped to the selected source. After restart, load saved preferences explicitly. An earlier valid revision can be loaded while unreadable copies are preserved. Copy stores outside the original directory without replacing source files. Data imports retain uncertain transaction records for review and reject stale saves. Same-repository PRs targeting Source_Code define hosted Windows and Ubuntu desktop checks, a Linux preview contract check and a read-only static Pages package check against the current or explicitly paired website. Device and release acceptance remain unverified. <!-- OpenAI-Codex_GitHub01 -->
+
+The candidate uses a single Windows file-information handle binding and updated Slint scroll aliases. Synthetic smoke coverage is defined for 11 pages and for stop and unlock without automatic resumption. The five-language baseline remains unchanged. <!-- OpenAI-Codex_main_notes -->
+
+On Windows, new stop notifications, input leases and guidance records explicitly use the current user as owner. Existing files that fail verification are rejected without changing permissions or replacing their data. <!-- OpenAI-Codex_main_notes -->
+
+Data centre backup, restore and sync verify the source before copying, including a full-store backup. Stale, damaged or busy operations are rejected, and uncertain records are retained for recovery review. The cross-process regression design launches the same test executable as a child with a fixed handshake to check stop generations and input leases. It does not run two full desktop apps. Narrow-window toolbar and settings scrolling are adjusted. GitHub PR checks are designed to run the Slint keyboard and rendering example on Windows and Ubuntu using synthetic events. Physical multi-window input, product controllers and full-page pixel acceptance remain unverified. <!-- OpenAI-Codex_main_notes -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

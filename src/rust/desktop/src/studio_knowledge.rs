@@ -14,6 +14,7 @@
 //! OpenAI-Codex_CopyViewAK
 //! OpenAI-Codex_SuspendedLocaleAL
 //! OpenAI-Codex_BindingWireAS
+//! OpenAI-Codex_main_regression
 
 use crate::{worker::Worker, Desk, DeskWindow, KnowledgeField, KnowledgeGame, KnowledgeRow, Studio};
 use serde::Deserialize;
@@ -1751,7 +1752,6 @@ mod tests {
         s
     }
 
-    #[test]
     #[test]
     fn paused_projection_is_bound_to_the_visible_game_and_keeps_subjects() {
         let mut s = copy_fixture();

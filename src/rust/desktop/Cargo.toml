@@ -9,12 +9,16 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+# OpenAI-Codex_SourceCode05: bounded local cover decoding.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "unstable-winit-030", "renderer-software", "accessibility", "compat-1-2"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # OpenAI-Codex_PenSignalX OpenAI-Codex_PenPinsX
 [target.'cfg(target_os = "linux")'.dependencies]
+# OpenAI-Codex_SourceCode05: query local filesystem capacity.
+libc = "=0.2.192"
 x11rb = { version = "=0.13.2", default-features = false, features = ["xinput"] }
 
 [build-dependencies]

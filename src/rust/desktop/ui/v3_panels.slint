@@ -1,0 +1,503 @@
+// OpenAI-Codex_SourceCode04
+// OpenAI-Codex_main_rules
+// Independent, opaque companion windows. All data is supplied by the main window.
+import { ScrollView } from "std-widgets.slint";
+
+component PanelButton inherits Rectangle {
+    in property <string> caption;
+    in property <color> surface;
+    in property <color> hover;
+    in property <color> ink;
+    in property <color> edge;
+    in property <bool> enabled: true;
+    callback activated();
+    min-height: 44px;
+    preferred-height: 44px;
+    opacity: root.enabled ? 1 : 0.65;
+    border-radius: 5px;
+    border-width: focus.has-focus ? 2px : 1px;
+    border-color: focus.has-focus ? root.ink : root.edge;
+    background: root.enabled && touch.has-hover ? root.hover : root.surface;
+    focus := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        accessible-role: button;
+        accessible-label: root.caption;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                if (!event.repeat) { root.activated(); }
+                return accept;
+            }
+            return reject;
+        }
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: root.caption;
+            color: root.ink;
+            font-size: 14px;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+        touch := TouchArea {
+            width: parent.width;
+            height: parent.height;
+            enabled: root.enabled;
+            clicked => { focus.focus(); root.activated(); }
+        }
+    }
+}
+
+component PanelReadout inherits Rectangle {
+    in property <string> content;
+    in property <color> ink;
+    in property <color> surface;
+    min-height: 44px;
+    background: root.surface;
+    border-radius: 4px;
+    Text {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 12px;
+        text: root.content;
+        color: root.ink;
+        wrap: word-wrap;
+        vertical-alignment: center;
+    }
+}
+
+export component PanelWindow inherits Window {
+    in property <bool> overlay: false;
+    in property <int> instance-number: 1;
+    in property <int> language: 0;
+    in property <int> panel-mode: 1;
+    in property <bool> pinned: false;
+    in property <bool> borderless: false;
+    in property <bool> vertical: false;
+    in property <bool> collapsed: false;
+    in property <bool> show-target: true;
+    in property <bool> show-rate: true;
+    in property <bool> reversed: false;
+    in property <bool> layout-locked: false;
+    in property <bool> private-details: false;
+    in property <bool> per-game: false;
+    in property <bool> layout-ready: true;
+    in property <bool> can-restore: false;
+    in property <bool> can-toggle-game: false;
+    in property <bool> authorized: false;
+    in property <bool> running: false;
+    in property <bool> emergency: false;
+    in property <bool> fresh: false;
+    in property <string> game-name;
+    in property <string> target-name;
+    in property <string> rate-text;
+    in property <color> surface: #0c1014;
+    in property <color> panel: #141c22;
+    in property <color> input: #101a20;
+    in property <color> hover: #24343d;
+    in property <color> edge: #354650;
+    in property <color> ink: #eef5fa;
+    in property <color> muted: #a8bbc5;
+    in property <color> accent: #8eeaf1;
+    in property <color> warning: #ffca72;
+    callback intent(string, string);
+    pure function t(en: string, zh: string, cn: string) -> string {
+        if (root.language == 5) {
+            if (en == "Layout lock does not lock the system window.") { return "レイアウトのロックはシステムウィンドウを固定しません。"; }
+            if (en == "Show details") { return "詳細を表示"; }
+            if (en == "Hide details") { return "詳細を非表示"; }
+            if (en == "Unlock layout controls") { return "レイアウト操作のロックを解除"; }
+            if (en == "Lock layout controls") { return "レイアウト操作をロック"; }
+            if (en == "Use shared session layout") { return "セッション共通のレイアウトを使用"; }
+            if (en == "Use game-specific session layouts") { return "ゲーム別のセッションレイアウトを使用"; }
+            if (en == "Select a confirmed game to edit its layout. The session limit may also have been reached.") { return "確認済みのゲームを選択してレイアウトを編集してください。セッションの上限に達している可能性もあります。"; }
+            if (en == "Reverse module order") { return "モジュールの順序を反転"; }
+            if (en == "Move left") { return "左へ移動"; }
+            if (en == "Move right") { return "右へ移動"; }
+            if (en == "Move up") { return "上へ移動"; }
+            if (en == "Move down") { return "下へ移動"; }
+            if (en == "Window movement depends on the window manager.") { return "ウィンドウの移動はウィンドウマネージャーに依存します。"; }
+            if (en == "Reset module layout") { return "モジュールのレイアウトをリセット"; }
+            if (en == "Restore layout before reset") { return "リセット前のレイアウトを復元"; }
+            if (en == "Hide window") { return "ウィンドウを非表示"; }
+            if (en == "Hiding from live streams or recordings is unsupported. Hide this window manually before sharing.") { return "配信や録画からの自動非表示には対応していません。共有前にこのウィンドウを手動で非表示にしてください。"; }
+            if (en == "ShadowPlayer Overlay") { return "ShadowPlayer オーバーレイ"; }
+            if (en == "ShadowPlayer Compact 2") { return "ShadowPlayer コンパクト 2"; }
+            if (en == "ShadowPlayer Compact 1") { return "ShadowPlayer コンパクト 1"; }
+            if (en == "Drag window") { return "ウィンドウをドラッグ"; }
+            if (en == "Overlay") { return "オーバーレイ"; }
+            if (en == "Compact monitor 2") { return "コンパクトモニター 2"; }
+            if (en == "Compact monitor 1") { return "コンパクトモニター 1"; }
+            if (en == "Emergency stop") { return "緊急停止"; }
+            if (en == "Emergency stop active") { return "緊急停止中"; }
+            if (en == "Monitoring") { return "監視中"; }
+            if (en == "Access authorized") { return "アクセス許可済み"; }
+            if (en == "No active access") { return "有効なアクセスなし"; }
+            if (en == "Authorized window") { return "許可されたウィンドウ"; }
+            if (en == "Measured key / full") { return "実測キー解析／全フレーム"; }
+            if (en == "No recent measurement") { return "最近の測定はありません"; }
+            if (en == "No preview is shown in this window.") { return "このウィンドウではプレビューを表示しません。"; }
+            if (en == "Stop monitoring") { return "監視を停止"; }
+            if (en == "Main window") { return "メインウィンドウ"; }
+            if (en == "Expand") { return "展開"; }
+            if (en == "Collapse") { return "折りたたむ"; }
+            if (en == "Normal ✓") { return "通常 ✓"; }
+            if (en == "Normal") { return "通常"; }
+            if (en == "Compact ✓") { return "コンパクト ✓"; }
+            if (en == "Compact") { return "コンパクト"; }
+            if (en == "Advanced ✓") { return "詳細 ✓"; }
+            if (en == "Advanced") { return "詳細"; }
+            if (en == "Unpin window") { return "ウィンドウの最前面表示を解除"; }
+            if (en == "Pin window") { return "ウィンドウを最前面に固定"; }
+            if (en == "Show window frame") { return "ウィンドウ枠を表示"; }
+            if (en == "Hide window frame") { return "ウィンドウ枠を非表示"; }
+            if (en == "Use horizontal layout") { return "横方向に配置"; }
+            if (en == "Use vertical layout") { return "縦方向に配置"; }
+            if (en == "Hide target") { return "対象を非表示"; }
+            if (en == "Show target") { return "対象を表示"; }
+            if (en == "Hide measurement") { return "測定値を非表示"; }
+            if (en == "Show measurement") { return "測定値を表示"; }
+            if (en == "Close this window") { return "このウィンドウを閉じる"; }
+            return en;
+        }
+        if (root.language == 6) {
+            if (en == "Layout lock does not lock the system window.") { return "레이아웃 잠금은 시스템 창을 고정하지 않습니다."; }
+            if (en == "Show details") { return "상세 정보 표시"; }
+            if (en == "Hide details") { return "상세 정보 숨기기"; }
+            if (en == "Unlock layout controls") { return "레이아웃 제어 잠금 해제"; }
+            if (en == "Lock layout controls") { return "레이아웃 제어 잠금"; }
+            if (en == "Use shared session layout") { return "세션 공통 레이아웃 사용"; }
+            if (en == "Use game-specific session layouts") { return "게임별 세션 레이아웃 사용"; }
+            if (en == "Select a confirmed game to edit its layout. The session limit may also have been reached.") { return "레이아웃을 편집하려면 확인된 게임을 선택하세요. 세션 한도에 도달했을 수도 있습니다."; }
+            if (en == "Reverse module order") { return "모듈 순서 뒤집기"; }
+            if (en == "Move left") { return "왼쪽으로 이동"; }
+            if (en == "Move right") { return "오른쪽으로 이동"; }
+            if (en == "Move up") { return "위로 이동"; }
+            if (en == "Move down") { return "아래로 이동"; }
+            if (en == "Window movement depends on the window manager.") { return "창 이동은 창 관리자에 따라 달라집니다."; }
+            if (en == "Reset module layout") { return "모듈 레이아웃 초기화"; }
+            if (en == "Restore layout before reset") { return "초기화 전 레이아웃 복원"; }
+            if (en == "Hide window") { return "창 숨기기"; }
+            if (en == "Hiding from live streams or recordings is unsupported. Hide this window manually before sharing.") { return "라이브 방송이나 녹화에서 자동으로 숨기는 기능은 지원하지 않습니다. 공유 전에 이 창을 직접 숨기세요."; }
+            if (en == "ShadowPlayer Overlay") { return "ShadowPlayer 오버레이"; }
+            if (en == "ShadowPlayer Compact 2") { return "ShadowPlayer 간략 창 2"; }
+            if (en == "ShadowPlayer Compact 1") { return "ShadowPlayer 간략 창 1"; }
+            if (en == "Drag window") { return "창 끌기"; }
+            if (en == "Overlay") { return "오버레이"; }
+            if (en == "Compact monitor 2") { return "간략 모니터 2"; }
+            if (en == "Compact monitor 1") { return "간략 모니터 1"; }
+            if (en == "Emergency stop") { return "긴급 중지"; }
+            if (en == "Emergency stop active") { return "긴급 중지 활성화됨"; }
+            if (en == "Monitoring") { return "모니터링 중"; }
+            if (en == "Access authorized") { return "접근 권한 허용됨"; }
+            if (en == "No active access") { return "활성 접근 권한 없음"; }
+            if (en == "Authorized window") { return "권한이 허용된 창"; }
+            if (en == "Measured key / full") { return "실측 키 분석 / 전체 프레임"; }
+            if (en == "No recent measurement") { return "최근 측정값 없음"; }
+            if (en == "No preview is shown in this window.") { return "이 창에는 미리보기를 표시하지 않습니다."; }
+            if (en == "Stop monitoring") { return "모니터링 중지"; }
+            if (en == "Main window") { return "기본 창"; }
+            if (en == "Expand") { return "펼치기"; }
+            if (en == "Collapse") { return "접기"; }
+            if (en == "Normal ✓") { return "일반 ✓"; }
+            if (en == "Normal") { return "일반"; }
+            if (en == "Compact ✓") { return "간략 ✓"; }
+            if (en == "Compact") { return "간략"; }
+            if (en == "Advanced ✓") { return "고급 ✓"; }
+            if (en == "Advanced") { return "고급"; }
+            if (en == "Unpin window") { return "창 항상 위 해제"; }
+            if (en == "Pin window") { return "창을 항상 위에 고정"; }
+            if (en == "Show window frame") { return "창 테두리 표시"; }
+            if (en == "Hide window frame") { return "창 테두리 숨기기"; }
+            if (en == "Use horizontal layout") { return "가로로 배치"; }
+            if (en == "Use vertical layout") { return "세로로 배치"; }
+            if (en == "Hide target") { return "대상 숨기기"; }
+            if (en == "Show target") { return "대상 표시"; }
+            if (en == "Hide measurement") { return "측정값 숨기기"; }
+            if (en == "Show measurement") { return "측정값 표시"; }
+            if (en == "Close this window") { return "이 창 닫기"; }
+            return en;
+        }
+        if (root.language == 2 || root.language == 3) { return zh; }
+        if (root.language == 4) { return cn; }
+        return en;
+    }
+    title: root.overlay ? root.t("ShadowPlayer Overlay", "ShadowPlayer 浮動視窗", "ShadowPlayer 浮动窗口")
+        : root.instance-number == 2 ? root.t("ShadowPlayer Compact 2", "ShadowPlayer 精簡視窗 2", "ShadowPlayer 精简窗口 2")
+        : root.t("ShadowPlayer Compact 1", "ShadowPlayer 精簡視窗 1", "ShadowPlayer 精简窗口 1");
+    preferred-width: root.overlay ? 360px : 320px;
+    preferred-height: root.overlay ? 440px : 360px;
+    min-width: 240px;
+    min-height: 240px;
+    always-on-top: root.pinned;
+    no-frame: root.borderless;
+    resize-border-width: root.layout-locked ? 0px : 5px;
+    background: root.surface;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        if root.borderless : WindowMoveArea {
+            enabled: !root.layout-locked && root.layout-ready;
+            min-height: 24px;
+            preferred-height: 24px;
+            Rectangle {
+                background: root.panel;
+                border-radius: 4px;
+                Text {
+                    text: root.t("Drag window", "拖曳視窗", "拖动窗口");
+                    color: root.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.overlay ? root.t("Overlay", "浮動視窗", "浮动窗口")
+                : root.instance-number == 2 ? root.t("Compact monitor 2", "精簡監察 2", "精简监控 2")
+                : root.t("Compact monitor 1", "精簡監察 1", "精简监控 1");
+            color: root.ink;
+            font-size: 20px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        // Safety controls remain outside the scrollable content.
+        PanelButton {
+            caption: root.t("Emergency stop", "緊急停止", "紧急停止");
+            surface: root.panel; hover: root.hover; ink: root.warning; edge: root.warning;
+            activated => { root.intent("emergency", ""); }
+        }
+        PanelButton {
+            caption: root.private-details ? root.t("Show details", "顯示詳細資料", "显示详细资料")
+                : root.t("Hide details", "隱藏詳細資料", "隐藏详细资料");
+            surface: root.panel; hover: root.hover; ink: root.ink; edge: root.edge;
+            activated => { root.intent("privacy", ""); }
+        }
+        PanelButton {
+            caption: root.t("Hide window", "隱藏視窗", "隐藏窗口");
+            surface: root.panel; hover: root.hover; ink: root.ink; edge: root.edge;
+            activated => { root.intent("close", ""); }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.t("Hiding from live streams or recordings is unsupported. Hide this window manually before sharing.",
+                        "不支援自動向直播或錄影隱藏。分享前請手動隱藏此視窗。",
+                        "不支持自动向直播或录制隐藏。分享前请手动隐藏此窗口。");
+                    color: root.warning;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.emergency ? root.t("Emergency stop active", "緊急停止已啟用", "紧急停止已启用")
+                        : root.running ? root.t("Monitoring", "監察中", "监控中")
+                        : root.authorized ? root.t("Access authorized", "已授權存取", "已授权访问")
+                        : root.t("No active access", "沒有有效存取授權", "没有有效访问授权");
+                    color: root.emergency ? root.warning : root.accent;
+                    wrap: word-wrap;
+                }
+                if !root.collapsed : VerticalLayout {
+                    spacing: 8px;
+                    if root.game-name != "" : Text {
+                        text: root.game-name;
+                        color: root.ink;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    if root.vertical || root.width < 340px : VerticalLayout {
+                        spacing: 6px;
+                        if !root.reversed && root.show-target && root.authorized && root.target-name != "" : PanelReadout {
+                            content: root.t("Authorized window", "已授權視窗", "已授权窗口") + ": " + root.target-name;
+                            ink: root.muted; surface: root.panel;
+                        }
+                        if root.show-rate : PanelReadout {
+                            content: root.fresh ? root.t("Measured key / full", "實測關鍵／完整", "实测关键／完整") + ": " + root.rate-text : root.t("No recent measurement", "沒有近期量測", "暂无近期测量");
+                            ink: root.muted; surface: root.panel;
+                        }
+                        if root.reversed && root.show-target && root.authorized && root.target-name != "" : PanelReadout {
+                            content: root.t("Authorized window", "已授權視窗", "已授权窗口") + ": " + root.target-name;
+                            ink: root.muted; surface: root.panel;
+                        }
+                    }
+                    if !root.vertical && root.width >= 340px : HorizontalLayout {
+                        spacing: 6px;
+                        if !root.reversed && root.show-target && root.authorized && root.target-name != "" : PanelReadout {
+                            content: root.t("Authorized window", "已授權視窗", "已授权窗口") + ": " + root.target-name;
+                            ink: root.muted; surface: root.panel;
+                        }
+                        if root.show-rate : PanelReadout {
+                            content: root.fresh ? root.t("Measured key / full", "實測關鍵／完整", "实测关键／完整") + ": " + root.rate-text : root.t("No recent measurement", "沒有近期量測", "暂无近期测量");
+                            ink: root.muted; surface: root.panel;
+                        }
+                        if root.reversed && root.show-target && root.authorized && root.target-name != "" : PanelReadout {
+                            content: root.t("Authorized window", "已授權視窗", "已授权窗口") + ": " + root.target-name;
+                            ink: root.muted; surface: root.panel;
+                        }
+                    }
+                    if root.panel-mode != 1 : Text {
+                        text: root.t("No preview is shown in this window.", "此視窗不顯示預覽。", "此窗口不显示预览。");
+                        color: root.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                PanelButton {
+                    caption: root.t("Stop monitoring", "停止監察", "停止监控");
+                    surface: root.panel; hover: root.hover; ink: root.ink; edge: root.edge;
+                    activated => { root.intent("stop", ""); }
+                }
+                PanelButton {
+                    caption: root.t("Main window", "主視窗", "主窗口");
+                    surface: root.panel; hover: root.hover; ink: root.ink; edge: root.edge;
+                    activated => { root.intent("main", ""); }
+                }
+                PanelButton {
+                    caption: root.collapsed ? root.t("Expand", "展開", "展开") : root.t("Collapse", "收合", "收起");
+                    surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                    enabled: root.layout-ready && !root.layout-locked;
+                    activated => { root.intent("collapse", ""); }
+                }
+                PanelButton {
+                    caption: root.layout-locked ? root.t("Unlock layout controls", "解鎖佈局控制", "解锁布局控制")
+                        : root.t("Lock layout controls", "鎖定佈局控制", "锁定布局控制");
+                    enabled: root.layout-ready;
+                    surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                    activated => { root.intent("lock", ""); }
+                }
+                if root.layout-locked : Text {
+                    text: root.t("Layout lock does not lock the system window.", "佈局鎖定不會鎖定系統視窗。", "布局锁定不会锁定系统窗口。");
+                    color: root.muted;
+                    wrap: word-wrap;
+                }
+                PanelButton {
+                    caption: root.per-game ? root.t("Use shared session layout", "使用工作階段共用佈局", "使用会话共享布局")
+                        : root.t("Use game-specific session layouts", "使用逐遊戲工作階段佈局", "使用按游戏会话布局");
+                    enabled: root.can-toggle-game;
+                    surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                    activated => { root.intent("game-layout", ""); }
+                }
+                if root.per-game && !root.layout-ready : Text {
+                    text: root.t("Select a confirmed game to edit its layout. The session limit may also have been reached.",
+                        "請選擇已確認的遊戲以編輯佈局。工作階段的佈局數量也可能已達上限。",
+                        "请选择已确认的游戏以编辑布局。会话布局数量也可能已达上限。");
+                    color: root.muted;
+                    wrap: word-wrap;
+                }
+                if !root.collapsed : VerticalLayout {
+                    spacing: 8px;
+                    PanelButton {
+                        caption: root.panel-mode == 0 ? root.t("Normal ✓", "一般 ✓", "一般 ✓") : root.t("Normal", "一般", "一般");
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        enabled: root.layout-ready && !root.layout-locked;
+                        activated => { root.intent("mode", "0"); }
+                    }
+                    PanelButton {
+                        caption: root.panel-mode == 1 ? root.t("Compact ✓", "精簡 ✓", "精简 ✓") : root.t("Compact", "精簡", "精简");
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        enabled: root.layout-ready && !root.layout-locked;
+                        activated => { root.intent("mode", "1"); }
+                    }
+                    PanelButton {
+                        caption: root.panel-mode == 2 ? root.t("Advanced ✓", "進階 ✓", "高级 ✓") : root.t("Advanced", "進階", "高级");
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        enabled: root.layout-ready && !root.layout-locked;
+                        activated => { root.intent("mode", "2"); }
+                    }
+                    PanelButton {
+                        caption: root.pinned ? root.t("Unpin window", "取消置頂", "取消置顶") : root.t("Pin window", "置頂視窗", "置顶窗口");
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        enabled: root.layout-ready && !root.layout-locked;
+                        activated => { root.intent("pin", ""); }
+                    }
+                    PanelButton {
+                        caption: root.borderless ? root.t("Show window frame", "顯示視窗框", "显示窗口框") : root.t("Hide window frame", "隱藏視窗框", "隐藏窗口框");
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        enabled: root.layout-ready && !root.layout-locked;
+                        activated => { root.intent("frame", ""); }
+                    }
+                    PanelButton {
+                        caption: root.vertical ? root.t("Use horizontal layout", "使用橫向排列", "使用横向排列") : root.t("Use vertical layout", "使用直向排列", "使用纵向排列");
+                        enabled: root.layout-ready && !root.layout-locked;
+                        surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                        activated => { root.intent("layout", ""); }
+                    }
+                    if root.panel-mode == 2 : VerticalLayout {
+                        spacing: 8px;
+                        PanelButton {
+                            caption: root.t("Reverse module order", "反轉模組次序", "反转模块顺序");
+                            enabled: root.layout-ready && !root.layout-locked;
+                            surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                            activated => { root.intent("reverse", ""); }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            PanelButton {
+                                caption: root.t("Move left", "向左移", "向左移");
+                                enabled: root.layout-ready && !root.layout-locked;
+                                surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                                activated => { root.intent("move-left", ""); }
+                            }
+                            PanelButton {
+                                caption: root.t("Move right", "向右移", "向右移");
+                                enabled: root.layout-ready && !root.layout-locked;
+                                surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                                activated => { root.intent("move-right", ""); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            PanelButton {
+                                caption: root.t("Move up", "向上移", "向上移");
+                                enabled: root.layout-ready && !root.layout-locked;
+                                surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                                activated => { root.intent("move-up", ""); }
+                            }
+                            PanelButton {
+                                caption: root.t("Move down", "向下移", "向下移");
+                                enabled: root.layout-ready && !root.layout-locked;
+                                surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                                activated => { root.intent("move-down", ""); }
+                            }
+                        }
+                        Text {
+                            text: root.t("Window movement depends on the window manager.", "視窗移位取決於視窗管理員。", "窗口移动取决于窗口管理器。");
+                            color: root.muted;
+                            wrap: word-wrap;
+                        }
+                        PanelButton {
+                            caption: root.t("Reset module layout", "重設模組佈局", "重置模块布局");
+                            enabled: root.layout-ready && !root.layout-locked;
+                            surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                            activated => { root.intent("reset", ""); }
+                        }
+                        PanelButton {
+                            caption: root.t("Restore layout before reset", "復原重設前佈局", "恢复重置前布局");
+                            enabled: root.layout-ready && !root.layout-locked && root.can-restore;
+                            surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                            activated => { root.intent("restore", ""); }
+                        }
+                        PanelButton {
+                            caption: root.show-target ? root.t("Hide target", "隱藏目標", "隐藏目标") : root.t("Show target", "顯示目標", "显示目标");
+                            surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                            enabled: root.layout-ready && !root.layout-locked;
+                            activated => { root.intent("target", ""); }
+                        }
+                        PanelButton {
+                            caption: root.show-rate ? root.t("Hide measurement", "隱藏量測", "隐藏测量") : root.t("Show measurement", "顯示量測", "显示测量");
+                            surface: root.input; hover: root.hover; ink: root.ink; edge: root.edge;
+                            enabled: root.layout-ready && !root.layout-locked;
+                            activated => { root.intent("rate", ""); }
+                        }
+                    }
+                }
+                PanelButton {
+                    caption: root.t("Close this window", "關閉此視窗", "关闭此窗口");
+                    surface: root.panel; hover: root.hover; ink: root.ink; edge: root.edge;
+                    activated => { root.intent("close", ""); }
+                }
+            }
+        }
+    }
+}
