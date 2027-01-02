@@ -51,3 +51,13 @@ body,.header-inner,main,.intro,.preferences,#preview-panel,#frame-host{min-width
 .header-inner,.intro,.preferences{overflow-wrap:anywhere}
 #frame-host iframe{max-width:100%}
 @media(max-width:620px){.preferences select{min-width:0;max-width:100%}.tabs button{min-width:0;white-space:normal}}
+
+/* OpenAI-Codex_Website01: Fit the frame inside short viewports with room for the page gutters. */
+@media(max-height:480px){
+  #frame-host iframe{
+    --frame-gutter:clamp(12px,3vw,48px);
+    height:calc(100vh - var(--frame-gutter) - var(--frame-gutter) - 2px);
+    height:calc(100dvh - var(--frame-gutter) - var(--frame-gutter) - 2px);
+    min-height:0;
+  }
+}

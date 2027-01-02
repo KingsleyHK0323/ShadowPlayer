@@ -260,4 +260,89 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
 // These source checks cover example labels and isolation structure only.
 // Exercise success, failure, recovery, reset and mode changes in a separate
 // authorized acceptance session after integration.
-console.log("Static preview contracts checked.");
+// Exercise the actual data-center handlers with an in-memory document and permission queue.
+// This fixture does not establish browser, sandbox or platform acceptance.
+{
+  const listeners = new Map();
+  const dialogListeners = new Map();
+  const dialog = {open: false, addEventListener() {}};
+  let anchor = null;
+  const body = {contains: node => node === anchor};
+  const document = {
+    head: {appendChild() {}},
+    createElement: () => ({}),
+    getElementById: id => id === "dialog" ? dialog : id === "dialogBody" ? body : null,
+    querySelector: () => anchor,
+    addEventListener(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    }
+  };
+  const state = {phase: "stopped", game: "暮嶺遠征", prefs: {syncDirections: {lan: "雙向"}}};
+  const permissions = [];
+  const sp = {
+    state, views: {}, supplements: {}, esc: String, gameKey: () => "game-1", getGamePref: () => false,
+    permissionDecision: () => "ask", render() {}, toast() {},
+    requestPermission: (action, callback) => permissions.push({action, callback}),
+    dialog(_title, html) {
+      if (anchor) anchor.isConnected = false;
+      anchor = html.includes('data-file="both"') ? {isConnected: true} : null;
+      dialog.open = true;
+    },
+    close() {
+      dialog.open = false;
+      if (anchor) anchor.isConnected = false;
+    }
+  };
+  vm.runInNewContext(read("app-ui/preview/design/data.js"), {
+    window: {SP: sp}, document
+  }, {timeout: 1000});
+  const emit = (name, event) => (listeners.get(name) || []).forEach(fn => fn(event));
+  const click = (action, id = "") => {
+    const button = {dataset: {file: action, fileId: String(id)}};
+    // A decision must belong to the current dialog.
+    if (["local", "remote", "both"].includes(action) && anchor) {
+      Object.assign(anchor, button);
+      emit("click", {target: {closest: () => anchor}});
+    } else emit("click", {target: {closest: () => button}});
+  };
+  body.contains = node => node === anchor;
+  const usage = () => Number(sp.views.data().match(/<strong>(\d+) MB<\/strong>/)?.[1]);
+  assert.equal(usage(), 1398);
+  emit("change", {target: {dataset: {filePackage: "route"}, value: "lan"}});
+  click("syncRun");
+  assert.equal(permissions.length, 1);
+  assert.equal(permissions[0].action, "sync");
+  click("syncRun");
+  assert.equal(permissions.length, 2);
+  state.phase = "emergency";
+  sp.supplements.dataGuard.halt();
+  permissions.shift().callback();
+  click("syncRun");
+  assert.equal(permissions.length, 0, "Stopped sync must not request permission");
+  click("both", 8);
+  assert.equal(usage(), 1398, "Stopped callbacks and decisions cannot add copies");
+  state.phase = "stopped";
+  permissions.shift().callback();
+  assert.equal(usage(), 1398, "A delayed callback cannot revive after unlock");
+  click("both", 8);
+  assert.equal(usage(), 1398, "Unlock cannot revive an old decision");
+  click("syncRun");
+  assert.equal(permissions.length, 1, "Unlock requires a fresh permission");
+  permissions.shift().callback();
+  assert.equal(dialog.open, true);
+  state.phase = "emergency";
+  sp.supplements.dataGuard.halt();
+  click("both", 8);
+  assert.equal(usage(), 1398, "Stop invalidates an already open conflict");
+  state.phase = "stopped";
+  click("syncRun");
+  assert.equal(permissions.length, 1);
+  permissions.shift().callback();
+  click("both", 8);
+  assert.equal(usage(), 1401, "Fresh authorization and decision may retain both copies");
+  click("both", 8);
+  assert.equal(usage(), 1401, "A consumed decision cannot be replayed");
+}
+
+console.log("Preview contracts checked.");

@@ -186,3 +186,10 @@ dialog{scroll-padding-block:16px 72px}
 @media(max-width:600px){
   .app-shell.rail-expanded .stage{margin-left:70px}
 }
+
+/* OpenAI-Codex_Website01: Keep the safety row separate from scrolling dialog content. */
+@media(max-height:480px){
+  dialog[open]{display:flex;flex-direction:column;padding:12px;scroll-padding-block:8px}
+  .dialog-header,.dialog-safety{flex:none}
+  #dialogBody{min-block-size:0;overflow:auto;overscroll-behavior:contain;scroll-padding-block:8px}
+}

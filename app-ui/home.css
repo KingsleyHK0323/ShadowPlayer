@@ -158,6 +158,18 @@
   .home-shell { min-height: 0; }
   .home-locale-row { min-height: 44px; }
   .home-locale-row > p { display: none; }
+  /* OpenAI-Codex_Website01: Keep both preview names and versions within the row. */
+  .home-locale-row > [data-preview-entry] {
+    box-sizing: border-box;
+    display: block;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    padding: .5rem .75rem;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
   .home-settings > summary { min-height: 44px; }
 }
 /* Modified by: OpenAI-Codex */

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Replace native form submission dependencies in the design preview with explicit sandbox-compatible confirmations. Preserve required-field validation, keyboard activation and studio context invalidation. Add static contract checks and document the embedded and standalone browser retest, including contrast, settings focus and scrolling. Browser acceptance remains pending. <!-- OpenAI-Codex_Website01 -->
+- Add source-level regression coverage for synchronization permission and emergency-stop invalidation. Emergency stop invalidates earlier authorization, short-screen dialogs keep the stop control available, and mobile buttons can wrap. Browser and hosted verification remain separate. <!-- OpenAI-Codex_Website03 --> <!-- OpenAI-Codex_GitHub01 -->
+
+- Replace native form submission dependencies in the design preview with explicit sandbox-compatible confirmations. Preserve required-field validation, keyboard activation and studio context invalidation. Add static contract checks and document the embedded and standalone browser retest, including contrast, settings focus and scrolling. The recorded browser retest covers specific local scenarios only. Broader acceptance and hosted verification remain pending. <!-- OpenAI-Codex_Website01 -->
 
 
 

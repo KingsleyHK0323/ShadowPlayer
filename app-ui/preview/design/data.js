@@ -1,4 +1,5 @@
 /* OpenAI-Codex_VS_Designer_02 */
+/* OpenAI-Codex_Website02. Invalidate data permissions on emergency stop. */
 (() => {
   "use strict";
   const sp=window.SP, s=sp.state, esc=sp.esc;
@@ -26,7 +27,16 @@
   const envelopes=new Map();
   let packageFormat=".spmodel", packageEncrypted=false, packageScenario="success", shareNotes=false, syncRoute="local";
   const routes={local:"本機／外置儲存／USB",lan:"區域網絡／NAS",cloud:"第三方雲端"};
-  const routeAllowed=route=>route==="local"||(!s.prefs.offline&&!s.prefs.noSend&&sp.permissionDecision?.("sync")!=="deny");
+  const stopNotice="緊急停止中，資料操作與同步已停用。請先手動解除急停，再重新授權。";
+  const dataStopped=()=>s.phase==="emergency";
+  const routeAllowed=route=>Object.hasOwn(routes,route)&&!dataStopped()&&
+    (route==="local"||(!s.prefs.offline&&!s.prefs.noSend&&sp.permissionDecision?.("sync")!=="deny"));
+  const readActions=new Set(["area","select","clear","menu","details","packageDetail","duplicates","packages",
+    "syncRoutes","clean","folder","dupReview","check","repair","conflict","backupRestore","export",
+    "storage","backgroundReport","close"]);
+  let dataEpoch=0, pendingConflict=null;
+  // Invalidate pending data decisions when the workspace stops or changes context.
+  sp.supplements.dataGuard={entry:()=>"",halt:()=>{dataEpoch++;pendingConflict=null;}};
   function packageLab(){
     const f=files.find(x=>!x.trash&&!x.damaged&&x.ext===packageFormat&&x.gameId===sp.gameKey())||
       files.find(x=>!x.trash&&!x.damaged&&x.ext===packageFormat&&x.gameId==="shared");
@@ -48,7 +58,7 @@
     sp.dialog("同步途徑 · 模擬",'<div class="dc3-main"><p class="muted">僅處理虛構版本。網絡途徑每次授權，憑證永不納入。</p>'+
       '<label>途徑 <select class="dc3-input" data-file-package="route" data-focus="sync-route">'+
       Object.entries(routes).map(([k,n])=>'<option value="'+k+'" '+(k===syncRoute?"selected":"")+'>'+n+'</option>').join("")+'</select></label>'+
-      '<p>'+routes[syncRoute]+' · '+(routeAllowed(syncRoute)?"可模擬":"受私隱限制")+'</p>'+
+      '<p>'+routes[syncRoute]+' · '+(dataStopped()?stopNotice:routeAllowed(syncRoute)?"可模擬":"受私隱限制")+'</p>'+
       '<label><input type="checkbox" data-file-package="auto" data-focus="sync-auto" '+(enabled[syncRoute]?"checked":"")+
         (routeAllowed(syncRoute)&&s.prefs.sync?"":" disabled")+'> 啟用此途徑自動同步示例</label>'+
       '<p class="muted">自動同步須先開啟設定中的總開關，再逐途徑選取。</p>'+
@@ -62,8 +72,38 @@
   let area=0, query="", game="全部", order="名稱", selected=new Set(), focusId=0, menuId=0, serial=12;
   const log=[];
   const areaOf=f=>f.trash?"回收站":f.area;
-  const btn=(t,a,id="",cls="secondary")=>`<button class="${cls}" data-file="${a}" data-file-id="${id}" data-focus="file-${a}-${id}">${esc(t)}</button>`;
+  const btn=(t,a,id="",cls="secondary")=>{
+    const disabled=dataStopped()&&!readActions.has(a);
+    return '<button class="'+esc(cls)+'" data-file="'+esc(a)+'" data-file-id="'+esc(id)+
+      '" data-focus="file-'+esc(a)+'-'+esc(id)+'" '+(disabled?'disabled title="'+stopNotice+'"':"")+'>'+esc(t)+'</button>';
+  };
   const item=id=>files.find(f=>f.id===Number(id));
+  // Bind each decision to the current dialog and stop epoch.
+  function showConflict(f,route) {
+    if(!f||!f.conflict) return;
+    pendingConflict=null;
+    sp.dialog("同步衝突 · 每次選擇",'<p>本機及遠端版本不同。取消會保留雙方，下次仍須選擇。</p>'+
+      '<p>'+esc(routes[route])+' · '+esc(s.prefs.syncDirections?.[route]||"雙向")+'</p>'+
+      (dataStopped()?'<p role="status">'+stopNotice+'</p>':"")+
+      btn("保留本機","local",f.id)+btn("保留遠端","remote",f.id)+btn("保留雙方","both",f.id)+btn("取消","close"));
+    if(!dataStopped()) pendingConflict={id:f.id,game:sp.gameKey(),route,epoch:dataEpoch,
+      anchor:document.querySelector('#dialogBody [data-file="both"]')};
+  }
+  function requestConflict(f) {
+    if(!f||!f.conflict) return;
+    const route=f.conflictRoute||"local", gameId=sp.gameKey(), epoch=dataEpoch, id=f.id;
+    if(dataStopped()) {showConflict(f,route);return;}
+    const run=()=>{
+      const current=item(id);
+      if(dataStopped()||epoch!==dataEpoch||gameId!==sp.gameKey()||!routeAllowed(route)||
+        !current?.conflict||(current.conflictRoute||"local")!==route) {
+        sp.toast("同步範圍已變更，請重新授權");return;
+      }
+      showConflict(current,route);
+    };
+    if(!routeAllowed(route)) {sp.toast("私隱限制禁止此途徑");return;}
+    if(route==="local") run();else sp.requestPermission("sync",run);
+  }
   // The demo importer assigns a stable identifier to identical example content.
   const fingerprint=f=>f.contentId||"DEMO-ITEM-"+String(f.id).padStart(3,"0");
   function duplicateGroups(){
@@ -136,6 +176,7 @@
   }
   const repaired=new Map();
   function repairCopy(f){
+    if(dataStopped()) {sp.toast(stopNotice);return false;}
     if(!f||!f.damaged||f.trash)return false;
     const err=capacity(f.size,f.gameId);
     if(err){sp.toast(err);return false}
@@ -222,7 +263,7 @@
   }
   sp.views.data=()=>{
     const list=visible(), f=item(focusId);
-    return `<div class="eyebrow">工具 / 資料</div><h1>資料中心</h1><p class="muted">本機檔案管理示例 · 所有操作僅影響預覽。</p>
+    return `<div class="eyebrow">工具 / 資料</div><h1>資料中心</h1><p class="muted">本機檔案管理示例 · 所有操作僅影響預覽。</p>${dataStopped()?`<p role="status">${stopNotice}</p>`:""}
       <div class="dc3-layout"><aside class="card dc3-nav" aria-label="資料區域">
       ${areas.map((a,i)=>`<button aria-current="${i===area}" data-file="area" data-file-id="${i}">${a}</button>`).join("")}</aside>
       <section class="card dc3-main"><h2>${areas[area]}</h2>
@@ -277,6 +318,7 @@
     const t=e.target;
     const p=t.dataset.filePackage;
     if(p){
+      if(dataStopped()&&["auto","direction"].includes(p)) {sp.toast(stopNotice);syncLab();return;}
       if(p==="trend"){trendDisk=t.value;sp.render();return}
       if(p==="format"){
         if(!Object.hasOwn(packageFormats,t.value))return;
@@ -316,8 +358,11 @@
   document.addEventListener("drop",e=>{
     if([...e.dataTransfer?.types||[]].some(t=>["Files","text/uri-list"].includes(t)))e.preventDefault();
   },true);
+  document.getElementById("dialog").addEventListener("cancel",()=>{pendingConflict=null;});
+  document.getElementById("dialog").addEventListener("close",e=>{if(!e.target.open) pendingConflict=null;});
   document.addEventListener("dragstart",e=>{
     const row=e.target.closest("[data-file-drag]");if(!row)return;
+    if(dataStopped()) {e.preventDefault();sp.toast(stopNotice);return;}
     draggedFile={row,id:Number(row.dataset.fileDrag),game:sp.gameKey()};
     if(e.dataTransfer){e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("application/x-shadowplayer-example","row")}
   });
@@ -325,7 +370,8 @@
   document.addEventListener("drop",e=>{
     if(!e.target.closest("[data-file-drop]"))return;
     e.preventDefault();const pending=draggedFile;draggedFile=null;
-    if(pending?.row.isConnected&&pending.game===sp.gameKey()&&s.phase!=="emergency"){
+    if(dataStopped()) {sp.toast(stopNotice);return;}
+    if(pending?.row.isConnected&&pending.game===sp.gameKey()){
       const f=item(pending.id);if(f&&!f.trash)confirmMove([f]);
     }
   });
@@ -333,6 +379,7 @@
   document.addEventListener("click",e=>{
     const b=e.target.closest("[data-file]");if(!b)return;
     const a=b.dataset.file, id=b.dataset.fileId, f=item(id);
+    if(dataStopped()&&!readActions.has(a)) {sp.toast(stopNotice);return;}
     if(a==="area"){area=Number(id);query="";game="全部";selected.clear();focusId=0}
     else if(a==="select"){
       focusId=Number(id);selected=new Set([focusId]);
@@ -401,18 +448,19 @@
     }
     else if(a==="syncRoutes"){syncLab();return}
     else if(a==="syncRun"){
-      const route=syncRoute, id=sp.gameKey();
+      const route=syncRoute, id=sp.gameKey(), epoch=dataEpoch;
       const run=()=>{
-        if(id!==sp.gameKey()||!routeAllowed(route)){sp.toast("同步範圍已變更");return}
+        if(dataStopped()||epoch!==dataEpoch||id!==sp.gameKey()||route!==syncRoute||!routeAllowed(route)){sp.toast("同步已停止或範圍已變更，請重新授權");return}
         let x=files.find(y=>y.gameId===id&&y.area==="同步管理"&&!y.trash);
+        if(x?.conflict&&x.conflictRoute&&x.conflictRoute!==route) {
+          sp.toast("請先處理原同步途徑的衝突，避免混用授權");return;
+        }
         if(!x){
           const err=capacity(3,id);if(err){sp.toast(err);return}
           x={id:serial++,name:"同步配置示例",area:"同步管理",game:s.game,gameId:id,disk:destination(id),ext:".spconfig",size:3};files.push(x);
         }
-        x.conflict=true;record("同步衝突待處理 · "+routes[route]);sp.render();
-        sp.dialog("同步衝突 · 每次選擇",'<p>'+esc(routes[route])+' · '+esc(s.prefs.syncDirections?.[route]||"雙向")+'</p>'+
-          '<p class="muted">兩端原件保留。取消不套用上次決定，也不刪除資料。</p>'+
-          btn("保留本機","local",x.id)+btn("採用較新版本","remote",x.id)+btn("保留雙方","both",x.id)+btn("取消","close"));
+        x.conflict=true;x.conflictRoute=route;record("同步衝突待處理 · "+routes[route]);sp.render();
+        showConflict(x,route);
       };
       if(!routeAllowed(route)){sp.toast("私隱限制禁止此途徑");return}
       if(route==="local")run();else sp.requestPermission("sync",run);
@@ -462,16 +510,22 @@
       if(repairCopy(f)){sp.close();sp.toast("已建立修復副本，原件已保留")}
       else {sp.close();sp.toast("無法建立副本，原件已保留")}
     }
-    else if(a==="conflict"){sp.dialog("同步衝突 · 每次選擇",`<p>本機及遠端版本不同。取消會保留雙方，下次仍須選擇。</p>
-      ${btn("保留本機","local",id)}${btn("保留遠端","remote",id)}${btn("保留雙方","both",id)}${btn("取消","close")}`);return}
+    else if(a==="conflict"){requestConflict(f);return}
     else if(["local","remote","both"].includes(a)){
+      const decision=pendingConflict;
+      if(!decision||dataStopped()||decision.epoch!==dataEpoch||decision.game!==sp.gameKey()||
+        decision.id!==Number(id)||!decision.anchor?.isConnected||!document.getElementById("dialog").open||
+        !document.getElementById("dialogBody").contains(b)||!routeAllowed(decision.route)||
+        (f?.conflictRoute||"local")!==decision.route) {
+        pendingConflict=null;sp.close();sp.toast("同步授權已失效，請重新選擇途徑並授權");return;
+      }
       if(f?.conflict){
         if(a==="both"){
           const err=capacity(f.size,f.gameId);if(err){sp.toast(err);return}
           files.push({...f,id:serial++,disk:destination(f.gameId),name:f.name+" · 遠端副本",conflict:false,revision:"遠端版本 3"});
         }
-        f.conflict=false;f.revision=a==="remote"?"遠端版本 3":"本機版本 2";record("已模擬處理同步衝突");
-      }sp.close();sp.toast("已更新示例同步狀態");
+        f.conflict=false;delete f.conflictRoute;f.revision=a==="remote"?"遠端版本 3":"本機版本 2";record("已模擬處理同步衝突");
+      }pendingConflict=null;sp.close();sp.toast("已更新示例同步狀態");
     }
     else if(a==="scheduledBackup"){
       if(!s.prefs.autoBackup)return;
@@ -538,7 +592,7 @@
     }
     else if(a==="export"){sp.dialog("模擬匯出",`<p>${esc(f?.name||"")} · ${esc(f?.ext||"")} 已準備示例封裝。</p>${btn("完成","close")}`);return}
     else if(a==="storage"){if(sp.openSettingsGroup)sp.openSettingsGroup("資料與儲存");else sp.go("settings");return}
-    else if(a==="close"){sp.close();return}
+    else if(a==="close"){pendingConflict=null;sp.close();return}
     else return;
     sp.render();
   });

@@ -583,3 +583,30 @@ main > #films > .wrap { height: auto; }
 }
 
 /* Modified by: OpenAI-Codex_Website01_Dev52 */
+
+/* OpenAI-Codex_Website01: Allow translated hero actions to wrap on phones. */
+@media (max-width: 639px) {
+  .hero--film .hero-text,
+  .hero--film .hero-text > div,
+  .hero--film .btn-row {
+    min-inline-size: 0;
+  }
+
+  .hero--film .btn-row > .btn {
+    box-sizing: border-box;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    block-size: auto;
+    min-block-size: var(--btn-h);
+    padding-block: .5rem;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
+  .hero--film .btn-row > [data-preview-entry] {
+    display: block;
+    align-content: center;
+  }
+}

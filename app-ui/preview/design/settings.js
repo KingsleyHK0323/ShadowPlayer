@@ -1,4 +1,5 @@
 /* OpenAI-Codex_VS_Designer_02 | OpenAI-Codex_Website03 */
+/* OpenAI-Codex_Website02. Invalidate data permissions on emergency stop. */
 (() => {
   "use strict";
   const sp=window.SP, s=sp.state, esc=sp.esc;
@@ -224,6 +225,7 @@
       button("重設此遊戲 AI 配置","gameAIReset")+'</section>';
   }
   sp.requestPermission=(action,complete)=>{
+    if(s.phase==="emergency") {sp.toast("緊急停止中，無法提出新的模擬授權。");return;}
     if(sp.permissionDecision(action)==="deny"){sp.toast("目前的私隱或範圍限制禁止此操作");return}
     pendingPermission={action,complete,game:gameKey()};
     sp.dialog("確認單次模擬授權",'<div class="set3-main"><p>操作 · '+esc(permissionLabels[action])+'</p><p>遊戲 · '+esc(s.game)+'</p><p class="muted">僅預覽操作類型及遊戲名稱，不會傳送資料。取消後下次仍須確認。</p>'+
@@ -475,6 +477,7 @@
     if(a==="permissionCancel"){pendingPermission=null;sp.close();return}
     if(a==="permissionAllow"){
       const p=pendingPermission;pendingPermission=null;sp.close();
+      if(s.phase==="emergency") {sp.toast("緊急停止中，請解除後重新授權。");return}
       if(!p||p.game!==gameKey()||sp.permissionDecision(p.action)==="deny"){sp.toast("授權範圍已變更，請重新確認");return}
       p.complete();return;
     }

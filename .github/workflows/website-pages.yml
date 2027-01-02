@@ -42,6 +42,8 @@ on:
       - Website
     paths:
       - '**/*.html'
+      - app-ui/preview/** # OpenAI-Codex_GitHub02
+      - app-ui/preview-entry.js
       - README.md
       - 'Change Log.md'
       - robots.txt
