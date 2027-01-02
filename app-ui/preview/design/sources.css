@@ -1,0 +1,124 @@
+/* OpenAI-Codex_VS_Designer_01 */
+/* Offline source picker. Append after the V3.3 shell styles. */
+.gs-picker {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  color: var(--text);
+}
+dialog:has(.gs-picker) { width: min(760px, calc(100% - 24px)); }
+dialog:has(.gs-picker) .dialog-safety {
+  position: sticky;
+  bottom: -18px;
+  z-index: 2;
+  background: var(--panel);
+  padding: 12px 0;
+}
+.gs-picker p { margin: 0; line-height: 1.55; }
+.gs-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--rail);
+}
+.gs-tabs button {
+  min-width: 0;
+  min-height: 48px;
+  justify-content: center;
+  border-color: transparent;
+  background: transparent;
+  white-space: normal;
+}
+.gs-tabs button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--hover);
+  box-shadow: inset 0 -2px var(--accent);
+}
+.gs-form, .gs-fields { display: grid; gap: 12px; min-width: 0; }
+.gs-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.gs-fields label { display: grid; gap: 5px; min-width: 0; font-size: .9em; }
+.gs-fields input, .gs-fields select { width: 100%; min-width: 0; }
+.gs-wide { grid-column: 1 / -1; }
+.gs-preview {
+  display: grid;
+  gap: 5px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--raised);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gs-preview strong { font-size: 1.25em; }
+.gs-preview span, .gs-source-row span { color: var(--muted); font-size: .9em; }
+.gs-kicker { color: var(--accent); font-size: .74em; font-weight: 700; letter-spacing: .09em; }
+.gs-picker code {
+  display: block;
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  font-size: .86em;
+}
+.gs-status {
+  width: fit-content;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  padding: 3px 9px;
+  color: var(--accent);
+  font-size: .8em;
+  font-weight: 600;
+}
+.gs-examples { border-top: 1px solid var(--line); padding-top: 12px; display: grid; gap: 8px; }
+.gs-source-list { display: grid; gap: 8px; }
+.gs-source-row, .gs-source-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: 9px;
+  padding: 12px;
+  min-width: 0;
+}
+.gs-source-row > div, .gs-source-summary > div:first-child {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gs-source-row button { flex-shrink: 0; }
+.gs-summary { min-width: 0; overflow-wrap: anywhere; }
+.gs-source-row .gs-summary { width: 100%; }
+.gs-source-row > div { flex: 1; }
+.gs-warning { display: flex; gap: 8px; align-items: center; color: var(--danger); }
+.gs-picker [data-player-error]:empty { display: none; }
+.gs-picker [data-player-error] { color: var(--danger); }
+.gs-picker :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 640px) {
+  .gs-tabs, .gs-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gs-source-row, .gs-source-summary { align-items: stretch; flex-direction: column; }
+  .gs-picker .actions { flex-wrap: wrap; }
+  .gs-tabs button { min-height: 42px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .gs-picker *, .gs-source-summary * { animation: none !important; transition: none !important; }
+}
+:root.motion-off .gs-picker *, :root.motion-off .gs-source-summary * {
+  animation: none !important;
+  transition: none !important;
+}
+
+/* Keep source dialogs within the available width at enlarged text sizes. OpenAI-Codex_Website03 */
+.gs-picker,.gs-fields,.gs-source-list,.gs-source-row,.gs-source-summary{min-width:0;max-width:100%}
+.gs-picker .actions{flex-wrap:wrap}
+.gs-picker button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:640px){.gs-source-row button{flex-shrink:1;align-self:flex-start}}

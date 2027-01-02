@@ -1,0 +1,63 @@
+/* OpenAI-Codex_Website01 */
+:root{color-scheme:light;--bg:#edf3f5;--surface:#fff;--ink:#162a34;--muted:#415c68;--line:#bdcdd4;--accent:#00636b;--selected:#d5f1f2;--focus:#00636b;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;line-height:1.5}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0b1117;--surface:#141e26;--ink:#edf5f8;--muted:#b2c5ce;--line:#334651;--accent:#8eeaf1;--selected:#203b43;--focus:#8eeaf1}
+@media(prefers-color-scheme:dark){:root[data-theme="system"]{color-scheme:dark;--bg:#0b1117;--surface:#141e26;--ink:#edf5f8;--muted:#b2c5ce;--line:#334651;--accent:#8eeaf1;--selected:#203b43;--focus:#8eeaf1}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink)}
+a{color:var(--accent);text-underline-offset:.2em}
+button,select{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:.55rem .8rem;max-width:100%}
+button,summary,select{cursor:pointer}
+:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+.skip{position:absolute;inset-block-start:-5rem;inset-inline-start:1rem;z-index:3;background:var(--surface);padding:.7rem}
+.skip:focus{inset-block-start:.5rem}
+.header{background:var(--surface);border-bottom:1px solid var(--line)}
+.header-inner,main{max-width:1800px;margin:auto;padding-inline:clamp(12px,3vw,48px)}
+.header-inner{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding-block:12px}
+.back{font-size:.9rem}
+.brand,.preferences,.intro,.tabs,.state-buttons{display:flex;align-items:center;gap:10px}
+.brand strong,.brand span{display:block}
+.brand img{display:block;flex:none}
+.content-language{color:var(--muted);font-size:.9rem;margin-block:8px}
+.brand span,.preferences label,.privacy,#mode-info{color:var(--muted);font-size:.92rem}
+.preferences{margin-inline-start:auto;flex-wrap:wrap}
+.preferences label{display:flex;align-items:center;gap:6px}
+main{padding-block:18px 28px}
+.intro{justify-content:space-between;align-items:start;flex-wrap:wrap}
+h1,h2,p{margin:0}
+h1{font-size:clamp(1.5rem,3vw,2.1rem);line-height:1.2}
+.intro p,#mode-info{margin-block:5px}
+.mode-bar{margin-block:12px}
+.tabs,.state-buttons{flex-wrap:wrap}
+.tabs button[aria-selected="true"],.state-buttons button[aria-pressed="true"]{background:var(--selected);color:var(--accent);border-color:var(--accent);font-weight:700}
+.tabs b{font-size:.85em;white-space:nowrap}
+.privacy{border-inline-start:3px solid var(--accent);padding-inline-start:10px;margin-block:10px}
+.states{margin-block:10px;color:var(--muted)}
+.states summary{width:fit-content;color:var(--accent)}
+.state-buttons{margin-block:8px}
+.notice:empty{display:none}
+.notice{color:var(--accent);margin-block:8px}
+#preview-panel{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow:hidden}
+#frame-host.concealed{position:absolute;inset-inline:0;top:0;visibility:hidden;pointer-events:none}
+#frame-host iframe{display:block;width:100%;height:clamp(540px,75vh,1100px);border:0;color-scheme:inherit}
+.placeholder{padding:clamp(24px,6vw,80px);min-height:260px;text-align:center;align-content:center}
+.placeholder button{margin-block-start:12px}
+@media(max-width:620px){.header-inner{gap:10px}.preferences{margin-inline-start:0;width:100%}.preferences label{flex:1;flex-wrap:wrap}.tabs button{flex:1}.intro{gap:8px}#frame-host iframe{height:75vh;min-height:440px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
+
+/* OpenAI-Codex_Website03 */
+body,.header-inner,main,.intro,.preferences,#preview-panel,#frame-host{min-width:0}
+.header-inner>*,.intro>*,.preferences label{min-width:0;max-width:100%}
+.header-inner,.intro,.preferences{overflow-wrap:anywhere}
+#frame-host iframe{max-width:100%}
+@media(max-width:620px){.preferences select{min-width:0;max-width:100%}.tabs button{min-width:0;white-space:normal}}
+
+/* OpenAI-Codex_Website01: Fit the frame inside short viewports with room for the page gutters. */
+@media(max-height:480px){
+  #frame-host iframe{
+    --frame-gutter:clamp(12px,3vw,48px);
+    height:calc(100vh - var(--frame-gutter) - var(--frame-gutter) - 2px);
+    height:calc(100dvh - var(--frame-gutter) - var(--frame-gutter) - 2px);
+    min-height:0;
+  }
+}

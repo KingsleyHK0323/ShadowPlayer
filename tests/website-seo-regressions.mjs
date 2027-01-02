@@ -1,6 +1,7 @@
 /* Offline SEO and accessibility regressions for the static Website.
  * This test reads tracked files only and does not start a server, browser, runner, or workflow.
  * Signature: OpenAI-Codex
+ * Updated by: OpenAI-Codex_Website03
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -16,7 +17,13 @@ const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
 const trackedHtml = execFileSync("git", ["-C", root, "ls-files", "--", "*.html"], { encoding: "utf8" })
   .trim().split(/\r?\n/).filter(Boolean);
 const excludedHtmlPages = new Set(["google7518537f8c97b72c.html", "404.html"]);
-const publicPages = (files) => files.filter((file) => !excludedHtmlPages.has(file)).sort();
+// Interactive fixtures are reachable from the site but are not production SEO pages.
+const previewFixtures = new Set([
+  "app-ui/preview/index.html",
+  "app-ui/preview/release/index.html",
+  "app-ui/preview/design/index.html",
+]);
+const publicPages = (files) => files.filter((file) => !excludedHtmlPages.has(file) && !previewFixtures.has(file)).sort();
 const pages = publicPages(trackedHtml);
 const locales = ["en", "zh-Hant", "zh-Hans", "ja", "ko", "fr", "de", "es", "pt-BR", "it", "ru", "pl", "tr", "ar", "hi", "id", "th", "vi"];
 const siteRoot = "https://kingsleyhk0323.github.io/ShadowPlayer/";
@@ -128,6 +135,18 @@ assert.equal(new Set(descriptions).size, pages.length, "All production descripti
 
 const sitemap = read("sitemap.xml");
 const sitemapUrls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
+for (const file of previewFixtures) {
+  const html = read(file);
+  const robotsTag = [...html.matchAll(/<meta\b[^>]*>/gi)].map((match) => match[0])
+    .find((tag) => tagAttribute(tag, "name")?.toLowerCase() === "robots");
+  assert.ok(robotsTag, file + " declares robots metadata.");
+  assert.match(tagAttribute(robotsTag, "content") || "", /(?:^|[,\s])noindex(?:$|[,\s])/i,
+    file + " is an interactive fixture and must not be indexed.");
+  const fileUrl = siteRoot + file;
+  const directoryUrl = fileUrl.replace(/index\.html$/, "");
+  assert.ok(!sitemapUrls.includes(fileUrl) && !sitemapUrls.includes(directoryUrl),
+    file + " must remain outside the production sitemap.");
+}
 assert.deepEqual(sitemapUrls, expectedUrls, "The sitemap contains each canonical production page exactly once.");
 assert.equal(new Set(sitemapUrls).size, pages.length);
 const sitemapEntries = [...sitemap.matchAll(/<url>\s*<loc>([^<]+)<\/loc>\s*<lastmod>([^<]+)<\/lastmod>\s*<\/url>/gi)];

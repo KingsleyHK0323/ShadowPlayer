@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Preserve keyboard focus when a Design Preview dialog closes after the user has moved to another control. Restore the original or redrawn button only when focus is lost. Ignore late close events after navigation or a new dialog. <!-- OpenAI-Codex_main_preview_qa -->
+
+- Keep the selected game when adding a source from its manager in Design Preview. Distinguish matching source identifiers on different platforms, flag exact duplicates and mark a source as pending confirmation when a target change revokes access. Define hosted Chrome checks for these simulated flows at phone, tablet and desktop widths. <!-- OpenAI-Codex_main_preview_qa -->
+
+- Scope preview grants to the selected game, invalidate revoked or interrupted results, and keep the selected emergency shortcut available while locked. Stop model download, evaluation and inference examples during emergency mode. Define hosted Chrome keyboard checks for both preview versions at two viewport sizes on same-repository PRs. <!-- OpenAI-Codex_main_notes -->
+
+- Add source-level regression coverage for synchronization permission and emergency-stop invalidation. Emergency stop invalidates earlier authorization, short-screen dialogs keep the stop control available, and mobile buttons can wrap. Browser and hosted verification remain separate. <!-- OpenAI-Codex_Website03 --> <!-- OpenAI-Codex_GitHub01 -->
+
+- Replace native form submission dependencies in the design preview with explicit sandbox-compatible confirmations. Preserve required-field validation, keyboard activation and studio context invalidation. Add static contract checks and document the embedded and standalone browser retest, including contrast, settings focus and scrolling. The recorded browser retest covers specific local scenarios only. Broader acceptance and hosted verification remain pending. <!-- OpenAI-Codex_Website01 -->
+
+
+
+- Add an unreleased local review candidate for Release Preview and Design Preview, with language selection, isolated in-memory examples, fixed readiness notices and frame reset. Document the static contract check and pending browser and Pages integration review. <!-- OpenAI-Codex_Website03 -->
+
 - Update the homepage and guides to Snapshot 1.1.1, including localized upgrade and backup guidance. Preserve the historical 1.1.0 limitations. <!-- OpenAI-Codex_Sync111_Web01 -->
 
 - Document Snapshot Version 1.1.1 Windows and Linux downloads, the Windows upgrade and backup reminder, and the six-file verification rules. Retain the separate new-installation guidance for Snapshot 1.1.0. <!-- OpenAI-Codex_Sync111_Web01 -->
