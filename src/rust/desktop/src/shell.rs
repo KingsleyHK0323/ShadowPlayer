@@ -23,6 +23,7 @@
 //! OpenAI-Codex_PenCanvasX
 //! OpenAI-Codex_SourceCode01
 //! OpenAI-Codex_SourceCode01_Runtime
+//! OpenAI-Codex_main_rules
 
 #[path = "v3_library.rs"]
 mod v3_library;
@@ -187,8 +188,8 @@ fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExitChanges { None, Workspace, Visual, Both }
 
-fn exit_changes(workspace: bool, visual: bool) -> ExitChanges {
-    match (workspace, visual) {
+fn exit_changes(workspace: bool, visual: bool, evaluation: bool) -> ExitChanges {
+    match (workspace || evaluation, visual) {
         (false, false) => ExitChanges::None,
         (true, false) => ExitChanges::Workspace,
         (false, true) => ExitChanges::Visual,
@@ -1189,22 +1190,42 @@ impl Shell {
         desk.set_prompt(tr(desk.get_lang(), "Discard unsaved changes?", "Discard unsaved changes?",
             "捨棄未儲存的變更？", "捨棄未儲存的變更？", "放弃未保存的更改？"));
         let lang = desk.get_lang();
+        let exit_evaluation_dirty = matches!(op, "exit" | "exit-after-stop-warning")
+            && self.evaluation.has_unsaved();
         let changes = if matches!(op, "exit" | "exit-after-stop-warning") {
-            exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty())
+            exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty(), exit_evaluation_dirty)
         } else { ExitChanges::Workspace };
         desk.set_prompt_detail(match changes {
+            ExitChanges::Both if exit_evaluation_dirty => tr(lang,
+                "Evaluation changes and visual labels are unsaved. Cancel to return to editing, or discard all changes and exit.",
+                "Evaluation changes and visual labels are unsaved. Cancel to return to editing, or discard all changes and exit.",
+                "評估變更及視覺標籤尚未儲存。取消以返回編輯，或捨棄所有變更並退出。",
+                "評估變更及視覺標籤尚未儲存。取消以返回編輯，或捨棄所有變更並退出。",
+                "评估更改和视觉标签尚未保存。取消以返回编辑，或放弃所有更改并退出。"),
+            ExitChanges::Workspace if exit_evaluation_dirty => tr(lang,
+                "Evaluation changes are unsaved. Cancel to return to editing, or discard all changes and exit.",
+                "Evaluation changes are unsaved. Cancel to return to editing, or discard all changes and exit.",
+                "評估變更尚未儲存。取消以返回編輯，或捨棄所有變更並退出。",
+                "評估變更尚未儲存。取消以返回編輯，或捨棄所有變更並退出。",
+                "评估更改尚未保存。取消以返回编辑，或放弃所有更改并退出。"),
             ExitChanges::Visual => tr(lang,
-                "Visual labels have unsaved changes. Cancel to return and export them, or discard them to exit.",
-                "Visual labels have unsaved changes. Cancel to return and export them, or discard them to exit.",
-                "視覺標籤有未儲存的變更。取消以返回匯出，或捨棄變更並結束。",
-                "視覺標籤有未儲存的變更。取消以返回匯出，或捨棄變更並結束。",
-                "视觉标签有未保存的更改。取消以返回导出，或放弃更改并退出。"),
+                "Visual labels have unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "Visual labels have unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "視覺標籤有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "視覺標籤有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "视觉标签有未保存的更改。取消以返回编辑，或放弃所有更改并退出。"),
             ExitChanges::Both => tr(lang,
-                "The learning workspace and visual labels have unsaved changes. Cancel to save or export them, or discard changes to exit.",
-                "The learning workspace and visual labels have unsaved changes. Cancel to save or export them, or discard changes to exit.",
-                "學習工作區及視覺標籤有未儲存的變更。取消以儲存或匯出，或捨棄變更並結束。",
-                "學習工作區及視覺標籤有未儲存的變更。取消以儲存或匯出，或捨棄變更並結束。",
-                "学习工作区和视觉标签有未保存的更改。取消以保存或导出，或放弃更改并退出。"),
+                "The learning workspace and visual labels have unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "The learning workspace and visual labels have unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "學習工作區及視覺標籤有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "學習工作區及視覺標籤有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "学习工作区和视觉标签有未保存的更改。取消以返回编辑，或放弃所有更改并退出。"),
+            ExitChanges::Workspace if matches!(op, "exit" | "exit-after-stop-warning") => tr(lang,
+                "The learning workspace has unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "The learning workspace has unsaved changes. Cancel to return to editing, or discard all changes and exit.",
+                "學習工作區有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "學習工作區有未儲存的變更。取消以返回編輯，或捨棄所有變更並退出。",
+                "学习工作区有未保存的更改。取消以返回编辑，或放弃所有更改并退出。"),
             _ => tr(lang,
                 "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
                 "The learning workspace has an unsaved editor draft or database record. Discard changes to continue, or cancel to keep editing.",
@@ -1350,7 +1371,7 @@ impl Shell {
                         // Unsaved data still requires its own confirmation.
                         let desk = ui.global::<Desk>();
                         if exit_confirmation_needed(exit_changes(desk.get_dirty() || desk.get_record_dirty(),
-                            desk.get_visual_dirty()), false)
+                            desk.get_visual_dirty(), self.evaluation.has_unsaved()), false)
                         {
                             self.confirm(ui, "exit-after-stop-warning", "");
                         } else {
@@ -1456,7 +1477,7 @@ impl Shell {
             }
             if !self.smoke { self.monitor.cancel_direction(ui); }
             let workspace_dirty = desk.get_dirty() || desk.get_record_dirty();
-            let changes = exit_changes(workspace_dirty, desk.get_visual_dirty());
+            let changes = exit_changes(workspace_dirty, desk.get_visual_dirty(), self.evaluation.has_unsaved());
             if exit_confirmation_needed(changes, confirmed) {
                 self.confirm(ui, if op == "exit-after-stop-warning" { op } else { "exit" }, "");
                 return;
@@ -2401,7 +2422,7 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 }
                 // An answer to a previous prompt must never confirm a new exit prompt.
                 actions.borrow_mut().retain(|(op, _)| op != "confirm");
-                let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty());
+                let changes = exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty(), shell.evaluation.has_unsaved());
                 if exit_confirmation_needed(changes, false) {
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
@@ -2617,10 +2638,21 @@ mod tests {
             (false, true, ExitChanges::Visual),
             (true, true, ExitChanges::Both),
         ] {
-            assert_eq!(exit_changes(workspace, visual), changes);
+            assert_eq!(exit_changes(workspace, visual, false), changes);
             assert_eq!(exit_confirmation_needed(changes, false), workspace || visual);
             assert!(!exit_confirmation_needed(changes, true));
         }
+    }
+
+    #[test]
+    fn exit_confirmation_includes_evaluation_drafts_without_a_dirty_workspace() {
+        let evaluation = exit_changes(false, false, true);
+        assert_eq!(evaluation, ExitChanges::Workspace);
+        assert!(exit_confirmation_needed(evaluation, false));
+        assert!(!exit_confirmation_needed(evaluation, true));
+        let both = exit_changes(false, true, true);
+        assert_eq!(both, ExitChanges::Both);
+        assert!(exit_confirmation_needed(both, false));
     }
 
     #[test]

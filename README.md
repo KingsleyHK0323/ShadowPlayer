@@ -111,6 +111,8 @@ The game library can describe installed games, windows, links and custom sources
 
 The local evaluation workspace includes manual sample entry, training and evaluation without an additional AI provider. Review the selected game and source before using samples. Manual observations and scores do not establish independent acceptance. Settings and data management provide separate review steps for local copies and recovery. Keep backups of original data. <!-- OpenAI-Codex_GitHub01 -->
 
+If any game has unsaved evaluation changes, ShadowPlayer prompts you before exiting and lets you choose **Cancel** to return without automatically saving those changes to disk. <!-- OpenAI-Codex_main_catalog -->
+
 Compact and overlay windows receive state from the main window and send commands back for handling. A stop generation can revoke active work across same-user instances. A notification cannot grant permission or resume work. Platform behavior, physical input and real-game acceptance remain unverified. The established display-language baseline is English (US and UK), Traditional Chinese (Hong Kong and Taiwan), and Simplified Chinese. Japanese and Korean translations remain in progress. <!-- OpenAI-Codex_GitHub01 -->
 
 Edit optional Home cards on Home. Settings handles the other preferences. After consent, the optional ten-lesson guide can be skipped or reopened. Its diagnostic preview includes only the selected categories of fixed local status information and sends nothing. <!-- OpenAI-Codex_GitHub01 -->

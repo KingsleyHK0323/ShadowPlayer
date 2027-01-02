@@ -4,6 +4,7 @@
 
 - Add manual game and source entries with separate capture, learning and control reviews. Allow multiple sources per game and clear the active grant when the selection changes.
 - Add local manual sample entry and evaluation without an additional AI provider. Keep manual observations distinct from independent acceptance.
+- Warn before exiting if any game has unsaved evaluation changes and let users cancel to return to the app without an automatic save. <!-- OpenAI-Codex_main_catalog -->
 - Add settings and local data review controls, companion windows that route commands through the main window, and same-user stop generation checks. A stop notification cannot grant permission or resume work.
 - Retain the five established display-language variants. Japanese and Korean translations remain in progress. Platform and real-game acceptance remain unverified. <!-- OpenAI-Codex_GitHub01 -->
 - Route Home card editing through Home and other preferences through Settings. Add the optional ten-lesson guide and a local, category-based diagnostic preview after consent.
