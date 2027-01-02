@@ -1,5 +1,6 @@
 // Preserve the active language only in published page links.
 // Signature: OpenAI-Codex; OpenAI-Codex_SBOM45; OpenAI-Codex_WebDelivery
+// OpenAI-Codex_Website03: Preserve language when entering the dual preview.
 const publicPages = new Set([
   "api-docs.html",
   "app-ui/ai-assist.html",
@@ -7,6 +8,7 @@ const publicPages = new Set([
   "app-ui/index.html",
   "app-ui/learning-data.html",
   "app-ui/monitor.html",
+  "app-ui/preview/index.html",
   "app-ui/teach.html",
   "architecture.html",
   "features/configure-ai.html",
@@ -46,8 +48,10 @@ export function localizedInternalHref(href, { base, root, locale, queryKey = "la
     || target.origin !== siteRoot.origin || !siteRoot.pathname.endsWith("/")
     || !target.pathname.startsWith(siteRoot.pathname)) return null;
   const page = target.pathname.slice(siteRoot.pathname.length);
-  if (page !== "" && page !== "app-ui/" && !publicPages.has(page)) return null;
-  if (locale === "en") target.searchParams.delete(queryKey);
+  if (page !== "" && page !== "app-ui/" && page !== "app-ui/preview/" && !publicPages.has(page)) return null;
+  // The preview falls back to the browser language without an explicit query.
+  const preview = page === "app-ui/preview/" || page === "app-ui/preview/index.html";
+  if (locale === "en" && !preview) target.searchParams.delete(queryKey);
   else target.searchParams.set(queryKey, locale);
   return target.pathname + target.search + target.hash;
 }

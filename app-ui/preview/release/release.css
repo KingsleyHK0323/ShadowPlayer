@@ -1,0 +1,65 @@
+/* OpenAI-Codex_Website02. Snapshot 1.1.1 offline illustration.
+   Tokens follow the approved V3.3 review palette. Dark is the native reference.
+   Source: Windows 480c014071d300a2af8c08b9b39ba3de62262803,
+   Linux 7c5903dc9f9cbd2a765df3c583ec6f365c2d99bd.
+   src/rust/desktop/ui/main.slint:33-66,226-256,455,550-554,581-600.
+   This is an accessible web approximation, not native rendering. */
+:root{color-scheme:dark;--bg:#0b0f14;--panel:#161d26;--raised:#1d2632;--rail:#10151c;--line:#303e4b;--text:#f2f5f8;--muted:#a2afbe;--accent:#93f1f7;--accent-hover:#b4f7fa;--ink:#0b0f14;--hover:#253644;--danger:#ff9b91;--warn:#ffce8d;--radius:12px}
+:root[data-theme="light"]{color-scheme:light;--bg:#f5f7fa;--panel:#fff;--raised:#f0f3f7;--rail:#fff;--line:#cad6df;--text:#151a21;--muted:#526174;--accent:#006b75;--accent-hover:#00545e;--ink:#fff;--hover:#dce8ee;--danger:#a82b24;--warn:#795000}
+*{box-sizing:border-box}
+html{font-size:100%}
+body{margin:0;background:var(--bg);color:var(--text);font: .9375rem/1.55 system-ui,"Microsoft JhengHei UI",sans-serif}
+button,select,input{font:inherit;color:inherit}
+button,select,input[type="number"]{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:8px 12px;min-height:42px;max-width:100%}
+button{cursor:pointer;line-height:1.35}
+
+button:disabled{opacity:.58;cursor:not-allowed}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,main:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.skip{position:absolute;left:8px;top:-100px;background:var(--panel);color:var(--text);padding:8px;z-index:3}
+.skip:focus{top:8px}
+.toolbar,.identity,.toolbar-actions,.actions,.statusbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.toolbar{justify-content:space-between;padding:10px clamp(12px,2vw,26px);background:var(--rail);border-bottom:1px solid var(--line)}
+.identity{gap:10px;flex-wrap:nowrap}.mark{width:40px;height:40px;flex:none;object-fit:contain}
+.identity strong,.version{display:block}.identity strong{font-size:1.2rem;letter-spacing:-.045em}
+.version,.muted,.small{color:var(--muted)}.version,.small{font-size:.8rem}
+.notice{padding:7px clamp(12px,2vw,26px);background:var(--raised);color:var(--accent);font-size:.85rem;border-bottom:1px solid var(--line)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--accent);margin-right:4px}
+.app-shell{display:grid;grid-template-columns:196px minmax(0,1fr);min-height:60vh}
+nav{background:var(--rail);border-right:1px solid var(--line);padding:10px;display:flex;flex-direction:column;gap:4px;align-self:start;width:100%}
+nav[hidden]{display:none}nav button{display:flex;align-items:center;gap:9px;text-align:left;border-color:transparent;background:transparent;color:var(--muted)}
+nav button[aria-current="page"]{background:var(--hover);border-color:var(--line);color:var(--accent);font-weight:700}
+nav svg,.symbol{width:19px;height:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+main{min-width:0;padding:clamp(14px,2.5vw,34px);max-width:1500px;width:100%}
+.app-shell.gated{grid-template-columns:1fr}.gated main{max-width:780px;margin:auto}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(1.65rem,2.5vw,2.25rem);line-height:1.23;letter-spacing:-.04em}h2{font-size:1.3rem;line-height:1.35}h3{font-size:1rem}
+.view,.stack{display:grid;gap:14px;min-width:0}.stack{gap:9px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:clamp(12px,2vw,20px);display:grid;gap:10px;min-width:0}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.split{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(190px,1fr);gap:12px}
+.eyebrow{font-size:.73rem;letter-spacing:.1em;font-weight:700;color:var(--accent)}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--ink);font-weight:700}
+
+.danger{border-color:var(--danger);color:var(--danger);font-weight:700}
+.chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);border-radius:20px;padding:3px 9px;color:var(--muted);font-size:.8rem;width:fit-content}
+.warning{color:var(--warn)}.error{color:var(--danger)}
+label{display:block}input[type="checkbox"]{width:19px;height:19px;vertical-align:middle;accent-color:var(--accent)}
+input[type="number"]{width:100px}select{max-width:100%}
+fieldset{margin:0;padding:0;border:0;min-width:0}legend{font-weight:700;margin-bottom:8px}
+.choice[aria-pressed="true"]{border-color:var(--accent);color:var(--accent);background:var(--hover)}
+.board{background:#101923;border:1px solid #405363;border-radius:10px;overflow:hidden;min-width:0}
+.board svg{display:block;width:100%;height:auto;max-height:240px}
+.progress{height:7px;border-radius:6px;background:var(--line);overflow:hidden}
+.progress i{height:100%;display:block;background:var(--accent)}
+.statusbar{justify-content:space-between;background:var(--rail);border-top:1px solid var(--line);padding:8px 14px;color:var(--muted);font-size:.8rem}
+.review{border:1px solid var(--line);border-left:3px solid var(--accent);padding:12px;border-radius:6px;display:grid;gap:9px;background:var(--raised)}
+code{overflow-wrap:anywhere;font-size:.86em}
+@media(max-width:899px){.app-shell{grid-template-columns:1fr}nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-right:0;border-bottom:1px solid var(--line)}nav button{justify-content:center}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:1fr}}
+@media(max-width:560px){nav{grid-template-columns:repeat(2,minmax(0,1fr));padding:6px;gap:2px}nav button{min-height:38px;padding:5px}.grid{grid-template-columns:1fr}.toolbar{padding:8px 10px}.toolbar-actions{gap:5px}.toolbar button{padding:6px 8px;min-height:36px}.notice-detail{display:block}main{padding:10px}.card{padding:12px}.mark{width:32px;height:32px}}
+@media(hover:hover) and (pointer:fine){
+  button:hover:not(:disabled){background:var(--hover);border-color:var(--muted)}
+  .primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover);color:var(--ink)}
+  nav button[aria-current="page"]:hover,.choice[aria-pressed="true"]:hover{color:var(--accent);border-color:var(--accent)}
+}
+/* Routine controls use immediate feedback, including keyboard and theme changes. */
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(forced-colors:active){button[aria-current="page"],.choice[aria-pressed="true"]{border:2px solid Highlight}}

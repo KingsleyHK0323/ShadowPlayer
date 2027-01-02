@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Replace native form submission dependencies in the design preview with explicit sandbox-compatible confirmations. Preserve required-field validation, keyboard activation and studio context invalidation. Add static contract checks and document the embedded and standalone browser retest, including contrast, settings focus and scrolling. Browser acceptance remains pending. <!-- OpenAI-Codex_Website01 -->
+
+
+
+- Add an unreleased local review candidate for Release Preview and Design Preview, with language selection, isolated in-memory examples, fixed readiness notices and frame reset. Document the static contract check and pending browser and Pages integration review. <!-- OpenAI-Codex_Website03 -->
+
 - Update the homepage and guides to Snapshot 1.1.1, including localized upgrade and backup guidance. Preserve the historical 1.1.0 limitations. <!-- OpenAI-Codex_Sync111_Web01 -->
 
 - Document Snapshot Version 1.1.1 Windows and Linux downloads, the Windows upgrade and backup reminder, and the six-file verification rules. Retain the separate new-installation guidance for Snapshot 1.1.0. <!-- OpenAI-Codex_Sync111_Web01 -->
