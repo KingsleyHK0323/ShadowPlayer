@@ -380,6 +380,10 @@ function designFixture() {
     showModal() { this.open = true; }
     close() { this.open = false; }
   }
+  // The shared form guard checks every change, including selects outside forms.
+  class HTMLFormElement extends Element {}
+  class HTMLInputElement extends Element {}
+  class HTMLSelectElement extends Element {}
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, new Element());
     return nodes.get(id);
@@ -394,7 +398,8 @@ function designFixture() {
   };
   const window = {matchMedia: () => ({matches: false})};
   const sandbox = vm.createContext({
-    document, window, Element, HTMLSelectElement: Element, location: {href: "about:srcdoc"},
+    document, window, Element, HTMLFormElement, HTMLInputElement, HTMLSelectElement,
+    location: {href: "about:srcdoc"},
     clearTimeout() {}, setTimeout() {}
   });
   for (const name of ["shell", "player", "settings", "studio", "options", "safety"]) {
@@ -419,7 +424,7 @@ function designFixture() {
   const safetyClick = safety => emit("click", {safety});
   const studioClick = (studio, studioKey = "") => emit("click", {studio, studioKey});
   const pref = (prefAction, prefKey) => emit("click", {prefAction, prefKey});
-  const change = (dataset, value) => emit("change", dataset, {target: Object.assign(new Element(dataset), {value})});
+  const change = (dataset, value) => emit("change", dataset, {target: Object.assign(new HTMLSelectElement(dataset), {value})});
   const key = (key, extra = {}) => emit("keydown", {safety: "unlock"}, {altKey: true, shiftKey: true, key, ...extra});
   const rule = (scope, action, operation) => {
     change({policy: "scope"}, scope);
