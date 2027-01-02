@@ -1,5 +1,6 @@
 //! Local, same-user stop notifications and exclusive input ownership.
 //! OpenAI-Codex_SourceCode01
+//! OpenAI-Codex_main_rules
 //!
 //! A notification only revokes work. It never grants control or unlocks a peer.
 //! All failures must be treated as a refusal to acquire or continue input.
@@ -297,15 +298,13 @@ mod platform {
         fn GetDriveTypeW(root: *const u16) -> u32;
         fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
         fn GetLastError() -> u32;
-        fn GetFileInformationByHandle(handle: RawHandle, info: *mut u32) -> i32;
         fn GetFinalPathNameByHandleW(handle: RawHandle, path: *mut u16, size: u32, flags: u32) -> u32;
     }
 
     pub(super) fn same_file(a: &File, b: &File) -> bool {
-        let (mut x, mut y) = ([0u32; 13], [0u32; 13]);
-        unsafe { GetFileInformationByHandle(a.as_raw_handle(), x.as_mut_ptr()) != 0
-            && GetFileInformationByHandle(b.as_raw_handle(), y.as_mut_ptr()) != 0
-            && x[7] == y[7] && x[11] == y[11] && x[12] == y[12] }
+        let (Ok(x), Ok(y)) = (crate::windows_file_info::file_information(a),
+            crate::windows_file_info::file_information(b)) else { return false };
+        x.file_index() != 0 && x.volume_serial == y.volume_serial && x.file_index() == y.file_index()
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -365,9 +364,8 @@ mod platform {
         if meta.file_attributes() & 0x400 != 0 || meta.is_dir() != directory || (!directory && !meta.is_file()) {
             return Err(RuntimeError::Unavailable);
         }
-        let mut info = [0u32; 13];
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0
-            || (!directory && info[10] != 1) { return Err(RuntimeError::Unavailable); }
+        let info = crate::windows_file_info::file_information(file).map_err(|_| RuntimeError::Unavailable)?;
+        if !directory && info.number_of_links != 1 { return Err(RuntimeError::Unavailable); }
         let user = user()?;
         let sid = user[0] as Ptr;
         let (mut owner, mut acl, mut descriptor) =
@@ -419,7 +417,7 @@ mod platform {
         true
     }
 
-    fn create_private(path: &Path) -> Result<(), RuntimeError> {
+    pub(super) fn create_private(path: &Path) -> Result<(), RuntimeError> {
         let user = user()?;
         let mut text = std::ptr::null_mut();
         if unsafe { ConvertSidToStringSidW(user[0] as Ptr, &mut text) } == 0 || text.is_null() {
@@ -496,6 +494,71 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::{record_count, RuntimeError, RECORD};
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn independent_handles_revoke_and_release_exclusive_input() {
+        use super::{platform, InputLease, RuntimeBus};
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TestDirectory(PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                // Remove only files created by this test, after all handles have closed.
+                let dir = self.0.join("private");
+                let _ = fs::remove_file(dir.join("stop-records"));
+                let _ = fs::remove_file(dir.join("input-owner"));
+                let _ = fs::remove_dir(dir);
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        #[cfg(windows)]
+        let base = std::env::temp_dir();
+        // tmpfs is an explicitly supported local filesystem even on overlay-based CI hosts.
+        #[cfg(target_os = "linux")]
+        let base = PathBuf::from("/dev/shm");
+        let path = base.join(format!("shadowplayer-runtime-test-{}-{nonce}", std::process::id()));
+        #[cfg(windows)]
+        fs::create_dir(&path).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        }
+        let directory = TestDirectory(path);
+        let private = directory.0.join("private");
+        #[cfg(windows)]
+        platform::create_private(&private).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        }
+        let first = RuntimeBus {
+            signal: Arc::new(platform::open_file(&private, "stop-records").unwrap()),
+            directory: private.clone(),
+        };
+        let peer = RuntimeBus {
+            signal: Arc::new(platform::open_file(&private, "stop-records").unwrap()),
+            directory: private,
+        };
+        let lease: InputLease = first.try_acquire_input().unwrap();
+        let retained = lease.clone();
+        assert!(lease.is_current(&peer).unwrap());
+        assert!(matches!(peer.try_acquire_input(), Err(RuntimeError::Busy)));
+        assert_eq!(peer.request_stop().unwrap(), 1);
+        assert!(!lease.is_current(&peer).unwrap());
+        drop(lease);
+        assert!(matches!(peer.try_acquire_input(), Err(RuntimeError::Busy)));
+        drop(retained);
+        let next = peer.try_acquire_input().unwrap();
+        assert!(next.is_current(&first).unwrap());
+    }
 
     #[test]
     fn records_are_complete_and_canonical() {

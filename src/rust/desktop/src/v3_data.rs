@@ -1,4 +1,5 @@
 //! Local, explicitly managed data copies. OpenAI-Codex_SourceCode05
+//! OpenAI-Codex_main_rules
 //! No operation deletes or overwrites an existing file.
 
 use super::v3_library::{local_file, new_id, open_regular, valid_id};
@@ -204,9 +205,14 @@ fn create_root(parent: &Path) -> Result<PathBuf, &'static str> {
     let parent = local_file(parent.to_str().ok_or("path")?).ok_or("path")?;
     if !parent.is_dir() { return Err("path") }
     let root = parent.join(format!("ShadowPlayer-Data-{}", new_id().ok_or("random")?));
-    let mut builder = fs::DirBuilder::new();
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
     builder.create(&root).map_err(|_| "write")?;
     Ok(root)
 }

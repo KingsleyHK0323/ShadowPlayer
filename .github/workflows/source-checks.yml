@@ -1,4 +1,5 @@
 # Authored by: OpenAI-Codex
+# Modified by: OpenAI-Codex_main_catalog
 name: Source repository checks
 
 on:
@@ -90,6 +91,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $sha = (& git rev-parse --verify HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$' -or $sha -cne $env:GITHUB_SHA) { throw 'PR checkout SHA mismatch.' }
+          Write-Output "Desktop checkout and build commit $sha"
           $installed = & rustup toolchain list
           if ($LASTEXITCODE -ne 0 -or -not ($installed -match '^stable-')) { throw 'Preinstalled stable Rust is required.' }
           $version = & rustc --version
@@ -130,7 +134,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libxcb1 libxcb-res0
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libxcb1 libxcb-res0 \
+            xvfb xauth libxkbcommon-x11-0 fonts-noto-cjk
           pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
       - name: Fetch locked desktop dependencies
         working-directory: src/rust/desktop
@@ -148,3 +153,114 @@ jobs:
         if: ${{ runner.os == 'Linux' }}
         shell: bash
         run: python3 -B -m unittest discover -s .github/sync -p test_preview_pages.py -v
+
+      - name: Build the debug desktop and compile both QA examples without running them
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo build --locked --offline --bin shadowplayer-desktop --example first_journey --example video_decode_qa
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop or example compilation failed.' }
+
+      - name: Verify desktop identity and synthetic startup at 100% and 150%
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/shadowplayer-desktop'
+          if ($IsWindows) { $binary += '.exe' }
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Debug desktop binary missing.' }
+
+          function Invoke-DesktopProbe([string]$Mode, [string]$Scale) {
+            $selfCheck = $Mode -ceq '--self-check'
+            $start = [System.Diagnostics.ProcessStartInfo]::new()
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $selfCheck
+            $start.FileName = $binary
+            $null = $start.Environment.Remove('SLINT_SCALE_FACTOR')
+            if (-not $selfCheck) {
+              $start.Environment['SLINT_SCALE_FACTOR'] = $Scale
+              if ($IsLinux) {
+                $start.FileName = '/usr/bin/xvfb-run'
+                foreach ($item in @('-a', '-s', '-screen 0 2560x1600x24 -nolisten tcp', $binary)) {
+                  $start.ArgumentList.Add($item)
+                }
+              }
+            }
+            $start.ArgumentList.Add($Mode)
+            Write-Output "Synthetic desktop check $Mode at scale $Scale"
+            $process = [System.Diagnostics.Process]::Start($start)
+            try {
+              if ($selfCheck) { $stdout = $process.StandardOutput.ReadToEndAsync() }
+              if (-not $process.WaitForExit(90000)) {
+                $process.Kill($true)
+                $null = $process.WaitForExit(5000)
+                throw "Desktop $Mode timed out at scale $Scale."
+              }
+              if ($process.ExitCode -ne 0) { throw "Desktop $Mode failed at scale $Scale." }
+              if ($selfCheck) {
+                $expected = '{"schema":1,"app":"ShadowPlayer","commit":"' + $env:GITHUB_SHA + '","languages":5,"notice":true,"workspace":true}'
+                if (-not $stdout.Wait(5000) -or $stdout.Result.Trim() -cne $expected) { throw 'Desktop identity or self-check mismatch.' }
+                Write-Output $expected
+              }
+            } finally { $process.Dispose() }
+          }
+          Invoke-DesktopProbe '--self-check' 'default'
+          foreach ($scale in @('1', '1.5')) { Invoke-DesktopProbe '--smoke-test' $scale }
+
+  pages-pr:
+    name: Static Pages package (${{ matrix.website }})
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'Source_Code' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only this source PR also requires the reviewed Website PR #4 snapshot.
+        website: >-
+          ${{ fromJSON(github.event.pull_request.number == 3 &&
+          github.head_ref == 'review/v3-source-code-20270102' &&
+          '["Website","review/v3-website-20270102"]' || '["Website"]') }}
+    steps:
+      - name: Check out the exact source PR head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out Website as data only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/${{ matrix.website }}
+          path: site
+          # The sitemap uses the most recent Git modification date for each page.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check the static package in an isolated temporary directory
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          SITE_BRANCH: ${{ matrix.website }}
+          PAIRED_SITE_SHA: b7010621769f238275744432a36a7dbb351af4ef
+          GIT_NO_LAZY_FETCH: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          for root in source site; do
+            [[ -d "$root" && ! -L "$root" ]]
+            link="$(find "$root" -path "$root/.git" -prune -o -type l -print -quit)"
+            [[ -z "$link" ]] || { echo 'Linked checkout content is not allowed.' >&2; exit 1; }
+          done
+          python3 -EsB source/.github/sync/check_pages_pr.py | tee -a "$GITHUB_STEP_SUMMARY"

@@ -9,6 +9,7 @@
 //! OpenAI-Codex_windows_journey_audit
 //! OpenAI-Codex_StudioJourneyR
 //! OpenAI-Codex_SourceCode03
+//! OpenAI-Codex_main_rules
 //! OpenAI-Codex_FirstExportAO
 //! OpenAI-Codex_ZipJourneyAI
 //! OpenAI-Codex_editor_wire_v
@@ -30,6 +31,9 @@ mod profile;
 mod shell;
 #[path = "../src/worker.rs"]
 mod worker;
+#[cfg(windows)]
+#[path = "../src/windows_file_info.rs"]
+mod windows_file_info;
 #[path = "../src/video_features.rs"]
 mod video_features;
 #[path = "../src/video_decoder.rs"]

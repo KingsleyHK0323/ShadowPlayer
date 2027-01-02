@@ -14,6 +14,10 @@
 
 - Keep local stop latched when cross-instance notification fails and require an explicit retry before unlocking. Reject stale direction replies and scope evaluation evidence to the selected source. Load saved preferences on request, preserve unreadable revisions and original store files when copying, and retain uncertain import records for review. Define hosted Windows and Ubuntu desktop checks and a Linux preview contract check for same-repository PRs. <!-- OpenAI-Codex_GitHub01 -->
 
+- Use a single Windows file-information handle binding, deduplicate test annotations and update Slint scroll aliases. <!-- OpenAI-Codex_main_notes -->
+- Define synthetic smoke coverage for 11 pages and stop/unlock without automatic resumption. Retain the five-language baseline.
+- Define a read-only static Pages package check for same-repository PRs, using the current or explicitly paired website. No release data generation, publishing, hardware or real-game acceptance is covered.
+
 ## Unreleased — Windows installer preflight for issue #2
 
 - Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.

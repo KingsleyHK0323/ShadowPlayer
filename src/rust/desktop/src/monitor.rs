@@ -11,6 +11,7 @@
 //! OpenAI-Codex_RateTruthW
 //! OpenAI-Codex_MonitorScopeAP
 //! OpenAI-Codex_SourceCode04
+//! OpenAI-Codex_main_regression
 
 use crate::cadence::{Cadence, Due, Rates, Stats};
 use crate::messages::tr;
@@ -1909,6 +1910,21 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_translation_does_not_reclassify_status_or_user_digits() {
+        for message in [MonitorText::ReadRefused, MonitorText::Taught, MonitorText::SingleExpired] {
+            for text in message.words() {
+                assert_eq!(MonitorText::from_reading(text), Some(message));
+            }
+        }
+        for status in [MonitorText::Ready, MonitorText::Stopped, MonitorText::FocusLost] {
+            for text in status.words() {
+                assert_eq!(MonitorText::from_reading(text), None);
+            }
+        }
+        assert_eq!(MonitorText::from_reading("0017"), None);
+    }
 
     #[test]
     fn receipt_context_rejects_game_source_changes_and_emergency() {

@@ -2,6 +2,7 @@
 //! OpenAI-Codex_native111_shell
 //! OpenAI-Codex_native111_rgb_cross
 //! OpenAI-Codex_EditorWire36
+//! OpenAI-Codex_main_rules
 
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -16,6 +17,8 @@ mod profile;
 #[cfg(test)]
 mod rgb_interop;
 mod shell;
+#[cfg(windows)]
+mod windows_file_info;
 mod worker;
 mod workspace;
 mod workspace_pages;

@@ -1,4 +1,5 @@
 // OpenAI-Codex_RestorePanelY
+// OpenAI-Codex_main_regression
 // OpenAI-Codex_KnowledgeUI53
 // OpenAI-Codex_EditorFocusAC
 // OpenAI-Codex_KnowledgeLocaleAI
@@ -307,9 +308,9 @@ export component GameKnowledge inherits Rectangle {
         property <bool> game-form-visible: root.game-form;
         // Reset only on entry. Later focus and scrolling remain available to the user.
         changed game-form-visible => {
-            if (self.game-form-visible) { self.viewport-y = 0px; }
+            if (self.game-form-visible) { self.content-y = 0px; }
         }
-        init => { if (self.game-form-visible) { self.viewport-y = 0px; } }
+        init => { if (self.game-form-visible) { self.content-y = 0px; } }
         VerticalLayout {
             width: max(0px, root.width - 32px);
             // The ScrollView measures the content independently of its visible height.

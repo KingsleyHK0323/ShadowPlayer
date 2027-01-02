@@ -1,6 +1,7 @@
 //! In-memory pages over a single, unmodified-until-edited workspace draft.
 //! Page boundaries are byte offsets into UTF-8. Navigation never saves a draft.
 //! OpenAI-Codex_EditorPages36
+//! OpenAI-Codex_main_regression
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -365,6 +366,7 @@ mod tests {
         assert_eq!(pages.draft(), input);
         assert!(!pages.can_undo());
         assert!(matches!(pages.undo(&restored), Err(PageError::NoUndo)));
+        assert_eq!(pages.into_draft(), input);
     }
 
     #[test]

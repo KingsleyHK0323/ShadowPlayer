@@ -1,4 +1,5 @@
 // OpenAI-Codex_VS_Designer01
+// OpenAI-Codex_main_regression
 // OpenAI-Codex_BindingSurfaceAF
 // OpenAI-Codex_VideoFocusAX
 // The host owns tab selection and all review decisions. Editable values live in Studio.
@@ -320,10 +321,10 @@ export component StudioPanel inherits Rectangle {
 
     // OpenAI-Codex_MigrationFitAQ: Reveal focused controls inside the migration viewport.
     function reveal-migration(top: length, extent: length) {
-        if (top + migration-scroll.viewport-y < 0px) {
-            migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 4px - top));
-        } else if (top + extent + migration-scroll.viewport-y > migration-scroll.height) {
-            migration-scroll.viewport-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - top - extent - 4px));
+        if (top + migration-scroll.content-y < 0px) {
+            migration-scroll.content-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, 4px - top));
+        } else if (top + extent + migration-scroll.content-y > migration-scroll.height) {
+            migration-scroll.content-y = max(min(0px, migration-scroll.height - migration-scroll.content-height), min(0px, migration-scroll.height - top - extent - 4px));
         }
     }
 
@@ -589,10 +590,10 @@ export component StudioPanel inherits Rectangle {
                             accessible-label: Desk.tx("Existing v2/v3 source path", "Existing v2/v3 source path", "現有 v2/v3 來源路徑", "現有 v2/v3 來源路徑", "现有 v2/v3 来源路径");
                             changed has-focus => {
                                 if (self.has-focus && root.compact-tool) {
-                                    if (self.y + records-scroll.viewport-y < 0px) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    if (self.y + records-scroll.content-y < 0px) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.content-y > records-scroll.height) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
                                     }
                                 }
                             }
@@ -605,10 +606,10 @@ export component StudioPanel inherits Rectangle {
                             accessible-label: Desk.tx("New JSONL path (optional)", "New JSONL path (optional)", "新 JSONL 路徑（選填）", "新 JSONL 路徑（選填）", "新 JSONL 路径（选填）");
                             changed has-focus => {
                                 if (self.has-focus && root.compact-tool) {
-                                    if (self.y + records-scroll.viewport-y < 0px) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    if (self.y + records-scroll.content-y < 0px) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.content-y > records-scroll.height) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
                                     }
                                 }
                             }
@@ -619,10 +620,10 @@ export component StudioPanel inherits Rectangle {
                             enabled: root.can-migrate && Studio.r-source != "";
                             changed keyboard-focused => {
                                 if (self.keyboard-focused && root.compact-tool) {
-                                    if (self.y + records-scroll.viewport-y < 0px) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    if (self.y + records-scroll.content-y < 0px) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.content-y > records-scroll.height) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
                                     }
                                 }
                             }
@@ -640,10 +641,10 @@ export component StudioPanel inherits Rectangle {
                         if root.records-detail-visible : DeskButton {
                             changed keyboard-focused => {
                                 if (self.keyboard-focused && root.compact-tool) {
-                                    if (self.y + records-scroll.viewport-y < 0px) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
-                                    } else if (self.y + self.height + records-scroll.viewport-y > records-scroll.height) {
-                                        records-scroll.viewport-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
+                                    if (self.y + records-scroll.content-y < 0px) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, 24px - self.y));
+                                    } else if (self.y + self.height + records-scroll.content-y > records-scroll.height) {
+                                        records-scroll.content-y = max(min(0px, records-scroll.height - records-scroll.content-height), min(0px, records-scroll.height - self.y - self.height - 4px));
                                     }
                                 }
                             }
@@ -851,9 +852,9 @@ export component StudioPanel inherits Rectangle {
                     // OpenAI-Codex_ShortStudioAM: Scroll review details without moving focus.
                     if (root.short-files && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
                         if (event.text == Key.UpArrow) {
-                            records-review-scroll.viewport-y = min(0px, records-review-scroll.viewport-y + 32px);
+                            records-review-scroll.content-y = min(0px, records-review-scroll.content-y + 32px);
                         } else {
-                            records-review-scroll.viewport-y = max(min(0px, records-review-scroll.height - records-review-scroll.content-height), records-review-scroll.viewport-y - 32px);
+                            records-review-scroll.content-y = max(min(0px, records-review-scroll.height - records-review-scroll.content-height), records-review-scroll.content-y - 32px);
                         }
                         return accept;
                     }
@@ -939,9 +940,9 @@ export component StudioPanel inherits Rectangle {
                     // OpenAI-Codex_ShortStudioAM: Scroll review details without moving focus.
                     if (root.short-files && (event.text == Key.UpArrow || event.text == Key.DownArrow)) {
                         if (event.text == Key.UpArrow) {
-                            migration-review-scroll.viewport-y = min(0px, migration-review-scroll.viewport-y + 32px);
+                            migration-review-scroll.content-y = min(0px, migration-review-scroll.content-y + 32px);
                         } else {
-                            migration-review-scroll.viewport-y = max(min(0px, migration-review-scroll.height - migration-review-scroll.content-height), migration-review-scroll.viewport-y - 32px);
+                            migration-review-scroll.content-y = max(min(0px, migration-review-scroll.height - migration-review-scroll.content-height), migration-review-scroll.content-y - 32px);
                         }
                         return accept;
                     }

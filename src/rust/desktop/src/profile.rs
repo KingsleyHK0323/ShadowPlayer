@@ -4,6 +4,7 @@
 //! OpenAI-Codex_ProfileLocale
 //! OpenAI-Codex_LiveStatus
 //! OpenAI-Codex_SizeLanguageAC
+//! OpenAI-Codex_main_rules
 
 use crate::messages::{self, tr};
 use crate::worker::Worker;
@@ -373,18 +374,12 @@ fn directory_identity(path: &std::path::Path) -> Result<Option<(u64, u64)>, ()> 
     {
         use std::ffi::c_void;
         use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
         type Handle = *mut c_void;
-        #[repr(C)]
-        struct FileInfo {
-            attributes: u32, times: [[u32; 2]; 3], volume: u32,
-            size_high: u32, size_low: u32, links: u32, index_high: u32, index_low: u32,
-        }
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn CreateFileW(path: *const u16, access: u32, share: u32, security: Handle,
                 disposition: u32, flags: u32, template: Handle) -> Handle;
-            fn GetFileInformationByHandle(handle: Handle, info: *mut FileInfo) -> i32;
-            fn CloseHandle(handle: Handle) -> i32;
         }
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let null = std::ptr::null_mut();
@@ -394,15 +389,12 @@ fn directory_identity(path: &std::path::Path) -> Result<Option<(u64, u64)>, ()> 
                 Ok(None)
             } else { Err(()) };
         }
-        let mut info = std::mem::MaybeUninit::<FileInfo>::uninit();
-        let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
-        unsafe { CloseHandle(handle); }
-        if ok == 0 { return Err(()); }
-        let info = unsafe { info.assume_init() };
+        // The directory handle is owned by File and closed on every return path.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        let info = crate::windows_file_info::file_information(&file).map_err(|_| ())?;
         if info.attributes & 0x400 != 0 || info.attributes & 0x10 == 0
-            || (info.index_high == 0 && info.index_low == 0) { return Err(()); }
-        return Ok(Some((u64::from(info.volume),
-            (u64::from(info.index_high) << 32) | u64::from(info.index_low))));
+            || info.file_index() == 0 { return Err(()); }
+        return Ok(Some((u64::from(info.volume_serial), info.file_index())));
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     { Err(()) }

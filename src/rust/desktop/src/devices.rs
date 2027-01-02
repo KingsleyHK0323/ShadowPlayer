@@ -8,6 +8,7 @@
 //! OpenAI-Codex_SharedButtonW
 //! OpenAI-Codex_WinInputAQ
 //! OpenAI-Codex_ControllerIdentityBA
+//! OpenAI-Codex_main_regression
 
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1146,6 +1147,15 @@ mod control_map_tests {
         devices.observed_at = None;
         assert_eq!(devices.take_observation_at(started), None);
         assert!(devices.polling_failed_at(1 << 4, started));
+    }
+
+    #[test]
+    fn value_only_input_cannot_bypass_observation_verification() {
+        let mut devices = Devices::default();
+        devices.input = Some((0.5, Instant::now()));
+        assert_eq!(devices.take_input(), None);
+        assert!(devices.polling_failed(1 << 4));
+        assert!(devices.input.is_none());
     }
 
     #[test]

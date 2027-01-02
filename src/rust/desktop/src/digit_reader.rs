@@ -1,5 +1,6 @@
 //! Bounded, explicitly taught fixed-width digit strips for an authorized RGB preview.
 //! OpenAI-Codex_DigitReader
+//! OpenAI-Codex_main_regression
 //!
 //! Rectangles are [x, y, width, height], with half-open right and bottom edges.
 //! Pixels are borrowed only during the call. This module performs no I/O and
@@ -368,6 +369,22 @@ mod tests {
         assert_eq!(reader.read(&rgb, 32, 24, &[], 3), Err("frame"));
         reader.reset();
         assert_eq!(reader.read(&rgb, 32, 24, &[], 4), Err("unknown"));
+    }
+
+    #[test]
+    fn repeated_digits_in_one_frame_do_not_count_as_independent_confirmations() {
+        let mut rgb = image();
+        for row in rgb.chunks_exact_mut(32 * 3) {
+            row.copy_within(..16 * 3, 16 * 3);
+        }
+        let rect = [0, 0, 32, 24];
+        let mut reader = DigitReader::default();
+        reader.teach(&rgb, 32, 24, rect, &[], "00", true, 17).unwrap();
+        assert_eq!(reader.read(&rgb, 32, 24, &[], 18), Err("unknown"));
+        reader.teach(&rgb, 32, 24, rect, &[], "00", true, 19).unwrap();
+        let frames: Vec<_> = reader.samples[0].iter().map(|sample| sample.frame_id).collect();
+        assert_eq!(frames, [17, 19]);
+        assert_eq!(reader.read(&rgb, 32, 24, &[], 20), Ok("00".to_string()));
     }
 
     #[test]

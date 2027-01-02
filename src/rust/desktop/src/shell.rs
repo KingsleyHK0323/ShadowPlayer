@@ -1508,7 +1508,7 @@ impl Shell {
         }
         if op == "page" {
             let Ok(page) = value.parse::<i32>() else { return };
-            let page_limit = if self.smoke { 8 } else { 11 };
+            let page_limit = 11;
             if !(0..page_limit).contains(&page) || page == desk.get_page() {
                 return;
             }
@@ -2458,6 +2458,7 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
             drain_actions(&mut shell, &ui, &actions);
             shell.tick(&ui);
             let desk = ui.global::<Desk>();
+            let was_passed = passed;
             match step {
                 0..=7 => {
                     let page = step.to_string();
@@ -2509,12 +2510,51 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                 27 => {
                     shell.dispatch(&ui, "stop", "");
                     passed &= !shell.practice.snapshot().running;
+                }
+                28..=30 => {
+                    let page = step - 20;
+                    shell.dispatch(&ui, "page", &page.to_string());
+                    passed &= desk.get_page() == page;
+                }
+                31 => {
+                    shell.dispatch(&ui, "page", "3");
+                    shell.dispatch(&ui, "imitate", "");
+                    let view = shell.practice.snapshot();
+                    passed &= view.running && !view.paused;
+                }
+                32 => {
+                    // Smoke mode revokes only the synthetic practice state.
+                    shell.dispatch(&ui, "emergency", "");
+                    let view = shell.practice.snapshot();
+                    passed &= desk.get_emergency() && view.paused;
+                }
+                33 => {
+                    // A resume attempt must be rejected while the stop is latched.
+                    shell.dispatch(&ui, "pause", "");
+                    shell.dispatch(&ui, "imitate", "");
+                    let view = shell.practice.snapshot();
+                    passed &= desk.get_emergency() && view.paused;
+                }
+                34 => {
+                    shell.dispatch(&ui, "unlock-emergency", "");
+                    let view = shell.practice.snapshot();
+                    passed &= !desk.get_emergency() && view.paused;
+                }
+                35 => {
+                    // The intervening tick must not resume the previous task.
+                    let view = shell.practice.snapshot();
+                    passed &= view.paused;
+                    shell.dispatch(&ui, "stop", "");
+                    passed &= !shell.practice.snapshot().running;
                     ok.set(passed);
                     shell.shutdown(&ui);
                     let _ = ui.hide();
                     let _ = slint::quit_event_loop();
                 }
                 _ => {}
+            }
+            if was_passed && !passed {
+                eprintln!("Smoke check failed at step {step}.");
             }
             drain_actions(&mut shell, &ui, &actions);
             step += 1;
