@@ -1,5 +1,6 @@
 /* OpenAI-Codex_VS_Designer_01 */
 /* OpenAI-Codex_Website02. Sandbox-compatible preview confirmation. */
+/* OpenAI-Codex_main_preview_qa. Drop interrupted project loads on revocation. */
 /* Offline Game Sources and player workspace. All records are in-memory examples. */
 (() => {
   "use strict";
@@ -316,8 +317,8 @@
       (pendingSource?.game===sp.gameKey()?pendingSource.item:null);
     bumpSource(current);
     s.result=null;s.sourceStatus="unconfirmed";
-    if(current) pendingSource={...(pendingSource?.game===sp.gameKey()?pendingSource:{}),game:sp.gameKey(),item:current};
-    else pendingSource=null;
+    // Reconfirming a target must not also apply a previously requested snapshot.
+    pendingSource=current?{game:sp.gameKey(),item:current}:null;
   };
   function chooseSource(game,item) {
     const changed=game===sp.gameKey()&&item?.id!==activeSource()?.id;
@@ -332,12 +333,15 @@
     s.sourceStatus="unconfirmed";activeSources.set(game,item.id);pendingSource={game,item};
     sp.render();confirmSource();
   }
-  function confirmSource() {
+  function confirmSource(project=null) {
     if(!pendingSource) return;
     const {game,item}=pendingSource;
-    sp.dialog("重新確認遊戲目標",'<div class="gs-picker">'+sourceSummary(gameName(game),item)+compatibilityNotice(item)+
+    // Only the original load dialog may offer to replace the working samples.
+    pendingSource=project?{game,item,project}:{game,item};
+    const replacement=project?'<p><strong>將載入 '+esc(project.samples)+' 筆示例，取代目前的 '+esc(s.samples)+' 筆示例。</strong></p>':"";
+    sp.dialog(project?"確認遊戲目標並載入成果":"重新確認遊戲目標",'<div class="gs-picker">'+sourceSummary(gameName(game),item)+compatibilityNotice(item)+replacement+
       '<p>舊擷取、控制授權及測試已撤銷，錄製已清除。確認此目標後，請重新選擇擷取範圍並授權。</p>'+
-      btn("確認此目標","source-confirm","check","primary")+'</div>');
+      btn(project?"確認目標並載入 "+esc(project.samples)+" 筆示例":"確認此目標","source-confirm","check","primary")+'</div>');
   }
   function sourceManager(i) {
     const g=games[i];if(!g) return;
@@ -368,7 +372,7 @@
       return;
     }
     if(a==="source-confirm") {
-      if(!pendingSource||blocked()||sp.gameKey()!==pendingSource.game||activeSource()?.id!==pendingSource.item.id) return;
+      if(!document.getElementById("dialog").open||!pendingSource||blocked()||sp.gameKey()!==pendingSource.game||activeSource()?.id!==pendingSource.item.id) return;
       const project=pendingSource.project;
       s.sourceStatus="confirmed";pendingSource=null;
       if(project) restoreProject(project);
@@ -676,8 +680,8 @@
           activeSources.set(p.gameId,item.id);
         }
         s.sourceStatus="unconfirmed";s.scope=[];s.result=null;s.authorized=false;s.pausedFrom="";s.phase="stopped";
-        pendingSource=item?{game:p.gameId,item,project:p}:null;
-        sp.close();sp.render();if(pendingSource) confirmSource();
+        pendingSource=item?{game:p.gameId,item}:null;
+        sp.close();sp.render();if(pendingSource) confirmSource(p);
         else sp.toast("無法確認已保存來源，請重新選擇目標");
       } else {
         restoreProject(p);sp.close();log("重新載入成果");sp.render();sp.toast("已載入成果，控制權尚未授權");

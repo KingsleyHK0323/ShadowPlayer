@@ -1,5 +1,6 @@
 /* OpenAI-Codex_VS_Designer_01 */
 /* OpenAI-Codex_Website02. Sandbox-compatible preview confirmation. */
+/* OpenAI-Codex_main_preview_qa. Use the same shortcut rules while locked. */
 (() => {
   "use strict";
   // The preview owns one in-memory state object for all views.
@@ -510,7 +511,7 @@
     if(key==="shortcutTakeover" && s.phase==="running") {control("takeover");return;}
     if(key==="shortcutStop" && ["running","recording","training","paused"].includes(s.phase)) control("stop");
   }
-  document.addEventListener("keydown",e=>{
+  function shortcutForEvent(e,reportConflict=false) {
     if(!s.prefs.keys || e.defaultPrevented || e.repeat || e.isComposing || e.keyCode===229) return;
     const target=e.target;
     const editing=target instanceof Element && Boolean(target.closest(
@@ -523,10 +524,15 @@
     const value="Alt+Shift+"+letter;
     const matches=shortcutRows.filter(([k])=>s.prefs[k]===value);
     if(matches.length!==1) {
-      if(matches.length>1) toast("快捷鍵重複指派，請在設定中調整");
+      if(reportConflict&&matches.length>1) toast("快捷鍵重複指派，請在設定中調整");
       return;
     }
-    const key=matches[0][0];
+    return matches[0][0];
+  }
+  window.SP.isEmergencyShortcut=e=>shortcutForEvent(e)==="shortcutEmergency";
+  document.addEventListener("keydown",e=>{
+    const key=shortcutForEvent(e,true);
+    if(!key) return;
     if(byId("dialog").open && key!=="shortcutEmergency") return;
     e.preventDefault();shortcutAction(key);
   });

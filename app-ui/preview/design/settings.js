@@ -1,5 +1,6 @@
 /* OpenAI-Codex_VS_Designer_02 | OpenAI-Codex_Website03 */
 /* OpenAI-Codex_Website02. Invalidate data permissions on emergency stop. */
+/* OpenAI-Codex_main_preview_qa. Keep game permissions scoped and clear revoked grants. */
 (() => {
   "use strict";
   const sp=window.SP, s=sp.state, esc=sp.esc;
@@ -166,12 +167,18 @@
     if(next.enabled&&next.model==="雲端示例"&&!cloudConfigAllowed()){sp.toast("雲端設定需要全域及此遊戲的傳輸許可");return}
     writeGame("gameAIConfigs",{...s.prefs.gameAIConfigs,[gameKey()]:next});
   }
-  function revokeGameCloud(){
+  function invalidateCloudPermission(){
+    if(pendingPermission?.action==="cloud")pendingPermission=null;
+    sp.revokeCloudExample?.();
+  }
+  function revokeGameCloud(onlyGame=null){
+    if(onlyGame===null||onlyGame===gameKey())invalidateCloudPermission();
     const configs={...s.prefs.gameAIConfigs};let changed=false;
     Object.keys(configs).forEach(id=>{
+      if(onlyGame!==null&&id!==onlyGame)return;
       if(configs[id].enabled&&configs[id].model==="雲端示例"){configs[id]={...configs[id],enabled:false};changed=true;}
     });
-    if(changed)write("gameAIConfigs",configs);
+    if(changed)(onlyGame===null?write:writeGame)("gameAIConfigs",configs);
   }
   function revokeSyncRoutes(){
     if(Object.values(s.prefs.syncRoutes||{}).some(Boolean))write("syncRoutes",{local:false,lan:false,cloud:false});
@@ -302,6 +309,7 @@
       }
       s.prefs[h.key]=h.before;
     });
+    if(!cloudConfigAllowed())invalidateCloudPermission();
     document.documentElement.style.setProperty("--set3-scale",Number(s.prefs.textScale||100)/100);
     sp.apply();sp.render();sp.toast(restrictedChange?"已復原配置；敏感授權須重新開啟":"已復原上一組變更");
   };
@@ -325,9 +333,9 @@
       '<div lang="'+esc(lang)+'" style="line-height:1.6;overflow-wrap:anywhere"><h3>'+esc(t[0])+'</h3><p>'+esc(t[1])+'</p>'+
       button(t[localeSelected?3:2],"localeSelect")+'<p role="status">'+esc(t[localeSelected?5:4])+'</p></div></section>';
   }
-  // Register the settings supplement only when the shell has not supplied one.
-  if(sp.supplements&&!sp.supplements.options)sp.supplements.options={
-    entry:page=>page==="settings"?'<section class="card set3-note"><h2>目前外觀摘要</h2><p>主題 · '+esc(label(s.prefs.theme))+
+  // The optional tools register separately and must never replace this stop hook.
+  if(sp.supplements)sp.supplements.settingsGuard={
+    entry:page=>!sp.supplements.options&&page==="settings"?'<section class="card set3-note"><h2>目前外觀摘要</h2><p>主題 · '+esc(label(s.prefs.theme))+
       ' · 文字 '+esc(s.prefs.textScale)+'% · 減少動態 '+esc(label(s.prefs.reduced))+'</p>'+
       button("復原上次設定","undo")+'</section>':"",
     halt:()=>{pendingPermission=null;presetPending=null;}
@@ -485,8 +493,16 @@
       const rules={...s.prefs.permissionRules}, key=policyKey(policyScope,policyAction);
       if(a==="policyDeny")rules[key]="deny";
       else if(a==="policyAsk")delete rules[key];
-      else Object.keys(rules).forEach(k=>{try{if(JSON.parse(k)[0]===policyScope)delete rules[k]}catch{}});
-      write("permissionRules",rules);if(a==="policyDeny"&&policyAction==="cloud")revokeGameCloud();
+      else {
+        const actions=policyScope==="feature"?[policyAction]:Object.keys(permissionLabels);
+        actions.forEach(action=>delete rules[policyKey(policyScope,action)]);
+      }
+      const perGame=policyScope==="game";
+      (perGame?writeGame:write)("permissionRules",rules);
+      if(a==="policyDeny"){
+        if(pendingPermission?.action===policyAction)pendingPermission=null;
+        if(policyAction==="cloud")revokeGameCloud(perGame?gameKey():null);
+      }
       sp.toast("已更新模擬權限規則");return;
     }
     if(a==="checkUpdate"||a==="downloadUpdate"){

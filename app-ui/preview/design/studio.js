@@ -1,5 +1,6 @@
 /* OpenAI-Codex_VS_Designer_02 */
 /* OpenAI-Codex_Website02. Sandbox-compatible preview confirmation. */
+/* OpenAI-Codex_main_preview_qa. Keep model preferences separate from permission to run. */
 (() => {
   "use strict";
   const sp=window.SP, s=sp.state, esc=sp.esc;
@@ -22,11 +23,13 @@
   const overlayOn=()=>Boolean(sp.getGamePref("overlay"));
   const overlayMode=()=>sp.getGamePref("overlayMode");
   const cloudBlocked=()=>s.prefs.offline||s.prefs.noSend||!s.prefs.cloud||sp.permissionDecision?.("cloud")==="deny";
-  const aiAvailable=()=>Boolean(s.prefs.ai&&["本機","雲端"].includes(s.prefs.modelSource)&&!(s.prefs.modelSource==="雲端"&&cloudBlocked()));
+  const aiConfigured=()=>Boolean(s.prefs.ai&&["本機","雲端"].includes(s.prefs.modelSource)&&!(s.prefs.modelSource==="雲端"&&cloudBlocked()));
+  const aiAvailable=()=>s.phase!=="emergency"&&aiConfigured();
+  const aiPause=()=>s.phase==="emergency"?" · 急停中，推理已暫停":"";
   // The shell invokes this synchronously on global emergency stop.
   sp.onEmergency=()=>{
     recording=false;captures=0;frame=0;preview=false;pausedPreview=true;replayPending=null;
-    s.prefs.liveMode=false;compareReplay=false;clearDrag();
+    s.prefs.liveMode=false;compareReplay=false;aiNotice="";clearDrag();
     invalidateLocalContext();
   };
   const label=k=>modules.find(m=>m[0]===k)?.[1]||k;
@@ -184,7 +187,7 @@
     else if(k==="learn")body=progress();
     else if(k==="hardware")body=`<span class="muted">CPU 18% · 記憶體 1.2 GB · 示例</span>`;
     else if(k==="fps")body=`<strong>60 FPS</strong><span class="muted">畫格時間 16.7 ms · 示例</span>`;
-    else if(k==="ai")body=aiAvailable()?`<span>選配已開啟 · ${esc(s.prefs.modelSource)}</span>`:`<span class="muted">AI 選配關閉或受私隱限制</span>${go("查看選配","ai")}`;
+    else if(k==="ai")body=aiConfigured()?`<span>選配已開啟 · ${esc(s.prefs.modelSource)}${aiPause()}</span>`:`<span class="muted">AI 選配關閉或受私隱限制</span>${go("查看選配","ai")}`;
     else if(k==="privacy")body=`<span>${s.prefs.mask?"敏感資料已遮罩":"遮罩已關閉"}</span><span class="muted">${s.prefs.offline||s.prefs.noSend?"禁止對外傳輸":"傳輸須個別授權"}</span>`;
     else if(k==="data")body=go("開啟資料中心","data");
     else if(k==="mode")body=`<span>${esc(inputMode)}</span>${go("監控控制","monitor")}`;
@@ -635,12 +638,12 @@
   sp.views.ai=()=>title("工具 / 選配","AI 模型選配","核心機器學習可獨立使用。所有選項均為本機示意。")+
     `<div class="st3-grid">${["略過","本機","雲端"].map(x=>card(x,`<p class="muted">${x==="略過"?"不使用額外模型":x==="本機"?"本機模型配置示例":"需個別授權資料傳輸"}</p>`+
       btn(aiChoice===x?"已選取":"選擇此項","aiChoice",aiChoice===x?"primary":"secondary",x,x==="雲端"&&(s.prefs.offline||s.prefs.noSend)))).join("")}</div>
-      ${card("模型狀態",`<p>選項 · ${esc(aiChoice)} · ${aiAvailable()?"已啟用偏好":s.prefs.modelSource==="雲端"&&cloudBlocked()?"雲端已停用，需獨立傳輸授權":"未啟用"}</p>`+
+      ${card("模型狀態",`<p>選項 · ${esc(aiChoice)} · ${aiConfigured()?"已啟用偏好"+aiPause():s.prefs.modelSource==="雲端"&&cloudBlocked()?"雲端已停用，需獨立傳輸授權":"未啟用"}</p>`+
         actions(btn(s.prefs.ai?"停用模型選配":"啟用模型選配","aiToggle","secondary","",aiChoice==="略過"&&!s.prefs.ai)+
           btn("模擬一次推理","aiRun","secondary","",!aiAvailable())+go("私隱設定","settings"))+
         (aiNotice?'<p class="muted">'+esc(aiNotice)+'</p>':""))}
       ${card("逐遊戲模型配置",`<p>${esc(s.game)} · ${esc(sp.getGameAIConfig?.().model||"本機示例 A")}</p>
-        <p class="muted">配置 ${sp.getGameAIConfig?.().enabled?"已選配":"已關閉"} · ${sp.gameAIActive?.()?"可模擬":"尚未啟用全域 AI 或受權限限制"}</p>`+
+        <p class="muted">配置 ${sp.getGameAIConfig?.().enabled?"已選配":"已關閉"} · ${sp.gameAIActive?.()?(s.phase==="emergency"?"急停中，推理已暫停":screenAllowed()?"可模擬":"請先確認畫面來源及範圍"):"尚未啟用全域 AI 或受權限限制"}</p>`+
         actions(btn("模擬此遊戲推理","gameAIRun","secondary","",!sp.gameAIActive?.()||!screenAllowed())+btn("編輯逐遊戲配置","aiSettings")))}`;
   let aiNotice="";
   let diagnosticFields=new Set(["狀態","來源","資料"]), diagnosticNotice="";
@@ -798,9 +801,9 @@
     }
     else if(a==="aiRun"){
       if(!aiAvailable())return;
-      const id=sp.gameKey(), model=s.prefs.modelSource;
+      const context=captureContext(), model=s.prefs.modelSource;
       const complete=()=>{
-        if(id!==sp.gameKey()||model!==s.prefs.modelSource||!aiAvailable()){sp.toast("模型或私隱狀態已變更");return}
+        if(context!==captureContext()||model!==s.prefs.modelSource||!aiAvailable()){sp.toast("模型或私隱狀態已變更");return}
         aiNotice="已完成 "+model+" 模擬推理。結果僅供預覽，未操作遊戲。";sp.render();sp.toast("模擬推理完成");
       };
       if(model==="雲端")sp.requestPermission?.("cloud",complete);else complete();

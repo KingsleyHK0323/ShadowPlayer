@@ -1,5 +1,6 @@
 # Authored by: OpenAI-Codex
 # Modified by: OpenAI-Codex_GitHubREPOManager01
+# Modified by: OpenAI-Codex_main_catalog
 name: Website checks and deployment
 
 on:
@@ -44,6 +45,7 @@ on:
       - '**/*.html'
       - app-ui/preview/** # OpenAI-Codex_GitHub02
       - app-ui/preview-entry.js
+      - .github/playwright/check-app-preview.mjs
       - README.md
       - 'Change Log.md'
       - robots.txt
@@ -381,6 +383,7 @@ jobs:
           fi
           echo "checks_only=$checks_only" >> "$GITHUB_OUTPUT"
       - name: Install pinned Playwright in runner temporary storage
+        id: preview_tools
         if: steps.site.outputs.ready == 'true' && steps.site.outputs.films == 'true'
         shell: bash
         run: |
@@ -403,6 +406,27 @@ jobs:
         run: |
           set -euo pipefail
           node "$RUNNER_TEMP/shadowplayer-film-preview-check/check-films.mjs" preview
+
+      - name: Check isolated release and V3.3 examples in hosted Chrome
+        if: >-
+          ${{ !cancelled() && github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          steps.preview_tools.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PREVIEW_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PREVIEW_PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          check_dir="$RUNNER_TEMP/shadowplayer-film-preview-check"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ -d "$check_dir" && ! -L "$check_dir" ]]
+          [[ "$(git rev-parse --verify HEAD)" == "$GITHUB_SHA" ]]
+          [[ ! -e "$check_dir/check-app-preview.mjs" && ! -L "$check_dir/check-app-preview.mjs" ]]
+          cp .github/playwright/check-app-preview.mjs "$check_dir/"
+          node "$check_dir/check-app-preview.mjs"
 
   trusted_publish:
     name: Trusted Website push/manual gate and Pages package

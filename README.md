@@ -119,6 +119,8 @@ Retest light and dark themes at narrow and desktop widths, including 320, 390, 6
 
 The reviewed Pages builder uses a fixed public page inventory. To serve the previews under the site base at `app-ui/preview/`, the Pages output and verification rules must separately include the three preview pages and their local assets. Review the workflow path filters for changes to preview scripts and styles. Keep the 30 canonical pages in the sitemap and retain `noindex` on all three previews. Deployment remains pending.
 
+In the design preview, the selected emergency-stop shortcut remains available while the interface is locked. Revoking permission or switching games invalidates the previous grant. Cancelled or stopped work must not apply an earlier result. Model download, evaluation and inference examples stop during an emergency. Unlocking does not resume them automatically. The same-repository PR check is designed to exercise both preview versions at two viewport sizes with keyboard input in hosted Chrome. These are simulated examples and require separate browser and accessibility review. <!-- OpenAI-Codex_main_notes --> <!-- OpenAI-Codex_main_catalog -->
+
 <!-- OpenAI-Codex_Website03 -->
 
 ## Deployment

@@ -1,5 +1,5 @@
-/* Static contract checks for the dual preview. Signature: OpenAI-Codex_Website03, OpenAI-Codex_Website01.
- * The isolated fixture executes data-center handlers without a browser, server or network.
+/* Contract checks for the dual preview. Signature: OpenAI-Codex_Website03, OpenAI-Codex_Website01.
+ * OpenAI-Codex_main_preview_qa. Isolated handlers run without a browser, server or network.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -348,6 +348,299 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
   assert.equal(usage(), 1401, "Fresh authorization and decision may retain both copies");
   click("both", 8);
   assert.equal(usage(), 1401, "A consumed decision cannot be replayed");
+}
+
+// Load the actual controllers in page order. Only DOM plumbing is simulated.
+// Capture listeners must run before bubble listeners even when registered later.
+function designFixture() {
+  const nodes = new Map(), listeners = new Map();
+  class Element {
+    constructor(dataset = {}) {
+      this.dataset = dataset;
+      this.classList = {toggle() {}};
+      this.style = {setProperty() {}};
+    }
+    closest(selector) {
+      const d = this.dataset;
+      if (selector === "[data-safety]" && d.safety) return this;
+      if (selector === "[data-studio]" && d.studio) return this;
+      if (selector === "[data-pref-action]" && d.prefAction) return this;
+      if (selector === "[data-sp]" && d.sp) return this;
+      if (selector === '[data-sp^="player-"]' && d.sp?.startsWith("player-")) return this;
+      if (selector === '[data-sp="emergency"]' && d.sp === "emergency") return this;
+      return null;
+    }
+    matches() { return false; }
+    hasAttribute() { return false; }
+    setAttribute() {}
+    addEventListener() {}
+    querySelectorAll() { return []; }
+    contains() { return false; }
+    focus() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+  }
+  function node(id) {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  }
+  const document = {
+    documentElement: node("html"), head: {appendChild() {}}, activeElement: null,
+    getElementById: node, querySelector: node, querySelectorAll: () => [], createElement: () => new Element(),
+    addEventListener(name, fn, capture = false) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push({fn, capture});
+    }
+  };
+  const window = {matchMedia: () => ({matches: false})};
+  const sandbox = vm.createContext({
+    document, window, Element, HTMLSelectElement: Element, location: {href: "about:srcdoc"},
+    clearTimeout() {}, setTimeout() {}
+  });
+  for (const name of ["shell", "player", "settings", "studio", "options", "safety"]) {
+    vm.runInContext(read(designDir + name + ".js"), sandbox, {timeout: 1000, filename: name + ".js"});
+  }
+  const sp = window.SP;
+  sp.go("learn");
+  function emit(name, dataset, properties = {}) {
+    const event = {
+      target: new Element(dataset), ...properties,
+      preventDefault() { this.defaultPrevented = true; },
+      stopImmediatePropagation() { this.stopped = true; }
+    };
+    for (const capture of [true, false]) {
+      for (const listener of listeners.get(name) || []) {
+        if (listener.capture === capture) listener.fn(event);
+        if (event.stopped) return;
+      }
+    }
+  }
+  const click = action => emit("click", {sp: action});
+  const safetyClick = safety => emit("click", {safety});
+  const studioClick = (studio, studioKey = "") => emit("click", {studio, studioKey});
+  const pref = (prefAction, prefKey) => emit("click", {prefAction, prefKey});
+  const change = (dataset, value) => emit("change", dataset, {target: Object.assign(new Element(dataset), {value})});
+  const key = (key, extra = {}) => emit("keydown", {safety: "unlock"}, {altKey: true, shiftKey: true, key, ...extra});
+  const rule = (scope, action, operation) => {
+    change({policy: "scope"}, scope);
+    change({policy: "action"}, action);
+    pref(operation);
+  };
+  const game = index => {
+    click("player-select-" + index);
+    click("player-source-confirm");
+    assert.equal(sp.gameKey(), "game-" + (index + 1));
+    assert.ok(sp.isSourceReady());
+  };
+  return {sp, click, safetyClick, studioClick, pref, change, key, rule, game,
+    body: () => node("dialogBody").innerHTML, content: () => node("content").innerHTML};
+}
+
+// Reconfirming a source after an interruption does not implicitly load old data.
+for (const interruption of ["emergency", "lock", "focus", "cancel", "none"]) {
+  const {sp, click, safetyClick, game, body} = designFixture();
+  const s = sp.state;
+  assert.equal(s.samples, 34);
+  click("player-save-project");
+  s.scope = ["遊戲畫面", "鍵盤操作"];
+  click("player-record");
+  click("player-finish-record");
+  assert.equal(s.samples, 42);
+  game(1);
+  click("player-load-project");
+  click("player-load-0");
+  assert.equal(sp.gameKey(), "game-1");
+  assert.equal(s.samples, 42);
+  assert.equal(sp.isSourceReady(), false);
+  assert.match(body(), /將載入 34 筆示例，取代目前的 42 筆示例/);
+  assert.match(body(), /確認目標並載入 34 筆示例/);
+  if (interruption === "emergency") {
+    click("emergency");
+    click("unlock");
+  } else if (interruption === "lock") {
+    click("close");
+    for (const action of ["open-settings", "lock-confirm", "lock", "unlock"]) safetyClick(action);
+  } else if (interruption === "focus") {
+    click("close");
+    for (const action of ["open-monitor", "monitor-page-1", "event-focus"]) safetyClick(action);
+    click("close");
+  } else if (interruption === "cancel") {
+    click("close");
+    click("player-source-confirm");
+    assert.equal(sp.isSourceReady(), false, "A closed dialog cannot apply a stale confirmation");
+    assert.equal(s.samples, 42);
+  }
+  if (interruption !== "none") {
+    click("player-source-reconfirm");
+    assert.match(body(), /確認此目標/);
+    assert.doesNotMatch(body(), /載入 34 筆示例/);
+  }
+  click("player-source-confirm");
+  assert.ok(sp.isSourceReady());
+  assert.equal(s.samples, interruption === "none" ? 34 : 42, interruption);
+  assert.equal(s.scope.length, 0);
+  assert.equal(s.authorized, false);
+  assert.equal(s.result, null);
+  click("player-load-project");
+  click("player-load-0");
+  assert.equal(s.samples, 34, "An explicit new load still works");
+}
+
+// The lock honors reassignment, unbinding and the shortcut master switch.
+for (const binding of ["Alt+Shift+T", "未設定", "disabled"]) {
+  const {sp, change, pref, key, safetyClick, click} = designFixture();
+  change({prefValue: "shortcutEmergency"}, "Alt+Shift+T");
+  if (binding === "未設定") change({prefValue: "shortcutEmergency"}, binding);
+  if (binding === "disabled") pref("toggle", "keys");
+  for (const action of ["open-settings", "lock-confirm", "lock"]) safetyClick(action);
+  key("E");
+  key("T", {repeat: true});
+  key("T", {ctrlKey: true});
+  assert.equal(sp.state.phase, "stopped");
+  key("t");
+  assert.equal(sp.state.phase, binding === "Alt+Shift+T" ? "emergency" : "stopped");
+  if (binding !== "Alt+Shift+T") click("emergency");
+  assert.equal(sp.state.phase, "emergency", "The emergency button remains available");
+  click("unlock");
+  assert.equal(sp.state.phase, "emergency", "Emergency unlock is blocked while the app is locked");
+  safetyClick("unlock");
+  assert.equal(sp.state.phase, "emergency", "App unlock cannot clear emergency");
+  click("unlock");
+  assert.equal(sp.state.phase, "stopped");
+}
+
+// Check both the visible controls and a stale event that reaches their handler.
+{
+  const {sp, click, safetyClick, body} = designFixture();
+  click("emergency");
+  safetyClick("open-ai");
+  assert.match(body(), /data-safety="model-acquire"[^>]*\bdisabled/);
+  assert.match(body(), /data-safety="model-eval"[^>]*\bdisabled/);
+  safetyClick("model-acquire");
+  assert.match(body(), /示例套件 · 未取得/);
+  click("unlock");
+  safetyClick("open-ai");
+  assert.match(body(), /示例套件 · 未取得/);
+  safetyClick("model-acquire");
+  assert.match(body(), /示例套件 · 已取得/);
+  click("emergency");
+  safetyClick("open-ai");
+  safetyClick("model-eval");
+  assert.doesNotMatch(body(), /本機示例評估完成/);
+  assert.equal(sp.state.phase, "emergency");
+  click("unlock");
+  safetyClick("open-ai");
+  assert.doesNotMatch(body(), /本機示例評估完成/);
+  safetyClick("model-eval");
+  assert.match(body(), /本機示例評估完成/);
+}
+
+// The model preference survives an emergency. Inference requests do not.
+for (const model of ["本機", "雲端"]) {
+  const {sp, click, studioClick, pref, content} = designFixture();
+  sp.go("ai");
+  if (model === "雲端") pref("toggle", "cloud");
+  studioClick("aiChoice", model);
+  studioClick("aiToggle");
+  const completed = new RegExp("已完成 " + model + " 模擬推理");
+  const disabled = /data-studio="aiRun"[^>]*\bdisabled/;
+  const request = sp.requestPermission;
+  let delayed;
+  sp.requestPermission = (action, complete) => {
+    assert.equal(action, "cloud");
+    delayed = complete;
+    request(action, complete);
+  };
+  studioClick("aiRun");
+  if (model === "雲端") assert.equal(typeof delayed, "function");
+  else assert.match(content(), completed);
+  click("emergency");
+  assert.equal(sp.state.prefs.ai, true);
+  assert.match(content(), /已啟用偏好 · 急停中，推理已暫停/);
+  assert.match(content(), disabled);
+  sp.requestPermission = () => assert.fail("No new cloud request during emergency");
+  studioClick("aiRun");
+  delayed?.();
+  assert.doesNotMatch(content(), completed);
+  click("unlock");
+  assert.doesNotMatch(content(), disabled);
+  assert.doesNotMatch(content(), completed);
+  if (delayed) {
+    pref("permissionAllow");
+    delayed();
+    assert.doesNotMatch(content(), completed, "An old callback remains invalid after unlock");
+  }
+  sp.requestPermission = request;
+  studioClick("aiRun");
+  if (model === "雲端") {
+    assert.doesNotMatch(content(), completed);
+    pref("permissionAllow");
+  }
+  assert.match(content(), completed, "A fresh explicit request works after unlock");
+}
+
+// Denials at one game stay local. Broader rules still win and cannot restore grants.
+{
+  const {sp, change, pref, game, rule} = designFixture();
+  pref("toggle", "cloud");
+  const enableModel = () => {
+    change({gameAi: "model"}, "雲端示例");
+    pref("gameAIToggle");
+    assert.ok(sp.getGameAIConfig().enabled);
+  };
+  enableModel();
+  rule("game", "sync", "policyDeny");
+  game(1);
+  enableModel();
+  rule("game", "sync", "policyDeny");
+  rule("game", "cloud", "policyDeny");
+  assert.equal(sp.getGameAIConfig().enabled, false);
+  assert.equal(sp.getGameAIConfig("game-1").enabled, true);
+  rule("game", "cloud", "policyReset");
+  assert.equal(sp.permissionDecision("sync"), "ask");
+  assert.equal(sp.permissionDecision("cloud"), "ask");
+  assert.equal(sp.getGameAIConfig().enabled, false);
+  game(0);
+  assert.equal(sp.permissionDecision("sync"), "deny");
+  assert.equal(sp.getGameAIConfig().enabled, true);
+  game(1);
+  enableModel();
+  for (const level of ["global", "feature", "extension"]) {
+    rule(level, "cloud", "policyDeny");
+    rule("game", "cloud", "policyAsk");
+    assert.equal(sp.permissionDecision("cloud"), "deny");
+    assert.equal(sp.getGameAIConfig("game-1").enabled, false);
+    assert.equal(sp.getGameAIConfig("game-2").enabled, false);
+    rule(level, "cloud", "policyAsk");
+    assert.equal(sp.permissionDecision("cloud"), "ask");
+    assert.equal(sp.getGameAIConfig().enabled, false);
+    enableModel();
+  }
+}
+{
+  const {sp, click, pref, rule, safetyClick, body} = designFixture();
+  pref("toggle", "cloud");
+  for (const action of ["open-settings", "privacy-page-1", "import-extra", "rules-apply",
+    "grant-choice-2", "grant-review", "grant-confirm"]) safetyClick(action);
+  assert.match(body(), /本次示例許可 · 雲端/);
+  click("close");
+  rule("game", "cloud", "policyDeny");
+  rule("game", "cloud", "policyAsk");
+  safetyClick("open-settings");
+  assert.match(body(), /沒有單次示例許可/);
+  safetyClick("grant-use");
+  assert.match(body(), /許可已失效/);
+  click("close");
+  // options.js must not displace the settings stop hook.
+  let grants = 0;
+  sp.requestPermission("sync", () => grants++);
+  click("emergency");
+  click("unlock");
+  pref("permissionAllow");
+  assert.equal(grants, 0, "A stale approval cannot consume an interrupted request");
+  sp.requestPermission("sync", () => grants++);
+  pref("permissionAllow");
+  assert.equal(grants, 1, "Only a fresh approval may run");
 }
 
 console.log("Preview contracts checked.");

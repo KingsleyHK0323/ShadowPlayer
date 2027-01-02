@@ -1,4 +1,5 @@
 // OpenAI-Codex_Website03
+// OpenAI-Codex_main_preview_qa. Respect stop, lock and revocation across the examples.
 // Offline examples. All values are fictional and remain in this page's memory.
 (() => {
   "use strict";
@@ -175,6 +176,7 @@
       pageNav("monitor-page",["擷取","控制","效能","裝置"],monitorPage)+body+'</div>');
   }
   function ai() {
+    const stopped=s.phase==="emergency";
     const v=s.prefs.voice?(s.prefs.voiceMode||"按住說話"):"關閉";
     const trigger=v==="按住說話"?(voiceArmed?"放開並辨識":"按下示例說話"):
       v==="喚醒詞"?(voiceArmed?"模擬喚醒":"啟用喚醒示例"):
@@ -187,9 +189,9 @@
         '；來源 · '+esc(s.prefs.modelSource||"本機")+'。</p>'+
         choices("model",models.map(m=>m.name),model.name)+
         '<p>推薦理由 · '+esc(model.reason)+'</p><p>示例套件 · '+(inventory.has(model.id)?"已取得":"未取得")+'</p>'+
-        actions(button("model-acquire","模擬下載",false,model.id==="remote"||inventory.has(model.id)||networkBlocked())+
+        actions(button("model-acquire","模擬下載",false,stopped||model.id==="remote"||inventory.has(model.id)||networkBlocked())+
           button("model-remove","移除示例套件",false,!inventory.has(model.id)))+
-        actions(button("model-rank","比較同條件排行")+button("model-eval","模擬模型評估"))+notice(modelResult));
+        actions(button("model-rank","比較同條件排行")+button("model-eval","模擬模型評估",false,stopped))+notice(modelResult));
     if(aiPage===1) body=
       section("兩模型分工",'<p>虛構角色配置只用於本頁示例，核心學習可獨立運作。</p>'+
         roles.map((r,i)=>section(roleNames[i],'<p>模型 · '+esc(models.find(m=>m.id===r.model).name)+'</p>'+
@@ -237,9 +239,12 @@
   // Never turn an emergency state into a normal stopped state.
   function stopForSafety() {
     if(s.phase==="taken")sp.control("emergency");
-    else if(s.phase!=="emergency")sp.control("stop");
+    else if(s.phase!=="emergency") {
+      sp.control("stop");
+      // An unconfirmed source can still carry a deferred project load.
+      sp.revokeSourceOnEmergency?.();
+    }
     else halt();
-    if(s.sourceStatus==="confirmed"||s.result||s.scope.length)sp.revokeSourceOnEmergency?.();
     sp.render();
   }
   function eventControl(kind) {
@@ -267,6 +272,12 @@
   function networkBlocked() {
     return Boolean(s.prefs.offline||s.prefs.noSend||scenarioOffline||disconnected);
   }
+  sp.revokeCloudExample=()=>{
+    epoch++;
+    if(demoGrant?.name==="雲端"||grantIntent?.name==="雲端") {
+      demoGrant=null;grantIntent=null;permissionNotice="雲端許可已撤銷，請重新檢閱";
+    }
+  };
   function demoAllowed(name) {
     if(locked||s.phase==="emergency"||!sp.isSourceReady?.())return false;
     if(name==="畫面")return s.scope.includes("遊戲畫面");
@@ -512,6 +523,9 @@
       selectedModel=models[Number(a.slice(6))]?.id||"compact";modelResult="尚未評估";ai();return;
     }
     const m=models.find(x=>x.id===selectedModel);
+    if(s.phase==="emergency"&&(a==="model-acquire"||a==="model-eval")) {
+      modelResult="急停中，未下載或評估模型";ai();return;
+    }
     if(a==="model-acquire") {
       if(m&&m.id!=="remote"&&!networkBlocked()) {inventory.add(m.id);log("取得本機示例套件");modelResult="模擬下載完成，沒有寫入檔案";}
       else modelResult="離線或來源限制，無法取得示例套件";
@@ -534,7 +548,7 @@
     const t=e.target instanceof Element?e.target:null;
     if(e.key==="Tab"||t?.closest('[data-safety="unlock"],[data-sp="emergency"]')&&
       (e.key==="Enter"||e.key===" "))return;
-    if(e.altKey&&e.shiftKey&&String(e.key).toUpperCase()==="E")return;
+    if(sp.isEmergencyShortcut?.(e))return;
     e.preventDefault();e.stopImmediatePropagation();
   },true);
   document.getElementById("dialog")?.addEventListener("cancel",e=>{
