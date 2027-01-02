@@ -118,7 +118,7 @@ component GameTile inherits Rectangle {
     }
 }
 export component LibraryPage inherits Rectangle {
-    property <int> columns: width < 700px ? 1 : LibraryState.layout == 2 ? 2 : 3;
+    property <int> columns: self.width < 700px ? 1 : LibraryState.layout == 2 ? 2 : 3;
     Timer {
         interval: 30s;
         running: LibraryState.auto-scan && !LibraryState.review;
