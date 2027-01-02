@@ -1,5 +1,5 @@
 /* Static contract checks for the dual preview. Signature: OpenAI-Codex_Website03, OpenAI-Codex_Website01.
- * No browser, server, network, package installation or child-page execution.
+ * The isolated fixture executes data-center handlers without a browser, server or network.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -264,9 +264,8 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
 // This fixture does not establish browser, sandbox or platform acceptance.
 {
   const listeners = new Map();
-  const dialogListeners = new Map();
   const dialog = {open: false, addEventListener() {}};
-  let anchor = null;
+  let anchor = null, dialogVersion = 0;
   const body = {contains: node => node === anchor};
   const document = {
     head: {appendChild() {}},
@@ -285,6 +284,7 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
     permissionDecision: () => "ask", render() {}, toast() {},
     requestPermission: (action, callback) => permissions.push({action, callback}),
     dialog(_title, html) {
+      dialogVersion++;
       if (anchor) anchor.isConnected = false;
       anchor = html.includes('data-file="both"') ? {isConnected: true} : null;
       dialog.open = true;
@@ -306,7 +306,6 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
       emit("click", {target: {closest: () => anchor}});
     } else emit("click", {target: {closest: () => button}});
   };
-  body.contains = node => node === anchor;
   const usage = () => Number(sp.views.data().match(/<strong>(\d+) MB<\/strong>/)?.[1]);
   assert.equal(usage(), 1398);
   emit("change", {target: {dataset: {filePackage: "route"}, value: "lan"}});
@@ -315,15 +314,21 @@ assert.match(safety, /dialogTitle[\s\S]*?\.focus\(\)/, "Event dialogs restore ke
   assert.equal(permissions[0].action, "sync");
   click("syncRun");
   assert.equal(permissions.length, 2);
+  const delayed = permissions.pop();
+  assert.equal(delayed.action, "sync");
   state.phase = "emergency";
   sp.supplements.dataGuard.halt();
+  sp.close();
+  const stoppedDialogVersion = dialogVersion;
   permissions.shift().callback();
   click("syncRun");
   assert.equal(permissions.length, 0, "Stopped sync must not request permission");
   click("both", 8);
   assert.equal(usage(), 1398, "Stopped callbacks and decisions cannot add copies");
   state.phase = "stopped";
-  permissions.shift().callback();
+  delayed.callback();
+  assert.equal(dialog.open, false, "A delayed callback cannot reopen a dialog");
+  assert.equal(dialogVersion, stoppedDialogVersion, "No dialog content was replaced");
   assert.equal(usage(), 1398, "A delayed callback cannot revive after unlock");
   click("both", 8);
   assert.equal(usage(), 1398, "Unlock cannot revive an old decision");
