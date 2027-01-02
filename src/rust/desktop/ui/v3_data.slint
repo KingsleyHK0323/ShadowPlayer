@@ -247,7 +247,7 @@ Rectangle {
                     spacing: 6px;
                     LibraryButton { caption: DataState.checked[i] ? "✓" : "□"; selected: DataState.checked[i]; available: !DataState.pending; activated => { Desk.action("data-toggle", "\{i}"); } }
                     Rectangle {
-                        width: 44px; min-width: 44px; min-height: 44px;
+                        width: 44px; min-height: 44px;
                         background: Desk.surface-panel; border-color: Desk.border-ink; border-width: 1px; border-radius: 5px;
                         Text { text: "↕"; color: Desk.muted-ink; horizontal-alignment: center; vertical-alignment: center; }
                         DragArea {
