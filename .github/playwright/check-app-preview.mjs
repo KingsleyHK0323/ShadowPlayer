@@ -44,7 +44,7 @@ async function loadAssets() {
 
 let checkpoint = "hosted runner and static inputs";
 let operation = "";
-async function exercise(browser, assets, viewport) {
+async function exercise(browser, assets, viewport, sourcesOnly = false) {
   const size = viewport.width + "x" + viewport.height;
   const context = await browser.newContext({
     viewport, locale: "zh-HK", reducedMotion: "reduce", offline: true,
@@ -196,7 +196,15 @@ async function exercise(browser, assets, viewport) {
       assert.equal(await at("#dialog[open]").count(), 0);
     }
 
-    step("Snapshot 1.1.1 consent, keyboard lesson and Escape stop");
+    async function verifyIsolation() {
+      mark("assert complete static asset set");
+      assert.equal(served.size, assets.size);
+      mark("assert empty ephemeral storage");
+      const state = await context.storageState({ indexedDB: true });
+      assert(!state.cookies.length && !state.origins.length);
+    }
+    step(sourcesOnly ? "W079 universal sources from a clean release gate" :
+      "Snapshot 1.1.1 consent, keyboard lesson and Escape stop");
     mark("load wrapper");
     await page.goto(viewport.width === 624 ? base : base + "index.html");
     mark("assert wrapper policy");
@@ -204,6 +212,16 @@ async function exercise(browser, assets, viewport) {
     assert(wrapperPolicy.includes("connect-src 'none'") && wrapperPolicy.includes("form-action 'none'"));
     await version("release");
     await releaseGate();
+    if (sourcesOnly) {
+      await version("design", "End");
+      await designHome();
+      await checkGameSources({ app, at, enter, visible, textIs, navigate, mark, step, passed, page, host, onScreen });
+      await version("release", "Home");
+      await releaseGate();
+      await verifyIsolation();
+      passed();
+      return;
+    }
     await enter('[data-action="cancel-notice"]');
     await enter('[data-action="notice"]');
     await releaseGate();
@@ -368,15 +386,239 @@ async function exercise(browser, assets, viewport) {
     passed();
 
     step("only the 18 fixed assets were served, no cookies or persistent origin data");
-    mark("assert complete static asset set");
-    assert.equal(served.size, assets.size);
-    mark("assert empty ephemeral storage");
-    const state = await context.storageState({ indexedDB: true });
-    assert(!state.cookies.length && !state.origins.length);
+    await verifyIsolation();
     passed();
   } finally {
     await context.close();
   }
+}
+
+// Use only the rendered fictional picker. Neither example links nor target IDs are navigated.
+async function checkGameSources({ app, at, enter, visible, textIs, navigate, mark, step, passed, page, host, onScreen }) {
+  const field = name => at('#dialogBody [data-gs-field="' + name + '"]');
+  const chooseSource = '.gs-source-summary [data-sp="player-add"]';
+  const use = '#dialogBody [data-sp^="player-source-use-"]';
+  const confirm = '#dialogBody [data-sp="player-source-confirm"]';
+  const rows = at("#dialogBody .gs-source-row");
+  const kinds = ["installed", "window", "link", "custom"];
+  const firstGame = "暮嶺遠征 · 34 / 50";
+  const secondGame = "星港航線 · 0 / 50";
+  const summary = "#dialogBody .gs-summary";
+  const label = value => app.getByText(value, { exact: true }).waitFor();
+  async function fit() {
+    mark("assert whole-page widths and frame bounds");
+    const fits = node => node.scrollWidth <= node.clientWidth;
+    assert(await page.locator("html").evaluate(fits));
+    assert(await at("html").evaluate(fits));
+    assert(await at("#app").evaluate(fits));
+    await host.scrollIntoViewIfNeeded();
+  }
+  async function close() {
+    await enter('#dialog .dialog-header [data-sp="close"]');
+    await at("#dialog[open]").waitFor({ state: "hidden" });
+  }
+  async function tab(kind) {
+    const target = '#dialogBody [data-sp="player-source-kind-' + kind + '"]';
+    await enter(target);
+    await visible(target + '[aria-pressed="true"]');
+    await visible('#dialogBody [data-gs-field="index"]');
+  }
+  async function pick(kind, index) {
+    await enter('#content [data-sp="player-add"]');
+    await textIs("#dialogTitle", "新增遊戲來源");
+    await tab(kind);
+    mark("choose fictional fixture");
+    await field("index").selectOption(index);
+    assert.equal(await field("index").inputValue(), index);
+  }
+  async function identity(game, locator) {
+    await textIs(summary + " strong", game);
+    await textIs(summary + " code", locator);
+    assert.equal(await at("#dialogBody a[href]").count(), 0);
+  }
+  async function save(game, locator, duplicate = false) {
+    await textIs("#gsPreview code", locator);
+    await enter('form[data-player-form="source"] [data-preview-confirm]');
+    await textIs("#dialogTitle", duplicate ? "來源已存在" : "來源已加入");
+    await identity(game, locator);
+    await label("擷取未測試 · 學習未測試 · 控制未測試");
+  }
+  async function select(game, locator) {
+    await enter(use);
+    await textIs("#dialogTitle", "重新確認遊戲目標");
+    await identity(game, locator);
+    await enter(confirm);
+    await at("#dialog[open]").waitFor({ state: "hidden" });
+  }
+  async function noScope(confirmed) {
+    await textIs(".gs-source-summary strong", confirmed ? "遊戲來源 · 已確認" : "遊戲來源 · 待確認");
+    await label("擷取範圍 · 待確認");
+    await label("控制 · 尚未授權");
+    await visible('[data-sp="player-observe"]' + (confirmed ? ":enabled" : ":disabled"));
+  }
+
+  step("W079 cancel all four paths, add an unlisted game and a custom region, W081 three untested capabilities");
+  await navigate("library");
+  await fit();
+  await onScreen("#stopButton");
+  for (const kind of kinds) {
+    await pick(kind, "0");
+    await fit();
+    await onScreen('.dialog-safety [data-sp="emergency"]');
+    await close();
+    assert.equal(await at(".player-catalog .player-game").count(), 3);
+    await textIs("#gameStatus", firstGame);
+  }
+  await pick("installed", "2");
+  assert.equal(await field("existing").inputValue(), "");
+  await save("未收錄遊戲", "本機項目 C");
+  await close();
+  assert.equal(await at(".player-catalog .player-game").count(), 4);
+  await enter('[data-sp="player-detail-3"]');
+  await textIs(".player-detail h1", "未收錄遊戲");
+  await label("未知平台 · 相容性未驗證");
+  await enter('[data-sp="player-compat-3"]');
+  await textIs("#dialogTitle", "遊戲相容性表");
+  await fit();
+  const table = at("#dialogBody .player-compat-table");
+  assert.deepEqual(await table.locator("thead th").allTextContents(), ["來源", "擷取", "學習", "控制"]);
+  assert.match(await table.locator("tbody th").textContent(), /未知平台.*本機項目 C/);
+  assert.deepEqual(await table.locator("tbody td").allTextContents(), ["未測試", "未測試", "未測試"]);
+  await close();
+  await enter('[data-sp="player-back"]');
+  await pick("custom", "0");
+  await field("range").selectOption("region");
+  await field("region").fill("範圍甲");
+  await save("琉光庭園", "自訂區域 R1");
+  await label("區域 · 範圍甲");
+  await close();
+  await textIs("#gameStatus", firstGame);
+  passed();
+
+  step("W080 two inert links share one game, W1 changes games and revokes the previous scope");
+  const links = ["https://play.example.invalid/dusk", "demo-game://dusk/start"];
+  for (const [index, locator] of links.entries()) {
+    await pick("link", String(index));
+    await save("暮嶺遠征", locator);
+    await select("暮嶺遠征", locator);
+    await textIs("#gameStatus", firstGame);
+  }
+  await enter('[data-sp="player-detail-0"]');
+  await enter('[data-sp="player-source-manage-0"]');
+  assert.deepEqual(await rows.locator(".gs-summary code").allTextContents(), ["示例項目 暮嶺遠征", ...links]);
+  assert.equal(await rows.filter({ hasText: links[1] }).locator(".gs-status").textContent(), "目前來源");
+  await close();
+  await enter('[data-sp="player-back"]');
+  await pick("window", "0");
+  await save("暮嶺遠征", "W1");
+  await select("暮嶺遠征", "W1");
+  await navigate("learn");
+  await enter('[data-sp="player-scope"]');
+  await identity("暮嶺遠征", "W1");
+  await at('form[data-player-form="scope"] input[value="遊戲畫面"]').press("Space");
+  await enter('form[data-player-form="scope"] [data-preview-confirm]');
+  await label("擷取範圍 · 遊戲畫面");
+  await navigate("library");
+  await enter('[data-sp="player-detail-1"]');
+  const manage = '[data-sp="player-source-manage-1"]';
+  async function secondPicker() {
+    await enter(manage);
+    await textIs("#dialogTitle", "管理來源 · 星港航線");
+    await enter('#dialogBody [data-sp="player-add"][data-source-game="game-2"]');
+    assert.equal(await field("index").inputValue(), "1");
+    assert.equal(await field("existing").inputValue(), "game-2");
+  }
+  await secondPicker();
+  for (const kind of ["link", "custom", "installed", "window"]) {
+    await tab(kind);
+    assert.equal(await field("existing").inputValue(), "game-2");
+    assert.equal(await field("game").inputValue(), "星港航線");
+  }
+  assert.equal(await field("index").inputValue(), "1");
+  await field("index").selectOption("0");
+  assert.equal(await field("existing").inputValue(), "game-2");
+  await save("星港航線", "W1");
+  await textIs("#gameStatus", firstGame);
+  await enter(use);
+  await identity("星港航線", "W1");
+  await close();
+  await enter(manage);
+  const w1 = rows.filter({ hasText: "W1" });
+  assert.equal(await w1.locator(".gs-status").textContent(), "待確認");
+  await w1.locator('[data-sp^="player-source-use-"]').press("Enter");
+  await enter(confirm);
+  await textIs("#gameStatus", secondGame);
+  await navigate("learn");
+  await noScope(true);
+  passed();
+
+  step("W080 keep W1 on distinct platforms, deduplicate exact repeats, revoke the nested W2 target");
+  await navigate("library");
+  for (const duplicate of [false, true]) {
+    await secondPicker();
+    await tab("window");
+    await field("platform").fill("示例平台乙");
+    await save("星港航線", "W1", duplicate);
+    await label("運行中視窗 · 示例平台乙");
+    await close();
+  }
+  await enter(manage);
+  assert.equal(await rows.count(), 3);
+  assert.deepEqual(await w1.locator(".gs-summary code").allTextContents(), ["W1", "W1"]);
+  assert.equal(await w1.filter({ hasText: "示例模擬器" }).locator(".gs-status").textContent(), "目前來源");
+  assert.equal(await w1.filter({ hasText: "示例平台乙" }).count(), 1);
+  await close();
+  await enter('[data-sp="player-back"]');
+  await pick("window", "2");
+  await save("琉光庭園", "W2");
+  await label("巢狀層級 · 瀏覽器／遊戲頁面");
+  await select("琉光庭園", "W2");
+  await navigate("learn");
+  await noScope(true);
+  await enter('[data-sp="player-observe"]');
+  await identity("琉光庭園", "W2");
+  await at('form[data-player-form="observe"] input[name="scope"]').press("Space");
+  await enter('form[data-player-form="observe"] [data-preview-confirm]');
+  await enter('[data-studio="preview"]');
+  await enter('[data-studio="previewPause"]');
+  await visible(".st3-vision");
+  await enter('[data-safety="open-monitor"]');
+  await enter('[data-safety="monitor-page-1"]');
+  await enter('[data-safety="event-target"]');
+  await label("已模擬目標變更；請重新確認目標及權限，不會自動恢復");
+  await close();
+  await visible('[data-studio="preview"]:disabled');
+  assert.equal(await at(".st3-vision").count(), 0);
+  await navigate("library");
+  await enter('[data-sp="player-detail-2"]');
+  await enter('[data-sp="player-source-manage-2"]');
+  assert.equal(await rows.filter({ hasText: "W2" }).locator(".gs-status").textContent(), "待確認");
+  await close();
+  await navigate("learn");
+  await noScope(false);
+  await enter('.gs-source-summary [data-sp="player-source-reconfirm"]');
+  await identity("琉光庭園", "W2");
+  await enter(confirm);
+  await noScope(true);
+  passed();
+
+  step("W081 unidentified target stops access, emergency stays reachable and release stays isolated");
+  await enter(chooseSource);
+  await enter('[data-sp="player-source-unknown"]');
+  await textIs("#dialogTitle", "無法辨識目標");
+  await label("擷取及控制已停止");
+  await close();
+  await noScope(false);
+  await enter(chooseSource);
+  await fit();
+  const emergency = '.dialog-safety [data-sp="emergency"]';
+  await onScreen(emergency);
+  await at(emergency).click();
+  await visible('#stopButton[data-sp="unlock"]');
+  await onScreen("#stopButton");
+  await at("#stopButton").click();
+  await textIs("#phaseStatus", "已停止");
+  await noScope(false);
 }
 
 async function main() {
@@ -397,6 +639,9 @@ async function main() {
   try {
     for (const viewport of [{ width: 624, height: 320 }, { width: 1440, height: 1200 }]) {
       await exercise(browser, assets, viewport);
+    }
+    for (const viewport of [{ width: 320, height: 800 }, { width: 768, height: 1024 }, { width: 1440, height: 1200 }]) {
+      await exercise(browser, assets, viewport, true);
     }
   } finally {
     await browser.close();

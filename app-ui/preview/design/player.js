@@ -1,6 +1,6 @@
 /* OpenAI-Codex_VS_Designer_01 */
 /* OpenAI-Codex_Website02. Sandbox-compatible preview confirmation. */
-/* OpenAI-Codex_main_preview_qa. Drop interrupted project loads on revocation. */
+/* OpenAI-Codex_main_preview_qa. Keep game, platform and confirmation state distinct. */
 /* Offline Game Sources and player workspace. All records are in-memory examples. */
 (() => {
   "use strict";
@@ -77,12 +77,13 @@
   let sourceSerial=0, sourceDraft=null, sourceAutoOpened=false, scenarioRows=[];
   function addSourceRecord(game,kind,f) {
     const list=sourceList(game);
-    const signature=JSON.stringify([kind,f.locator,f.nested||"",f.region||""]);
+    const platform=f.platform?.trim()||"自訂來源";
+    const signature=JSON.stringify([kind,platform,f.locator,f.nested||"",f.region||""]);
     const old=list.find(x=>x.signature===signature);
-    if(old) return old;
-    const item={id:++sourceSerial,kind,label:f.label||game,platform:f.platform||"自訂來源",
+    if(old) return {item:old,added:false};
+    const item={id:++sourceSerial,kind,label:f.label||game,platform,
       locator:f.locator,nested:f.nested||"",region:f.region||"",signature};
-    list.push(item);return item;
+    list.push(item);return {item,added:true};
   }
   games.forEach(g=>addSourceRecord(g.id,"installed",{label:g.name+" · 桌面示例",platform:"示例平台",locator:"示例項目 "+g.name}));
   const activeSources=new Map(games.map(g=>[g.id,sourceList(g.id)[0].id]));
@@ -240,10 +241,15 @@
         /^demo(?:-[a-z0-9-]+)?:$/i.test(url.protocol);
     } catch (_) {return false;}
   }
-  function newDraft(kind="installed",index=0) {
+  // A fixture supplies the source fields, never a replacement for a chosen game.
+  const sourceGameAttr=id=>id?'data-source-game="'+esc(id)+'"':"";
+  const draftDestination=()=>sourceDraft?.pinned?sourceDraft:null;
+  function newDraft(kind="installed",index=null,destination=null) {
+    if(index===null) index=destination?.existing?Math.max(0,fixtures[kind].findIndex(f=>f.gameId===destination.existing)):0;
     const f=fixtures[kind][index];
-    sourceDraft={kind,index,game:f.game,existing:f.gameId||"",
-      locator:f.locator,platform:f.platform,nested:f.nested||"",region:"",range:"window",coverChoice:f.gameId?"keep":"auto"};
+    const existing=destination?.existing??f.gameId??"";
+    sourceDraft={kind,index,game:destination?.game??f.game,existing,pinned:Boolean(destination),
+      locator:f.locator,platform:f.platform,nested:f.nested||"",region:"",range:"window",coverChoice:existing?"keep":"auto"};
   }
   // The same escaped summary identifies the target at every consent boundary.
   function sourceSummary(game,item) {
@@ -258,7 +264,7 @@
     const cover=["0","1","2"].includes(d.coverChoice)?Number(d.coverChoice):
       d.coverChoice==="keep"&&existing?coverIndex(existing,games.indexOf(existing)):games.length%3;
     return '<div class="gs-preview"><div class="gs-kicker">來源預覽 · 模擬</div>'+
-      '<div class="player-cover-preview">'+art(cover)+'</div><strong>'+esc(d.game||"尚未命名")+
+      '<div class="player-cover-preview">'+art(cover)+'</div><strong>'+esc(existing?displayName(existing):d.game||"尚未命名")+
       '</strong><span>'+esc(kindLabel(d.kind))+' · '+esc(d.platform||"未指定平台")+'</span><code>'+esc(d.kind==="link"?(validDemoLink(d.locator)?d.locator.trim():"連結待驗證"):(d.locator||"尚未填寫來源"))+
       '</code><span>'+esc(d.nested||"直接來源")+' · '+esc(d.range==="region"?"指定區域 "+(d.region||"尚未填寫"):"完整目標視窗")+
       '</span><div class="gs-status">新增後仍須確認目標與逐項授權</div></div>';
@@ -292,12 +298,17 @@
       btn("同窗切換遊戲","source-demo-window","window")+btn("模擬器內瀏覽器","source-demo-nested","panel")+
       '</div></div></div>');
   }
-  function addDialog() {newDraft();drawSources();}
+  function addDialog(gameId="") {
+    const game=gameById(gameId);
+    if(gameId&&!game) {sp.toast("找不到所選遊戲，請重新選擇。");return;}
+    newDraft("installed",null,game?{existing:game.id,game:game.name}:null);
+    drawSources();
+  }
   // The wrapper may request this once after its initial DOM load.
   sp.openSourcePicker=()=>{
     if(sourceAutoOpened) return;
     sourceAutoOpened=true;
-    if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",addDialog,{once:true});
+    if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",()=>addDialog(),{once:true});
     else addDialog();
   };
   function invalidateSource(revokeHistory=true) {
@@ -349,15 +360,15 @@
     sp.dialog("管理來源 · "+g.name,'<div class="gs-picker"><p class="muted">已加入只代表來源記錄存在。擷取、學習及控制須分別完成示例流程。</p>'+
       '<div class="gs-source-list">'+(list.length?list.map(item=>'<div class="gs-source-row"><div><strong>'+esc(item.label)+'</strong><span>'+
       esc(kindLabel(item.kind))+' · '+esc(item.platform)+'</span>'+sourceSummary(displayName(g),item)+
-      (sp.gameKey()===g.id&&activeSources.get(g.id)===item.id?'<span class="gs-status">目前來源</span>':"")+
+      (sp.gameKey()===g.id&&activeSources.get(g.id)===item.id?'<span class="gs-status">'+(sourceReady()?"目前來源":"待確認")+'</span>':"")+
       '</div>'+btn("切換至此來源","source-use-"+item.id,"check")+'</div>').join(""):'<p class="muted">尚未加入來源。</p>')+
-      '</div>'+btn("新增來源","add","plus","primary")+'</div>');
+      '</div>'+btn("新增來源","add","plus","primary",sourceGameAttr(g.id))+'</div>');
   }
   function sourceAction(a) {
     if(a.startsWith("source-manage-")) {sourceManager(Number(a.slice(14)));return;}
     if(a==="source-reconfirm") {if(pendingSource) confirmSource();else addDialog();return;}
     if(a.startsWith("source-kind-")) {
-      const k=a.slice(12);if(fixtures[k]) {newDraft(k);drawSources();}return;
+      const k=a.slice(12);if(fixtures[k]) {newDraft(k,null,draftDestination());drawSources();}return;
     }
     if(a==="source-unknown") {
       if(!invalidateSource()) return;
@@ -381,7 +392,7 @@
     if(a.startsWith("source-demo-use-")) {
       const row=scenarioRows[Number(a.slice(16))];if(!row) return;
       if(blocked()) {sp.toast("請先解除急停或交還控制");return;}
-      const item=addSourceRecord(row.gameId,row.kind,row.fixture);
+      const {item}=addSourceRecord(row.gameId,row.kind,row.fixture);
       chooseSource(row.gameId,item);return;
     }
     if(a.startsWith("source-demo-")) {
@@ -396,7 +407,7 @@
         '。選擇後須重新確認目標。</p><div class="gs-source-list">'+scenarioRows.map(({game,kind,fixture},i)=>
         '<div class="gs-source-row"><div><strong>'+esc(fixture.label)+'</strong>'+sourceSummary(game,{...fixture,kind})+
         '</div>'+btn("選擇此目標","source-demo-use-"+i,"check")+'</div>').join("")+
-        '</div>'+btn("返回新增來源","add","restore")+'</div>');return;
+        '</div>'+btn("返回新增來源","add","restore","secondary",sourceGameAttr(draftDestination()?.existing))+'</div>');return;
     }
   }
   function coverDialog(i) {
@@ -644,7 +655,7 @@
       '<p class="muted">'+esc(s.scope.join("、"))+'</p>'+reviewRiskNotice()+'<label><input type="checkbox" name="consent" required> 我明確授權本次模擬控制</label>'+
       '<button type="button" data-preview-confirm class="primary">授權並前往監控</button></form>');
   }
-  function action(a) {
+  function action(a,sourceGame) {
     if(a.startsWith("source-")) {sourceAction(a);return;}
     if(a==="reset-preview") {
       if(location.href.startsWith("about:srcdoc")) {
@@ -704,7 +715,7 @@
     }
     if(a==="reset-widgets") {draftWidgets=JSON.parse(JSON.stringify(widgetDefaults));drawWidgets();return;}
     if(a==="save-widgets") {sp.close();sp.set("homeWidgets",draftWidgets);return;}
-    if(a==="add") {addDialog();return;}
+    if(a==="add") {addDialog(sourceGame);return;}
     if(a.startsWith("detail-")) {const g=games[Number(a.slice(7))];if(g) {detail=g.id;sp.go("library");}return;}
     if(a==="back") {detail="";sp.render();return;}
     if(a.startsWith("select-")) {
@@ -856,13 +867,14 @@
     }
   },true);
   document.addEventListener("click",e=>{
-    const b=e.target.closest('[data-sp^="player-"]');if(b&&!b.disabled) action(b.dataset.sp.slice(7));
+    const b=e.target.closest('[data-sp^="player-"]');if(b&&!b.disabled) action(b.dataset.sp.slice(7),b.dataset.sourceGame);
   });
   document.addEventListener("input",e=>{
     const field=e.target.dataset.gsField;
     if(field&&sourceDraft) {
       if(["game","platform","locator","region"].includes(field)) {
         sourceDraft[field]=e.target.value;
+        if(field==="game") sourceDraft.pinned=true;
         if(field==="game"&&sourceDraft.existing&&gameById(sourceDraft.existing)?.name!==sourceDraft.game) {
           sourceDraft.existing="";
           const select=document.querySelector('[data-gs-field="existing"]');if(select) select.value="";
@@ -877,8 +889,8 @@
     const field=e.target.dataset.gsField;
     if(field&&sourceDraft) {
       const value=e.target.value;
-      if(field==="index") newDraft(sourceDraft.kind,Number(value));
-      else if(field==="existing") {sourceDraft.existing=value;sourceDraft.coverChoice=value?"keep":"auto";if(value) sourceDraft.game=gameById(value)?.name||"";}
+      if(field==="index") newDraft(sourceDraft.kind,Number(value),draftDestination());
+      else if(field==="existing") {sourceDraft.pinned=true;sourceDraft.existing=value;sourceDraft.coverChoice=value?"keep":"auto";if(value) sourceDraft.game=gameById(value)?.name||"";}
       else if(["nested","range","platform","locator","game","region","coverChoice"].includes(field)) sourceDraft[field]=value;
       if(["index","existing","range"].includes(field)) {
         drawSources();document.querySelector('[data-gs-field="'+field+'"]')?.focus({preventScroll:true});
@@ -957,18 +969,18 @@
         games.push({id,name,type:"自訂遊戲",target:"新示範路線",desc:"自訂虛構遊戲示例。",art:games.length%3});
         organization.push({favorite:false,category:"",folder:""});
       }
+      const {item,added}=addSourceRecord(id,d.kind,{label:name+" · "+kindLabel(d.kind),platform:d.platform,
+        locator,nested:d.nested,region:d.range==="region"?d.region.trim():""});
       const selectedGame=gameById(id);
-      if(selectedGame&&d.coverChoice!=="keep") {
+      if(added&&selectedGame&&d.coverChoice!=="keep") {
         if(d.coverChoice==="auto") selectedGame.coverMode="auto";
         else if(["0","1","2"].includes(d.coverChoice)) {selectedGame.coverMode="custom";selectedGame.art=Number(d.coverChoice);}
       }
-      const item=addSourceRecord(id,d.kind,{label:name+" · "+kindLabel(d.kind),platform:d.platform.trim()||"自訂來源",
-        locator,nested:d.nested,region:d.range==="region"?d.region.trim():""});
-      log("已加入來源 · "+name);sp.render();
-      sp.dialog("來源已加入",'<div class="gs-picker"><div class="gs-kicker">已加入 · 模擬</div>'+sourceSummary(gameName(id),item)+
+      if(added) {log("已加入來源 · "+name);sp.render();}
+      sp.dialog(added?"來源已加入":"來源已存在",'<div class="gs-picker"><div class="gs-kicker">'+(added?"已加入":"已存在，未重複加入")+' · 模擬</div>'+sourceSummary(gameName(id),item)+
         '<p class="muted">擷取未測試 · 學習未測試 · 控制未測試</p><p>加入不會啟動遊戲或取得控制。可選擇此來源並重新確認目標。</p>'+
         '<div class="actions">'+btn("選擇此來源","source-use-"+item.id,"check","primary")+
-        btn("繼續新增","add","plus")+'</div></div>');return;
+        btn("繼續新增","add","plus","secondary",sourceGameAttr(d.pinned?id:""))+'</div></div>');return;
     }
     if(k==="create") {
       const name=String(f.get("name")||"").trim();

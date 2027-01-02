@@ -384,6 +384,13 @@ function designFixture() {
   class HTMLFormElement extends Element {}
   class HTMLInputElement extends Element {}
   class HTMLSelectElement extends Element {}
+  // Source confirmations read the in-memory draft, without any file inputs.
+  class FormData {
+    constructor(form) {
+      assert.ok(form instanceof HTMLFormElement);
+      assert.equal(form.dataset.playerForm, "source");
+    }
+  }
   function node(id) {
     if (!nodes.has(id)) nodes.set(id, new Element());
     return nodes.get(id);
@@ -398,7 +405,7 @@ function designFixture() {
   };
   const window = {matchMedia: () => ({matches: false})};
   const sandbox = vm.createContext({
-    document, window, Element, HTMLFormElement, HTMLInputElement, HTMLSelectElement,
+    document, window, Element, HTMLFormElement, HTMLInputElement, HTMLSelectElement, FormData, URL,
     location: {href: "about:srcdoc"},
     clearTimeout() {}, setTimeout() {}
   });
@@ -425,6 +432,19 @@ function designFixture() {
   const studioClick = (studio, studioKey = "") => emit("click", {studio, studioKey});
   const pref = (prefAction, prefKey) => emit("click", {prefAction, prefKey});
   const change = (dataset, value) => emit("change", dataset, {target: Object.assign(new HTMLSelectElement(dataset), {value})});
+  const sourceInput = (gsField, value) => emit("input", {}, {target: Object.assign(new HTMLInputElement({gsField}), {value})});
+  function addFromManager(expectedId) {
+    const button = node("dialogBody").innerHTML.match(/<button\b[^>]*data-sp="player-add"[^>]*>/)?.[0];
+    const sourceGame = button?.match(/data-source-game="([^"]+)"/)?.[1];
+    assert.equal(sourceGame, expectedId);
+    emit("click", {sp: "player-add", sourceGame});
+  }
+  function confirmSourceDraft() {
+    assert.ok(node("dialog").open);
+    assert.match(node("dialogBody").innerHTML, /<form\b[^>]*data-player-form="source"/);
+    emit("preview-confirm", {}, {target: new HTMLFormElement({playerForm: "source"})});
+    return node("dialogTitle").textContent;
+  }
   const key = (key, extra = {}) => emit("keydown", {safety: "unlock"}, {altKey: true, shiftKey: true, key, ...extra});
   const rule = (scope, action, operation) => {
     change({policy: "scope"}, scope);
@@ -438,7 +458,79 @@ function designFixture() {
     assert.ok(sp.isSourceReady());
   };
   return {sp, click, safetyClick, studioClick, pref, change, key, rule, game,
+    sourceInput, addFromManager, confirmSourceDraft,
     body: () => node("dialogBody").innerHTML, content: () => node("content").innerHTML};
+}
+
+// Two platforms can expose the same window ID. Only an exact repeat is a duplicate.
+{
+  const {sp, click, change, sourceInput, addFromManager, confirmSourceDraft, body} = designFixture();
+  sp.go("library");
+  click("player-detail-1");
+  for (const [platform, status] of [["平台甲", "來源已加入"], ["平台乙", "來源已加入"], ["平台甲", "來源已存在"]]) {
+    click("player-source-manage-1");
+    addFromManager("game-2");
+    assert.match(body(), /<option value="game-2" selected>/);
+    click("player-source-kind-window");
+    assert.match(body(), /<option value="1" selected>星港航線 · 同一視窗 W1/);
+    change({gsField: "index"}, "0");
+    assert.match(body(), /<option value="game-2" selected>/, "A sample cannot change the destination");
+    sourceInput("platform", platform);
+    assert.equal(confirmSourceDraft(), status);
+    assert.match(body(), /<strong>星港航線<\/strong>/);
+    assert.ok(body().includes("運行中視窗 · " + platform));
+    assert.equal(sp.gameKey(), "game-1");
+    assert.equal(sp.state.authorized, false);
+    click("close");
+  }
+  click("player-source-manage-1");
+  assert.equal(body().match(/class="gs-source-row"/g)?.length, 3);
+  assert.equal(body().match(/<code>W1<\/code>/g)?.length, 2);
+  assert.ok(body().includes("平台甲") && body().includes("平台乙"));
+  addFromManager("game-2");
+  change({gsField: "existing"}, "game-1");
+  click("player-source-kind-custom");
+  assert.match(body(), /<option value="game-1" selected>/);
+  assert.equal(confirmSourceDraft(), "來源已加入");
+  assert.match(body(), /<strong>暮嶺遠征<\/strong>/);
+  click("close");
+  click("player-source-manage-1");
+  assert.equal(body().match(/class="gs-source-row"/g)?.length, 3);
+  click("close");
+  click("player-back");
+  click("player-add");
+  change({gsField: "index"}, "2");
+  assert.equal(confirmSourceDraft(), "來源已加入");
+  assert.match(body(), /<strong>未收錄遊戲<\/strong>/);
+  assert.match(body(), /擷取未測試 · 學習未測試 · 控制未測試/);
+}
+
+// The source manager must not claim a pending or revoked nested target is current.
+{
+  const {sp, click, safetyClick, body} = designFixture();
+  const verifySource = confirmed => {
+    click("player-source-manage-2");
+    assert.match(body(), /<code>W2<\/code>/);
+    assert.equal(body().match(/class="gs-status">([^<]+)/)?.[1], confirmed ? "目前來源" : "待確認");
+    assert.equal(sp.isSourceReady(), confirmed);
+    assert.equal(sp.state.authorized, false);
+    assert.equal(sp.state.scope.length, 0);
+    click("close");
+  };
+  click("player-add");
+  click("player-source-demo-nested");
+  click("player-source-demo-use-0");
+  click("close");
+  verifySource(false);
+  click("player-source-reconfirm");
+  click("player-source-confirm");
+  verifySource(true);
+  for (const action of ["open-monitor", "monitor-page-1", "event-target"]) safetyClick(action);
+  click("close");
+  verifySource(false);
+  click("player-source-reconfirm");
+  click("player-source-confirm");
+  verifySource(true);
 }
 
 // Reconfirming a source after an interruption does not implicitly load old data.

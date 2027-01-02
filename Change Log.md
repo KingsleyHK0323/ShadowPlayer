@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the selected game when adding a source from its manager in Design Preview. Distinguish matching source identifiers on different platforms, flag exact duplicates and mark a source as pending confirmation when a target change revokes access. Define hosted Chrome checks for these simulated flows at phone, tablet and desktop widths. <!-- OpenAI-Codex_main_preview_qa -->
+
 - Scope preview grants to the selected game, invalidate revoked or interrupted results, and keep the selected emergency shortcut available while locked. Stop model download, evaluation and inference examples during emergency mode. Define hosted Chrome keyboard checks for both preview versions at two viewport sizes on same-repository PRs. <!-- OpenAI-Codex_main_notes -->
 
 - Add source-level regression coverage for synchronization permission and emergency-stop invalidation. Emergency stop invalidates earlier authorization, short-screen dialogs keep the stop control available, and mobile buttons can wrap. Browser and hosted verification remain separate. <!-- OpenAI-Codex_Website03 --> <!-- OpenAI-Codex_GitHub01 -->
