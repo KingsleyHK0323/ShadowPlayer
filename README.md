@@ -119,6 +119,8 @@ Companion layouts can be kept per game for the current session. The two compact 
 
 The data centre checks for changes before committing a reviewed operation. If another save changes the data, review the operation again. Private drag bindings apply to the current data view, with move controls available when dragging is unavailable. Japanese and Korean preview only supported labels and fall back to English for unlisted text. Switch back to an established language in Settings. <!-- OpenAI-Codex_GitHub01 -->
 
+Stop remains active locally if notification to other instances fails. Retry notification before unlocking. Old direction receipts cannot restore access, and evaluation evidence is scoped to the selected source. After restart, load saved preferences explicitly. An earlier valid revision can be loaded while unreadable copies are preserved. Copy stores outside the original directory without replacing source files. Data imports retain uncertain transaction records for review and reject stale saves. Same-repository PRs targeting Source_Code define hosted Windows and Ubuntu desktop checks and a Linux preview contract check. Device and release acceptance remain unverified. <!-- OpenAI-Codex_GitHub01 -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

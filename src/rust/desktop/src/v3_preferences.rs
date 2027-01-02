@@ -52,6 +52,14 @@ impl Default for Appearance {
     fn default() -> Self { Self { light: false, scale: 100 } }
 }
 
+// OpenAI-Codex_SC02: Each game field independently inherits the global value.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameAppearance {
+    light: Option<bool>,
+    scale: Option<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Global {
@@ -134,7 +142,7 @@ impl Default for Global {
 #[serde(deny_unknown_fields)]
 struct Profile {
     global: Global,
-    games: BTreeMap<String, Appearance>,
+    games: BTreeMap<String, GameAppearance>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,30 +175,69 @@ fn valid_profile(p: &Profile) -> bool {
         && (g.pinned == -1 || g.order[0] == g.pinned)
         && keys_valid && valid_appearance(&g.appearance)
         && p.games.len() <= 256
-        && p.games.iter().all(|(k, a)| valid_key(k) && valid_appearance(a))
+        && p.games.iter().all(|(k, a)| valid_key(k) && a.scale.is_none_or(|n| SCALES.contains(&n)))
 }
 fn valid_document(d: &Document) -> bool {
-    d.version == 1 && valid_profile(&d.current) && d.history.len() <= HISTORY
+    d.version == 2 && valid_profile(&d.current) && d.history.len() <= HISTORY
         && d.history.iter().all(valid_profile)
 }
-fn appearance<'a>(p: &'a Profile, game: Option<&str>) -> &'a Appearance {
-    game.and_then(|k| p.games.get(k)).unwrap_or(&p.global.appearance)
-}
-fn appearance_mut<'a>(p: &'a mut Profile, game: Option<&str>) -> &'a mut Appearance {
-    let default = p.global.appearance.clone();
-    match game {
-        Some(key) => p.games.entry(key.to_owned()).or_insert(default),
-        None => &mut p.global.appearance,
+fn upgrade_document(mut d: Document) -> Result<Document, ()> {
+    // Validate before migration so invalid entries cannot be removed by pruning.
+    if !valid_profile(&d.current) || d.history.len() > HISTORY || !d.history.iter().all(valid_profile) {
+        return Err(());
     }
+    match d.version {
+        1 => {
+            // Version 1 copied both fields on first edit. Equal values inherit in v2.
+            for p in std::iter::once(&mut d.current).chain(d.history.iter_mut()) {
+                let global = &p.global.appearance;
+                for a in p.games.values_mut() {
+                    if a.light == Some(global.light) { a.light = None; }
+                    if a.scale == Some(global.scale) { a.scale = None; }
+                }
+                p.games.retain(|_, a| a.light.is_some() || a.scale.is_some());
+            }
+            d.version = 2;
+        }
+        2 => (),
+        _ => return Err(()),
+    }
+    valid_document(&d).then_some(d).ok_or(())
+}
+fn appearance(p: &Profile, game: Option<&str>) -> Appearance {
+    let global = &p.global.appearance;
+    let a = game.and_then(|k| p.games.get(k));
+    Appearance {
+        light: a.and_then(|a| a.light).unwrap_or(global.light),
+        scale: a.and_then(|a| a.scale).unwrap_or(global.scale),
+    }
+}
+fn prune_game(p: &mut Profile, key: &str) {
+    if p.games.get(key).is_some_and(|a| a.light.is_none() && a.scale.is_none()) {
+        p.games.remove(key);
+    }
+}
+fn set_light(p: &mut Profile, game: Option<&str>, light: bool) {
+    if let Some(key) = game {
+        let value = (light != p.global.appearance.light).then_some(light);
+        p.games.entry(key.to_owned()).or_default().light = value;
+        prune_game(p, key);
+    } else { p.global.appearance.light = light; }
+}
+fn set_scale(p: &mut Profile, game: Option<&str>, scale: i32) {
+    if let Some(key) = game {
+        let value = (scale != p.global.appearance.scale).then_some(scale);
+        p.games.entry(key.to_owned()).or_default().scale = value;
+        prune_game(p, key);
+    } else { p.global.appearance.scale = scale; }
 }
 fn reset_category(p: &mut Profile, category: i32, game: Option<&str>) -> bool {
     let defaults = Global::default();
     if let Some(key) = game {
         if category != 0 && category != 2 { return false; }
-        if let Some(a) = p.games.get_mut(key) {
-            if category == 0 { a.light = p.global.appearance.light; }
-            else { a.scale = p.global.appearance.scale; }
-        }
+        let global = p.global.appearance.clone();
+        if category == 0 { set_light(p, Some(key), global.light); }
+        else { set_scale(p, Some(key), global.scale); }
         return true;
     }
     match category {
@@ -279,9 +326,9 @@ fn preferences_dir() -> Result<PathBuf, ()> {
     }
 }
 fn revision_path(dir: &Path, rev: u32) -> PathBuf { dir.join(format!("preferences-{rev:08}.json")) }
-fn latest_revision(dir: &Path) -> Result<u32, ()> {
+fn revision_numbers(dir: &Path) -> Result<Vec<u32>, ()> {
     if !safe_components(dir) || !local_volume(dir) { return Err(()); }
-    let mut latest = 0;
+    let mut revisions = Vec::new();
     for entry in fs::read_dir(dir).map_err(|_| ())? {
         let name = entry.map_err(|_| ())?.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -289,33 +336,72 @@ fn latest_revision(dir: &Path) -> Result<u32, ()> {
         if n.len() != 8 || !n.bytes().all(|c| c.is_ascii_digit()) { continue; }
         let rev: u32 = n.parse().map_err(|_| ())?;
         if rev == 0 || rev > MAX_REVISION { return Err(()); }
-        latest = latest.max(rev);
+        revisions.push(rev);
     }
-    Ok(latest)
+    revisions.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(revisions)
 }
-fn read_document(path: &Path) -> Result<Document, ()> {
-    if !safe_components(path) { return Err(()); }
-    let before = fs::symlink_metadata(path).map_err(|_| ())?;
-    if !before.is_file() || before.len() > MAX_BYTES { return Err(()); }
+fn latest_revision(dir: &Path) -> Result<u32, ()> {
+    Ok(revision_numbers(dir)?.first().copied().unwrap_or(0))
+}
+#[derive(Debug, PartialEq)]
+enum DocumentReadError { Invalid, Unavailable, Unsupported }
+#[derive(Deserialize)]
+struct DocumentHeader { version: u32 }
+fn read_document(path: &Path) -> Result<Document, DocumentReadError> {
+    use DocumentReadError::{Invalid, Unavailable, Unsupported};
+    if !safe_components(path) { return Err(Unavailable); }
+    let before = fs::symlink_metadata(path).map_err(|_| Unavailable)?;
+    if !before.is_file() { return Err(Unavailable); }
+    if before.len() > MAX_BYTES { return Err(Unavailable); }
     let mut opt = OpenOptions::new();
     opt.read(true);
     #[cfg(target_os = "linux")]
     { use std::os::unix::fs::OpenOptionsExt; opt.custom_flags(0o400000 | 0o4000); }
     #[cfg(target_os = "windows")]
     { use std::os::windows::fs::OpenOptionsExt; opt.custom_flags(0x00200000); }
-    let file = opt.open(path).map_err(|_| ())?;
-    let after = file.metadata().map_err(|_| ())?;
-    if !after.is_file() { return Err(()); }
+    let file = opt.open(path).map_err(|_| Unavailable)?;
+    let after = file.metadata().map_err(|_| Unavailable)?;
+    if !after.is_file() { return Err(Unavailable); }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        if before.dev() != after.dev() || before.ino() != after.ino() { return Err(()); }
+        if before.dev() != after.dev() || before.ino() != after.ino() { return Err(Unavailable); }
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| ())?;
-    if bytes.len() as u64 > MAX_BYTES { return Err(()); }
-    let doc: Document = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    valid_document(&doc).then_some(doc).ok_or(())
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| Unavailable)?;
+    if bytes.len() as u64 > MAX_BYTES { return Err(Invalid); }
+    let header: DocumentHeader = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+    if !matches!(header.version, 1 | 2) { return Err(Unsupported); }
+    let doc: Document = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+    upgrade_document(doc).map_err(|_| Invalid)
+}
+// OpenAI-Codex_SC02: Keep unreadable revisions intact and select a previous valid one.
+fn select_document(revisions: &[u32], mut read: impl FnMut(u32) -> Result<Option<Document>, ()>)
+    -> Result<(Document, bool), ()> {
+    // Bound the amount of untrusted data read on the UI thread.
+    for &rev in revisions.iter().take(32) {
+        if let Some(doc) = read(rev)? { return Ok((doc, Some(&rev) != revisions.first())); }
+    }
+    Err(())
+}
+fn recover_document(dir: &Path, latest: u32) -> Result<(Document, bool), ()> {
+    let revisions = revision_numbers(dir)?;
+    if revisions.first().copied() != Some(latest) { return Err(()); }
+    select_document(&revisions, |rev| {
+        let path = revision_path(dir, rev);
+        if !safe_components(&path) { return Err(()); }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => match read_document(&path) {
+                Ok(doc) => Ok(Some(doc)),
+                Err(DocumentReadError::Invalid) => Ok(None),
+                Err(_) => Err(()),
+            },
+            Ok(_) => Err(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    })
 }
 fn append_document(dir: &Path, previous: u32, doc: &Document) -> Result<u32, ()> {
     if !valid_document(doc) || previous >= MAX_REVISION || latest_revision(dir)? != previous { return Err(()); }
@@ -324,16 +410,35 @@ fn append_document(dir: &Path, previous: u32, doc: &Document) -> Result<u32, ()>
     let next = previous + 1;
     let path = revision_path(dir, next);
     if !safe_components(&path) { return Err(()); }
-    let mut opt = OpenOptions::new();
-    opt.write(true).create_new(true);
-    #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt; opt.mode(0o600); }
-    let mut file = opt.open(&path).map_err(|_| ())?;
-    file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| ())?;
-    drop(file);
-    let saved = read_document(&path)?;
-    if serde_json::to_vec(&saved).map_err(|_| ())? != bytes { return Err(()); }
-    Ok(next)
+    // Publish a fully written revision without replacing any existing file.
+    let mut staged = None;
+    for attempt in 0..16 {
+        let temp = dir.join(format!(".preferences-{}-{next:08}-{attempt}.pending", std::process::id()));
+        if !safe_components(&temp) { continue; }
+        let mut opt = OpenOptions::new();
+        opt.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opt.mode(0o600); }
+        match opt.open(&temp) {
+            Ok(file) => { staged = Some((temp, file)); break; }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(()),
+        }
+    }
+    let Some((temp, mut file)) = staged else { return Err(()); };
+    let result = (|| {
+        file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| ())?;
+        drop(file);
+        let saved = read_document(&temp).map_err(|_| ())?;
+        if serde_json::to_vec(&saved).map_err(|_| ())? != bytes || latest_revision(dir)? != previous {
+            return Err(());
+        }
+        fs::hard_link(&temp, &path).map_err(|_| ())?;
+        Ok(next)
+    })();
+    // Remove only the temporary file created by this invocation.
+    let _ = fs::remove_file(&temp);
+    result
 }
 
 #[derive(Default)]
@@ -419,8 +524,9 @@ impl PreferencesController {
             modified[7] = g.shortcuts || g.keys != [-1; 4];
             modified[8] = g.notifications != NotificationSettings::default();
         } else {
-            modified[0] = a.light != g.appearance.light;
-            modified[2] = a.scale != g.appearance.scale;
+            let overrides = self.scope.as_deref().and_then(|k| self.profile.games.get(k));
+            modified[0] = overrides.is_some_and(|a| a.light.is_some());
+            modified[2] = overrides.is_some_and(|a| a.scale.is_some());
         }
         state.set_modified(ModelRc::new(VecModel::from(modified)));
         state.set_status_code(self.status);
@@ -432,7 +538,7 @@ impl PreferencesController {
         history.push(self.profile.clone());
         if history.len() > HISTORY { history.remove(0); }
         if let Some((dir, rev)) = &self.store {
-            let doc = Document { version: 1, current: next.clone(), history: history.clone() };
+            let doc = Document { version: 2, current: next.clone(), history: history.clone() };
             match append_document(dir, *rev, &doc) {
                 Ok(new_rev) => { self.store = Some((dir.clone(), new_rev)); self.status = 1; }
                 Err(()) => { self.status = 2; return; }
@@ -446,7 +552,7 @@ impl PreferencesController {
         let mut history = self.history.clone();
         history.pop();
         if let Some((dir, rev)) = &self.store {
-            let doc = Document { version: 1, current: previous.clone(), history: history.clone() };
+            let doc = Document { version: 2, current: previous.clone(), history: history.clone() };
             match append_document(dir, *rev, &doc) {
                 Ok(n) => { self.store = Some((dir.clone(), n)); self.status = 1; }
                 Err(()) => { self.status = 2; return; }
@@ -459,17 +565,18 @@ impl PreferencesController {
         let dir = preferences_dir()?;
         let rev = latest_revision(&dir)?;
         if rev == 0 {
-            let doc = Document { version: 1, current: self.profile.clone(), history: self.history.clone() };
+            let doc = Document { version: 2, current: self.profile.clone(), history: self.history.clone() };
             let n = append_document(&dir, 0, &doc)?;
             self.store = Some((dir, n));
+            self.status = 1;
         } else {
-            let doc = read_document(&revision_path(&dir, rev))?;
+            let (doc, recovered) = recover_document(&dir, rev)?;
             if latest_revision(&dir)? != rev { return Err(()); }
             self.profile = doc.current;
             self.history = doc.history;
             self.store = Some((dir, rev));
+            self.status = if recovered { 4 } else { 5 };
         }
-        self.status = 1;
         Ok(())
     }
     pub(crate) fn stop(&mut self, ui: &DeskWindow) {
@@ -542,7 +649,7 @@ impl PreferencesController {
             "prefs-set" => {
                 let accepted = match value {
                     "light:0" | "light:1" if state.get_category() == 0 => {
-                        appearance_mut(&mut next, scope.as_deref()).light = value == "light:1"; true
+                        set_light(&mut next, scope.as_deref(), value == "light:1"); true
                     }
                     "sidebar:toggle" if scope.is_none() && state.get_category() == 1 => { next.global.hidden = !next.global.hidden; true }
                     "professional:0" | "professional:1" if scope.is_none() && state.get_category() == 4 => {
@@ -556,7 +663,7 @@ impl PreferencesController {
                     }
                     _ => value.strip_prefix("scale:").filter(|_| state.get_category() == 2).and_then(|s| s.parse::<i32>().ok()).is_some_and(|n| {
                         if !SCALES.contains(&n) { return false; }
-                        appearance_mut(&mut next, scope.as_deref()).scale = n;
+                        set_scale(&mut next, scope.as_deref(), n);
                         true
                     }),
                 };
@@ -675,14 +782,56 @@ mod tests {
         let a = "g1.0123456789abcdef0123456789abcdef";
         let b = "g1.abcdef0123456789abcdef0123456789";
         let mut p = Profile::default();
-        appearance_mut(&mut p, Some(a)).light = true;
-        appearance_mut(&mut p, Some(b)).scale = 150;
+        set_light(&mut p, Some(a), true);
+        set_scale(&mut p, Some(b), 150);
         assert!(reset_category(&mut p, 0, Some(a)));
         assert!(!appearance(&p, Some(a)).light);
         assert_eq!(appearance(&p, Some(b)).scale, 150);
         assert_eq!(p.global.appearance, Appearance::default());
         assert!(!reset_category(&mut p, 7, Some(a)));
         assert!(valid_profile(&p));
+    }
+    #[test]
+    fn game_fields_inherit_and_reset_independently() {
+        let game = "g1.0123456789abcdef0123456789abcdef";
+        let mut p = Profile::default();
+        set_scale(&mut p, Some(game), 150);
+        set_light(&mut p, None, true);
+        assert_eq!(appearance(&p, Some(game)), Appearance { light: true, scale: 150 });
+        assert!(reset_category(&mut p, 2, Some(game)));
+        assert!(!p.games.contains_key(game));
+        set_scale(&mut p, None, 125);
+        assert_eq!(appearance(&p, Some(game)).scale, 125);
+        set_light(&mut p, Some(game), false);
+        set_scale(&mut p, None, 175);
+        assert_eq!(appearance(&p, Some(game)), Appearance { light: false, scale: 175 });
+        assert!(reset_category(&mut p, 0, Some(game)));
+        set_light(&mut p, None, false);
+        set_light(&mut p, None, true);
+        assert!(appearance(&p, Some(game)).light);
+    }
+    #[test]
+    fn legacy_snapshots_migrate_current_and_history() {
+        let game = "g1.0123456789abcdef0123456789abcdef";
+        let mut legacy = Profile::default();
+        legacy.games.insert(game.to_owned(), GameAppearance { light: Some(false), scale: Some(150) });
+        let doc = Document { version: 1, current: legacy.clone(), history: vec![legacy] };
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let migrated = upgrade_document(serde_json::from_slice(&bytes).unwrap()).unwrap();
+        assert_eq!(migrated.version, 2);
+        for p in std::iter::once(&migrated.current).chain(migrated.history.iter()) {
+            assert_eq!(p.games[game], GameAppearance { light: None, scale: Some(150) });
+        }
+    }
+    #[test]
+    fn recovery_selects_valid_history_without_hiding_unsafe_files() {
+        let doc = || Document { version: 2, current: Profile::default(), history: vec![] };
+        let (_, recovered) = select_document(&[3, 2, 1], |rev| Ok((rev == 2).then(doc))).unwrap();
+        assert!(recovered);
+        let (_, recovered) = select_document(&[3, 2], |_| Ok(Some(doc()))).unwrap();
+        assert!(!recovered);
+        assert!(select_document(&[3, 2], |_| Ok(None)).is_err());
+        assert!(select_document(&[3, 2], |rev| if rev == 3 { Err(()) } else { Ok(Some(doc())) }).is_err());
     }
     #[test]
     fn source_changes_share_only_the_confirmed_game_preferences() {
@@ -712,9 +861,9 @@ mod tests {
     }
     #[test]
     fn document_rejects_invalid_history() {
-        let mut d = Document { version: 1, current: Profile::default(), history: vec![Profile::default()] };
+        let mut d = Document { version: 2, current: Profile::default(), history: vec![Profile::default()] };
         assert!(valid_document(&d));
-        d.history[0].games.insert(char::from(10).to_string(), Appearance::default());
+        d.history[0].games.insert(char::from(10).to_string(), GameAppearance::default());
         assert!(!valid_document(&d));
     }
 }

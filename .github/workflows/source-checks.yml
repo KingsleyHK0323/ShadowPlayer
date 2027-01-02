@@ -57,3 +57,94 @@ jobs:
             echo "- Whitespace and conflict markers: checked."
             echo "- The Windows beta packaging workflow candidate defines the application build and tests; this Ubuntu job checks repository hygiene only."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  desktop-pr:
+    # OpenAI-Codex_GitHub02: Run native checks only for same-repository PRs.
+    name: Desktop PR (${{ matrix.os }})
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.repository == 'KingsleyHK0323/ShadowPlayer' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'Source_Code' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify hosted runner and preinstalled Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64') { throw 'A GitHub-hosted x64 runner is required.' }
+          $installed = & rustup toolchain list
+          if ($LASTEXITCODE -ne 0 -or -not ($installed -match '^stable-')) { throw 'Preinstalled stable Rust is required.' }
+          $version = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw 'Cannot identify stable rustc.' }
+          if ([version]$Matches[1] -lt [version]'1.95.0') { throw 'Rust 1.95 or newer is required.' }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value @("CARGO_HOME=$env:RUNNER_TEMP/shadowplayer-pr-cargo", "CARGO_TARGET_DIR=$env:RUNNER_TEMP/shadowplayer-pr-target")
+      - name: Verify approved desktop manifest and lock
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (Get-Content -LiteralPath 'src/rust/desktop/Cargo.toml' -Raw).Replace(([string][char]13 + [char]10), [string][char]10)
+          $approved = (Get-Content -LiteralPath '.github/desktop/Cargo.toml' -Raw).Replace(([string][char]13 + [char]10), [string][char]10)
+          if ($actual -cne $approved) { throw 'Desktop manifest differs from the approved blueprint.' }
+          foreach ($dir in @('.', 'src', 'src/rust', 'src/rust/desktop')) {
+            foreach ($name in @('.cargo/config', '.cargo/config.toml')) {
+              if (Test-Path -LiteralPath (Join-Path $dir $name)) { throw 'Repository Cargo configuration is not permitted.' }
+            }
+          }
+          $lock = Get-Content -LiteralPath 'src/rust/desktop/Cargo.lock' -Raw
+          $packages = [regex]::Matches($lock, '(?ms)^\[\[package\]\]\r?\n(.*?)(?=^\[\[package\]\]|\z)')
+          if ($packages.Count -lt 2) { throw 'Invalid lockfile package list.' }
+          $roots = 0
+          foreach ($package in $packages) {
+            $body = $package.Groups[1].Value
+            $sources = [regex]::Matches($body, '(?m)^source = "([^"]+)"\r?$')
+            $checksums = [regex]::Matches($body, '(?m)^checksum = "([0-9a-f]{64})"\r?$')
+            if ($sources.Count -eq 0) {
+              if ($body -notmatch '(?m)^name = "shadowplayer-desktop"\r?$' -or $body -notmatch '(?m)^version = "1\.1\.1"\r?$' -or $checksums.Count -ne 0) { throw 'Unexpected local package.' }
+              $roots++
+            } elseif ($sources.Count -ne 1 -or $sources[0].Groups[1].Value -cne 'registry+https://github.com/rust-lang/crates.io-index' -or $checksums.Count -ne 1) {
+              throw 'Only checksummed crates.io packages are permitted.'
+            }
+          }
+          if ($roots -ne 1) { throw 'Exactly one desktop package is required.' }
+      - name: Install Ubuntu desktop build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig-dev pkg-config libx11-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libxcb1 libxcb-res0
+          pkg-config --exists fontconfig x11 x11-xcb xkbcommon wayland-client
+      - name: Fetch locked desktop dependencies
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Locked fetch failed.' }
+      - name: Compile Slint desktop and run debug unit tests
+        working-directory: src/rust/desktop
+        shell: pwsh
+        run: |
+          & cargo test --locked --offline --bin shadowplayer-desktop
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed.' }
+      - name: Test preview Pages contract
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        run: python3 -B -m unittest discover -s .github/sync -p test_preview_pages.py -v

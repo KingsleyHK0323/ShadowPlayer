@@ -944,6 +944,21 @@ struct DirectionStatus {
     status: String,
 }
 
+// OpenAI-Codex_SourceCode01: Recheck immediately before queuing a permission
+// reply. A later stop can still race the child after this pipe boundary.
+fn recheck_direction_answer(answer: &'static [u8], request: &Pending) -> &'static [u8] {
+    if answer != DIRECTION_GO { return answer; }
+    let permit_current = request.direction.as_ref().is_some_and(|permit|
+        matches!(permit.load(Ordering::Acquire), DIRECTION_LIVE | DIRECTION_COMMITTED));
+    if permit_current && !request.token.load(Ordering::Acquire)
+        && request.direction_authority.as_ref().is_some_and(|owner| owner.current())
+    {
+        DIRECTION_GO
+    } else {
+        DIRECTION_STOP
+    }
+}
+
 fn receive_frame(
     bytes: &[u8],
     request: &Pending,
@@ -1032,6 +1047,7 @@ impl Connection for PipeConnection {
                         };
                         match receive_frame(&bytes, request, &mut direction)? {
                             FrameAction::Send(answer) => {
+                                let answer = recheck_direction_answer(answer, request);
                                 self.writes.try_send(answer.to_vec())
                                     .map_err(|_| "pipe_error".to_string())?;
                                 order.expect_write();
@@ -1196,6 +1212,27 @@ mod tests {
         assert!(receive_frame(DIRECTION_PRESS, &request, &mut gate).is_err());
         assert!(matches!(receive_frame(success, &request, &mut gate),
             Ok(FrameAction::Complete(Ok(_)))));
+    }
+
+    #[test]
+    fn direction_reply_rechecks_authority_before_enqueue() {
+        struct Revocable(Arc<AtomicBool>);
+        impl DirectionAuthority for Revocable {
+            fn current(&self) -> bool { self.0.load(Ordering::Acquire) }
+        }
+        let valid = Arc::new(AtomicBool::new(true));
+        let permit = Arc::new(AtomicU8::new(DIRECTION_LIVE));
+        let mut request = direction_request(Some(Arc::clone(&permit)));
+        request.direction_authority = Some(Arc::new(Revocable(Arc::clone(&valid))));
+        assert_eq!(recheck_direction_answer(DIRECTION_GO, &request), DIRECTION_GO);
+        valid.store(false, Ordering::Release);
+        assert_eq!(recheck_direction_answer(DIRECTION_GO, &request), DIRECTION_STOP);
+        valid.store(true, Ordering::Release);
+        permit.store(DIRECTION_REVOKED, Ordering::Release);
+        assert_eq!(recheck_direction_answer(DIRECTION_GO, &request), DIRECTION_STOP);
+        permit.store(DIRECTION_COMMITTED, Ordering::Release);
+        request.token.store(true, Ordering::Release);
+        assert_eq!(recheck_direction_answer(DIRECTION_GO, &request), DIRECTION_STOP);
     }
 
     #[test]

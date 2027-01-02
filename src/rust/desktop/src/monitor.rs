@@ -156,6 +156,7 @@ enum MonitorText {
     WindowSelected,
     DirectionRefused,
     DirectionUnknown,
+    ReleaseUncertain,
     DirectionWaiting,
     VisualConsumed,
     Ready,
@@ -189,6 +190,7 @@ impl MonitorText {
             Self::VisualConsumed => ["This still was used. Capture another single frame before a direction or visual request.", "This still was used. Capture another single frame before a direction or visual request.", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此單幀已使用。要求方向或視覺讀值前，請重新擷取單幀。", "此单帧已使用。请求方向或视觉读值前，请重新捕获单帧。"],
             Self::DirectionWaiting => ["Direction requested. Waiting for the receipt; access is revoked.", "Direction requested. Waiting for the receipt; access is revoked.", "已要求方向輸入。正在等候回條；存取已撤銷。", "已要求方向輸入。正在等候回條；存取已撤銷。", "已请求方向输入。正在等待回执，访问已撤销。"],
             Self::DirectionUnknown => ["Direction outcome is unknown. Check the target before making a new request.", "Direction outcome is unknown. Check the target before making a new request.", "方向結果不明。提出新要求前請檢查目標。", "方向結果不明。提出新要求前請檢查目標。", "方向结果不明。发出新请求前请检查目标。"],
+            Self::ReleaseUncertain => ["Access ended, but input release could not be confirmed. Check the target and release any held input before requesting access again.", "Access ended, but input release could not be confirmed. Check the target and release any held input before requesting access again.", "存取已停止，但無法確認輸入已釋放。請檢查目標並放開任何仍按住的輸入，再重新要求授權。", "存取已停止，但無法確認輸入已釋放。請檢查目標並放開任何仍按住的輸入，再重新要求授權。", "访问已停止，但无法确认输入已释放。请检查目标并松开任何仍按住的输入，再重新请求授权。"],
             Self::WindowSelected => ["Window selected. Review the scope before authorizing access.", "Window selected. Review the scope before authorising access.", "已選取視窗。請先檢閱範圍，再授權存取。", "已選取視窗。請先檢閱範圍，再授權存取。", "已选择窗口。请先查看范围，再授权访问。"],
             Self::Ready => ["Ready.", "Ready.", "已就緒。", "已就緒。", "已就绪。"],
             Self::Stopped => ["Stopped.", "Stopped.", "已停止。", "已停止。", "已停止。"],
@@ -609,6 +611,11 @@ impl GameContext {
     }
 }
 
+// A receipt can be displayed only for its original context. This never authorizes input.
+fn receipt_context_matches(original: &GameContext, current: &GameContext, emergency: bool) -> bool {
+    !emergency && original == current
+}
+
 // A stamp identifies the displayed single capture without retaining pixels in a prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadingStamp {
@@ -746,6 +753,8 @@ pub struct Monitor {
     visual: VisualProject,
     direction: DirectionGate,
     direction_prompt: Option<(DirectionFrame, Instant)>,
+    // Keep receipt identity independent of capture, which is cleared on focus loss.
+    receipt_context: Option<GameContext>,
     direction_drain: Option<(Instant, bool, u64)>,
     runtime: Option<RuntimeBus>,
     runtime_generation: Option<u64>,
@@ -778,7 +787,7 @@ impl Default for Monitor {
             authorized: false, live: false, once: false, details: false,
             image_size: None, previous: None, previous_started_ns: None, displayed_started_ns: None,
             displayed_stamp: None,
-            visual: VisualProject::default(), direction: DirectionGate::default(), direction_prompt: None, direction_drain: None,
+            visual: VisualProject::default(), direction: DirectionGate::default(), direction_prompt: None, receipt_context: None, direction_drain: None,
             runtime: None, runtime_generation: None, input_lease: None, release_uncertain: false,
             pending_visual: None, consumed_still: None, pending_preview: None, last_preview_ns: None,
             displayed_capture_ns: None, preview_expired: 0, waiting_fresh: false,
@@ -1005,6 +1014,7 @@ impl Monitor {
     pub fn focus_lost(&mut self, ui: &DeskWindow) {
         // A submitted request may still need its paired release. Keep only its receipt.
         self.cancel_direction_prompt(ui);
+        self.direction.hide_result();
         self.invalidate_capture(ui, true);
         self.scope = Scope::default();
     }
@@ -1120,6 +1130,7 @@ impl Monitor {
         self.invalidate_capture(ui, true);
         // A submitted request remains bound to its game until its receipt drains.
         if transferred || self.direction_drain.is_some() {
+            self.receipt_context = context.clone();
             self.game_context = context;
         }
         self.scope = Scope::default();
@@ -1607,10 +1618,28 @@ impl Monitor {
                 self.cancel_direction_prompt(ui);
             }
         }
+        // Receipt identity survives capture invalidation but never grants access.
+        let receipt_current = self.receipt_context.as_ref().is_some_and(|context| {
+            receipt_context_matches(context, &GameContext::from_desk(ui), ui.global::<Desk>().get_emergency())
+        });
+        if self.receipt_context.is_some() && !receipt_current {
+            self.cancel_direction(ui);
+            self.receipt_context = None;
+        }
         // Poll independently of capture authorization, including after a focus change.
-        if let Some(released) = self.direction.poll(ui) {
-            if released { self.input_lease = None; }
-            else { self.release_uncertain = true; }
+        if let Some((outcome, visible)) = self.direction.poll() {
+            if outcome == direction::Outcome::Unknown {
+                self.release_uncertain = true;
+                Self::message(ui, MonitorText::ReleaseUncertain);
+                ui.global::<Desk>().set_error(true);
+            } else {
+                self.input_lease = None;
+                let desk = ui.global::<Desk>();
+                if visible && receipt_current && desk.get_page() == 1 && !desk.get_confirming() {
+                    DirectionGate::publish_outcome(ui, outcome);
+                }
+            }
+            self.receipt_context = None;
         }
         if let Some((started, revoked, id)) = self.direction_drain.as_mut() {
             // Revoke at the receipt deadline, but never close an active paired release.
@@ -1621,10 +1650,15 @@ impl Monitor {
             }
             if let Some(reply) = self.worker.poll() {
                 if direction::receipt_released(*id, reply) { self.input_lease = None; }
-                else { self.release_uncertain = true; }
+                else {
+                    self.release_uncertain = true;
+                    Self::message(ui, MonitorText::ReleaseUncertain);
+                    ui.global::<Desk>().set_error(true);
+                }
                 self.worker.close();
                 self.worker = Worker::default();
                 self.direction_drain = None;
+                self.receipt_context = None;
             } else { return; }
         }
         if self.release_uncertain && crate::worker::wait_for_engine_shutdown(Duration::ZERO) {
@@ -1875,6 +1909,15 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_context_rejects_game_source_changes_and_emergency() {
+        let original = GameContext { key: "game/source-a".into(), name: "Game".into() };
+        let other = GameContext { key: "game/source-b".into(), ..original.clone() };
+        assert!(receipt_context_matches(&original, &original, false));
+        assert!(!receipt_context_matches(&original, &other, false));
+        assert!(!receipt_context_matches(&original, &original, true));
+    }
 
     #[test]
     fn runtime_generation_distinguishes_busy_from_stop() {

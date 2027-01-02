@@ -194,6 +194,10 @@ component PreferencesControls inherits Rectangle {
                 text: Desk.tx("Global setting", "Global setting", "全域設定", "全域設定", "全局设置");
                 color: Desk.muted-ink; wrap: word-wrap;
             }
+            if PreferencesState.scope-game: Text {
+                text: Desk.tx("Resetting a game setting follows the global value.", "Resetting a game setting follows the global value.", "重設單款遊戲設定會跟隨全域值。", "重設單款遊戲設定會跟隨全域值。", "重置单款游戏设置会跟随全局值。");
+                color: Desk.muted-ink; wrap: word-wrap;
+            }
             if root.category == 0: VerticalLayout {
                 spacing: 6px;
                 DeskButton { caption: Desk.tx("Dark", "Dark", "深色", "深色", "深色"); selected: !PreferencesState.light; activated => { Desk.action("prefs-set", "light:0"); } }
@@ -333,13 +337,15 @@ component PreferencesDetails inherits Rectangle {
                 caption: PreferencesState.storage-enabled ? Desk.tx("Stop saving locally", "Stop saving locally", "停止本機儲存", "停止本機儲存", "停止本地保存") : Desk.tx("Load and save locally", "Load and save locally", "載入並在本機儲存", "載入並在本機儲存", "加载并在本地保存");
                 activated => { Desk.action("prefs-storage", PreferencesState.storage-enabled ? "off" : "on"); }
             }
-            Text { text: Desk.tx("Local saving is optional. Loading applies the latest saved preferences. Existing files are preserved.", "Local saving is optional. Loading applies the latest saved preferences. Existing files are preserved.", "本機儲存為選用。載入會套用最近儲存的偏好，既有檔案會保留。", "本機儲存為選用。載入會套用最近儲存的偏好，既有檔案會保留。", "本地保存为选用。加载会应用最近保存的偏好，保留现有文件。"); color: Desk.muted-ink; wrap: word-wrap; }
+            Text { text: Desk.tx("Local saving is optional. After restart, select Load and save locally to load saved preferences. Existing files are preserved.", "Local saving is optional. After restart, select Load and save locally to load saved preferences. Existing files are preserved.", "本機儲存為選用。重開後請選「載入並在本機儲存」以載入偏好。既有檔案會保留。", "本機儲存為選用。重開後請選「載入並在本機儲存」以載入偏好。既有檔案會保留。", "本地保存为选用。重启后请选择“加载并在本地保存”以加载偏好。现有文件会保留。"); color: Desk.muted-ink; wrap: word-wrap; }
             DeskButton { caption: Desk.tx("Undo last change", "Undo last change", "復原上次變更", "復原上次變更", "撤销上次更改"); enabled: PreferencesState.can-undo; activated => { Desk.action("prefs-undo", ""); } }
             DeskButton { caption: Desk.tx("Reset current scope", "Reset current scope", "重設目前範圍", "重設目前範圍", "重置当前范围"); activated => { Desk.action("prefs-reset-scope", ""); } }
             Text {
                 text: PreferencesState.status-code == 1 ? Desk.tx("Saved locally.", "Saved locally.", "已在本機儲存。", "已在本機儲存。", "已在本地保存。") :
                     PreferencesState.status-code == 2 ? Desk.tx("Storage unavailable or changed. Existing files were preserved.", "Storage unavailable or changed. Existing files were preserved.", "儲存位置無法使用或已變更。已保留既有檔案。", "儲存位置無法使用或已變更。已保留既有檔案。", "存储位置不可用或已更改。已保留现有文件。") :
-                    PreferencesState.status-code == 3 ? Desk.tx("Invalid or conflicting setting. No change applied.", "Invalid or conflicting setting. No change applied.", "設定無效或衝突。未套用變更。", "設定無效或衝突。未套用變更。", "设置无效或冲突。未应用更改。") : "";
+                    PreferencesState.status-code == 3 ? Desk.tx("Invalid or conflicting setting. No change applied.", "Invalid or conflicting setting. No change applied.", "設定無效或衝突。未套用變更。", "設定無效或衝突。未套用變更。", "设置无效或冲突。未应用更改。") :
+                    PreferencesState.status-code == 4 ? Desk.tx("Loaded an earlier valid revision. Unreadable files were preserved.", "Loaded an earlier valid revision. Unreadable files were preserved.", "已載入較早的有效版本。無法讀取的檔案已保留。", "已載入較早的有效版本。無法讀取的檔案已保留。", "已加载较早的有效版本。无法读取的文件已保留。") :
+                    PreferencesState.status-code == 5 ? Desk.tx("Loaded saved preferences.", "Loaded saved preferences.", "已載入儲存的偏好。", "已載入儲存的偏好。", "已加载保存的偏好。") : "";
                 color: Desk.warning-ink; wrap: word-wrap;
             }
         }

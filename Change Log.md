@@ -11,6 +11,8 @@
 - Reject stale data-centre saves and require another review. Bind private dragging to the current data view and retain move controls as a fallback.
 - Preview supported Japanese and Korean labels with English fallback for unlisted text. The established language settings remain available for switching back. <!-- OpenAI-Codex_GitHub01 -->
 
+- Keep local stop latched when cross-instance notification fails and require an explicit retry before unlocking. Reject stale direction replies and scope evaluation evidence to the selected source. Load saved preferences on request, preserve unreadable revisions and original store files when copying, and retain uncertain import records for review. Define hosted Windows and Ubuntu desktop checks and a Linux preview contract check for same-repository PRs. <!-- OpenAI-Codex_GitHub01 -->
+
 ## Unreleased — Windows installer preflight for issue #2
 
 - Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.

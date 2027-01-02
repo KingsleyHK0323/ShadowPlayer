@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 const MAX_ROWS: usize = 2048;
 const MAX_EVENTS: usize = 500;
 const MAX_VERSIONS: usize = 64;
+const MAX_SOURCES: usize = 128;
+const MAX_SCORES: usize = 512;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +60,7 @@ fn valid_rows(rows: &[Row]) -> bool {
     let mut segments = BTreeMap::new();
     let mut points = BTreeMap::new();
     for r in rows {
-        if segments.insert(&r.segment, r.split).is_some_and(|s| s != r.split) { return false; }
+        if segments.insert((&r.source_key, &r.segment), r.split).is_some_and(|s| s != r.split) { return false; }
         let bits = |n: f64| if n == 0.0 { 0 } else { n.to_bits() };
         if points.insert((bits(r.x), bits(r.y)), r.split).is_some_and(|s| s != r.split) {
             return false;
@@ -169,6 +171,14 @@ impl Event {
 struct Counts { success: usize, failure: usize, unknown: usize, assisted: usize, interrupted: usize, invalid: usize }
 
 impl Counts {
+    fn for_events(events: &[Event], key: &str, version: u32, environment: &str, scenario: &str, kind: &str) -> Self {
+        let mut counts = Self::default();
+        for event in events.iter().filter(|e| e.source_key == key && e.version == version
+            && e.environment == environment && e.scenario == scenario && e.kind == kind) {
+            counts.add(&event.outcome);
+        }
+        counts
+    }
     fn add(&mut self, outcome: &Outcome) {
         match outcome {
             Outcome::Success => self.success += 1,
@@ -199,9 +209,18 @@ struct Score {
     unknown: usize,
 }
 
+impl Score {
+    fn scoped_to(&self, key: &str) -> bool {
+        valid_key(key) && self.source_key == key && !self.dataset.is_empty()
+            && self.dataset.iter().all(|r| r.source_key == key && r.split == self.split)
+    }
+}
+
 fn score(key: &str, model: &Model, rows: &[Row], split: Split,
          cancel: &AtomicBool, progress: &AtomicUsize) -> Option<Score> {
-    let dataset: Vec<_> = rows.iter().filter(|r| r.split == split).cloned().collect();
+    if !valid_key(key) || game_id(&model.source_key) != game_id(key) || split == Split::Train { return None; }
+    // OpenAI-Codex_SourceCode03: Shared models require held-out input from this exact source.
+    let dataset: Vec<_> = rows.iter().filter(|r| r.source_key == key && r.split == split).cloned().collect();
     // Reject segment or exact-feature leakage against this model, including older versions.
     let mut combined = model.training.clone();
     combined.extend(dataset.iter().cloned());
@@ -284,6 +303,18 @@ impl Correction {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SourceSelection {
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    rules: Rules,
+    active: Option<u32>,
+    previous_active: Option<u32>,
+    locked_version: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Session {
     goal: String,
     rules: Rules,
@@ -302,12 +333,15 @@ struct Session {
     corrections: Vec<Correction>,
     #[serde(default)]
     checkpoint: CheckpointPolicy,
+    #[serde(default)]
+    selections: BTreeMap<String, SourceSelection>,
 }
 
 impl Session {
     fn belongs_to(&self, key: &str) -> bool {
         let Some(game) = game_id(key) else { return false };
         self.rows.iter().all(|r| game_id(&r.source_key) == Some(game))
+            && self.selections.keys().all(|source| game_id(source) == Some(game))
             && self.models.iter().all(|m| game_id(&m.source_key) == Some(game)
                 && m.training.iter().all(|r| game_id(&r.source_key) == Some(game)))
             && self.scores.iter().all(|s| game_id(&s.source_key) == Some(game)
@@ -327,9 +361,34 @@ impl Session {
     fn model(&self, version: u32) -> Option<&Model> {
         self.models.iter().find(|m| m.version == version)
     }
+    fn selection(&self, key: &str) -> SourceSelection {
+        // Legacy active versions lack an adoption source. Preserve the old lock conservatively.
+        self.selections.get(key).cloned().unwrap_or(SourceSelection {
+            locked_version: self.locked_version, ..SourceSelection::default()
+        })
+    }
+    fn selection_mut(&mut self, key: &str) -> Option<&mut SourceSelection> {
+        if !valid_key(key) || (!self.selections.contains_key(key) && self.selections.len() >= MAX_SOURCES) {
+            return None;
+        }
+        let initial = self.selection(key);
+        Some(self.selections.entry(key.into()).or_insert(initial))
+    }
     fn valid(&self) -> bool {
-        self.checkpoint.valid() && valid_label(&self.goal, 160) && self.rules.valid() && valid_rows(&self.rows) && self.models.len() <= MAX_VERSIONS
-            && self.events.len() <= MAX_EVENTS && self.scores.len() <= MAX_VERSIONS * 2
+        let legacy_config = valid_label(&self.goal, 160) && self.rules.valid();
+        let empty_legacy = self.goal.is_empty() && self.rules == Rules::default();
+        let configured = self.selections.values().any(|s| valid_label(&s.goal, 160) && s.rules.valid());
+        let draft_label = |s: &str, limit: usize| s.len() <= limit && !s.chars().any(char::is_control);
+        self.checkpoint.valid() && (legacy_config || empty_legacy) && (legacy_config || configured)
+            && valid_rows(&self.rows) && self.models.len() <= MAX_VERSIONS
+            && self.events.len() <= MAX_EVENTS && self.scores.len() <= MAX_SCORES
+            && self.selections.len() <= MAX_SOURCES && self.selections.iter().all(|(key, selection)|
+                valid_key(key) && draft_label(&selection.goal, 160)
+                    && draft_label(&selection.rules.success, 160) && draft_label(&selection.rules.failure, 160)
+                    && draft_label(&selection.rules.limits, 160) && draft_label(&selection.rules.timeout_ms, 12)
+                    && draft_label(&selection.rules.retries, 10)
+                    && [selection.active, selection.previous_active, selection.locked_version]
+                    .into_iter().flatten().all(|v| self.model(v).is_some()))
             && self.models.iter().enumerate().all(|(i, m)| {
                 m.version == i as u32 + 1 && m.training.iter().all(|r| r.split == Split::Train)
                     && Model::fit(&m.source_key, m.version, &m.goal, &m.rules, &m.training).is_some()
@@ -435,7 +494,7 @@ struct Work {
     replay_rows: Vec<Row>,
     prediction: Option<f64>,
     prediction_checked: bool,
-    verified: Vec<(u32, Split)>,
+    verified: Vec<(String, u32, Split)>,
     history_page: usize,
     observation_page: usize,
     correction_action: String,
@@ -625,7 +684,10 @@ fn snapshot_path(dir: &Path, key: &str, revision: u32) -> Result<PathBuf, &'stat
 
 fn save(key: &str, data: &Session) -> Result<u32, &'static str> {
     use std::io::Write;
-    if !data.valid() || !data.belongs_to(key) { return Err("Set a valid goal and dataset first"); }
+    let selection = data.selection(key);
+    if !valid_label(&selection.goal, 160) || !selection.rules.valid() || !data.valid() || !data.belongs_to(key) {
+        return Err("Set a valid goal and dataset first");
+    }
     let dir = storage_dir()?;
     let revision = revisions(&dir, key)?.last().copied().unwrap_or(0)
         .checked_add(1).filter(|v| *v <= 999999).ok_or("Revision limit reached")?;
@@ -1026,11 +1088,13 @@ fn poll_checkpoint(work: &mut Work, key: &str) -> bool {
                                 }
                             }
                             work.queue.clear(); work.paused = true; work.test_unlocked = false;
+                            work.confirm.clear();
+                            work.checkpoint_selection = None; work.checkpoint_preview = None;
                             work.knowledge_draft = KnowledgeDraft::default(); work.knowledge_dirty = false;
                             work.replay_rows.clear(); work.replay_position = 0; work.replay_segment = 0;
                             work.verified.clear(); work.prediction_checked = false;
                             work.selected = work.data.models.last().map_or(0, |m| m.version);
-                            work.baseline = work.data.active.unwrap_or(0);
+                            work.baseline = work.data.selection(key).active.unwrap_or(0);
                             work.next_id = work.data.history.iter().map(|r| r.id).max().unwrap_or(0);
                             work.history_page = 0; work.observation_page = 0;
                             work.checkpoint_baseline = work.data.clone();
@@ -1161,6 +1225,8 @@ fn notice_text(lang: i32, value: &str) -> String {
         "No model available" => "沒有可用模型",
         "Version limit reached" => "已達版本上限",
         "Queue limit reached" => "已達佇列上限",
+        "Source selection limit reached" => "已達來源選擇上限",
+        "Evaluation source or score limit is invalid" => "評估來源無效或已達結果數量上限",
         "No saved snapshots" => "沒有已保存的快照",
         "Snapshot not found" => "找不到快照",
         _ => return ui_text(lang, value, value),
@@ -1189,7 +1255,11 @@ impl EvaluationController {
                 old.confirm.clear();
             }
             self.key = key;
-            if !self.key.is_empty() { self.sessions.entry(game_id(&self.key).unwrap_or_default().to_owned()).or_default(); }
+            if !self.key.is_empty() {
+                let work = self.sessions.entry(game_id(&self.key).unwrap_or_default().to_owned()).or_default();
+                work.baseline = work.data.selection(&self.key).active.unwrap_or(0);
+                work.replay_rows.clear(); work.replay_position = 0; work.replay_segment = 0;
+            }
         }
         self.publish(ui);
     }
@@ -1263,6 +1333,7 @@ impl EvaluationController {
             view.set_baseline_label("—".into());
             return;
         };
+        let selection = work.data.selection(&self.key);
         view.set_capture(work.capture);
         view.set_checkpoint_enabled(work.data.checkpoint.enabled);
         view.set_checkpoint_working(work.checkpoint_job.is_some());
@@ -1278,19 +1349,19 @@ impl EvaluationController {
                 c.tasks, ui_text(lang, "tasks", "工作"), ui_text(lang, "slot", "位置"), c.slot));
         view.set_checkpoint_preview(checkpoint_summary.into());
         view.set_test_unlocked(work.test_unlocked);
-        view.set_skill_locked(work.data.locked_version.is_some());
+        view.set_skill_locked(selection.locked_version.is_some());
         view.set_x(work.x.clone().into());
         view.set_y(work.y.clone().into());
         view.set_action_value(work.action.clone().into());
         view.set_running(work.running.is_some());
         view.set_progress(work.running.as_ref().filter(|r| !matches!(r.task.kind, TaskKind::Train))
             .map_or_else(String::new, |r| r.progress.load(Ordering::Relaxed).to_string()).into());
-        view.set_goal(work.data.goal.clone().into());
-        view.set_success_rule(work.data.rules.success.clone().into());
-        view.set_failure_rule(work.data.rules.failure.clone().into());
-        view.set_limits_rule(work.data.rules.limits.clone().into());
-        view.set_timeout_rule(work.data.rules.timeout_ms.clone().into());
-        view.set_retry_rule(work.data.rules.retries.clone().into());
+        view.set_goal(selection.goal.clone().into());
+        view.set_success_rule(selection.rules.success.clone().into());
+        view.set_failure_rule(selection.rules.failure.clone().into());
+        view.set_limits_rule(selection.rules.limits.clone().into());
+        view.set_timeout_rule(selection.rules.timeout_ms.clone().into());
+        view.set_retry_rule(selection.rules.retries.clone().into());
         // Draft input remains separate from the applied dataset.
         view.set_rows_text(work.draft.clone().unwrap_or_else(||
             serde_json::to_string(&work.data.rows).unwrap_or_default()).into());
@@ -1305,30 +1376,29 @@ impl EvaluationController {
         view.set_violation(work.violation);
         view.set_timed_out(work.timeout);
         view.set_notice(notice_text(lang, &work.notice).into());
-        let counts = |split| work.data.rows.iter().filter(|r| r.split == split).count();
+        let counts = |split| work.data.rows.iter().filter(|r| r.source_key == self.key && r.split == split).count();
         let summary = format!("{}\n{} / {} / {}\n{}",
             ui_text(lang, "Training / validation / test samples", "訓練／驗證／測試樣本"),
             counts(Split::Train), counts(Split::Validation), counts(Split::Test),
             ui_text(lang, "Active version", "現用版本"));
-        view.set_summary(format!("{} {}", summary, work.data.active.map_or_else(|| "—".into(), |v| v.to_string())).into());
+        view.set_summary(format!("{} {}", summary, selection.active.map_or_else(|| "—".into(), |v| v.to_string())).into());
         view.set_revision_label(if work.snapshot == 0 { "—".into() } else { work.snapshot.to_string().into() });
         view.set_version_label(if work.selected == 0 { "—".into() } else { work.selected.to_string().into() });
         view.set_baseline_label(if work.baseline == 0 { "—".into() } else { work.baseline.to_string().into() });
         let mut lines = Vec::new();
-        for s in work.data.scores.iter().filter(|s| s.version == work.selected) {
+        for s in work.data.scores.iter().filter(|s| s.version == work.selected && s.scoped_to(&self.key)) {
             let n = s.correct + s.wrong + s.unknown;
             let accuracy = (n > 0).then(|| 100.0 * s.correct as f64 / n as f64);
             let split = if s.split == Split::Validation { ui_text(lang, "Validation", "驗證") } else { ui_text(lang, "Test", "測試") };
             lines.push(format!("{split} · {} {} / {} {} / {} {} · {}",
                 s.correct, ui_text(lang, "correct", "正確"), s.wrong, ui_text(lang, "wrong", "錯誤"),
                 s.unknown, ui_text(lang, "unknown", "未知"), rate_text(accuracy)));
-            if !work.verified.contains(&(s.version, s.split)) {
+            if !work.is_verified(&self.key, s.version, s.split) {
                 lines.push(ui_text(lang, "Historical result · rerun to verify locally", "歷史結果，請重新執行以在本機驗證"));
             }
         }
-        let mut counts = Counts::default();
-        for e in work.data.events.iter().filter(|e| e.version == work.selected && e.source_key == self.key
-            && e.environment == work.environment && e.scenario == work.scenario && e.kind == KINDS[work.kind]) { counts.add(&e.outcome); }
+        let counts = Counts::for_events(&work.data.events, &self.key, work.selected,
+            &work.environment, &work.scenario, KINDS[work.kind]);
         let (decided, all) = counts.rates();
         lines.push(format!("{} {} / {} {} / {} {} / {} {} / {} {} / {} {}",
             ui_text(lang, "Success", "成功"), counts.success, ui_text(lang, "Failure", "失敗"), counts.failure,
@@ -1336,11 +1406,10 @@ impl EvaluationController {
             ui_text(lang, "Interrupted", "中斷"), counts.interrupted, ui_text(lang, "Invalid", "無效"), counts.invalid));
         lines.push(format!("{} {} · {} {}", ui_text(lang, "Decidable autonomy", "可判定自主成功率"), rate_text(decided),
             ui_text(lang, "All attempts", "全部測試自主完成比例"), rate_text(all)));
-        if work.data.events.iter().filter(|e| e.version == work.selected && e.source_key == self.key
-            && e.environment == work.environment && e.scenario == work.scenario && e.kind == KINDS[work.kind]).count() < 20 {
+        let attempts = counts.success + counts.failure + counts.unknown + counts.assisted + counts.interrupted + counts.invalid;
+        if attempts < 20 {
             lines.push(ui_text(lang, "Not rated · fewer than 20 recorded attempts", "尚未評級，記錄不足 20 次"));
         }
-        let attempts = counts.success + counts.failure + counts.unknown + counts.assisted + counts.interrupted + counts.invalid;
         if attempts >= 20 {
             let grade = if counts.success * 100 >= attempts * 95 { "S" }
                 else if counts.success * 100 >= attempts * 85 { "A" }
@@ -1350,16 +1419,16 @@ impl EvaluationController {
             lines.push(format!("{} {grade}", ui_text(lang, "Manual observation grade", "手動觀察分級")));
         }
         let manual_gate = attempts >= 20 && counts.success * 5 >= attempts * 4
-            && !work.data.events.iter().any(|e| e.version == work.selected && e.limit_violation);
+            && !work.data.events.iter().any(|e| e.source_key == self.key && e.version == work.selected && e.limit_violation);
         lines.push(if manual_gate {
             ui_text(lang, "Manual 20/80% threshold met; independent acceptance unverified", "手動記錄達 20 次及 80% 門檻，獨立驗收未驗證")
         } else {
             ui_text(lang, "Manual 20/80% threshold not met", "手動記錄未達 20 次及 80% 門檻")
         });
-        if let Some(locked) = work.data.locked_version {
+        if let Some(locked) = selection.locked_version {
             lines.push(format!("{} {locked}", ui_text(lang, "Locked skill version", "已鎖定技能版本")));
         }
-        if let Some((a, b)) = work.comparable() {
+        if let Some((a, b)) = work.comparable(&self.key) {
             let delta = (a.correct as i64) - (b.correct as i64);
             lines.push(format!("{} {delta:+}", ui_text(lang, "Test correct-count change", "測試正確筆數變化")));
         } else {
@@ -1425,11 +1494,22 @@ impl EvaluationController {
         let work = self.sessions.get_mut(game_id(&key).expect("validated game key")).expect("active game session");
         if matches!(op, "eval-goal" | "eval-rows" | "eval-segment" | "eval-environment" | "eval-scenario" | "eval-elapsed" | "eval-x" | "eval-y" | "eval-action-value" | "eval-success-rule" | "eval-failure-rule" | "eval-limits-rule" | "eval-timeout-rule" | "eval-retry-rule") { work.confirm.clear(); }
         match op {
-            "eval-success-rule" => { if value.len() <= 160 { work.data.rules.success = value.into(); } return; }
-            "eval-failure-rule" => { if value.len() <= 160 { work.data.rules.failure = value.into(); } return; }
-            "eval-limits-rule" => { if value.len() <= 160 { work.data.rules.limits = value.into(); } return; }
-            "eval-timeout-rule" => { if value.len() <= 12 { work.data.rules.timeout_ms = value.into(); } return; }
-            "eval-retry-rule" => { if value.len() <= 10 { work.data.rules.retries = value.into(); } return; }
+            "eval-success-rule" | "eval-failure-rule" | "eval-limits-rule" | "eval-timeout-rule" | "eval-retry-rule" | "eval-goal" => {
+                let limit = match op { "eval-timeout-rule" => 12, "eval-retry-rule" => 10, _ => 160 };
+                if value.len() <= limit && !value.chars().any(char::is_control) {
+                    if let Some(selection) = work.data.selection_mut(&key) {
+                        match op {
+                            "eval-success-rule" => selection.rules.success = value.into(),
+                            "eval-failure-rule" => selection.rules.failure = value.into(),
+                            "eval-limits-rule" => selection.rules.limits = value.into(),
+                            "eval-timeout-rule" => selection.rules.timeout_ms = value.into(),
+                            "eval-retry-rule" => selection.rules.retries = value.into(),
+                            _ => selection.goal = value.into(),
+                        }
+                    } else { work.notice = "Source selection limit reached".into(); }
+                }
+                return;
+            }
             "eval-correction-action" => { if value.len() <= 32 { work.correction_action = value.into(); } return; }
             "eval-checkpoint-minutes" => {
                 if value.len() <= 4 { work.checkpoint_minutes_draft = value.into(); work.confirm.clear(); }
@@ -1438,7 +1518,6 @@ impl EvaluationController {
             "eval-knowledge-title" => { if value.len() <= 80 { work.knowledge_draft.title = value.into(); work.knowledge_dirty = true; work.confirm.clear(); } return; }
             "eval-knowledge-reference" => { if value.len() <= 120 { work.knowledge_draft.reference = value.into(); work.knowledge_dirty = true; work.confirm.clear(); } return; }
             "eval-knowledge-content" => { if value.len() <= 2048 { work.knowledge_draft.content = value.into(); work.knowledge_dirty = true; work.confirm.clear(); } return; }
-            "eval-goal" => { if value.len() <= 160 { work.data.goal = value.into(); } return; }
             "eval-rows" => { if !work.capture && value.len() <= 512 * 1024 { work.draft = Some(value.into()); } return; }
             "eval-segment" => { if !work.capture && value.len() <= 80 { work.segment = value.into(); } return; }
             "eval-x" => { if value.len() <= 32 { work.x = value.into(); work.prediction_checked = false; } return; }
@@ -1580,7 +1659,7 @@ impl EvaluationController {
             }
             "eval-replay-select" => {
                 let mut groups: Vec<(&str, &str, Split)> = Vec::new();
-                for r in &work.data.rows {
+                for r in work.data.rows.iter().filter(|r| r.source_key == key) {
                     let group = (r.source_key.as_str(), r.segment.as_str(), r.split);
                     if !groups.contains(&group) { groups.push(group); }
                 }
@@ -1589,12 +1668,12 @@ impl EvaluationController {
                         else { (work.replay_segment + 1) % groups.len() };
                     let group = groups[work.replay_segment];
                     work.replay_rows = work.data.rows.iter().filter(|r|
-                        (r.source_key.as_str(), r.segment.as_str(), r.split) == group).cloned().collect();
+                        r.source_key == key && (r.source_key.as_str(), r.segment.as_str(), r.split) == group).cloned().collect();
                 } else { work.replay_rows.clear(); }
                 work.replay_position = 0;
             }
             "eval-correct" => {
-                let before = work.replay_rows.get(work.replay_position).cloned();
+                let before = work.replay_rows.get(work.replay_position).filter(|r| r.source_key == key).cloned();
                 let action = work.correction_action.parse::<f64>().ok()
                     .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v));
                 let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -1643,25 +1722,28 @@ impl EvaluationController {
                 }
             }
             "eval-skill-lock" => {
-                if work.data.locked_version.is_some() {
+                if work.data.selection(&key).locked_version.is_some() {
                     if previous_confirm != op {
                         work.confirm = op.into();
                         work.notice = "Unlock skill by repeating the action".into();
-                    } else {
-                        work.data.locked_version = None;
+                    } else if let Some(selection) = work.data.selection_mut(&key) {
+                        selection.locked_version = None;
                         work.notice = "Skill version unlocked".into();
                     }
                 } else if work.data.model(work.selected).is_some() {
-                    work.data.locked_version = Some(work.selected);
-                    work.notice = "Skill version locked".into();
+                    let version = work.selected;
+                    if let Some(selection) = work.data.selection_mut(&key) {
+                        selection.locked_version = Some(version);
+                        work.notice = "Skill version locked".into();
+                    } else { work.notice = "Source selection limit reached".into(); }
                 } else { work.notice = "No model available".into(); }
             }
             "eval-split" if !work.capture => work.split = (work.split + 1) % 3,
             "eval-capture-start" => {
-                if work.split == 2 && !work.test_unlocked && work.data.rows.iter().any(|r| r.split == Split::Test) {
+                if work.split == 2 && !work.test_unlocked && work.data.rows.iter().any(|r| r.source_key == key && r.split == Split::Test) {
                     work.notice = "Test data is locked".into();
                 } else if work.draft.is_none() && valid_label(&work.segment, 80)
-                    && !work.data.rows.iter().any(|r| r.segment == work.segment) {
+                    && !work.data.rows.iter().any(|r| r.source_key == key && r.segment == work.segment) {
                     work.capture = true;
                     work.notice = "Manual sample entry started".into();
                 } else { work.notice = "Use a new segment and apply the dataset draft first".into(); }
@@ -1708,12 +1790,13 @@ impl EvaluationController {
                     rows
                 });
                 match parsed {
-                    Ok(rows) if !work.test_unlocked && work.data.rows.iter().any(|r| r.split == Split::Test)
-                        && !same_test_rows(&work.data.rows, &rows) => {
+                    Ok(rows) if !work.test_unlocked && work.data.rows.iter().any(|r| r.source_key == key && r.split == Split::Test)
+                        && !same_source_test_rows(&key, &work.data.rows, &rows) => {
                         work.notice = "Test data is locked".into();
                     }
                     Ok(rows) if valid_rows(&rows) && rows.iter().all(|r| game_id(&r.source_key) == game_id(&key)
-                        && (r.source_key == key || work.data.rows.contains(r))) => {
+                        && (r.source_key == key || work.data.rows.contains(r)))
+                        && work.data.rows.iter().filter(|r| r.source_key != key).eq(rows.iter().filter(|r| r.source_key != key)) => {
                         if !work.data.rows.is_empty() && work.data.rows != rows && previous_confirm != op {
                             work.confirm = op.into();
                             work.notice = "Confirm replacement by repeating the action".into();
@@ -1740,10 +1823,12 @@ impl EvaluationController {
             }
             "eval-train" | "eval-validate" | "eval-test" => {
                 let kind = match op { "eval-train" => TaskKind::Train, "eval-validate" => TaskKind::Validate, _ => TaskKind::Test };
+                let source_rows: Vec<_> = work.data.rows.iter().filter(|r| r.source_key == key).cloned().collect();
+                let selection = work.data.selection(&key);
                 let eligible = match kind {
-                    TaskKind::Train => Model::fit(&key, 1, &work.data.goal, &work.data.rules, &work.data.rows).is_some(),
+                    TaskKind::Train => Model::fit(&key, 1, &selection.goal, &selection.rules, &source_rows).is_some(),
                     TaskKind::Validate | TaskKind::Test => work.data.model(work.selected).is_some()
-                        && work.data.rows.iter().any(|r| r.split == if matches!(kind, TaskKind::Validate) { Split::Validation } else { Split::Test }),
+                        && work.data.rows.iter().any(|r| r.source_key == key && r.split == if matches!(kind, TaskKind::Validate) { Split::Validation } else { Split::Test }),
                 };
                 if work.queue.len() >= 32 { work.notice = "Queue limit reached".into(); }
                 else if !eligible {
@@ -1761,7 +1846,7 @@ impl EvaluationController {
                         priority: work.priority, kind, status: TaskStatus::Queued,
                         version: if matches!(kind, TaskKind::Train) { None } else { Some(work.selected) } });
                     work.queue.push(Task { id: work.next_id, priority: work.priority, kind,
-                        goal: work.data.goal.clone(), rules: work.data.rules.clone(), rows: work.data.rows.clone(),
+                        goal: selection.goal, rules: selection.rules, rows: source_rows,
                         version: if matches!(kind, TaskKind::Train) { None } else { Some(work.selected) } });
                     work.notice = "Task queued".into();
                 }
@@ -1846,12 +1931,20 @@ impl EvaluationController {
                         work.notice = "Task completed".into();
                     }
                     Completion::Scored(result) => {
-                        if work.data.rows.iter().filter(|r| r.split == result.split).eq(result.dataset.iter()) {
-                            work.verified.retain(|(v, split)| !(*v == result.version && *split == result.split));
-                            work.verified.push((result.version, result.split));
+                        let exists = work.data.scores.iter().any(|s| s.source_key == result.source_key
+                            && s.version == result.version && s.split == result.split);
+                        if !result.scoped_to(&key) || (!exists && work.data.scores.len() >= MAX_SCORES) {
+                            work.data.mark(task_id, TaskStatus::Failed, None);
+                            work.notice = "Evaluation source or score limit is invalid".into();
+                            self.publish(ui);
+                            return;
+                        }
+                        if work.data.rows.iter().filter(|r| r.source_key == key && r.split == result.split).eq(result.dataset.iter()) {
+                            work.verified.retain(|(source, v, split)| !(source == &key && *v == result.version && *split == result.split));
+                            work.verified.push((key.clone(), result.version, result.split));
                         }
                         work.data.mark(task_id, TaskStatus::Completed, Some(result.version));
-                        work.data.scores.retain(|s| !(s.version == result.version && s.split == result.split));
+                        work.data.scores.retain(|s| !(s.source_key == result.source_key && s.version == result.version && s.split == result.split));
                         work.data.scores.push(result);
                         work.notice = "Task completed".into();
                     }
@@ -1906,7 +1999,7 @@ impl EvaluationController {
                             }
                             work.next_id = work.data.history.iter().map(|r| r.id).max().unwrap_or(0);
                             work.selected = work.data.models.last().map_or(0, |m| m.version);
-                            work.baseline = work.data.active.unwrap_or(0);
+                            work.baseline = work.data.selection(&key).active.unwrap_or(0);
                             work.queue.clear(); work.paused = true; work.draft = None; work.test_unlocked = false;
                             work.last_saved = work.data.clone(); work.knowledge_dirty = false;
                             work.checkpoint_baseline = work.data.clone();
@@ -1939,40 +2032,45 @@ impl EvaluationController {
                 } else { work.notice = "Invalid observation".into(); }
             }
             "eval-rollback" => {
-                if let Some(previous) = work.data.previous_active {
+                if let Some(previous) = work.data.selection(&key).previous_active {
                     if previous_confirm != op {
                         work.confirm = op.into(); work.notice = "Confirm replacement by repeating the action".into();
                     } else if work.data.model(previous).is_some() {
-                        let current = work.data.active.replace(previous);
-                        work.data.previous_active = current;
-                        work.selected = previous;
-                        work.prediction_checked = false; work.observation_page = 0;
-                        work.notice = "Previous version selected locally".into();
+                        if let Some(selection) = work.data.selection_mut(&key) {
+                            let current = selection.active.replace(previous);
+                            selection.previous_active = current;
+                            work.selected = previous;
+                            work.prediction_checked = false; work.observation_page = 0;
+                            work.notice = "Previous version selected locally".into();
+                        }
                     }
                 } else { work.notice = "No model available".into(); }
             }
             "eval-adopt" => {
-                let test = work.data.scores.iter().find(|s| s.version == work.selected && s.split == Split::Test);
-                let enough = test.is_some_and(|s| s.correct + s.wrong + s.unknown > 0)
-                    && work.data.scores.iter().any(|s| s.version == work.selected && s.split == Split::Validation && s.correct + s.wrong + s.unknown > 0)
-                    && !work.data.events.iter().any(|e| e.version == work.selected && e.limit_violation);
-                let fresh = work.verified.contains(&(work.selected, Split::Validation))
-                    && work.verified.contains(&(work.selected, Split::Test))
-                    && work.data.model(work.selected).is_some_and(|m| m.goal == work.data.goal && m.rules == work.data.rules);
-                let comparable = work.data.active.map_or(true, |active| {
-                    work.verified.contains(&(active, Split::Test)) && work.comparable_versions(work.selected, active).is_some_and(|(a,b)| a.correct >= b.correct && a.unknown <= b.unknown)
+                let selection = work.data.selection(&key);
+                let enough = work.scoped_score(&key, work.selected, Split::Test).is_some()
+                    && work.scoped_score(&key, work.selected, Split::Validation).is_some()
+                    && !work.data.events.iter().any(|e| e.source_key == key && e.version == work.selected && e.limit_violation);
+                let fresh = work.is_verified(&key, work.selected, Split::Validation)
+                    && work.is_verified(&key, work.selected, Split::Test)
+                    && work.data.model(work.selected).is_some_and(|m| m.goal == selection.goal && m.rules == selection.rules);
+                let comparable = selection.active.map_or(true, |active| {
+                    work.is_verified(&key, active, Split::Test) && work.comparable_versions(&key, work.selected, active).is_some_and(|(a,b)| a.correct >= b.correct && a.unknown <= b.unknown)
                 });
-                let locked_ok = work.data.locked_version.map_or(true, |locked| {
-                    work.verified.contains(&(locked, Split::Test)) && work.comparable_versions(work.selected, locked)
+                let locked_ok = selection.locked_version.map_or(true, |locked| {
+                    work.is_verified(&key, locked, Split::Test) && work.comparable_versions(&key, work.selected, locked)
                         .is_some_and(|(candidate, baseline)| candidate.correct >= baseline.correct
                             && candidate.unknown <= baseline.unknown)
                 });
                 if enough && fresh && comparable && locked_ok && work.data.model(work.selected).is_some() {
-                    if work.data.active != Some(work.selected) {
-                        work.data.previous_active = work.data.active;
-                        work.data.active = Some(work.selected);
-                    }
-                    work.notice = "Candidate selected locally".into();
+                    let version = work.selected;
+                    if let Some(selection) = work.data.selection_mut(&key) {
+                        if selection.active != Some(version) {
+                            selection.previous_active = selection.active;
+                            selection.active = Some(version);
+                        }
+                        work.notice = "Candidate selected locally".into();
+                    } else { work.notice = "Source selection limit reached".into(); }
                 } else { work.notice = "Candidate does not meet adoption conditions".into(); }
             }
             _ => (),
@@ -2007,8 +2105,9 @@ fn near_overlap(rows: &[Row]) -> usize {
     count
 }
 
-fn same_test_rows(a: &[Row], b: &[Row]) -> bool {
-    a.iter().filter(|r| r.split == Split::Test).eq(b.iter().filter(|r| r.split == Split::Test))
+fn same_source_test_rows(key: &str, a: &[Row], b: &[Row]) -> bool {
+    let matches = |r: &&Row| r.source_key == key && r.split == Split::Test;
+    a.iter().filter(matches).eq(b.iter().filter(matches))
 }
 
 // Keep history labels separate from stored enum names.
@@ -2055,16 +2154,22 @@ impl Work {
         self.checkpoint_selection = None;
         self.checkpoint_preview = None;
     }
-    fn comparable_versions(&self, a: u32, b: u32) -> Option<(&Score, &Score)> {
-        let find = |v| self.data.scores.iter().find(|s| s.version == v && s.split == Split::Test);
-        let (a, b) = (find(a)?, find(b)?);
+    fn scoped_score(&self, key: &str, version: u32, split: Split) -> Option<&Score> {
+        self.data.scores.iter().find(|s| s.version == version && s.split == split && s.scoped_to(key))
+    }
+    fn is_verified(&self, key: &str, version: u32, split: Split) -> bool {
+        self.verified.iter().any(|(source, v, s)| source == key && *v == version && *s == split)
+            && self.scoped_score(key, version, split).is_some()
+    }
+    fn comparable_versions(&self, key: &str, a: u32, b: u32) -> Option<(&Score, &Score)> {
+        let (a, b) = (self.scoped_score(key, a, Split::Test)?, self.scoped_score(key, b, Split::Test)?);
         (a.dataset == b.dataset && a.correct + a.wrong + a.unknown > 0
             && self.data.model(a.version)?.goal == self.data.model(b.version)?.goal
             && self.data.model(a.version)?.rules == self.data.model(b.version)?.rules).then_some((a, b))
     }
-    fn comparable(&self) -> Option<(&Score, &Score)> {
+    fn comparable(&self, key: &str) -> Option<(&Score, &Score)> {
         if self.selected == self.baseline { return None; }
-        self.comparable_versions(self.selected, self.baseline)
+        self.comparable_versions(key, self.selected, self.baseline)
     }
 }
 
@@ -2183,8 +2288,8 @@ mod tests {
         let far = row(100, Split::Train);
         assert!(valid_rows(&[train.clone(), test.clone(), far.clone()]));
         assert_eq!(near_overlap(&[train.clone(), test.clone(), far]), 1);
-        assert!(!same_test_rows(&[train.clone(), test.clone()], &[train]));
-        assert!(same_test_rows(&[test.clone()], &[test]));
+        assert!(!same_source_test_rows(KEY, &[train.clone(), test.clone()], &[train]));
+        assert!(same_source_test_rows(KEY, &[test.clone()], &[test]));
     }
 
     fn checkpoint_item(slot: u8, sequence: u64, locked: bool) -> Checkpoint {
@@ -2273,5 +2378,87 @@ mod tests {
         assert!(data.belongs_to(KEY));
         assert!(data.belongs_to(OTHER_SOURCE));
         assert!(!data.belongs_to(OTHER_GAME));
+    }
+
+    #[test]
+    fn evaluation_and_adoption_require_the_exact_source() {
+        let mut rows: Vec<_> = (0..12).map(|i| row(i, Split::Train)).collect();
+        let model = Model::fit(KEY, 1, "Goal", &rules(), &rows).unwrap();
+        rows.push(row(20, Split::Test));
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        assert!(score(OTHER_SOURCE, &model, &rows, Split::Test, &cancel, &progress).is_none());
+        let mut other = row(21, Split::Test);
+        other.source_key = OTHER_SOURCE.into();
+        rows.push(other.clone());
+        assert!(score(OTHER_GAME, &model, &rows, Split::Test, &cancel, &progress).is_none());
+        let a = score(KEY, &model, &rows, Split::Test, &cancel, &progress).unwrap();
+        let b = score(OTHER_SOURCE, &model, &rows, Split::Test, &cancel, &progress).unwrap();
+        assert_eq!(a.dataset.len(), 1);
+        assert_eq!(b.dataset, vec![other.clone()]);
+        let mut mixed = a.clone();
+        mixed.dataset.push(other);
+        assert!(!mixed.scoped_to(KEY));
+        let mut work = Work::default();
+        work.data.scores.push(a);
+        work.verified.push((KEY.into(), 1, Split::Test));
+        assert!(work.is_verified(KEY, 1, Split::Test));
+        assert!(!work.is_verified(OTHER_SOURCE, 1, Split::Test));
+        work.data.selection_mut(KEY).unwrap().active = Some(1);
+        assert_eq!(work.data.selection(KEY).active, Some(1));
+        assert_eq!(work.data.selection(OTHER_SOURCE).active, None);
+        assert!(same_source_test_rows(KEY, &rows, &rows[..rows.len() - 1]));
+        assert!(!same_source_test_rows(OTHER_SOURCE, &rows, &rows[..rows.len() - 1]));
+    }
+
+    #[test]
+    fn observation_denominators_exclude_other_sources() {
+        let event = Event { source_key: KEY.into(), version: 1, environment: "Local".into(),
+            scenario: "Start".into(), kind: "Test".into(), outcome: Outcome::Success,
+            elapsed_ms: 1, limit_violation: false, timeout: false };
+        let mut other = event.clone();
+        other.source_key = OTHER_SOURCE.into();
+        other.outcome = Outcome::Failure;
+        let mut assisted = event.clone();
+        assisted.outcome = Outcome::Assisted;
+        let counts = Counts::for_events(&[event, other, assisted], KEY, 1, "Local", "Start", "Test");
+        assert_eq!(counts.rates(), (Some(100.0), Some(50.0)));
+    }
+
+    #[test]
+    fn source_configuration_survives_round_trip_without_implicit_adoption() {
+        let mut data = Session::default();
+        let selection = data.selection_mut(KEY).unwrap();
+        selection.goal = "Goal A".into();
+        selection.rules = rules();
+        assert!(data.valid() && data.belongs_to(KEY));
+        let saved = serde_json::to_string(&data).unwrap();
+        let restored: Session = serde_json::from_str(&saved).unwrap();
+        assert!(restored.valid() && restored.belongs_to(OTHER_SOURCE));
+        assert_eq!(restored.selection(KEY).goal, "Goal A");
+        assert!(restored.selection(OTHER_SOURCE).goal.is_empty());
+        assert_eq!(restored.selection(OTHER_SOURCE).active, None);
+        let mut legacy = Session::default();
+        legacy.goal = "Legacy goal".into();
+        legacy.rules = rules();
+        assert!(legacy.valid());
+        assert!(legacy.selection(KEY).goal.is_empty());
+    }
+
+    #[test]
+    fn restored_checkpoint_revokes_transient_authority() {
+        let mut work = Work::default();
+        work.test_unlocked = true;
+        work.verified.push((KEY.into(), 1, Split::Test));
+        let item = checkpoint_item(0, 1, false);
+        work.checkpoint_preview = Some(CheckpointSummary::from(&item));
+        work.checkpoint_selection = Some((0, 1));
+        let (tx, reply) = mpsc::channel();
+        work.checkpoint_job = Some(CheckpointJob { abandoned: false, cancel: Arc::new(AtomicBool::new(false)),
+            reply, data: Some(work.data.clone()) });
+        assert!(tx.send(Ok(CheckpointReply::Restored(item))).is_ok());
+        assert!(poll_checkpoint(&mut work, KEY));
+        assert!(!work.test_unlocked && work.paused && work.verified.is_empty() && work.confirm.is_empty());
+        assert!(work.checkpoint_selection.is_none() && work.checkpoint_preview.is_none());
     }
 }

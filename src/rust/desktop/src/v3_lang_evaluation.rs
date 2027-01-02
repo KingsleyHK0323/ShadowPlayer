@@ -192,6 +192,8 @@ pub(crate) fn lookup(en: &str) -> Option<(&'static str, &'static str)> {
         "No model available" => Some(("利用可能なモデルがありません", "사용 가능한 모델이 없습니다")),
         "Version limit reached" => Some(("バージョン数が上限に達しました", "버전 한도에 도달했습니다")),
         "Queue limit reached" => Some(("キューが上限に達しました", "대기열이 가득 찼습니다")),
+        "Source selection limit reached" => Some(("ソース選択数が上限に達しました", "소스 선택 수가 한도에 도달했습니다")),
+        "Evaluation source or score limit is invalid" => Some(("評価元が無効か、結果数が上限に達しました", "평가 출처가 유효하지 않거나 결과 수가 한도에 도달했습니다")),
         "No saved snapshots" => Some(("保存済みのスナップショットがありません", "저장된 스냅샷이 없습니다")),
         "Snapshot not found" => Some(("スナップショットが見つかりません", "스냅샷을 찾을 수 없습니다")),
         "Near cross-partition pairs: " => Some(("区分間の近似ペア数: ", "분할 간 유사 쌍 수: ")),

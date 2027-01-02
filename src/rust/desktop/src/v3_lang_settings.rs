@@ -199,6 +199,10 @@ pub(crate) fn lookup(en: &str) -> Option<(&'static str, &'static str)> {
         "Preview Japanese or Korean in supported interface labels. Use the original language settings for other text." => Some(("対応する画面ラベルで日本語または韓国語をプレビューします。その他のテキストには元の言語設定を使用してください。", "지원되는 화면 레이블에서 일본어 또는 한국어를 미리 봅니다. 다른 텍스트에는 기존 언어 설정을 사용하세요.")),
         "Startup and tray integration remain off and are unavailable." => Some(("起動時の自動実行とトレイ統合は無効で、未対応です。", "시작 시 실행 및 트레이 통합은 꺼져 있으며 지원되지 않습니다.")),
         "Dismiss the current notice before previewing." => Some(("プレビューする前に現在の通知を閉じてください。", "미리 보기 전에 현재 알림을 닫으세요.")),
+        "Resetting a game setting follows the global value." => Some(("ゲームの設定をリセットすると全体の設定に従います。", "게임 설정을 초기화하면 전역 값을 따릅니다.")),
+        "Local saving is optional. After restart, select Load and save locally to load saved preferences. Existing files are preserved." => Some(("ローカル保存は任意です。再起動後は「読み込んでローカルに保存」を選択すると設定を読み込みます。既存のファイルは保持されます。", "로컬 저장은 선택 사항입니다. 재시작 후 ‘불러와 로컬에 저장’을 선택하면 저장된 설정을 불러옵니다. 기존 파일은 보존됩니다.")),
+        "Loaded an earlier valid revision. Unreadable files were preserved." => Some(("以前の有効な版を読み込みました。読み込めないファイルは保持されています。", "이전의 유효한 버전을 불러왔습니다. 읽을 수 없는 파일은 보존했습니다.")),
+        "Loaded saved preferences." => Some(("保存済みの設定を読み込みました。", "저장된 설정을 불러왔습니다.")),
         _ => None,
     }
 }

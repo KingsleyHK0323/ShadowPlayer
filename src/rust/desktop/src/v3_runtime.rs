@@ -116,26 +116,20 @@ impl RuntimeBus {
         Self::read_generation(&mut file)
     }
 
-    pub(crate) fn request_stop(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn request_stop(&self) -> Result<u64, RuntimeError> {
         let mut file = self.file("stop-records")?;
-        // A peer may be reading the record. Never wait indefinitely on a lock.
-        let mut acquired = false;
-        for _ in 0..20 {
-            match exclusive(&file) {
-                Ok(()) => { acquired = true; break; }
-                Err(RuntimeError::Busy) => (),
-                Err(error) => return Err(error),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if !acquired { return Err(RuntimeError::Busy); }
+        // Retry scheduling belongs to the caller. Never sleep on the UI thread.
+        exclusive(&file)?;
         let generation = Self::read_generation(&mut file)?;
         if generation >= MAX_RECORDS { return Err(RuntimeError::InvalidState); }
         // An interrupted append leaves an invalid record and blocks input.
         file.seek(SeekFrom::Start(generation * RECORD.len() as u64))
             .map_err(|_| RuntimeError::Unavailable)?;
         file.write_all(RECORD).and_then(|_| file.sync_data())
-            .map_err(|_| RuntimeError::Unavailable)
+            .map_err(|_| RuntimeError::Unavailable)?;
+        // Return the generation written under this lock. A separate read could
+        // otherwise absorb a later peer's stop without observing its transition.
+        Ok(generation + 1)
     }
 
     pub(crate) fn try_acquire_input(&self) -> Result<InputLease, RuntimeError> {

@@ -66,7 +66,7 @@ struct Shell {
     runtime_generation: Option<u64>,
     runtime_failed: bool,
     runtime_busy: bool,
-    stop_publish_pending: bool,
+    stop_notice: StopNotice,
     revocation_pending_queue_clear: bool,
     was_consented: bool,
     library: v3_library::LibraryController,
@@ -109,10 +109,75 @@ struct Shell {
     smoke: bool,
     exiting: bool,
     exit_after_direction: bool,
+    exit_stop_ack: bool,
+    exit_after_notice: bool,
 }
 
 fn say(ui: &DeskWindow, us: &str, gb: &str, hk: &str, tw: &str, cn: &str) {
     crate::messages::publish_status(ui, |lang| tr(lang, us, gb, hk, tw, cn));
+}
+
+// OpenAI-Codex_SourceCode01: A failed notification never restores authority.
+const STOP_RETRY_WINDOW: Duration = Duration::from_secs(2);
+const STOP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopNotice {
+    Clear,
+    Pending { deadline: Instant, retry_at: Instant },
+    Failed,
+}
+
+impl StopNotice {
+    fn begin(self, now: Instant) -> Self {
+        if matches!(self, Self::Pending { .. }) { return self; }
+        Self::Pending { deadline: now + STOP_RETRY_WINDOW, retry_at: now }
+    }
+
+    fn due(self, now: Instant) -> bool {
+        matches!(self, Self::Pending { retry_at, .. } if now >= retry_at)
+    }
+
+    fn finish(self, result: Result<u64, v3_runtime::RuntimeError>, now: Instant) -> Self {
+        match (self, result) {
+            (Self::Pending { deadline, .. }, Err(v3_runtime::RuntimeError::Busy)) if now < deadline =>
+                Self::Pending { deadline, retry_at: (now + STOP_RETRY_INTERVAL).min(deadline) },
+            (Self::Pending { .. }, Ok(_)) => Self::Clear,
+            (Self::Pending { .. }, Err(_)) => Self::Failed,
+            (state, _) => state,
+        }
+    }
+
+    fn needs_warning(self) -> bool { self != Self::Clear }
+}
+
+#[cfg(test)]
+mod stop_notice_tests {
+    use super::{StopNotice, STOP_RETRY_INTERVAL, STOP_RETRY_WINDOW};
+    use super::v3_runtime::RuntimeError;
+    use std::time::Instant;
+
+    #[test]
+    fn busy_retries_are_bounded_and_do_not_extend_the_deadline() {
+        let now = Instant::now();
+        let notice = StopNotice::Clear.begin(now);
+        let retry = notice.finish(Err(RuntimeError::Busy), now);
+        assert!(!retry.due(now));
+        assert!(retry.due(now + STOP_RETRY_INTERVAL));
+        assert_eq!(retry.begin(now + STOP_RETRY_INTERVAL), retry);
+        assert_eq!(retry.finish(Err(RuntimeError::Busy), now + STOP_RETRY_WINDOW), StopNotice::Failed);
+    }
+
+    #[test]
+    fn failure_requires_explicit_retry_and_success_clears_the_warning() {
+        let now = Instant::now();
+        let failed = StopNotice::Clear.begin(now).finish(Err(RuntimeError::Unavailable), now);
+        assert!(failed.needs_warning());
+        assert!(!failed.due(now + STOP_RETRY_WINDOW));
+        let retry = failed.begin(now);
+        assert!(retry.due(now));
+        assert_eq!(retry.finish(Ok(7), now), StopNotice::Clear);
+    }
 }
 
 fn confirmation_is_current(confirming: bool, pending: bool, answer: &str) -> bool {
@@ -404,7 +469,7 @@ impl Shell {
             runtime_generation: None,
             runtime_failed: false,
             runtime_busy: false,
-            stop_publish_pending: false,
+            stop_notice: StopNotice::Clear,
             revocation_pending_queue_clear: false,
             was_consented: false,
             library: Default::default(),
@@ -445,6 +510,8 @@ impl Shell {
             smoke,
             exiting: false,
             exit_after_direction: false,
+            exit_stop_ack: false,
+            exit_after_notice: false,
         }
     }
 
@@ -968,35 +1035,41 @@ impl Shell {
             "緊急停止已啟用。解除鎖定後須逐項重新啟動。",
             "紧急停止已启用。解锁后须逐项重新启动。");
         if publish && !self.smoke {
-            self.stop_publish_pending = true;
+            self.exit_stop_ack = false;
+            self.stop_notice = self.stop_notice.begin(Instant::now());
             self.publish_stop(ui);
         }
     }
 
     fn publish_stop(&mut self, ui: &DeskWindow) {
+        let now = Instant::now();
+        if !self.stop_notice.due(now) { return; }
         let result = if self.runtime.is_none() { self.bind_runtime() } else { Ok(()) }
             .and_then(|_| self.runtime.as_ref().ok_or(v3_runtime::RuntimeError::Unavailable))
             .and_then(|bus| bus.request_stop());
+        let first_attempt = matches!(self.stop_notice, StopNotice::Pending { deadline, retry_at }
+            if retry_at.checked_add(STOP_RETRY_WINDOW) == Some(deadline));
+        self.stop_notice = self.stop_notice.finish(result, Instant::now());
         match result {
-            Ok(()) => {
-                self.stop_publish_pending = false;
-                if let Some(generation) = self.runtime.as_ref().and_then(|bus| bus.generation().ok()) {
-                    self.runtime_generation = Some(generation);
-                }
+            Ok(generation) => {
+                self.runtime_generation = Some(generation);
             }
-            Err(v3_runtime::RuntimeError::Busy) => {
-                // Retry the stop notification without granting any new authority.
+            Err(_) if self.stop_notice == StopNotice::Failed => {
+                // Keep the local stop latched and require a new explicit retry.
+                self.runtime = None;
+                self.runtime_failed = true;
+                say(ui, "Local stop remains active. Notification to other instances could not be confirmed. Select Unlock stop to retry.",
+                    "Local stop remains active. Notification to other instances could not be confirmed. Select Unlock stop to retry.",
+                    "本機仍已急停。無法確認其他實例已收到通知。選擇解除急停可重試。",
+                    "本機仍已急停。無法確認其他實例已收到通知。選擇解除急停可重試。",
+                    "本机仍已急停。无法确认其他实例已收到通知。选择解锁可重试。");
+            }
+            Err(_) if !first_attempt => (),
+            Err(_) => {
                 say(ui, "Local stop is active. The channel is busy; notification will be retried.",
                     "Local stop is active. The channel is busy; notification will be retried.",
                     "本機已停止。通道暫忙，將重試通知其他實例。", "本機已停止。通道暫忙，將重試通知其他實例。",
                     "本机已停止。通道暂忙，将重试通知其他实例。");
-            }
-            Err(_) => {
-                self.stop_publish_pending = false;
-                say(ui, "Local emergency stop is active. Other instances could not be notified.",
-                    "Local emergency stop is active. Other instances could not be notified.",
-                    "本機緊急停止已啟用，無法通知其他實例。", "本機緊急停止已啟用，無法通知其他實例。",
-                    "本机紧急停止已启用，无法通知其他实例。");
             }
         }
     }
@@ -1049,11 +1122,23 @@ impl Shell {
         self.update_busy(ui);
     }
 
+    // An exit waits only for the bounded notification retry window. If it fails,
+    // the user must acknowledge the remaining cross-instance risk before closing.
+    fn wait_for_stop_notice_on_exit(&mut self, ui: &DeskWindow) -> bool {
+        if !matches!(self.stop_notice, StopNotice::Pending { .. }) { return false; }
+        self.exit_after_notice = true;
+        say(ui, "Waiting briefly for the stop notification before closing.",
+            "Waiting briefly for the stop notification before closing.",
+            "正在短暫等候急停通知後關閉。", "正在短暫等候急停通知後關閉。", "正在短暂等待急停通知后关闭。");
+        true
+    }
+
     // Stop all new work while an already submitted direction finishes its paired release.
-    fn defer_direction_exit(&mut self, ui: &DeskWindow) -> bool {
+    fn defer_direction_exit(&mut self, ui: &DeskWindow, stop_ack: bool) -> bool {
         if self.smoke || !self.monitor.direction_pending() { return false; }
         self.stop_activity(ui);
         self.exit_after_direction = true;
+        self.exit_stop_ack = stop_ack;
         say(ui, "Waiting for the direction receipt before closing.", "Waiting for the direction receipt before closing.",
             "正在等候方向回條後關閉。", "正在等候方向回條後關閉。", "正在等待方向回执后关闭。");
         true
@@ -1062,6 +1147,7 @@ impl Shell {
     fn shutdown(&mut self, ui: &DeskWindow) {
         self.exiting = true;
         self.exit_after_direction = false;
+        self.exit_after_notice = false;
         self.library_review = None;
         self.library.revoke(ui);
         self.stop_activity(ui);
@@ -1085,10 +1171,25 @@ impl Shell {
         self.clear_input();
         let desk = ui.global::<Desk>();
         self.pending = Some((op.to_owned(), value.to_owned()));
+        if op == "exit-stop-warning" {
+            let lang = desk.get_lang();
+            desk.set_prompt(tr(lang, "Exit without confirmed stop notification?",
+                "Exit without confirmed stop notification?", "未確認急停通知便退出？",
+                "未確認急停通知便結束？", "未确认急停通知便退出？"));
+            desk.set_prompt_detail(tr(lang,
+                "This instance is stopped, but other instances may still be active. Cancel to retry notification, or exit anyway.",
+                "This instance is stopped, but other instances may still be active. Cancel to retry notification, or exit anyway.",
+                "本機已停止，但其他實例可能仍在運作。取消可重試通知，或選擇仍然退出。",
+                "本機已停止，但其他實例可能仍在運作。取消可重試通知，或選擇仍然結束。",
+                "本机已停止，但其他实例可能仍在运行。取消可重试通知，或选择仍然退出。"));
+            desk.set_confirm_label(tr(lang, "Exit anyway", "Exit anyway", "仍然退出", "仍然結束", "仍然退出"));
+            desk.set_confirming(true);
+            return;
+        }
         desk.set_prompt(tr(desk.get_lang(), "Discard unsaved changes?", "Discard unsaved changes?",
             "捨棄未儲存的變更？", "捨棄未儲存的變更？", "放弃未保存的更改？"));
         let lang = desk.get_lang();
-        let changes = if op == "exit" {
+        let changes = if matches!(op, "exit" | "exit-after-stop-warning") {
             exit_changes(desk.get_dirty() || desk.get_record_dirty(), desk.get_visual_dirty())
         } else { ExitChanges::Workspace };
         desk.set_prompt_detail(match changes {
@@ -1111,7 +1212,7 @@ impl Shell {
                 "學習工作區有未儲存的編輯草稿或資料庫記錄。捨棄變更後可繼續，或取消以繼續編輯。",
                 "学习工作区有未保存的编辑草稿或数据库记录。放弃更改后可继续，或取消以继续编辑。"),
         });
-        desk.set_confirm_label(if op == "exit" {
+        desk.set_confirm_label(if matches!(op, "exit" | "exit-after-stop-warning") {
             tr(lang, "Discard and exit", "Discard and exit", "捨棄並結束", "捨棄並結束", "放弃并退出")
         } else {
             tr(lang, "Discard and continue", "Discard and continue", "捨棄並繼續", "捨棄並繼續", "放弃并继续")
@@ -1136,6 +1237,18 @@ impl Shell {
             self.emergency_stop(ui);
             return;
         }
+        // Internal exit confirmations cannot be invoked directly by UI actions.
+        if matches!(op, "exit-stop-warning" | "exit-after-stop-warning") { return; }
+        if !self.smoke && op == "unlock-emergency" && value.is_empty()
+            && self.stop_notice.needs_warning()
+        {
+            if self.stop_notice == StopNotice::Failed {
+                self.stop_notice = self.stop_notice.begin(Instant::now());
+                self.publish_stop(ui);
+            }
+            // A successful retry still requires a separate explicit unlock.
+            return;
+        }
         if !self.smoke && op == "unlock-emergency" && value.is_empty() && self.runtime_failed {
             if self.bind_runtime().is_err() {
                 say(ui, "The local stop channel could not be verified. Emergency lock remains active.",
@@ -1145,10 +1258,10 @@ impl Shell {
                 return;
             }
         }
-        if op == "unlock-emergency" && self.stop_publish_pending { return; }
         let blocked = self.check_runtime(ui);
         let exit_confirmation = op == "confirm"
-            && self.pending.as_ref().is_some_and(|(operation, _)| operation == "exit");
+            && self.pending.as_ref().is_some_and(|(operation, _)|
+                matches!(operation.as_str(), "exit" | "exit-stop-warning" | "exit-after-stop-warning"));
         // Revocation and exit must remain available while the channel is busy.
         if blocked && !(matches!(op, "exit" | "decline" | "stop" | "blur")
             || exit_confirmation || (op == "panel-close" && matches!(value, "compact" | "compact-2" | "overlay")))
@@ -1175,7 +1288,8 @@ impl Shell {
             }
             // Exit and its own confirmation remain available while locked.
             let exit_confirmation = op == "confirm"
-                && self.pending.as_ref().is_some_and(|(operation, _)| operation == "exit");
+                && self.pending.as_ref().is_some_and(|(operation, _)|
+                    matches!(operation.as_str(), "exit" | "exit-stop-warning" | "exit-after-stop-warning"));
             if !emergency_allows(op, value, exit_confirmation) { return; }
         }
         // Timer polling must not cancel neutral waits or consume confirmations.
@@ -1232,7 +1346,19 @@ impl Shell {
             desk.set_confirming(false);
             if accepted {
                 if let Some((operation, argument)) = pending {
-                    self.dispatch_inner(ui, &operation, &argument, true);
+                    if operation == "exit-stop-warning" {
+                        // Unsaved data still requires its own confirmation.
+                        let desk = ui.global::<Desk>();
+                        if exit_confirmation_needed(exit_changes(desk.get_dirty() || desk.get_record_dirty(),
+                            desk.get_visual_dirty()), false)
+                        {
+                            self.confirm(ui, "exit-after-stop-warning", "");
+                        } else {
+                            self.dispatch_inner(ui, "exit-after-stop-warning", "", true);
+                        }
+                    } else {
+                        self.dispatch_inner(ui, &operation, &argument, true);
+                    }
                 }
             }
             return;
@@ -1322,12 +1448,17 @@ impl Shell {
             }
             return;
         }
-        if op == "decline" || op == "exit" {
+        if matches!(op, "decline" | "exit" | "exit-after-stop-warning") {
+            if op != "exit-after-stop-warning" && self.wait_for_stop_notice_on_exit(ui) { return; }
+            if op != "exit-after-stop-warning" && !self.smoke && self.stop_notice.needs_warning() {
+                self.confirm(ui, "exit-stop-warning", "");
+                return;
+            }
             if !self.smoke { self.monitor.cancel_direction(ui); }
             let workspace_dirty = desk.get_dirty() || desk.get_record_dirty();
             let changes = exit_changes(workspace_dirty, desk.get_visual_dirty());
             if exit_confirmation_needed(changes, confirmed) {
-                self.confirm(ui, "exit", "");
+                self.confirm(ui, if op == "exit-after-stop-warning" { op } else { "exit" }, "");
                 return;
             }
             if workspace_dirty && !self.smoke {
@@ -1335,7 +1466,7 @@ impl Shell {
             }
             // A busy workspace or failed discard must keep the window open.
             if desk.get_dirty() || desk.get_record_dirty() { return; }
-            if self.defer_direction_exit(ui) { return; }
+            if self.defer_direction_exit(ui, op == "exit-after-stop-warning") { return; }
             self.shutdown(ui);
             let _ = ui.hide();
             let _ = slint::quit_event_loop();
@@ -1667,7 +1798,12 @@ impl Shell {
     }
 
     fn tick(&mut self, ui: &DeskWindow) -> bool {
-        if self.stop_publish_pending { self.publish_stop(ui); }
+        if self.stop_notice.due(Instant::now()) { self.publish_stop(ui); }
+        if self.exit_after_notice && !matches!(self.stop_notice, StopNotice::Pending { .. }) {
+            self.exit_after_notice = false;
+            self.dispatch(ui, "exit", "");
+            if self.exiting { return false; }
+        }
         self.check_runtime(ui);
         self.reconcile_game(ui);
         if self.exit_after_direction {
@@ -1676,6 +1812,11 @@ impl Shell {
                 if !self.smoke && self.workspace.write_pending() {
                     self.exit_after_direction = false;
                     workspace_write_wait(ui);
+                } else if !self.smoke && self.stop_notice.needs_warning() && !self.exit_stop_ack {
+                    self.exit_after_direction = false;
+                    if !self.wait_for_stop_notice_on_exit(ui) {
+                        self.confirm(ui, "exit-stop-warning", "");
+                    }
                 } else {
                     self.shutdown(ui);
                     let _ = ui.hide();
@@ -1830,7 +1971,8 @@ impl Shell {
 
     fn needs_timer(&self, ui: &DeskWindow) -> bool {
         let view = self.practice.snapshot();
-        self.neutral_wait.is_some() || self.training.busy() || (view.running && !view.paused)
+        matches!(self.stop_notice, StopNotice::Pending { .. })
+            || self.neutral_wait.is_some() || self.training.busy() || (view.running && !view.paused)
             || (!self.smoke && (self.workspace.busy() || self.workspace.write_pending() || self.monitor.needs_tick()
                 || self.profile.busy() || self.devices.busy()
                 || (ui.global::<Desk>().get_page() == 1 && ui.global::<Desk>().get_running())))
@@ -1925,7 +2067,7 @@ fn next_delay_ms(shell: &Shell, ui: &DeskWindow) -> Option<u64> {
     let active = shell.needs_timer(ui).then(|| poll_ms(shell, ui));
     let idle = if !shell.smoke && active.is_none() {
         let profile = shell.profile.idle_delay_ms();
-        if shell.runtime.is_some() || shell.stop_publish_pending
+        if shell.runtime.is_some() || matches!(shell.stop_notice, StopNotice::Pending { .. })
             || (ui.global::<Desk>().get_consented() && !ui.global::<Desk>().get_emergency()) {
             Some(profile.map_or(250, |n| n.min(250)))
         } else { profile }
@@ -2264,7 +2406,14 @@ pub(crate) fn run_with_hook(smoke: bool, on_ready: impl FnOnce(&DeskWindow)) -> 
                     shell.confirm(&ui, "exit", "");
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
-                if shell.defer_direction_exit(&ui) { return slint::CloseRequestResponse::KeepWindowShown; }
+                if shell.wait_for_stop_notice_on_exit(&ui) {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+                if !shell.smoke && shell.stop_notice.needs_warning() {
+                    shell.confirm(&ui, "exit-stop-warning", "");
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+                if shell.defer_direction_exit(&ui, false) { return slint::CloseRequestResponse::KeepWindowShown; }
                 shell.shutdown(&ui);
             }
             slint::CloseRequestResponse::HideWindow

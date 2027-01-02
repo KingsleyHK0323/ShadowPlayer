@@ -258,9 +258,9 @@ export component MonitorPage inherits Rectangle {
             }
         }
         if !root.compact-header : MonitorHeading {}
-        if !root.compact-header && Desk.status != "" : Text {
+        if (!root.compact-header || Desk.error) && Desk.status != "" : Text {
             text: Desk.status;
-            color: Desk.muted-ink;
+            color: Desk.error ? Desk.warning-ink : Desk.muted-ink;
             font-size: 14px;
             wrap: word-wrap;
         }
