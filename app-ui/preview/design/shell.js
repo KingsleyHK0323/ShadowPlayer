@@ -1,6 +1,6 @@
 /* OpenAI-Codex_VS_Designer_01 */
 /* OpenAI-Codex_Website02. Sandbox-compatible preview confirmation. */
-/* OpenAI-Codex_main_preview_qa. Use the same shortcut rules while locked. */
+/* OpenAI-Codex_main_preview_qa. Preserve locked shortcuts and user-directed focus. */
 (() => {
   "use strict";
   // The preview owns one in-memory state object for all views.
@@ -54,6 +54,7 @@
   const icon = n => '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">'+(paths[n]||paths.panel)+'</svg>';
   const byId = id => document.getElementById(id);
   let toastTimer, returnFocus, returnRef, returnPage, expanded = window.matchMedia("(min-width: 950px)").matches;
+  let pendingDialogCloses=0;
   let lastPage = "";
   const sessions = new Map(), trail=[];
   // Workspace tabs and docking are local presentation state only.
@@ -115,7 +116,7 @@
     bodyEl.querySelectorAll("form[data-shell-form],form[data-player-form]").forEach(form=>previewContexts.set(form,previewContext()));
     if(!dlg.open) {
       returnFocus=prior;returnRef=focusRef(prior);returnPage=s.page;
-      dlg.showModal();heading.focus({preventScroll:true});
+      dlg.showModal();pendingDialogCloses++;heading.focus({preventScroll:true});
     } else if(!restoreRef(ref)) heading.focus({preventScroll:true});
   }
   function set(key,value) {
@@ -358,6 +359,7 @@
       if(trail.length>50) trail.shift();
     }
     if(!routes.some(r=>r[0]===route)) return;
+    returnPage=null;
     close();rememberTab(route);if(expanded&&window.matchMedia("(max-width: 600px)").matches) expanded=false;s.page=route;lastPage=route;
     // Sandboxed srcdoc previews keep navigation in memory.
     if(!location.href.startsWith("about:srcdoc") && location.hash.slice(1)!==route) {
@@ -538,10 +540,18 @@
   });
   document.addEventListener("DOMContentLoaded",()=>{
     document.querySelector(".search-button").innerHTML=icon("search")+'<span>搜尋</span>';
-    byId("dialog").addEventListener("close",()=>{
-      if(document.activeElement===byId("content")||s.page!==returnPage) return;
-      if(returnFocus?.isConnected) returnFocus.focus({preventScroll:true});
-      else if(!restoreRef(returnRef)) byId("content").focus({preventScroll:true});
+    const dlg=byId("dialog");
+    dlg.addEventListener("close",()=>{
+      // Native close events are queued. Only the last opening can need a fallback.
+      if(!pendingDialogCloses) return;
+      pendingDialogCloses--;
+      if(pendingDialogCloses||dlg.open||s.page!==returnPage) return;
+      const usable=el=>el?.isConnected&&el!==document.body&&el!==document.documentElement&&
+        !dlg.contains(el)&&!el.disabled&&!el.hidden;
+      if(usable(document.activeElement)) return;
+      if(usable(returnFocus)) returnFocus.focus({preventScroll:true});
+      if(!usable(document.activeElement)) restoreRef(returnRef);
+      if(!usable(document.activeElement)) byId("content").focus({preventScroll:true});
     });
     window.addEventListener("hashchange",()=>{
       const route=location.hash.slice(1);

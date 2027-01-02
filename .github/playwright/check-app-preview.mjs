@@ -417,6 +417,89 @@ async function checkGameSources({ app, at, enter, visible, textIs, navigate, mar
     await enter('#dialog .dialog-header [data-sp="close"]');
     await at("#dialog[open]").waitFor({ state: "hidden" });
   }
+  async function libraryReturned(path) {
+    mark(path + " / compatibility dialog stayed closed");
+    assert.equal(await at("#dialog[open]").count(), 0);
+    mark(path + " / detail returned to the four-game catalog");
+    assert(await at('#mainNav [data-go="library"][aria-current="page"]').isVisible());
+    assert.equal(await at("#content .player-detail").count(), 0);
+    assert.equal(await at("#content .player-catalog .player-game").count(), 4);
+    mark(path + " / add game is available");
+    assert(await at('#content [data-sp="player-add"]:enabled').isVisible());
+  }
+  async function compatibilityFocus() {
+    mark("W079 reopen compatibility from the unlisted game");
+    await at('#content [data-sp="player-detail-3"]').press("Enter");
+    await at('#content [data-sp="player-compat-3"]').press("Enter");
+    assert(await at("#dialog[open] .player-compat-table").isVisible());
+    await textIs("#dialogTitle", "遊戲相容性表");
+    mark("W079 observe native focus and close in the design frame");
+    const frame = await (await host.elementHandle()).contentFrame();
+    assert(frame);
+    await at('#dialog .dialog-header [data-sp="close"]').focus();
+    const trace = await frame.evaluateHandle(() => {
+      const dialog = document.querySelector("#dialog[open]");
+      const launcher = document.querySelector('#content [data-sp="player-compat-3"]');
+      const back = document.querySelector('#content [data-sp="player-back"]');
+      const state = { returned: false, moved: false, before: false, after: false, closed: false };
+      const listeners = new AbortController();
+      const signal = listeners.signal;
+      // Resolve on the native event. The deadline only fails a missing event.
+      const done = new Promise(resolve => {
+        signal.addEventListener("abort", () => resolve(state), { once: true });
+      });
+      const deadline = setTimeout(() => listeners.abort(), 7000);
+      let closing = false;
+      // Record only native focus transitions, before moving to the next control.
+      document.addEventListener("focusin", event => {
+        if (!event.isTrusted || dialog.open) return;
+        if (!state.moved && event.target === launcher) state.returned = true;
+        if (event.target === back) state.moved = true;
+      }, { capture: true, signal });
+      // The real Enter click closes the dialog synchronously. Take the next focus
+      // in the same event turn, before Chrome dispatches the queued close event.
+      window.addEventListener("click", event => {
+        if (event.isTrusted && !dialog.open && event.target.closest('#dialog [data-sp="close"]')) {
+          closing = true;
+          back.focus({ preventScroll: true });
+        }
+      }, { once: true, signal });
+      // A queued close from the immediate Back check can arrive while this
+      // table is open. It must not consume either observer for the new close.
+      dialog.addEventListener("close", event => {
+        if (!closing || dialog.open) return;
+        state.before = event.isTrusted && document.activeElement === back;
+      }, { capture: true, signal });
+      // Registered after the shell's own non-capturing listener.
+      dialog.addEventListener("close", event => {
+        if (!closing || dialog.open) return;
+        state.after = event.isTrusted && document.activeElement === back;
+        state.closed = true;
+        clearTimeout(deadline);
+        listeners.abort();
+      }, { signal });
+      return { done };
+    });
+    try {
+      mark("W079 wait for the native close event after Enter");
+      await page.keyboard.press("Enter");
+      const result = await trace.evaluate(observer => observer.done);
+      assert(result.closed);
+      mark("W079 browser restored the compatibility trigger");
+      assert(result.returned);
+      mark("W079 Back received focus before the close handler");
+      assert(result.moved && result.before);
+      mark("W079 delayed close preserved Back focus");
+      assert(result.after);
+      assert.equal(await at('#content [data-sp="player-back"]:focus').count(), 1);
+      // Locator.press would restore focus and conceal a regression here.
+      mark("W079 activate the currently focused Back button");
+      await page.keyboard.press("Enter");
+      await libraryReturned("W079 focused Back");
+    } finally {
+      await trace.dispose();
+    }
+  }
   async function tab(kind) {
     const target = '#dialogBody [data-sp="player-source-kind-' + kind + '"]';
     await enter(target);
@@ -486,6 +569,8 @@ async function checkGameSources({ app, at, enter, visible, textIs, navigate, mar
   assert.deepEqual(await table.locator("tbody td").allTextContents(), ["未測試", "未測試", "未測試"]);
   await close();
   await enter('[data-sp="player-back"]');
+  await libraryReturned("W079 immediate Back");
+  await compatibilityFocus();
   await pick("custom", "0");
   await field("range").selectOption("region");
   await field("region").fill("範圍甲");

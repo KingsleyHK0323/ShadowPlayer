@@ -1,5 +1,5 @@
 /* Contract checks for the dual preview. Signature: OpenAI-Codex_Website03, OpenAI-Codex_Website01.
- * OpenAI-Codex_main_preview_qa. Isolated handlers run without a browser, server or network.
+ * OpenAI-Codex_main_preview_qa. Isolated handlers and queued dialog events run without a browser, server or network.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -457,9 +457,119 @@ function designFixture() {
     assert.equal(sp.gameKey(), "game-" + (index + 1));
     assert.ok(sp.isSourceReady());
   };
+  // Close removes the open flag immediately. Deliver the native event separately,
+  // so the next keyboard action can take focus before the callback runs.
+  function trackFocus() {
+    const dlg = node("dialog"), content = node("content"), title = node("dialogTitle");
+    const controls = new Map(), pending = [], handlers = [];
+    const focusable = el => Object.assign(el, {
+      isConnected: true,
+      focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
+    });
+    document.body = focusable(node("body"));
+    document.body.focus();
+    focusable(content);
+    focusable(title);
+    dlg.contains = el => el === title;
+    content.contains = el => controls.get(el.dataset.sp) === el;
+    content.querySelectorAll = selector => selector === "[data-focus]" ? [...controls.values()] : [];
+    dlg.addEventListener = (name, fn) => { if (name === "close") handlers.push(fn); };
+    dlg.close = () => {
+      assert.ok(dlg.open);
+      dlg.open = false;
+      document.body.focus();
+      pending.push(() => handlers.forEach(fn => fn({target: dlg})));
+    };
+    window.addEventListener = () => {};
+    window.matchMedia = () => ({matches: false, addEventListener() {}});
+    sandbox.location.hash = "";
+    emit("DOMContentLoaded", {});
+    assert.ok(handlers.length, "The shell registered its close handler");
+    const deliver = () => {
+      assert.ok(pending.length, "A native close event must be pending");
+      pending.shift()();
+    };
+    function button(action) {
+      assert.ok(content.innerHTML.includes('data-sp="' + action + '" data-focus="' + action + '"'), "Missing control " + action);
+      const el = focusable(new Element({sp: action}));
+      el.hasAttribute = key => key === "data-focus" || key === "data-sp";
+      el.getAttribute = key => el.hasAttribute(key) ? action : null;
+      if (controls.has(action)) controls.get(action).isConnected = false;
+      controls.set(action, el);
+      return el;
+    }
+    return {button, deliver, title, content, body: document.body, active: () => document.activeElement};
+  }
   return {sp, click, safetyClick, studioClick, pref, change, key, rule, game,
-    sourceInput, addFromManager, confirmSourceDraft,
+    sourceInput, addFromManager, confirmSourceDraft, trackFocus,
     body: () => node("dialogBody").innerHTML, content: () => node("content").innerHTML};
+}
+
+// W079: a late compatibility dialog close must not redirect Enter from Back.
+{
+  const {sp, click, change, confirmSourceDraft, trackFocus} = designFixture();
+  const {button, deliver, title, content, body, active} = trackFocus();
+  const open = control => {
+    control.focus();
+    click(control.dataset.sp);
+    assert.equal(active(), title);
+    assert.equal(title.textContent, "遊戲相容性表");
+  };
+  sp.go("library");
+  click("player-add");
+  change({gsField: "index"}, "2");
+  assert.equal(confirmSourceDraft(), "來源已加入");
+  click("close");
+  deliver();
+  click("player-detail-3");
+  assert.match(content.innerHTML, /未收錄遊戲/);
+  open(button("player-compat-3"));
+  click("close");
+  const back = button("player-back");
+  back.focus();
+  deliver();
+  assert.equal(active(), back, "A user-selected control takes precedence over the old opener");
+  click(active().dataset.sp);
+  assert.match(content.innerHTML, /data-sp="player-add"/);
+
+  click("player-detail-3");
+  const original = button("player-compat-3");
+  open(original);
+  click("close");
+  deliver();
+  assert.equal(active(), original, "Restore the opener if the browser left no focus");
+  open(original);
+  sp.render();
+  const replacement = button("player-compat-3");
+  click("close");
+  deliver();
+  assert.equal(active(), replacement, "Resolve the same control after a render");
+
+  open(replacement);
+  click("close");
+  open(replacement);
+  deliver();
+  assert.equal(active(), title, "An earlier close cannot move focus out of a new dialog");
+  click("close");
+  open(replacement);
+  click("close");
+  deliver();
+  assert.equal(active(), body, "A superseded close must not consume the latest fallback");
+  deliver();
+  assert.equal(active(), replacement);
+  open(replacement);
+  click("close");
+  sp.go("learn");
+  sp.go("library");
+  body.focus();
+  deliver();
+  assert.equal(active(), body, "Returning to the same route does not revive the old opener");
+  const disabled = button("player-compat-3");
+  open(disabled);
+  disabled.disabled = true;
+  click("close");
+  deliver();
+  assert.equal(active(), content, "Fall back to the workspace if the opener is disabled");
 }
 
 // Two platforms can expose the same window ID. Only an exact repeat is a duplicate.
