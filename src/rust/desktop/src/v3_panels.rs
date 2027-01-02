@@ -1,7 +1,8 @@
 //! Native companion windows driven exclusively by the main window's state.
 //! OpenAI-Codex_SourceCode04
+//! OpenAI-Codex_main_rules
 
-use crate::{CompactPanel, Desk, DeskWindow, OverlayPanel};
+use crate::{Desk, DeskWindow, PanelWindow};
 use slint::ComponentHandle;
 use std::collections::BTreeMap;
 
@@ -257,6 +258,7 @@ macro_rules! update_window {
         } else { "".into() };
         let fresh = visible && desk.get_rate_fresh();
         let preview = desk.get_locale_preview();
+        window.set_overlay(kind == Kind::Overlay);
         window.set_language(if matches!(preview, 5 | 6) { preview } else { desk.get_lang() });
         window.set_instance_number(if kind == Kind::CompactTwo { 2 } else { 1 });
         window.set_panel_mode(prefs.mode);
@@ -296,9 +298,9 @@ macro_rules! update_window {
 }
 
 pub(crate) struct PanelController {
-    compact: Option<CompactPanel>,
-    compact_two: Option<CompactPanel>,
-    overlay: Option<OverlayPanel>,
+    compact: Option<PanelWindow>,
+    compact_two: Option<PanelWindow>,
+    overlay: Option<PanelWindow>,
     layouts: LayoutStore,
 }
 
@@ -337,21 +339,21 @@ impl PanelController {
     fn open(&mut self, ui: &DeskWindow, kind: Kind) -> bool {
         match kind {
             Kind::Compact if self.compact.is_none() => {
-                let Ok(window) = CompactPanel::new() else { return false };
+                let Ok(window) = PanelWindow::new() else { return false };
                 wire_window!(window, ui, kind);
                 update_window!(window, self.layouts, ui.global::<Desk>(), kind);
                 if window.show().is_err() { return false; }
                 self.compact = Some(window);
             }
             Kind::CompactTwo if self.compact_two.is_none() => {
-                let Ok(window) = CompactPanel::new() else { return false };
+                let Ok(window) = PanelWindow::new() else { return false };
                 wire_window!(window, ui, kind);
                 update_window!(window, self.layouts, ui.global::<Desk>(), kind);
                 if window.show().is_err() { return false; }
                 self.compact_two = Some(window);
             }
             Kind::Overlay if self.overlay.is_none() => {
-                let Ok(window) = OverlayPanel::new() else { return false };
+                let Ok(window) = PanelWindow::new() else { return false };
                 wire_window!(window, ui, kind);
                 update_window!(window, self.layouts, ui.global::<Desk>(), kind);
                 if window.show().is_err() { return false; }

@@ -1,4 +1,5 @@
 // OpenAI-Codex_SourceCode04
+// OpenAI-Codex_main_rules
 // Independent, opaque companion windows. All data is supplied by the main window.
 import { ScrollView } from "std-widgets.slint";
 
@@ -68,7 +69,7 @@ component PanelReadout inherits Rectangle {
     }
 }
 
-component PanelWindow inherits Window {
+export component PanelWindow inherits Window {
     in property <bool> overlay: false;
     in property <int> instance-number: 1;
     in property <int> language: 0;
@@ -500,6 +501,3 @@ component PanelWindow inherits Window {
         }
     }
 }
-
-export component CompactPanel inherits PanelWindow { overlay: false; }
-export component OverlayPanel inherits PanelWindow { overlay: true; }
