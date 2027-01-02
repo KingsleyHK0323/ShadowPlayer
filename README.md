@@ -127,6 +127,8 @@ The candidate uses a single Windows file-information handle binding and updated 
 
 On Windows, new stop notifications, input leases and guidance records explicitly use the current user as owner. Existing files that fail verification are rejected without changing permissions or replacing their data. <!-- OpenAI-Codex_main_notes -->
 
+Data centre backup, restore and sync verify the source before copying, including a full-store backup. Stale, damaged or busy operations are rejected, and uncertain records are retained for recovery review. The cross-process regression design launches the same test executable as a child with a fixed handshake to check stop generations and input leases. It does not run two full desktop apps. Narrow-window toolbar and settings scrolling are adjusted. GitHub PR checks are designed to run the Slint keyboard and rendering example on Windows and Ubuntu using synthetic events. Physical multi-window input, product controllers and full-page pixel acceptance remain unverified. <!-- OpenAI-Codex_main_notes -->
+
 ## Native desktop development
 
 Snapshot 1.1.1 is the published Rust/Slint desktop release. The desktop uses a local Python engine for learning files and workspace operations. AI assist remains Coming soon.

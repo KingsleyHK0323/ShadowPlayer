@@ -1,4 +1,5 @@
 // OpenAI-Codex_SC02
+// OpenAI-Codex_main_rules
 import { Desk } from "state.slint";
 import { DeskButton } from "home.slint";
 import { ScrollView, LineEdit } from "std-widgets.slint";
@@ -124,32 +125,31 @@ component CategoryEntry inherits Rectangle {
 
 component CategoryList inherits Rectangle {
     background: Desk.surface-nav;
-    VerticalLayout {
-        padding: 8px;
-        spacing: 6px;
-        search := LineEdit {
-            placeholder-text: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
-            accessible-label: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
-        }
-        DeskButton {
-            caption: Desk.tx("Favorites only", "Favorites only", "只顯示收藏", "只顯示收藏", "仅显示收藏");
-            selected: PreferencesState.favorites-only;
-            activated => { PreferencesState.favorites-only = !PreferencesState.favorites-only; }
-        }
-        DeskButton {
-            caption: Desk.tx("Modified only", "Modified only", "只顯示已修改", "只顯示已修改", "仅显示已修改");
-            selected: PreferencesState.modified-only;
-            activated => { PreferencesState.modified-only = !PreferencesState.modified-only; }
-        }
-        list := ScrollView {
-            vertical-stretch: 1;
-            content-width: self.width;
-            content-height: max(self.height, entries.preferred-height);
-            entries := VerticalLayout {
-                width: list.width - 8px;
-                spacing: 3px;
-                for i in 20: CategoryEntry { index: i; query: search.text; }
+    // The search and filters scroll with the categories in short windows.
+    list := ScrollView {
+        width: parent.width; height: parent.height;
+        content-width: self.width;
+        content-height: max(self.height, entries.preferred-height);
+        entries := VerticalLayout {
+            width: list.width - 8px;
+            height: self.preferred-height;
+            padding: 8px;
+            spacing: 6px;
+            search := LineEdit {
+                placeholder-text: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
+                accessible-label: Desk.tx("Search categories", "Search categories", "搜尋分類", "搜尋分類", "搜索分类");
             }
+            DeskButton {
+                caption: Desk.tx("Favorites only", "Favorites only", "只顯示收藏", "只顯示收藏", "仅显示收藏");
+                selected: PreferencesState.favorites-only;
+                activated => { PreferencesState.favorites-only = !PreferencesState.favorites-only; }
+            }
+            DeskButton {
+                caption: Desk.tx("Modified only", "Modified only", "只顯示已修改", "只顯示已修改", "仅显示已修改");
+                selected: PreferencesState.modified-only;
+                activated => { PreferencesState.modified-only = !PreferencesState.modified-only; }
+            }
+            for i in 20: CategoryEntry { index: i; query: search.text; }
         }
     }
 }

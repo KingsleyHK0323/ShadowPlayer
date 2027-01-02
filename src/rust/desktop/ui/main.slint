@@ -427,12 +427,18 @@ export component DeskWindow inherits Window {
     property <bool> confirming: Desk.confirming;
     property <bool> status-open: false;
     // Short windows use an explicitly opened panel without unmounting the page.
+    property <bool> compact-header: root.width < 650px + 160px * Desk.ui-scale / 100;
     property <bool> short-shell: root.height < 480px || root.width < max(900px, 720px + 196px * Desk.ui-scale / 100);
     property <bool> navigation-open: false;
     property <bool> search-open: false;
     out property <bool> compact-shell-active: root.short-shell;
     out property <bool> navigation-panel-open: root.navigation-open;
     out property <bool> navigation-trigger-focused: navigation_trigger.keyboard-focused;
+    out property <bool> stop-trigger-focused: stop_trigger.keyboard-focused;
+    out property <length> stop-right: stop_trigger.x + stop_trigger.width;
+    out property <length> stop-bottom: stop_trigger.y + stop_trigger.height;
+    out property <bool> search-trigger-focused: search_trigger.keyboard-focused;
+    out property <bool> search-panel-open: root.search-open;
     out property <bool> navigation-focus-ready: navigation_focus.has-focus;
     // Read-only panel state for accessibility and host inspection.
     out property <bool> language-panel-open: root.language_open;
@@ -600,27 +606,24 @@ if ((!root.short-shell && !Desk.sidebar-hidden) || !root.workspace-allowed || De
             height: parent.height;
             spacing: 0px;
             Rectangle {
-                height: max(root.short-shell ? 48px : 56px, 30px * Desk.ui-scale / 100 + 16px);
+                height: max(root.short-shell ? 48px : 56px, 36px * Desk.ui-scale / 100 + 16px);
                 background: Desk.surface-panel;
                 HorizontalLayout {
                     padding: root.short-shell ? 2px : 6px;
                     spacing: 0px;
                     Image {
-                        width: 36px;
-                        height: 36px;
-                        source: @image-url("art/brand.svg");
-                        image-fit: contain;
+                        width: 36px; height: 36px;
+                        source: @image-url("art/brand.svg"); image-fit: contain;
+                        accessible-role: image; accessible-label: "ShadowPlayer";
                     }
-                    Rectangle { width: 8px; background: transparent; }
-                    Text {
-                        text: "ShadowPlayer";
-                        color: Desk.ink;
-                        font-size: 19px * Desk.ui-scale / 100;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    if !root.compact-header: Rectangle { width: 8px; background: transparent; }
+                    if !root.compact-header: Text {
+                        text: "ShadowPlayer"; color: Desk.ink; font-weight: 700;
+                        font-size: 19px * Desk.ui-scale / 100; vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Rectangle { width: 8px; background: transparent; }
+                    if root.compact-header: Rectangle { horizontal-stretch: 1; background: transparent; }
+                    if !root.compact-header: Rectangle { width: 8px; background: transparent; }
                     navigation_trigger := DeskButton {
 width: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming ? 112px : 0px;
 visible: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming;
@@ -632,12 +635,12 @@ enabled: (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && 
                         activated => { root.toggle-navigation(); }
                     }
 if (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.confirming:
-                        Rectangle { width: 8px; background: transparent; }
+                        Rectangle { width: root.compact-header ? 4px : 8px; background: transparent; }
                     language_trigger := DeskButton {
                         changed keyboard-focused => {
                             if (self.keyboard-focused && root.navigation-open) { root.navigation-open = false; }
                         }
-                        width: Desk.confirming ? 0px : 112px;
+                        width: Desk.confirming ? 0px : max(112px, 60px * Desk.ui-scale / 100);
                         visible: !Desk.confirming;
                         enabled: !Desk.confirming;
                         caption: Desk.tx("Language", "Language", "語言", "語言", "语言");
@@ -646,9 +649,11 @@ if (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.
                             else { root.navigation-open = false; root.status-open = false; root.search-open = false; root.language_open = true; if (root.short-shell) { language_focus.focus(); } }
                         }
                     }
-                    if !Desk.confirming: Rectangle { width: 8px; background: transparent; }
-                    if root.workspace-allowed && !Desk.confirming: DeskButton {
-                        width: 84px;
+                    if !Desk.confirming: Rectangle { width: root.compact-header ? 4px : 8px; background: transparent; }
+                    search_trigger := DeskButton {
+                        visible: root.workspace-allowed && !Desk.confirming;
+                        enabled: root.workspace-allowed && !Desk.confirming;
+                        width: root.workspace-allowed && !Desk.confirming ? max(84px, 44px * Desk.ui-scale / 100) : 0px;
                         selected: root.search-open;
                         caption: Desk.tx("Search", "Search", "搜尋", "搜尋", "搜索");
                         activated => {
@@ -659,10 +664,10 @@ if (root.short-shell || Desk.sidebar-hidden) && root.workspace-allowed && !Desk.
                             if (!root.search-open) { root.restore-shell-focus(); }
                         }
                     }
-                    if root.workspace-allowed && !Desk.confirming: Rectangle { width: 8px; background: transparent; }
+                    if root.workspace-allowed && !Desk.confirming: Rectangle { width: root.compact-header ? 4px : 8px; background: transparent; }
                     stop_trigger := DeskButton {
                         changed keyboard-focused => { if (self.keyboard-focused && root.navigation-open) { root.navigation-open = false; } }
-                        width: 148px;
+                        width: max(148px, 110px * Desk.ui-scale / 100);
                         selected: Desk.emergency;
                         caption: Desk.emergency
                             ? Desk.tx("Unlock stop", "Unlock stop", "解除急停", "解除急停", "解除急停")

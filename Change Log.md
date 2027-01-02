@@ -20,6 +20,9 @@
 
 - Set the current user as owner when creating Windows stop-notification, input-lease and guidance files. Validate paths from the drive root and reject existing files that fail verification without changing permissions or replacing data. <!-- OpenAI-Codex_main_notes -->
 
+- Verify sources before copying in data centre backup, restore and sync transactions. Precheck full-store copies, reject stale, corrupt or busy operations and retain uncertain records for recovery review. Add cross-process stop-generation and input-lease coverage by launching the same test executable with an ignored worker and a fixed handshake. <!-- OpenAI-Codex_main_notes -->
+- Adjust the narrow-window toolbar and settings scrolling. Define Windows and Ubuntu PR checks for the Slint keyboard and rendering example using synthetic events. The example does not establish product-controller, physical-device or full-page pixel acceptance. <!-- OpenAI-Codex_main_notes -->
+
 ## Unreleased — Windows installer preflight for issue #2
 
 - Allow one verified current or supported legacy installation alongside a known stale index only when state -1 and the machine, current-user, all-users and ARP checks establish that it has no conflicting identity. Stop on conflicts or denied access.

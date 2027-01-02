@@ -154,11 +154,11 @@ jobs:
         shell: bash
         run: python3 -B -m unittest discover -s .github/sync -p test_preview_pages.py -v
 
-      - name: Build the debug desktop and compile both QA examples without running them
+      - name: Build the debug desktop and three QA examples
         working-directory: src/rust/desktop
         shell: pwsh
         run: |
-          & cargo build --locked --offline --bin shadowplayer-desktop --example first_journey --example video_decode_qa
+          & cargo build --locked --offline --bin shadowplayer-desktop --example first_journey --example video_decode_qa --example v3_interaction
           if ($LASTEXITCODE -ne 0) { throw 'Desktop or example compilation failed.' }
 
       - name: Verify desktop identity and synthetic startup at 100% and 150%
@@ -210,6 +210,51 @@ jobs:
           Invoke-DesktopProbe '--self-check' 'default'
           foreach ($scale in @('1', '1.5')) { Invoke-DesktopProbe '--smoke-test' $scale }
 
+      - name: Check synthetic V3 keyboard interaction and rendered pages
+        timeout-minutes: 4
+        shell: pwsh
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Only the synthetic probe runs. The journey and video examples are compile-only.
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/v3_interaction'
+          if ($IsWindows) { $binary += '.exe' }
+          if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'V3 interaction probe missing.' }
+          $start = [System.Diagnostics.ProcessStartInfo]::new()
+          $start.UseShellExecute = $false
+          $start.CreateNoWindow = $true
+          $start.RedirectStandardOutput = $true
+          $start.RedirectStandardError = $true
+          $null = $start.Environment.Remove('SLINT_SCALE_FACTOR')
+          if ($IsLinux) {
+            $start.FileName = '/usr/bin/xvfb-run'
+            foreach ($item in @('-a', '-s', '-screen 0 2560x1600x24 -nolisten tcp', $binary)) {
+              $start.ArgumentList.Add($item)
+            }
+          } elseif ($IsWindows) {
+            $start.FileName = $binary
+            $start.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+          } else { throw 'Unexpected interaction probe platform.' }
+          $process = [System.Diagnostics.Process]::Start($start)
+          try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            # Allow startup and shutdown outside the probe's internal 120-second deadline.
+            if (-not $process.WaitForExit(150000)) {
+              $process.Kill($true)
+              $null = $process.WaitForExit(5000)
+              throw 'v3-interaction: process-timeout'
+            }
+            if (-not $stdout.Wait(5000) -or -not $stderr.Wait(5000)) { throw 'v3-interaction: output-timeout' }
+            if ($stderr.Result -cmatch '(?m)^v3-interaction: ([a-z][a-z0-9-]{0,47})\r?$') {
+              throw "v3-interaction: $($Matches[1])"
+            }
+            if ($process.ExitCode -ne 0) { throw "v3-interaction: exit-code $($process.ExitCode)" }
+            if ($stdout.Result -cnotmatch '\Av3-interaction: passed \(240 steps\)\r?\n\z') { throw 'v3-interaction: unexpected-output' }
+            Write-Output 'v3-interaction: passed (240 steps)'
+          } finally { $process.Dispose() }
+
   pages-pr:
     name: Static Pages package (${{ matrix.website }})
     if: >-
@@ -252,7 +297,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
           SITE_BRANCH: ${{ matrix.website }}
-          PAIRED_SITE_SHA: b7010621769f238275744432a36a7dbb351af4ef
+          PAIRED_SITE_SHA: 2985968f1e87c3b220fc0a1038053144af8976e4
           GIT_NO_LAZY_FETCH: '1'
           GIT_TERMINAL_PROMPT: '0'
         run: |

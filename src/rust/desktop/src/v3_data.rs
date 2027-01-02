@@ -1,5 +1,6 @@
 //! Local, explicitly managed data copies. OpenAI-Codex_SourceCode05
 //! OpenAI-Codex_main_rules
+//! OpenAI-Codex_main_regression
 //! No operation deletes or overwrites an existing file.
 
 use super::v3_library::{local_file, new_id, open_regular, valid_id};
@@ -90,7 +91,7 @@ struct Item {
     created: u64, modified: u64, dependencies: Vec<String>, backup_of: Option<String>,
     restore_zone: Option<usize>, retention_days: Option<u32>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Index {
     version: u32, root: String, generation: u32, items: Vec<Item>,
@@ -146,6 +147,9 @@ fn index_path(root: &Path, generation: u32) -> PathBuf { root.join(format!("inde
 
 fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
     let file = open_regular(path)?;
+    read_handle(&file, max)
+}
+fn read_handle(file: &fs::File, max: u64) -> Option<Vec<u8>> {
     if file.metadata().ok()?.len() > max { return None }
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes).ok()?;
@@ -182,12 +186,14 @@ fn save_index(root: &Path, index: Index) -> Result<Index, &'static str> {
     // A reader must never mistake an in-progress write for a corrupt checkpoint.
     let stage = root.join(format!("stage-index-{}.json", new_id().ok_or("random")?));
     write_new(&stage, &bytes)?;
-    let published = fs::hard_link(&stage, index_path(root, index.generation))
+    let target = index_path(root, index.generation);
+    let published = fs::hard_link(&stage, &target)
         .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { "changed" } else { "write" });
     if read_bounded(&stage, bytes.len() as u64).as_deref() == Some(bytes.as_slice()) {
         let _ = fs::remove_file(&stage);
     }
     published?;
+    if read_bounded(&target, MAX_INDEX).as_deref() != Some(bytes.as_slice()) { return Err("partial") }
     Ok(index)
 }
 // Compare existing directory identities after resolving path aliases.
@@ -379,6 +385,7 @@ fn remove_unreferenced_staged(root: &Path, staged: &[Item]) -> bool {
     }
     true
 }
+#[cfg(test)]
 fn add_blob(root: &Path, bytes: &[u8]) -> Result<String, &'static str> {
     let id = new_id().ok_or("random")?;
     write_new(&root.join(format!("blob-{id}.bin")), bytes)?;
@@ -388,6 +395,65 @@ fn equivalent(a: &Item, b: &Item) -> bool {
     let mut a = a.clone();
     a.blob = b.blob.clone();
     a == *b
+}
+
+enum BlobSource {
+    Bytes(Vec<u8>),
+    Managed(PathBuf, Item),
+}
+
+fn verified_copy(root: &Path, item: &Item) -> Result<Vec<u8>, &'static str> {
+    let bytes = item_bytes(root, item).ok_or("corrupt")?;
+    if sensitive_content(&bytes) { return Err("invalid") }
+    Ok(bytes)
+}
+
+// Preflight the entire snapshot before creating a destination. Load at most one
+// managed file at a time and reject inconsistent metadata for shared contents.
+fn copy_store(old: &Path, index: &Index, parent: &Path, result_path: &mut String) -> Result<(), &'static str> {
+    if current_index(old).as_ref() != Some(index) { return Err("changed") }
+    if !outside_store(old, parent) { return Err("path") }
+    let mut next = index.clone();
+    next.generation = 0;
+    // The destination has a different, fixed-width root ID.
+    let (_, encoded) = encode_next_index(old, next.clone())?;
+    let mut needed = encoded.len() as u64;
+    let mut copies = Vec::new();
+    let mut seen = HashMap::new();
+    for item in &index.items {
+        let identity = (item.size, item.digest.as_str());
+        if let Some(previous) = seen.insert(item.blob.as_str(), identity) {
+            if identity != previous { return Err("corrupt") }
+            continue
+        }
+        needed = needed.checked_add(item.size).ok_or("limit")?;
+        copies.push(item);
+    }
+    let reserve = index.free_mb.unwrap_or(0) * 1024 * 1024;
+    let limit = index.global_mb.map_or(MAX_TOTAL, |mb| MAX_TOTAL.min(mb * 1024 * 1024));
+    if needed > limit || remaining_bytes(parent).is_none_or(|free| free < needed.saturating_add(reserve)) {
+        return Err("limit")
+    }
+    for item in &copies { drop(verified_copy(old, item)?); }
+    if current_index(old).as_ref() != Some(index) { return Err("changed") }
+    let root = create_root(parent)?;
+    *result_path = root.to_string_lossy().into_owned();
+    next.root = root_id(&root).ok_or("path")?.into();
+    let mut staged = Vec::new();
+    let result = (|| {
+        for item in copies {
+            let bytes = verified_copy(old, item)?;
+            write_new(&blob_path(&root, item), &bytes)?;
+            staged.push(item.clone());
+        }
+        if current_index(old).as_ref() != Some(index) { return Err("changed") }
+        save_index(&root, next)?;
+        Ok(())
+    })();
+    if result.is_err() && result != Err("partial") && !remove_unreferenced_staged(&root, &staged) {
+        return Err("partial")
+    }
+    result
 }
 
 enum Plan {
@@ -526,19 +592,26 @@ impl DataController {
     }
     fn commit_index(&mut self, index: Index) -> Result<(), &'static str> {
         let root = self.root.as_ref().ok_or("path")?;
-        let generation = self.index.as_ref().ok_or("path")?.generation;
-        let saved = commit(root, index, generation)?;
+        let base = self.index.as_ref().ok_or("path")?;
+        // Only explicit checkpoint recovery may supersede a damaged revision.
+        if index.generation != base.generation || current_index(root).as_ref() != Some(base) {
+            return Err("changed")
+        }
+        let saved = commit(root, index, base.generation)?;
         self.index = Some(saved); self.health.clear(); self.resolved.clear();
         Ok(())
     }
-    fn commit_import(&mut self, index: Index, writes: Vec<(Item, Vec<u8>)>) -> Result<(), &'static str> {
+    fn commit_import(&mut self, index: Index, writes: Vec<(Item, BlobSource)>) -> Result<(), &'static str> {
         let root = self.root.as_ref().ok_or("path")?.clone();
-        if current_index(&root).map(|i| i.generation) != Some(index.generation) { return Err("changed") }
+        let base = self.index.as_ref().ok_or("path")?;
+        if index.generation != base.generation || current_index(&root).as_ref() != Some(base) {
+            return Err("changed")
+        }
         let (_, encoded) = encode_next_index(&root, index.clone())?;
         let journal = serde_json::to_vec(&(index.generation,
             writes.iter().map(|(item, _)| item).collect::<Vec<_>>())).map_err(|_| "invalid")?;
         let additional = writes.iter().try_fold(encoded.len() as u64 + journal.len() as u64,
-            |total, (_, bytes)| total.checked_add(bytes.len() as u64)).ok_or("limit")?;
+            |total, (item, _)| total.checked_add(item.size)).ok_or("limit")?;
         if !disk_capacity(&root, index.global_mb, index.free_mb, additional) { return Err("limit") }
         let journal_path = root.join(format!("transaction-{}.json", new_id().ok_or("random")?));
         if let Err(e) = write_new(&journal_path, &journal) {
@@ -548,23 +621,36 @@ impl DataController {
             }
             return Err(e)
         }
+        // Recovery must not attach a copy between the rollback scan and removal.
+        let guard = match locked_transaction(&root, &journal_path) {
+            Ok((file, bytes)) if bytes == journal => file,
+            _ => {
+                self.result_path = journal_path.to_string_lossy().into_owned();
+                return Err("transaction")
+            }
+        };
         let mut staged = Vec::new();
-        let mut partial = false;
         let result = (|| {
-            for (item, bytes) in &writes {
-                match write_new(&blob_path(&root, item), bytes) {
-                    Ok(()) => staged.push(item.clone()),
-                    Err(e) => { partial = e == "partial"; return Err(e) }
-                }
+            for (item, source) in writes {
+                let bytes = match source {
+                    BlobSource::Bytes(bytes) => {
+                        if bytes.len() as u64 != item.size || sha256(&bytes) != item.digest { return Err("corrupt") }
+                        bytes
+                    }
+                    BlobSource::Managed(path, original) => {
+                        if original.size != item.size || original.digest != item.digest { return Err("corrupt") }
+                        verified_copy(&path, &original)?
+                    }
+                };
+                write_new(&blob_path(&root, &item), &bytes)?;
+                staged.push(item);
             }
             self.commit_index(index)
         })();
-        if result.is_ok() {
+        let settled = result.is_ok() || (result != Err("partial") && remove_unreferenced_staged(&root, &staged));
+        drop(guard);
+        if settled {
             // Only remove the transaction record created by this operation.
-            if read_bounded(&journal_path, journal.len() as u64).as_deref() == Some(journal.as_slice()) {
-                let _ = fs::remove_file(&journal_path);
-            }
-        } else if !partial && remove_unreferenced_staged(&root, &staged) {
             if read_bounded(&journal_path, journal.len() as u64).as_deref() == Some(journal.as_slice()) {
                 let _ = fs::remove_file(&journal_path);
             }
@@ -626,25 +712,7 @@ impl DataController {
             Plan::CopyStore(parent) => {
                 let old = self.root.as_ref().ok_or("path")?;
                 let index = self.index.as_ref().ok_or("path")?;
-                if current_index(old).map(|i| i.generation) != Some(index.generation) { return Err("changed") }
-                if !outside_store(old, &parent) { return Err("path") }
-                let needed: u64 = index.items.iter().map(|i| i.size).sum();
-                let reserve = index.free_mb.unwrap_or(0) * 1024 * 1024;
-                if remaining_bytes(&parent).is_none_or(|free| free < needed.saturating_add(reserve)) { return Err("limit") }
-                let root = create_root(&parent)?;
-                self.result_path = root.to_string_lossy().into_owned();
-                let mut copied = HashSet::new();
-                for item in &index.items {
-                    if copied.insert(item.blob.clone()) {
-                        let bytes = item_bytes(old, item).ok_or("corrupt")?;
-                        if sensitive_content(&bytes) { return Err("invalid") }
-                        write_new(&blob_path(&root, item), &bytes)?;
-                    }
-                }
-                let mut next = index.clone();
-                next.root = root_id(&root).ok_or("path")?.into(); next.generation = 0;
-                save_index(&root, next)?;
-                self.result_path = root.to_string_lossy().into_owned();
+                copy_store(old, index, &parent, &mut self.result_path)?;
                 self.status = "done";
             }
             Plan::Import(path, item) => {
@@ -655,7 +723,7 @@ impl DataController {
                 if bytes.len() as u64 != item.size || sha256(&bytes) != item.digest || sensitive_content(&bytes) { return Err("changed") }
                 if current_index(&root).map(|i| i.generation) != Some(index.generation) { return Err("changed") }
                 index.items.push(item.clone());
-                self.commit_import(index, vec![(item, bytes)])?;
+                self.commit_import(index, vec![(item, BlobSource::Bytes(bytes))])?;
             }
             Plan::States(changes) => {
                 let mut index = self.index.clone().ok_or("path")?;
@@ -694,12 +762,12 @@ impl DataController {
                 let root = self.root.as_ref().ok_or("path")?.clone();
                 let mut index = self.index.clone().ok_or("path")?;
                 if index.items.len() + items.len() > MAX_ITEMS { return Err("limit") }
+                let mut writes = Vec::with_capacity(items.len());
                 for item in items {
                     if !capacity(&index, &root, &item.owner, item.size) { return Err("limit") }
-                    let bytes = item_bytes(&root, &item).ok_or("corrupt")?;
-                    if sensitive_content(&bytes) { return Err("invalid") }
+                    if !index.items.contains(&item) { return Err("changed") }
                     let mut copy = item.clone();
-                    copy.id = new_id().ok_or("random")?; copy.blob = add_blob(&root, &bytes)?;
+                    copy.id = new_id().ok_or("random")?; copy.blob = new_id().ok_or("random")?;
                     copy.created = now(); copy.modified = copy.created;
                     if item.zone == 5 && item.backup_of.is_some() {
                         copy.zone = item.restore_zone.unwrap_or(2); copy.backup_of = None; copy.restore_zone = None;
@@ -707,9 +775,10 @@ impl DataController {
                         copy.zone = 5; copy.backup_of = Some(item.id.clone()); copy.restore_zone = Some(item.zone);
                     }
                     copy.state = "active".into();
+                    writes.push((copy.clone(), BlobSource::Managed(root.clone(), item)));
                     index.items.push(copy);
                 }
-                self.commit_index(index)?;
+                self.commit_import(index, writes)?;
             }
             Plan::Export(path, items, kind) => {
                 let root = self.root.as_ref().ok_or("path")?;
@@ -727,9 +796,10 @@ impl DataController {
             Plan::RecoverImport(path, digest) => {
                 let root = self.root.as_ref().ok_or("path")?.clone();
                 let index = self.index.clone().ok_or("path")?;
-                let (next, actual) = read_interrupted_import(&root, &index, &path).ok_or("corrupt")?;
+                let (next, actual, guard) = read_interrupted_import(&root, &index, &path)?;
                 if actual != digest { return Err("changed") }
                 self.commit_index(next)?;
+                drop(guard);
             }
             Plan::Sync { peer, generation, remote, local } => {
                 let root = self.root.as_ref().ok_or("path")?.clone();
@@ -750,10 +820,8 @@ impl DataController {
                 if choice == "newer" && local.as_ref().is_some_and(|old| index.items.iter().any(|i|
                     i.dependencies.contains(&old.id) || i.backup_of.as_ref() == Some(&old.id))) { return Err("dependency") }
                 if !capacity(&index, &root, &remote.owner, remote.size) || index.items.len() >= MAX_ITEMS { return Err("limit") }
-                let bytes = item_bytes(&peer, &remote).ok_or("corrupt")?;
-                if sensitive_content(&bytes) { return Err("invalid") }
                 let mut copy = remote.clone();
-                copy.blob = add_blob(&root, &bytes)?;
+                copy.blob = new_id().ok_or("random")?;
                 if let Some(old) = local {
                     if choice == "both" { copy.id = new_id().ok_or("random")?; }
                     else {
@@ -766,9 +834,10 @@ impl DataController {
                 if copy.state == "trash" || copy.state == "removed" { copy.state = "archive".into(); }
                 // Dependencies must already exist locally. Reject an incomplete transfer.
                 if copy.dependencies.iter().any(|d| !index.items.iter().any(|i| &i.id == d)) { return Err("dependency") }
-                index.items.push(copy);
+                index.items.push(copy.clone());
                 let resolved = self.resolved.clone();
-                self.commit_index(index)?; self.resolved = resolved; self.resolved.insert(remote.id);
+                self.commit_import(index, vec![(copy, BlobSource::Managed(peer, remote.clone()))])?;
+                self.resolved = resolved; self.resolved.insert(remote.id);
             }
         }
         Ok(())
@@ -1073,16 +1142,19 @@ impl DataController {
                 }
             }
             "data-recover-import" => {
-                let candidate = self.root.as_ref().zip(self.index.as_ref()).and_then(|(root, index)| {
-                    let path = local_file(&self.input_path)?;
-                    let (next, digest) = read_interrupted_import(root, index, &path)?;
+                let candidate = self.root.as_ref().zip(self.index.as_ref()).ok_or("invalid").and_then(|(root, index)| {
+                    let path = local_file(&self.input_path).ok_or("path")?;
+                    let (next, digest, _guard) = read_interrupted_import(root, index, &path)?;
                     let detail = next.items[index.items.len()..].iter().map(item_label).collect::<Vec<_>>().join("\n");
-                    Some((path, digest, detail))
+                    Ok((path, digest, detail))
                 });
-                if let Some((path, digest, detail)) = candidate {
-                    let description = format!("{}\n{detail}", path.to_string_lossy());
-                    self.set_pending(Plan::RecoverImport(path, digest), description);
-                } else { self.status = "corrupt"; }
+                match candidate {
+                    Ok((path, digest, detail)) => {
+                        let description = format!("{}\n{detail}", path.to_string_lossy());
+                        self.set_pending(Plan::RecoverImport(path, digest), description);
+                    }
+                    Err(error) => self.status = error,
+                }
             }
             "data-import-package" => {
                 let path = local_file(&self.package_path).filter(|p| !sensitive_path(p));
@@ -1305,6 +1377,10 @@ fn sensitive_path(path: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[path = "v3_data_recovery_tests.rs"]
+mod recovery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1314,7 +1390,7 @@ mod tests {
         let mut initial = blank(&root).expect("blank");
         initial.global_mb = Some(1);
         let index = save_index(&root, initial).expect("initial");
-        let bytes = vec![0u8; 1024 * 1024];
+        let bytes = b"small payload".to_vec();
         let item = Item {
             id: new_id().expect("id"), blob: new_id().expect("blob id"), name: "copy".into(),
             owner: "g1.0123456789abcdef0123456789abcdef".into(), source: String::new(),
@@ -1324,10 +1400,23 @@ mod tests {
         };
         let mut next = index.clone();
         next.items.push(item.clone());
+        // The data and transaction fit. The index would exceed the quota by exactly one byte.
+        let (_, encoded) = encode_next_index(&root, next.clone()).unwrap();
+        let journal = serde_json::to_vec(&(index.generation, [&item])).unwrap();
+        let data = (bytes.len() + journal.len()) as u64;
+        let used = managed_bytes(&root).unwrap();
+        let padding = root.join("test-padding");
+        fs::File::create_new(&padding).unwrap()
+            .set_len(1024 * 1024 - used - data - encoded.len() as u64 + 1).unwrap();
+        assert!(disk_capacity(&root, index.global_mb, None, data));
+        let before = managed_bytes(&root).unwrap();
         let mut controller = DataController::default();
         controller.load_root(root.clone(), index);
-        assert_eq!(controller.commit_import(next, vec![(item.clone(), bytes)]), Err("limit"));
+        assert_eq!(controller.commit_import(next, vec![(item.clone(), BlobSource::Bytes(bytes))]), Err("limit"));
         assert!(!blob_path(&root, &item).exists());
+        assert_eq!(managed_bytes(&root), Some(before));
+        assert_eq!(latest_generation(&root), Some(1));
+        fs::remove_file(padding).expect("remove test padding");
         fs::remove_file(index_path(&root, 1)).expect("remove test index");
         fs::remove_dir(root).expect("remove test root");
     }
@@ -1551,14 +1640,29 @@ fn export_package(root: &Path, path: &Path, items: &[Item], kind: usize) -> Resu
     write_new(path, &bytes)
 }
 
-// Reattach only complete, unreferenced copies from a selected local transaction.
-fn read_interrupted_import(root: &Path, index: &Index, path: &Path) -> Option<(Index, String)> {
-    let parent = fs::canonicalize(path.parent()?).ok()?;
-    if parent != fs::canonicalize(root).ok()? { return None }
-    let id = path.file_name()?.to_str()?.strip_prefix("transaction-")?.strip_suffix(".json")?;
-    if !valid_id(id) { return None }
-    let bytes = read_bounded(path, MAX_INDEX)?;
-    let (generation, items): (u32, Vec<Item>) = serde_json::from_slice(&bytes).ok()?;
+// Use the same handle for locking and reading. Windows excludes other handles
+// from the locked region, even when they belong to this process.
+fn locked_transaction(root: &Path, path: &Path) -> Result<(fs::File, Vec<u8>), &'static str> {
+    let parent = fs::canonicalize(path.parent().ok_or("path")?).map_err(|_| "path")?;
+    if parent != fs::canonicalize(root).map_err(|_| "path")? { return Err("path") }
+    let id = path.file_name().and_then(|n| n.to_str())
+        .and_then(|s| s.strip_prefix("transaction-")).and_then(|s| s.strip_suffix(".json")).ok_or("path")?;
+    if !valid_id(id) { return Err("path") }
+    let file = open_regular(path).ok_or("path")?;
+    file.try_lock().map_err(|_| "changed")?;
+    let bytes = read_handle(&file, MAX_INDEX).ok_or("corrupt")?;
+    Ok((file, bytes))
+}
+
+// Hold this guard until publication, and reacquire it after every review.
+fn read_interrupted_import(root: &Path, index: &Index, path: &Path) -> Result<(Index, String, fs::File), &'static str> {
+    let (guard, bytes) = locked_transaction(root, path)?;
+    let next = interrupted_index(root, index, &bytes).ok_or("corrupt")?;
+    Ok((next, sha256(&bytes), guard))
+}
+
+fn interrupted_index(root: &Path, index: &Index, bytes: &[u8]) -> Option<Index> {
+    let (generation, items): (u32, Vec<Item>) = serde_json::from_slice(bytes).ok()?;
     if generation > index.generation || items.is_empty() || index.items.len().checked_add(items.len())? > MAX_ITEMS {
         return None
     }
@@ -1576,10 +1680,10 @@ fn read_interrupted_import(root: &Path, index: &Index, path: &Path) -> Option<(I
         let content = item_bytes(root, item)?;
         if sensitive_content(&content) { return None }
     }
-    Some((next, sha256(&bytes)))
+    Some(next)
 }
 
-fn import_package(root: &Path, index: &Index, path: &Path, digest: &str) -> Result<(Index, Vec<(Item, Vec<u8>)>), &'static str> {
+fn import_package(root: &Path, index: &Index, path: &Path, digest: &str) -> Result<(Index, Vec<(Item, BlobSource)>), &'static str> {
     let (package, contents, actual) = read_package(path).ok_or("corrupt")?;
     if actual != digest { return Err("changed") }
     if index.items.len() + package.items.len() > MAX_ITEMS { return Err("limit") }
@@ -1599,7 +1703,7 @@ fn import_package(root: &Path, index: &Index, path: &Path, digest: &str) -> Resu
         copy.backup_of = match item.backup_of.as_ref() {
             Some(id) => Some(ids.get(id).ok_or("dependency")?.clone()), None => None,
         };
-        writes.push((copy.clone(), bytes));
+        writes.push((copy.clone(), BlobSource::Bytes(bytes)));
         next.items.push(copy);
     }
     if !valid_index(&next, &next.root) { return Err("invalid") }

@@ -461,6 +461,18 @@ mod platform {
         Ok(Local(descriptor))
     }
 
+    #[cfg(test)]
+    pub(super) fn create_private_new(path: &Path) -> Result<(), RuntimeError> {
+        let descriptor = private_descriptor(true)?;
+        let attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: descriptor.0, inherit: 0 };
+        // Unlike the production directory opener, a test must never reuse an existing directory.
+        if unsafe { CreateDirectoryW(wide(path).as_ptr(), &attributes) } == 0 {
+            return Err(unavailable("test-directory-create"));
+        }
+        Ok(())
+    }
+
     pub(super) fn create_private(path: &Path) -> Result<(), RuntimeError> {
         let descriptor = private_descriptor(true)?;
         let attributes = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32,
@@ -536,6 +548,10 @@ mod platform {
     pub(super) fn guidance_directory(_: bool) -> Result<Option<PathBuf>, RuntimeError> { Err(RuntimeError::Unavailable) }
     pub(super) fn open_file(_: &Path, _: &str) -> Result<File, RuntimeError> { Err(RuntimeError::Unavailable) }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[path = "v3_runtime_process_tests.rs"]
+mod process_tests;
 
 #[cfg(test)]
 mod tests {
